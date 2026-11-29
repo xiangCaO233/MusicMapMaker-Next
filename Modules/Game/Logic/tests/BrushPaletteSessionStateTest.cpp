@@ -4,10 +4,14 @@
 #include "common/EditorPlaybackState.h"
 #include "common/EditorTrackLayout.h"
 #include "common/LogicCommands.h"
+#include "common/render/RenderSnapshot.h"
+#include "common/render/RenderSnapshotBuffer.h"
 #include "config/EditorSettings.h"
+#include "config/StagedFile.h"
 #include "config/Utf8Path.h"
 #include "event/core/EventBus.h"
 #include "event/logic/LogicCommandEvent.h"
+#include "event/ui/menu/ProjectLoadedEvent.h"
 #include "logic/BeatmapExportPresentation.h"
 #include "logic/BeatmapSession.h"
 #include "logic/BeatmapSettingsSnapshot.h"
@@ -15,6 +19,7 @@
 #include "logic/ProjectController.h"
 #include "logic/TimingTableSnapshot.h"
 #include "logic/ecs/components/NoteColorUtils.h"
+#include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/session/ActionController.h"
 #include "logic/session/EditorAction.h"
@@ -50,7 +55,7 @@
 #include <utility>
 
 // 本组使用进程内 EditorEngine 单例，验证编辑器级状态继承与会话级输入路由。
-// 创建空谱面会话，不加载音频或谱面文件，也不创建真实画布窗口。
+// 常规场景直接构造会话；重开场景使用隔离目录中的空谱，不依赖真实窗口和音频设备。
 namespace
 {
 
@@ -1697,6 +1702,141 @@ bool testBeatmapSettingsSnapshot(const std::filesystem::path& outputRoot)
     return valid;
 }
 
+/// @brief 验证重用欢迎画布时，首个可编辑快照与恢复出的工具栏一致。
+/// @param outputRoot 构建目录下的测试输出目录。
+/// @return 重新打开后显示与输入均采用保存的绘制工具时返回 true。
+/// @details 首次从谱面路径打开以建立工作区。第二次从项目目录打开，
+/// 按启动顺序先在测试线程创建欢迎画布，再由真实逻辑线程载入工作区。
+/// 两个线程在原实现中是同一会话命令队列的不同生产者。
+/// @note 检查实际供画布读取的快照，并用正式的画笔命令验证会话能落下物件。
+bool testProjectEditToolRoundTrip(const std::filesystem::path& outputRoot)
+{
+    using namespace MMM;
+    using namespace Logic;
+    // 每次运行使用独立项目，避免旧 workspace.json 让首次打开误走恢复分支。
+    std::error_code error;
+    std::filesystem::create_directories(outputRoot, error);
+    if ( error ) return false;
+    Config::ScopedTemporaryDirectory fixture(outputRoot, "workspace-tool");
+    if ( fixture.path().empty() ) return false;
+    // 空谱只提供四条玩家轨。后面能够把新增物件唯一归因于本次画笔事务。
+    const auto chartPath = fixture.path() / "chart.mmm";
+    BeatMap    chart;
+    chart.m_baseMapMetadata.title       = "Workspace tool";
+    chart.m_baseMapMetadata.name        = "Workspace tool";
+    chart.m_baseMapMetadata.track_count = 4;
+    chart.m_baseMapMetadata.map_path    = chartPath;
+    // 通过谱面序列化写入夹具，让重新加载经过与用户文件相同的格式入口。
+    chart.sync();
+    if ( !chart.saveToFile(chartPath) ) return false;
+
+    auto& engine     = EditorEngine::instance();
+    auto& controller = ProjectController::instance();
+    // 编辑器单例会被后续场景复用，需要恢复测试前的全局工具。
+    const auto oldTool = engine.getCurrentTool();
+    /// @brief 启动实际逻辑线程并读取第一个可供交互的主画布快照。
+    /// @param path 首次打开的谱面，或从磁盘恢复工作区的项目目录。
+    /// @return 快照所用工具；加载或发布超时则无值。
+    /// @note 项目加载事件只保证会话已登记，初始命令仍未必消费。
+    const auto open = [&](const std::filesystem::path& path) {
+        // 先订阅再发请求，防止无音频夹具加载太快而漏掉唯一的完成事件。
+        std::promise<void> done;
+        auto               completion = done.get_future();
+        auto               id =
+            Event::EventBus::instance().subscribe<Event::ProjectLoadedEvent>(
+                [&](const auto&) { done.set_value(); });
+        controller.requestOpenProject(path);
+        engine.start();
+        std::optional<EditTool> publishedTool;
+        // 启动先排入请求，保证欢迎会话可能还来不及自行排空初始队列。
+        if ( completion.wait_for(std::chrono::seconds(10)) ==
+             std::future_status::ready ) {
+            // 注册表发布先于加载事件，事件返回后可从正式渲染缓冲读取。
+            const auto buffer =
+                engine.getSyncBuffer(engine.getActiveCameraId());
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            // 只作为渲染消费者轮询。主动调用 Session::update 会掩盖启动
+            // 首帧错误，因为恢复流程可能在首帧发布之后再次激活同一会话。
+            while ( std::chrono::steady_clock::now() < deadline ) {
+                const auto* snapshot = buffer->pullLatestSnapshot();
+                // 跳过欢迎页快照，即使它复用的是同一个相机缓冲。
+                if ( snapshot && snapshot->hasBeatmap &&
+                     snapshot->acceptsInteraction ) {
+                    // 缓冲区会回收旧槽，只拷贝枚举，不把借用指针带出轮询。
+                    publishedTool = snapshot->currentTool;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        }
+        // 先停止发送方，再注销事件和销毁承载通知的局部 promise。
+        engine.stop();
+        Event::EventBus::instance().unsubscribe<Event::ProjectLoadedEvent>(id);
+        return publishedTool;
+    };
+    /// @brief 拆除测试会话而不覆盖先前捕获的打开标签。
+    /// @pre 逻辑线程已停止，关闭不会与谱面加载或更新竞争。
+    const auto close = [&] {
+        while ( engine.getSessionCount() > 0 )
+            engine.closeSession(engine.getSessionCount() - 1, false);
+        controller.closeProject();
+    };
+
+    bool passed = false;
+    if ( open(chartPath) ) {
+        // 通过工具栏所用的引擎入口改变工具，保存过程不直接构造 JSON。
+        engine.pushCommand(CmdChangeTool{ EditTool::Draw });
+        engine.saveProject();
+        // 保留原相机身份，让恢复流程原地重用启动占位而不是分配新会话。
+        const auto cameraId = engine.getActiveCameraId();
+        close();
+
+        // 桌面启动先由 UI 创建欢迎画布，再启动逻辑线程。
+        // 显式还原进程默认值，保证后续的 Draw 确实来自磁盘。
+        engine.pushCommand(CmdChangeTool{ EditTool::Marquee });
+        engine.createSession(nullptr, "Welcome", true, cameraId);
+        const auto placeholder = engine.getActiveSession();
+        // 启动前缓存真实视口尺寸，使单位占位相机不会影响随后的玩家轨命中。
+        engine.pushCommand(CmdUpdateViewport{ cameraId, 800.0F, 600.0F });
+        const auto publishedTool = open(fixture.path());
+        // 证实实际经过占位复用分支，避免同名新相机让测试误通过。
+        // 同时检查工具栏的权威枚举，避免两边都退回选择却被视为同步成功。
+        // 首帧取值独立于停机后的会话，后续活动索引同步不能替代首帧正确性。
+        passed = placeholder && engine.getActiveSession() == placeholder &&
+                 publishedTool == EditTool::Draw &&
+                 engine.getCurrentTool() == EditTool::Draw;
+        if ( !passed )
+            XERROR(
+                "Workspace canvas tool did not match restored toolbar: "
+                "canvas={}, toolbar={}",
+                publishedTool ? static_cast<int>(*publishedTool) : -1,
+                static_cast<int>(engine.getCurrentTool()));
+
+        // 使用恢复出的同一会话验证起笔和松键；不重新选择工具。
+        // x 取玩家轨区域中央，y 取编辑视图中可放置音符的时间点。
+        if ( passed ) {
+            // 通过引擎路由提交输入，验证活动会话而不是某个未注册的测试控制器。
+            engine.pushCommand(CmdStartBrush{
+                .cameraId = cameraId, .mouseX = 400.0F, .mouseY = 100.0F });
+            engine.pushCommand(CmdEndBrush{ .cameraId = cameraId });
+            // 读首帧时逻辑线程已完成真实调度验证。这里串行消费输入，
+            // 防止测试线程与逻辑线程同时读写音符实体。
+            placeholder->update(0.0, engine.getEditorConfig(), true);
+            // 检查正式物件。指针状态或笔划预览成功不等于松键真正提交。
+            // 当前夹具没有旧音符，计数为一则说明本次输入走到了绘制动作。
+            passed = placeholder->getContext()
+                         .noteRegistry.view<NoteComponent>()
+                         .size() == 1;
+            if ( !passed ) XERROR("Restored draw tool did not place a note");
+        }
+    }
+    // 无论哪个断言失败，后续会话测试都从原有工具和空注册表开始。
+    close();
+    engine.pushCommand(CmdChangeTool{ oldTool });
+    return passed;
+}
+
 }  // namespace
 
 /// @brief 运行编辑器会话状态与设置快照测试。
@@ -1704,14 +1844,15 @@ bool testBeatmapSettingsSnapshot(const std::filesystem::path& outputRoot)
 /// @param argv 第一项参数为本用例专用的文件输出目录。
 /// @return 全部测试通过时返回 0。
 /// @note 按场景短路执行；首个失败会阻止后续测试运行。
-/// @note 单例共享仅限当前测试进程，结果不说明应用重启后的恢复行为。
+/// @note 工作区回归在同一测试进程中拆除会话并重开磁盘项目，以模拟启动恢复。
 int main(int argc, char** argv)
 {
     // 文件夹由测试注册显式指定，避免没有参数时落到源码目录。
     if ( argc != 2 ) return 1;
     const auto outputRoot = MMM::Config::utf8ToPath(argv[1]);
     // 先验证跨会话共享状态，再验证目标路由隔离，最后执行配置并发读取回归。
-    return testClearAllNoteColors() &&
+    return testProjectEditToolRoundTrip(outputRoot) &&
+                   testClearAllNoteColors() &&
                    testSkinSelectionSurvivesPaletteRefresh() &&
                    testObservationCameraSurvivesStaleConfig() &&
                    testPaletteRestoredAfterSessionClose() &&
