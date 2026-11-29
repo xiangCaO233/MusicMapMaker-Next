@@ -1676,7 +1676,7 @@ void EditorEngine::restoreProjectWorkspace(
                 project->m_settings.m_workspace.m_activeEditTool),
             Config::AppConfig::instance().getEditorSettings().professionalMode),
         std::memory_order_relaxed);
-    // 工具先写入引擎缓存，随后创建的每个会话都收到同一初始工具命令。
+    // 工具先写入引擎缓存，随后由每个谱面会话同步采用。
 
     // 有历史相机身份时先清理不匹配的 Logo，避免占用恢复布局的画布位置。
     // 第一项没有保存 ID 时保留现有占位行为，兼容旧工作区。
@@ -2797,7 +2797,10 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
         const auto tool = resolveEditToolForMode(
             std::get<CmdChangeTool>(cmd).tool,
             Config::AppConfig::instance().getEditorSettings().professionalMode);
-        // 枚举立即供 UI 查询，命令再让每个会话清理旧工具状态并接收新工具。
+        // 和占位复用共用注册表锁，保证切换不会落在初始工具设置与会话接管之间。
+        std::lock_guard<std::recursive_mutex> lock(
+            impl().m_sessionRegistry.mutex());
+        // 工具栏可立即读取枚举；已打开谱面的会话在逻辑更新中处理切换。
         // relaxed 只发布工具选择，不表示会话已经处理完命令。
         impl().m_currentTool.store(tool, std::memory_order_relaxed);
         if ( auto* project = ProjectController::instance().currentProject() ) {
@@ -2806,13 +2809,12 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
                 editToolToWorkspaceName(tool);
         }
 
-        std::lock_guard<std::recursive_mutex> lock(
-            impl().m_sessionRegistry.mutex());
         /// @brief 当前注册的 Session 列表，调用者已持有注册表锁。
         auto& sessions = impl().m_sessionRegistry.entriesUnsafe();
         for ( auto& entry : sessions ) {
-            if ( entry.session ) {
-                // 每个会话自行在 update 边界结束旧工具手势并采用新工具。
+            // 欢迎画布没有编辑输入；接管谱面时才读取全局选择，避免旧命令
+            // 留在占位队列中并因跨生产者出队顺序覆盖新谱面的工具。
+            if ( entry.session && !entry.isLogoPlaceholder ) {
                 entry.session->pushCommand(LogicCommand(CmdChangeTool{ tool }));
             }
         }
@@ -3840,8 +3842,10 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
                      sessions[i].cameraId != preferredCameraId ) {
                     continue;
                 }
-                // 条目身份先从占位切为谱面，再按配置、工具、画笔、载图的
-                // 顺序投递初始化命令，保证载图处理看到完整编辑环境。
+                // 与会话 update 使用同一把锁，直接设置谱面的初始工具。
+                // 占位期间不排队切换工具；复用时无需等待跨生产者的命令排序。
+                sessions[i].session->getContextMutable().currentTool =
+                    impl().m_currentTool.load(std::memory_order_relaxed);
                 sessions[i].isLogoPlaceholder        = false;
                 sessions[i].restoreDockFromWorkspace = restoreDockFromWorkspace;
                 sessions[i].displayName = displayName.empty()
@@ -3860,10 +3864,8 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
                 }
                 sessions[i].session->pushCommand(
                     LogicCommand(CmdUpdateEditorConfig{ editorConfig }));
-                // 初始化命令全部进入原 Session 队列，复用保留了其 cameraId 和
-                // RenderSyncBuffer，但载图处理会重置原占位上下文的谱面派生状态。
-                sessions[i].session->pushCommand(LogicCommand(CmdChangeTool{
-                    impl().m_currentTool.load(std::memory_order_relaxed) }));
+                // 配置与画笔仍沿用原 Session 队列，保留 cameraId 和渲染缓冲；
+                // 载图负责重置谱面派生状态，不重复设置已同步的工具。
                 restoreBrushNoteColorsUnsafe(*sessions[i].session);
                 restoreBrushAudioResourceUnsafe(*sessions[i].session);
                 sessions[i].session->pushCommand(
@@ -3953,12 +3955,12 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
                            mainViewport ? mainViewport->x : 1.0F,
                            mainViewport ? mainViewport->y : 1.0F });
 
-    // 初始命令顺序是会话契约：先配置，再工具与画笔，最后才加载谱面。
-    // 载图后的派生系统因此不需要处理未初始化的主题或交互偏好。
+    // 在发布新会话前写入初始工具，不将默认值作为异步命令留给首轮 update。
+    // 欢迎画布稍后接管谱面时，也会从同一个编辑器级状态取得当前工具。
+    newSession->getContextMutable().currentTool =
+        impl().m_currentTool.load(std::memory_order_relaxed);
     newSession->pushCommand(
         LogicCommand(CmdUpdateEditorConfig{ editorConfig }));
-    newSession->pushCommand(LogicCommand(
-        CmdChangeTool{ impl().m_currentTool.load(std::memory_order_relaxed) }));
     restoreBrushNoteColorsUnsafe(*newSession);
     restoreBrushAudioResourceUnsafe(*newSession);
 
@@ -4091,8 +4093,7 @@ void EditorEngine::resetSessionToLogoPlaceholder(int32_t            index,
     }
     newSession->pushCommand(
         LogicCommand(CmdUpdateEditorConfig{ editorConfig }));
-    newSession->pushCommand(LogicCommand(
-        CmdChangeTool{ impl().m_currentTool.load(std::memory_order_relaxed) }));
+    // 占位期间不投递工具命令；下次载图时再从全局选择初始化工具。
     // 占位会话仍可能被随后直接复用，提前恢复画笔状态可保持初始化顺序一致。
     restoreBrushNoteColorsUnsafe(*newSession);
     restoreBrushAudioResourceUnsafe(*newSession);
