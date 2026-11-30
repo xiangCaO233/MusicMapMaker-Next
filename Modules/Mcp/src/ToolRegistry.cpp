@@ -50,6 +50,11 @@ Json context(const Editor::ChartSnapshot& snapshot)
                           { "dirty", snapshot.m_dirty } };
     // 当前尚无覆盖全谱的编辑修订，缺省不能伪装成写入基线。
     if ( chart.m_revision ) data["revision"] = *chart.m_revision;
+    // 同一工具可返回内存和文件两种数据，页客户端以此区分是否含未保存编辑。
+    data["source"] = snapshot.m_source;
+    // 显式选择才回传完整目录键，旧焦点查询仍可以独立使用。
+    if ( !snapshot.m_projectKey.empty() )
+        data["projectKey"] = snapshot.m_projectKey;
     return data;
 }
 
@@ -65,7 +70,7 @@ Json chartContext(const Json& args, const ChartReader& reader)
             { { "message", "This tool accepts an empty arguments object." } },
             true);
     // 零页大小让读取端只捕获元数据，避免无谓地复制物件。
-    const auto chart = reader ? reader(0, 0) : std::nullopt;
+    const auto chart = reader ? reader(0, 0, {}) : std::nullopt;
     if ( !chart )
         return toolResult(
             { { "message", "No chart is available in this request's scope." } },
@@ -99,7 +104,21 @@ Json chartQuery(const Json& args, const ChartReader& reader)
     const auto offset = count(args, "offset", 0);
     const auto limit  = count(args, "limit", Editor::MAX_CHART_PAGE_SIZE);
     // 枚举当前支持的参数，额外字段不会变成未约束的内部过滤器。
-    const auto known = args.contains("offset") + args.contains("limit");
+    // 目录键只作为参数透传，MCP 层不把它解码为路径。
+    const auto selector = args.find("projectKey");
+    const auto known    = args.contains("offset") + args.contains("limit") +
+                          (selector != args.end());
+    // 缺省键保留当前焦点行为。显式空键容易把失败的查找误读成焦点查询。
+    if ( selector != args.end() &&
+         (!selector->is_string() ||
+          selector->get_ref<const std::string&>().empty()) )
+        return toolResult(
+            { { "message", "Use a nonempty projectKey from project_charts." } },
+            true);
+    // 只在本次同步调用中借用参数树，工具不保存客户端请求的键。
+    const std::string_view key = selector == args.end()
+                                     ? std::string_view{}
+                                     : selector->get_ref<const std::string&>();
     if ( !offset || !limit || *limit == 0 ||
          *limit > Editor::MAX_CHART_PAGE_SIZE ||
          args.size() != static_cast<std::size_t>(known) )
@@ -109,7 +128,7 @@ Json chartQuery(const Json& args, const ChartReader& reader)
             true);
 
     // 请求只捕获一次。随后整个结果在 MCP 工作线程序列化。
-    const auto chart = reader ? reader(*offset, *limit) : std::nullopt;
+    const auto chart = reader ? reader(*offset, *limit, key) : std::nullopt;
     if ( !chart )
         return toolResult(
             { { "message", "No chart is available in this request's scope." } },
@@ -134,9 +153,16 @@ Json chartQuery(const Json& args, const ChartReader& reader)
 
 /// @brief 描述页参数，与执行时限制共用页上限。
 /// @return 可选参数的约束，按端点公布的领域页上限生成。
+/// @details 公开选择值来自目录，不接受任意文件名。
 Json queryParameters()
 {
-    return { { "offset", { { "type", "integer" }, { "minimum", 0 } } },
+    return { { "projectKey",
+               { { "type", "string" },
+                 { "minLength", 1 },
+                 { "description",
+                   "Optional project_charts key; defaults to the focused "
+                   "chart." } } },
+             { "offset", { { "type", "integer" }, { "minimum", 0 } } },
              { "limit",
                { { "type", "integer" },
                  { "minimum", 1 },
@@ -152,10 +178,8 @@ public:
     /// @brief 设置工具的固定外部名称、描述和当前只读数据源。
     /// @param name 目录和调用共用的稳定标识。
     /// @param description 面向客户端的工具摘要。
-    /// @param reader 服务授予的只读能力，不拥有编辑器生命周期。
-    Tool(std::string_view name, std::string_view description,
-         const ChartReader& reader)
-        : m_reader(reader), m_name(name), m_description(description)
+    Tool(std::string_view name, std::string_view description)
+        : m_name(name), m_description(description)
     {
     }
 
@@ -188,10 +212,6 @@ public:
                  { "annotations", { { "readOnlyHint", true } } } };
     }
 
-protected:
-    /// @brief 借用所属目录的快照数据源；不负责网络认证。
-    const ChartReader& m_reader;
-
 private:
     /// @brief 外部稳定工具 ID。
     std::string_view m_name;
@@ -208,12 +228,13 @@ public:
     /// @brief 在本实例的读取范围中注册上下文能力。
     /// @param reader 当前服务持有的读取器。
     explicit ChartContextTool(const ChartReader& reader)
-        : Tool("chart_context", "Read the current authorized beatmap context.",
-               reader)
+        : Tool("chart_context", "Read the current authorized beatmap context.")
+        , m_reader(reader)
     {
     }
 
     /// @brief 上下文工具没有业务参数。
+    /// @details 不声明参数的工具仍返回对象类型。
     Json parameters() const override { return Json::object(); }
 
     /// @brief 使用零页大小读取上下文，不复制物件。
@@ -221,6 +242,10 @@ public:
     {
         return chartContext(arguments, m_reader);
     }
+
+private:
+    /// @brief 借用实例只读谱面服务。
+    const ChartReader& m_reader;
 };
 
 /// @brief 按数量限制读取时间索引上的当前物件。
@@ -231,9 +256,9 @@ public:
     /// @param reader 与上下文工具共享同一授权读取范围。
     explicit ChartQueryTool(const ChartReader& reader)
         : Tool("chart_query",
-               "Read a bounded page of current in-memory chart objects. Pages "
-               "are live.",
-               reader)
+               "Read a page from a project chart by projectKey, or from the "
+               "focused chart.")
+        , m_reader(reader)
     {
     }
 
@@ -246,16 +271,102 @@ public:
         // 工具在读前验证请求大小，失败不会锁定编辑器。
         return chartQuery(arguments, m_reader);
     }
+
+private:
+    /// @brief 借用实例的目录条件查询服务。
+    const ChartReader& m_reader;
+};
+
+/// @brief 列出工程登记的谱面与焦点，独立于物件读取工具。
+class ProjectChartsTool final : public Tool
+{
+public:
+    /// @brief 绑定当前编辑器的目录投影读取器。
+    /// @param reader 与服务实例绑定的目录读取器。
+    /// @details 传输层不复制编辑器项目，也不访问该项目根。
+    explicit ProjectChartsTool(ProjectChartsReader reader)
+        : Tool("project_charts",
+               "List all charts in the current project and identify the "
+               "focused chart.")
+        , m_reader(std::move(reader))
+    {
+    }
+
+    /// @brief 使用当前授权工程，目录发现无需参数。
+    Json parameters() const override { return Json::object(); }
+
+    /// @brief 将目录投影编码成一次返回，不额外解析关闭的谱面。
+    /// @param args 工具只接受空对象，当前授权项目由实例提供。
+    /// @return 项目目录与同一次读取的焦点指示。
+    Json invoke(const Json& args) const override
+    {
+        if ( !args.empty() )
+            return toolResult(
+                { { "message",
+                    "This tool accepts an empty arguments object." } },
+                true);
+        // 每次动态读取，切换焦点不需要修改工具列表。
+        const auto snapshot = m_reader ? m_reader() : std::nullopt;
+        // 空工程和忙碌明确返回工具错误，不用旧目录或空成功结果替代。
+        if ( !snapshot )
+            return toolResult(
+                { { "message", "No project catalog is available." } }, true);
+
+        // 有工程但无谱面时仍返回数组，客户端可直接遍历。
+        Json charts = Json::array();
+        // 顺序由编辑器提供，协议层不按扩展名或打开状态再次排序。
+        for ( const auto& entry : snapshot->m_charts ) {
+            // 登记信息独立于打开状态，关闭谱面也可以据此产生定向查询。
+            Json item = { { "name", entry.m_name },
+                          { "relativePath", entry.m_relativePath },
+                          { "format", entry.m_format },
+                          { "open", entry.m_chartId.has_value() },
+                          { "focused", entry.m_focused } };
+            // 目录键、画布标识和已加载信息各自独立，缺省值不伪装成关图后的实际值。
+            // 目录键只有在公共读取服务确认条目归属后才存在。
+            if ( !entry.m_projectKey.empty() )
+                item["projectKey"] = entry.m_projectKey;
+            if ( entry.m_chartId ) item["chartId"] = *entry.m_chartId;
+            // 标题和轨数来自已经载入的模型，不复用文件名作为假实时标题。
+            if ( entry.m_title ) item["title"] = *entry.m_title;
+            if ( entry.m_playerLaneCount )
+                item["playerLaneCount"] = *entry.m_playerLaneCount;
+            if ( entry.m_dirty ) item["dirty"] = *entry.m_dirty;
+            // 所有输出的字段都复制到了结果中，之后的焦点切换不修改本次回复。
+            charts.push_back(std::move(item));
+        }
+        // 公共领域版本继续独立于 MCP 协议版本。
+        Json result = { { "schemaVersion", 1 },
+                        { "projectTitle", snapshot->m_projectTitle },
+                        { "charts", std::move(charts) } };
+        // 无焦点时省略字段，避免客户端把第一个目录项当成当前谱面。
+        if ( snapshot->m_focusedChartId )
+            result["focusedChartId"] = *snapshot->m_focusedChartId;
+        // 标准文本回退和结构结果使用同一次 DTO 编码。
+        return toolResult(std::move(result));
+    }
+
+private:
+    /// @brief 目录只读能力归本工具所有，生命周期随服务实例结束。
+    ProjectChartsReader m_reader;
 };
 }  // namespace
 
 /// @brief 每个服务构造一套工具实例，注册顺序即发现顺序。
-ToolRegistry::ToolRegistry(ChartReader reader) : m_reader(std::move(reader))
+/// @param reader 提供焦点或指定选择的谱面页。
+/// @param projectCharts 提供完整目录和焦点，不做物件解析。
+ToolRegistry::ToolRegistry(ChartReader         reader,
+                           ProjectChartsReader projectCharts)
+    : m_reader(std::move(reader))
 {
     // 只登记对外实现过的能力，编辑器命令不会自动成为工具。
     // 工具借用目录中的读取器，由成员声明顺序保证析构时来源仍有效。
     m_tools.push_back(std::make_unique<ChartContextTool>(m_reader));
+    // 定向查询复用现有工具名，客户端保留原来的发现和调用方式。
     m_tools.push_back(std::make_unique<ChartQueryTool>(m_reader));
+    m_tools.push_back(
+        // 目录拥有与物件查询不同的只读依赖，二者共用注册而不会耦合传输。
+        std::make_unique<ProjectChartsTool>(std::move(projectCharts)));
 }
 
 /// @brief 完整工具类型在此可见，先销毁工具再释放读取器。

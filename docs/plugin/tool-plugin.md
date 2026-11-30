@@ -259,27 +259,38 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 传入的 `text`，调用方必须保存并传入用户最后编辑的预览全文。
 
 
-## 读取活动谱面
+## 读取项目谱面
 
-`api.chart_context()` 返回编辑器当前活动谱面的 `chartId`、`generation`、
-`title`、`playerLaneCount`、`objectCount` 和 `dirty`。
-`api.chart_query(offset, limit)` 在相同字段上增加 `offset` 和 `objects`。
-偏移和谱面轨道从零开始，返回的 Lua 数组从一开始。默认读取前 128 条，每页上限
-也是 128。物件含 `type`、`timeSeconds`、`durationSeconds`、`lane`、
-`subNote` 和 `draft`。`objectCount` 包含折线子节点和草稿物件。
-每次请求反映调用时的内存状态，切换谱面或编辑可改变下一页结果。
+这些 API 只在工具插件的 `on_action` 中可用。忙碌、无项目、无相应谱面或参数不合法时返回含 `error` 的表。返回表由插件拥有，修改它不会更改编辑器。
 
-这两个函数只能在 `on_action` 中调用。没有活动谱面、编辑器正在更新或参数越界
-时返回含 `error` 的表。返回表由插件拥有，修改它不会修改谱面。
+| 函数 | 参数 | 返回 |
+| --- | --- | --- |
+| `api.project_charts()` | 无 | `projectTitle`、`charts` 和可选的 `focusedChartId`。`charts` 包含完整的项目谱面目录。 |
+| `api.chart_context()` | 无 | 当前焦点谱面的身份、标题、轨数、物件数和未保存状态。 |
+| `api.chart_query(offset, limit, projectKey)` | 偏移默认 0，页容量默认 128、上限 128。第三个参数可省略。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
+
+目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的条目包含 `projectKey`；打开并载入的谱面另有 `chartId`、`title`、`playerLaneCount` 和 `dirty`。Lua 数组从 1 开始，查询偏移和谱面轨道从 0 开始。
+
+查询结果含 `source`。值为 `editor` 时读取已打开谱面的内存状态，包括未保存编辑；值为 `file` 时读取未打开谱面的保存文件，只返回已保存的顶层物件。文件读取在显式用户动作中同步完成，不打开标签或切换焦点。物件字段为 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。重新打开或切换工程后应重新取目录。翻页保留同一 `projectKey`，下一页偏移为 `page.offset + #page.objects`。每次查询独立读取当时的状态。
+
+上下文字段还包括 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。定向查询会回显 `projectKey`。
 
 ```lua
 on_action = function(id, _, api)
     if id ~= "inspect" then return end
-    local page = api.chart_query(0, 16)
-    if page.error then
-        state.status = page.error
+    local catalog = api.project_charts()
+    if catalog.error then
+        state.status = catalog.error
         return
     end
-    state.status = page.title .. " · " .. tostring(page.objectCount)
+    for _, chart in ipairs(catalog.charts) do
+        if chart.projectKey and not chart.open then
+            local page = api.chart_query(0, 16, chart.projectKey)
+            state.status = page.error or (page.title .. " · " .. tostring(page.objectCount))
+            return
+        end
+    end
 end
 ```
+
+外部客户端使用[同一套项目谱面字段](../beatmap-mcp-roadmap.md#项目谱面只读工具)。

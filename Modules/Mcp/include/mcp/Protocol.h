@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mmm/editor/ChartRead.h"
+#include "mmm/editor/ProjectChartCatalog.h"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -14,7 +15,11 @@ namespace MMM::Mcp
 /// @details 参数为物件偏移和上限。上限为零时只需要上下文。
 /// 暂无谱面或逻辑线程正更新时可返回空，避免协议持有任何实体句柄。
 using ChartReader = std::function<std::optional<Editor::ChartSnapshot>(
-    std::size_t, std::size_t)>;
+    std::size_t, std::size_t, std::string_view)>;
+
+/// @brief 从当前授权实例读取完整项目目录和活动谱面信息。
+using ProjectChartsReader =
+    std::function<std::optional<Editor::ProjectChartCatalog>()>;
 
 /// @brief HTTP 标准路由头。传输层提供值，直接协议测试可不提供。
 struct RequestHeaders {

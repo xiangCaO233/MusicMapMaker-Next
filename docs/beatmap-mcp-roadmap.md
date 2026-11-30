@@ -6,7 +6,7 @@
 
 编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由服务实例的凭据门控。
 
-`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。首批工具为 `chart_context` 与 `chart_query`。物件页最多 128 条，时间为秒，轨道与偏移从零开始。不同页分别读取当前活动谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts` 与 `chart_query`。物件页最多 128 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启动只读 MCP
 
@@ -17,9 +17,29 @@ token=$(openssl rand -hex 32)
 MMM_MCP_TOKEN="$token" MMM_MCP_PORT=17863 MusicMapMaker-Next
 ```
 
-连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、文件读取与写操作仍对应各自后续阶段。
+连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、任意文件访问与写操作仍对应各自后续阶段。
 
-Lua 用法见[工具插件的活动谱面读取](plugin/tool-plugin.md#读取活动谱面)。
+### 项目谱面只读工具
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `project_charts` | 空对象 | 当前工程的 `projectTitle`、`charts`、有活动谱面时的 `focusedChartId`。目录包括已打开和未打开的谱面。 |
+| `chart_context` | 空对象 | 当前焦点谱面的上下文。 |
+| `chart_query` | `projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 128，上限 128） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
+
+目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。
+
+先调用 `project_charts`，取目标行的 `projectKey`，再将该值原样交给 `chart_query`。
+
+```json
+{"name":"chart_query","arguments":{"projectKey":"<目录返回的值>","offset":0,"limit":16}}
+```
+
+查询返回 `source: "editor"` 时反映打开会话的内存状态，包括未保存编辑。返回 `source: "file"` 时，物件来自未打开谱面的保存文件，只包含保存后的顶层物件。查询不会打开标签或切换焦点。翻页继续使用同一 `projectKey`，下一页偏移为 `offset + objects.length`。切换或重新打开工程后重新取目录。无法读取时返回 `isError: true`。独立分页调用读取当时的状态，编辑或保存可改变后续页。
+
+谱面上下文字段为 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount` 和 `source`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。查询页还带 `offset` 和 `objects`，传入目录键时一并回显 `projectKey`。每个物件包含 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。
+
+Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin.md#读取项目谱面)。
 
 ## 一、现有编辑面与接入顺序
 
@@ -138,7 +158,7 @@ MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端�
 
 | 提议工具 | 主要输入 → 输出 | 执行归属 |
 | --- | --- | --- |
-| `chart_context` | 会话 → 谱面身份、修订、格式、轨数、权限、可用操作及限制 | 编辑器发布只读上下文 |
+| `project_charts` / `chart_context` | 工程目录与当前焦点；或直接获取焦点谱面上下文 | 编辑器发布只读上下文 |
 | `chart_query` | 区间、类型、字段、游标 → 有版本的对象、事件、注记或统计页 | 会话快照；跨页沿用同一版本 |
 | `audio_list_tracks` / `audio_excerpt` | 资源 → 声部清单。所选声部、区间与混音选项 → 限长音频及精确时间映射 | 共用编辑器的轨道清单和切片服务 |
 | `analysis_start` / `job_get` / `job_cancel` | 分析类型、输入引用、参数 → 任务状态、证据或产物引用 | 后台分析；分离、特征、排列分析分别声明支持度 |

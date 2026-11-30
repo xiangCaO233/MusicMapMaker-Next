@@ -1,8 +1,14 @@
 #pragma once
 
 #include "mmm/editor/ChartRead.h"
+#include "mmm/editor/ProjectChartCatalog.h"
 
 #include <optional>
+
+namespace MMM
+{
+enum class NoteType;
+}
 
 namespace MMM::Logic
 {
@@ -13,4 +19,20 @@ namespace MMM::Logic
 /// @warning 只用于显式插件动作或后台只读请求；使用尝试锁，不等待逻辑更新。
 std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
                                                      std::size_t limit);
+/// @brief 复制当前项目的全量谱面目录及焦点指示。
+/// @return 未打开项目、正在切换或编辑器持锁时返回空。
+/// @warning 仅供显式用户动作或后台调用，不读取未打开的谱面文件。
+std::optional<Editor::ProjectChartCatalog> readProjectCharts();
+/// @brief 按目录键读取指定谱面；空键继续读取当前焦点谱面。
+/// @warning 已打开项用会话快照，未打开项在锁外按需解析文件。
+std::optional<Editor::ChartSnapshot> readProjectChart(
+    std::size_t offset, std::size_t limit, std::string_view projectKey);
+
+/// @brief 读取指定已打开会话，不改变当前焦点也不回退到文件。
+std::optional<Editor::ChartSnapshot> readOpenChart(std::string_view chartId,
+                                                   std::size_t      offset,
+                                                   std::size_t      limit);
+
+/// @brief 将内部物件类型转为公共工具字段。
+std::string_view chartObjectTypeName(NoteType type);
 }  // namespace MMM::Logic

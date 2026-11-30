@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,12 +18,10 @@
 
 namespace MMM::Logic
 {
-namespace
-{
 /// @brief 类型名与 C++ 枚举的整数表示独立。
 /// @param type 编辑器当前物件类型。
 /// @return 传输无关的值名。扩展类型尚未登记时保留 unknown。
-std::string_view typeName(NoteType type)
+std::string_view chartObjectTypeName(NoteType type)
 {
     // 不要把内部枚举顺序作为客户端稳定编码。
     switch ( type ) {
@@ -35,24 +34,28 @@ std::string_view typeName(NoteType type)
     return "unknown";
 }
 
-/// @brief 记录最近观察到的谱面所有权，用于区分重新加载。
-/// @warning 在会话注册表锁下调用，弱引用不延长谱面生命周期。
+namespace
+{
+/// @brief 按谱面所有权保留进程级代次，交替查询也可识别同一打开实例。
+/// @warning 只在会话注册表锁下调用；弱引用不延长谱面生命周期。
 /// @param beatmap 在当前注册表事务中借用的活谱面。
-/// @return 进程内最近观察对象的代次，切换快照不能视作延续。
+/// @return 与模型所有权对应的进程内代次，重新加载后递增。
 std::uint64_t generationFor(const std::shared_ptr<BeatMap>& beatmap)
 {
-    // 只记录前次观察，关闭会话后不会因读取服务留下谱面的强引用。
-    static std::weak_ptr<BeatMap> previous;
-    static std::uint64_t          generation = 0;
-    // 使用控制块比较，即使释放后重用原地址也产生不同的公开代次。
-    // 同一对象的标题或音符更新不改变本次打开身份。
-    if ( previous.owner_before(beatmap) || beatmap.owner_before(previous) ) {
-        previous = beatmap;
-        ++generation;
-    }
-    return generation;
+    // 以控制块为键，即使模型释放后重用同一地址也不会继承旧代次。
+    static std::map<std::weak_ptr<BeatMap>, std::uint64_t, std::owner_less<>>
+        generations;
+    // 计数器不随清理归零，客户端保留的旧代次不会指向新打开的谱面。
+    static std::uint64_t generation = 0;
+    if ( const auto entry = generations.find(beatmap);
+         entry != generations.end() )
+        return entry->second;
+    // 仅观察到新对象时回收过期条目，不给重复翻页增加清理成本。
+    std::erase_if(generations,
+                  [](const auto& item) { return item.first.expired(); });
+    // 编辑与翻页共享模型。打开其他谱面不会重置已有模型的身份。
+    return generations.emplace(beatmap, ++generation).first->second;
 }
-}  // namespace
 
 /// @brief MCP 和 Lua 均从一次低频的编辑器读取捕获同一领域 DTO。
 /// @details 活动物件来自 ECS 的时间索引。保存器和源文件无需参与。
@@ -60,8 +63,9 @@ std::uint64_t generationFor(const std::shared_ptr<BeatMap>& beatmap)
 /// @param limit 最大条目数；元数据调用使用零。
 /// @details 只在锁内读短小值。Lua 表、JSON 和网络 I/O 都发生在返回之后。
 /// @warning 读取前已由 MCP 或插件动作完成各自入口授权。
-std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
-                                                     std::size_t limit)
+std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
+                                                      std::size_t      offset,
+                                                      std::size_t      limit)
 {
     // 公共服务仍检查上限，以便新入口不能绕过适配器约束。
     if ( limit > Editor::MAX_CHART_PAGE_SIZE ) return std::nullopt;
@@ -73,6 +77,20 @@ std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
     if ( !lock.owns_lock() ) return std::nullopt;
     // 活跃项与会话注册表在同一锁下读取。不会借用快照外可能被替换的条目。
     const auto* entry = engine.getSessionEntry(engine.getActiveSessionIndex());
+    // 无显式选择时无需枚举会话，焦点查询仍走原有快速路径。
+    if ( !chartId.empty() && (!entry || entry->cameraId != chartId) ) {
+        entry            = nullptr;
+        const auto count = engine.getSessionCount();
+        // 只查打开会话，不改变焦点，也不会枚举任何物件。
+        for ( std::int32_t i = 0; i < count; ++i ) {
+            const auto* candidate = engine.getSessionEntry(i);
+            if ( candidate && candidate->cameraId == chartId ) {
+                // 注册表保持画布标识唯一，找到后即可结束查找。
+                entry = candidate;
+                break;
+            }
+        }
+    }
     // 欢迎画布的占位物件不是用户可读取的谱面数据。
     if ( !entry || !entry->session || entry->isLogoPlaceholder )
         return std::nullopt;
@@ -111,7 +129,7 @@ std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
                  ctx.noteRegistry.try_get<NoteComponent>(notes[begin + i]) ) {
             // 时间取 ECS 统一秒坐标，避免使用磁盘格式的毫秒字段。
             // 不复制注释、采样路径或可修改的 ECS 对象。
-            snapshot.m_objects.push_back({ typeName(note->m_type),
+            snapshot.m_objects.push_back({ chartObjectTypeName(note->m_type),
                                            note->m_timestamp,
                                            note->m_duration,
                                            note->m_trackIndex,
@@ -121,5 +139,23 @@ std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
     }
     // 所有字符串和条目均已脱离当前会话。调用者得到结果后可以独立编码。
     return snapshot;
+}
+}  // namespace
+
+/// @brief 保持焦点谱面的原有查询语义。
+std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
+                                                     std::size_t limit)
+{
+    return captureOpenChart({}, offset, limit);
+}
+
+/// @brief 从指定打开实例中捕获，目录查询不会改变焦点。
+std::optional<Editor::ChartSnapshot> readOpenChart(std::string_view chartId,
+                                                   std::size_t      offset,
+                                                   std::size_t      limit)
+{
+    // 显式会话入口拒绝空标识，防止丢失选择时静默读到另一张谱面。
+    if ( chartId.empty() ) return std::nullopt;
+    return captureOpenChart(chartId, offset, limit);
 }
 }  // namespace MMM::Logic

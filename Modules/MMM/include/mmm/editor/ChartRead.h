@@ -53,5 +53,9 @@ struct ChartSnapshot {
     bool m_dirty = false;
     /// @brief 观察到的本页物件，协议层在锁外序列化。
     std::vector<ChartObject> m_objects;
+    /// @brief editor 代表会话内存，file 代表未载入谱面文件。
+    std::string_view m_source = "editor";
+    /// @brief 指定目录项查询时回传对应的工程实例键。
+    std::string m_projectKey;
 };
 }  // namespace MMM::Editor

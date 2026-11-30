@@ -18,7 +18,7 @@ class ToolRegistry
 {
 public:
     /// @brief 将只读数据源绑定到当前工具实例。
-    explicit ToolRegistry(ChartReader reader);
+    ToolRegistry(ChartReader reader, ProjectChartsReader projectCharts);
 
     /// @brief 先销毁工具实例，再释放它们借用的读取器。
     ~ToolRegistry();

@@ -38,9 +38,13 @@ int main()
     // 计数同时判定非法请求是否绕过校验进入谱面接口。
     int                          reads     = 0;
     bool                         available = true;
+    std::string                  requestedKey;
     const MMM::Mcp::ToolRegistry registry(
-        [&](std::size_t offset,
-            std::size_t limit) -> std::optional<MMM::Editor::ChartSnapshot> {
+        [&](std::size_t      offset,
+            std::size_t      limit,
+            std::string_view key) -> std::optional<MMM::Editor::ChartSnapshot> {
+            // 无 key 的旧工具仍调用相同夹具，回调可按选择返回不同来源。
+            requestedKey = key;
             ++reads;
             if ( !available ) return std::nullopt;
             // 同一份夹具可同时验证元数据和页结果各自应读到的字段。
@@ -51,7 +55,29 @@ int main()
             if ( offset == 0 && limit != 0 )
                 chart.m_objects.push_back(
                     { "note", 2.0, 0.0, 3, false, false });
+            // 模拟命中未打开谱面，文件来源应通过结构化结果交付。
+            if ( !key.empty() ) {
+                chart.m_projectKey = key;
+                chart.m_source     = "file";
+            }
             return chart;
+        },
+        []() -> std::optional<MMM::Editor::ProjectChartCatalog> {
+            // 目录同时含已打开焦点和未打开谱面。后者不应凭空得到实时会话信息。
+            return MMM::Editor::ProjectChartCatalog{
+                "Project",
+                "chart-1",
+                { { "one.osu",
+                    "one.osu",
+                    "3:one.osu",
+                    "osu",
+                    "chart-1",
+                    true,
+                    "Focus",
+                    4,
+                    false },
+                  { "two.osu", "charts/two.osu", "3:charts/two.osu", "osu" } }
+            };
         });
     // 使用编码后的消息进入公开入口，确保 Unicode 和结构类型经由 JSON 解析。
     // 每次调用都建立新的解析树，同一读取器也不会产生协议会话。
@@ -65,7 +91,7 @@ int main()
     // 只有标准结果的 tools 数组用于组装后续调用。
     const auto& definitions = tools["result"]["tools"];
     // 确认目录只有当前实际可执行的一项，后续测试不依赖伪造的列表条目。
-    if ( !definitions.is_array() || definitions.size() != 2 ) return 1;
+    if ( !definitions.is_array() || definitions.size() != 3 ) return 1;
     const auto& tool = definitions[0];
     if ( tools["id"] != "round-trip" || tool["name"] != "chart_context" ||
          tool["inputSchema"]["additionalProperties"] != false ||
@@ -190,7 +216,39 @@ int main()
     // 失败时保留不同退出码，以便定位是页输出还是路由校验。
     if ( rejected["error"]["code"] != -32020 || reads != 3 ) return 11;
 
+    // 校验目录中关闭的谱面保留选择键，焦点仍关联现有 chart_context 标识。
+    // 工具发现之后直接调用目录，不依赖先读取焦点上下文。
+    const auto catalog =
+        dispatch(request("tools/call", { { "name", "project_charts" } }));
+    // 目录字段从正式工具结果读取，测试夹具不能绕过 JSON 的字段省略逻辑。
+    const auto& resultData = catalog["result"]["structuredContent"];
+    // 第二个条目保持关闭，防止测试只覆盖焦点谱面。
+    const auto& entry = resultData["charts"][1];
+    // 顶层标识必须与条目中的焦点相符，避免客户端根据位置猜测。
+    // 关闭条目省略 dirty，客户端能够区分干净的会话和关闭的文件。
+    // 原样使用目录键可覆盖带子目录的选择值。
+    if ( resultData["focusedChartId"] != "chart-1" ||
+         resultData["charts"][0]["focused"] != true || entry["open"] != false ||
+         entry.contains("dirty") || entry["projectKey"] != "3:charts/two.osu" )
+        return 12;
+    // 将发现值原样传回，确认查询分派不会悄悄读取焦点谱面。
+    auto selected                                 = query;
+    selected["params"]["arguments"]["projectKey"] = entry["projectKey"];
+    const auto lookup                             = dispatch(selected);
+    // 检查回调获得的原值和客户端看到的来源，分别覆盖入参与出参。
+    if ( requestedKey != "3:charts/two.osu" ||
+         lookup["result"]["structuredContent"]["source"] != "file" )
+        return 13;
+    // 非法键必须在领域读取前拒绝，同一目录键用于下一页时继续传入。
+    // 显式空字符串不代表省略参数，以免错误选择悄悄查到另一张谱面。
+    // 复用已通过的请求，只改变目录键以隔离校验行为。
+    selected["params"]["arguments"]["projectKey"] = "";
+    // 回调计数确认空键在触发任何读取前被拒绝。
+    if ( dispatch(selected)["result"]["isError"] != true || reads != 4 )
+        return 14;
+
     // CTest 以独立进程运行此入口，避免读取器或计数影响其他套件用例。
     // 返回码直接交给 CTest，测试运行不需要启动应用或配置网络权限。
+    // 所有断言共用一个只读夹具，测试结束后没有会话状态需要复位。
     return 0;
 }

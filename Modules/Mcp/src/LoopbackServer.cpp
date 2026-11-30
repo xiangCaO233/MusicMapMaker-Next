@@ -310,7 +310,10 @@ struct LoopbackServer::Impl {
 
     /// @brief 为实例移入稳定的工具数据源。
     /// @param reader 可由一个编辑器或隔离测试提供，不能由远端请求替换。
-    explicit Impl(ChartReader reader) : m_tools(std::move(reader)) {}
+    Impl(ChartReader reader, ProjectChartsReader projectCharts)
+        : m_tools(std::move(reader), std::move(projectCharts))
+    {
+    }
 
     /// @brief 将 HTTP 校验、协议执行和独立响应流串联起来。
     /// @param socket 本次请求独占的 TCP 连接。
@@ -445,8 +448,10 @@ struct LoopbackServer::Impl {
 };
 
 /// @brief 实现持有工具实例，析构时先停止网络线程。
-LoopbackServer::LoopbackServer(ChartReader reader)
-    : m_impl(std::make_unique<Impl>(std::move(reader)))
+LoopbackServer::LoopbackServer(ChartReader         reader,
+                               ProjectChartsReader projectCharts)
+    : m_impl(
+          std::make_unique<Impl>(std::move(reader), std::move(projectCharts)))
 {
 }
 
