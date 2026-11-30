@@ -102,7 +102,7 @@ Json chartQuery(const Json& args, const ChartReader& reader)
 {
     // 在任何编辑器访问前解析可选参数。上限在注册 schema 中同步声明。
     const auto offset = count(args, "offset", 0);
-    const auto limit  = count(args, "limit", Editor::MAX_CHART_PAGE_SIZE);
+    const auto limit  = count(args, "limit", Editor::DEFAULT_CHART_PAGE_SIZE);
     // 枚举当前支持的参数，额外字段不会变成未约束的内部过滤器。
     // 目录键只作为参数透传，MCP 层不把它解码为路径。
     const auto selector = args.find("projectKey");
@@ -119,12 +119,14 @@ Json chartQuery(const Json& args, const ChartReader& reader)
     const std::string_view key = selector == args.end()
                                      ? std::string_view{}
                                      : selector->get_ref<const std::string&>();
+    // 参数错误共用领域上限生成提示，避免以后出现声明和错误信息不一致。
     if ( !offset || !limit || *limit == 0 ||
          *limit > Editor::MAX_CHART_PAGE_SIZE ||
          args.size() != static_cast<std::size_t>(known) )
         return toolResult(
             { { "message",
-                "Use a non-negative offset and a limit from 1 to 128." } },
+                "Use a non-negative offset and a limit from 1 to " +
+                    std::to_string(Editor::MAX_CHART_PAGE_SIZE) + "." } },
             true);
 
     // 请求只捕获一次。随后整个结果在 MCP 工作线程序列化。
@@ -166,6 +168,7 @@ Json queryParameters()
              { "limit",
                { { "type", "integer" },
                  { "minimum", 1 },
+                 { "default", Editor::DEFAULT_CHART_PAGE_SIZE },
                  { "maximum", Editor::MAX_CHART_PAGE_SIZE } } } };
 }
 }  // namespace

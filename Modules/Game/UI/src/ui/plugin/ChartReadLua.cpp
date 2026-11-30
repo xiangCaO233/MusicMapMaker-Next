@@ -146,8 +146,9 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
                 return lua.create_table_with("error",
                                              "请传入目录返回的非空 projectKey");
             const double first = offset.value_or(0);
-            // 缺省页容量使用领域限制，外部调用不能要求一次全量复制。
-            const double count = limit.value_or(Editor::MAX_CHART_PAGE_SIZE);
+            // 缺省与显式页宽分别处理，仅显式请求才使用到百万条上限。
+            const double count =
+                limit.value_or(Editor::DEFAULT_CHART_PAGE_SIZE);
             // Lua 数值是双精度，先检查有限性、整数范围，再转换成有界索引。
             // NaN、浮点小数和无穷都不允许传给公共服务转换。
             if ( !std::isfinite(first) || first < 0 || first > 4294967295.0 ||

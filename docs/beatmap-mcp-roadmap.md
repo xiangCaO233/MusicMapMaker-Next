@@ -6,7 +6,7 @@
 
 编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由服务实例的凭据门控。
 
-`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts` 与 `chart_query`。物件页最多 128 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts` 与 `chart_query`。单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启动只读 MCP
 
@@ -19,15 +19,19 @@ MMM_MCP_TOKEN="$token" MMM_MCP_PORT=17863 MusicMapMaker-Next
 
 连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、任意文件访问与写操作仍对应各自后续阶段。
 
+HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预算只用于发往服务的请求，工具返回的 JSON 或 SSE 结果可以更大。
+
 ### 项目谱面只读工具
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `project_charts` | 空对象 | 当前工程的 `projectTitle`、`charts`、有活动谱面时的 `focusedChartId`。目录包括已打开和未打开的谱面。 |
 | `chart_context` | 空对象 | 当前焦点谱面的上下文。 |
-| `chart_query` | `projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 128，上限 128） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
+| `chart_query` | `projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 65,536，上限 1,000,000） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。
+
+`limit` 计算的是单页 `objects` 的条目数。Note、Hold、Flick 和 Polyline 各占一条，编辑器索引中的折线子节点和草稿也分别计数。
 
 先调用 `project_charts`，取目标行的 `projectKey`，再将该值原样交给 `chart_query`。
 

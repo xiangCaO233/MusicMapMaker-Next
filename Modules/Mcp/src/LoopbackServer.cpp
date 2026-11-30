@@ -28,8 +28,8 @@ using Clock = std::chrono::steady_clock;
 /// @brief 分开限制首部和正文，防止慢请求阻塞关闭或积压内存。
 /// @details 首部超限立即停止读取；不会继续搜索正文中的类似分隔符。
 constexpr std::size_t MAX_HEADERS = 8192;
-/// @brief JSON 请求正文预算，独立于路由首部和响应资源预算。
-constexpr std::size_t MAX_BODY = 65536;
+/// @brief JSON 请求体上限为 1 MiB，首部和响应分别计量。
+constexpr std::size_t MAX_BODY = 1024 * 1024;
 /// @brief 读入完整请求和发送结果各自使用固定总预算。
 constexpr auto REQUEST_TIMEOUT = std::chrono::seconds(2);
 
@@ -211,7 +211,9 @@ std::optional<HttpRequest> receiveRequest(NativeSocket    socket,
         // 只有精确收齐客户端声明的正文才交给 MCP。
         // 不会把 HTTP 首部或同连接追加的字节交给 JSON 解析器。
         if ( bytes.size() - offset == length ) {
-            request->m_body = bytes.substr(offset, length);
+            // 首部已由请求对象持有，可直接复用接收缓冲，避免再复制一份大正文。
+            bytes.erase(0, offset);
+            request->m_body = std::move(bytes);
             return request;
         }
         // 本实例关闭连接而非接管流水线，拒绝尾随的第二个消息。

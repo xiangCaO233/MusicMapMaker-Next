@@ -24,8 +24,10 @@ struct ChartContext {
     /// @brief 玩家轨道总数，轨道从零编号。
     std::uint32_t m_playerLaneCount = 0;
 };
-/// @brief 单页读取的最大物件数，限制编辑器持锁区和响应大小。
-inline constexpr std::size_t MAX_CHART_PAGE_SIZE = 128;
+/// @brief 省略 limit 时读取的物件数，区别于显式请求的最大页宽。
+inline constexpr std::size_t DEFAULT_CHART_PAGE_SIZE = 65'536;
+/// @brief 显式指定 limit 时允许复制的最大物件数。
+inline constexpr std::size_t MAX_CHART_PAGE_SIZE = 1'000'000;
 
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
 struct ChartObject {

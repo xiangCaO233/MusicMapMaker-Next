@@ -267,9 +267,9 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 | --- | --- | --- |
 | `api.project_charts()` | 无 | `projectTitle`、`charts` 和可选的 `focusedChartId`。`charts` 包含完整的项目谱面目录。 |
 | `api.chart_context()` | 无 | 当前焦点谱面的身份、标题、轨数、物件数和未保存状态。 |
-| `api.chart_query(offset, limit, projectKey)` | 偏移默认 0，页容量默认 128、上限 128。第三个参数可省略。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
+| `api.chart_query(offset, limit, projectKey)` | 偏移默认 0，页容量默认 65,536、上限 1,000,000。第三个参数可省略。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
 
-目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的条目包含 `projectKey`；打开并载入的谱面另有 `chartId`、`title`、`playerLaneCount` 和 `dirty`。Lua 数组从 1 开始，查询偏移和谱面轨道从 0 开始。
+目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的条目包含 `projectKey`；打开并载入的谱面另有 `chartId`、`title`、`playerLaneCount` 和 `dirty`。Lua 数组从 1 开始，查询偏移和谱面轨道从 0 开始。 `limit` 是单页的物件条数，编辑器索引里的折线子节点和草稿也各占一条。
 
 查询结果含 `source`。值为 `editor` 时读取已打开谱面的内存状态，包括未保存编辑；值为 `file` 时读取未打开谱面的保存文件，只返回已保存的顶层物件。文件读取在显式用户动作中同步完成，不打开标签或切换焦点。物件字段为 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。重新打开或切换工程后应重新取目录。翻页保留同一 `projectKey`，下一页偏移为 `page.offset + #page.objects`。每次查询独立读取当时的状态。
 

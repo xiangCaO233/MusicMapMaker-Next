@@ -36,15 +36,18 @@ Json request(std::string_view method, Json params = Json::object())
 int main()
 {
     // 计数同时判定非法请求是否绕过校验进入谱面接口。
-    int                          reads     = 0;
-    bool                         available = true;
+    int  reads     = 0;
+    bool available = true;
+    // 捕获回调收到的页宽，响应条数由小夹具决定，不能用于判断参数是否被改写。
+    std::size_t                  requestedLimit = 0;
     std::string                  requestedKey;
     const MMM::Mcp::ToolRegistry registry(
         [&](std::size_t      offset,
             std::size_t      limit,
             std::string_view key) -> std::optional<MMM::Editor::ChartSnapshot> {
             // 无 key 的旧工具仍调用相同夹具，回调可按选择返回不同来源。
-            requestedKey = key;
+            requestedKey   = key;
+            requestedLimit = limit;
             ++reads;
             if ( !available ) return std::nullopt;
             // 同一份夹具可同时验证元数据和页结果各自应读到的字段。
@@ -246,6 +249,34 @@ int main()
     // 回调计数确认空键在触发任何读取前被拒绝。
     if ( dispatch(selected)["result"]["isError"] != true || reads != 4 )
         return 14;
+
+    // 发现结果允许客户端区分缺省页宽和需要显式请求的大页。
+    const auto& limitSchema =
+        definitions[1]["inputSchema"]["properties"]["limit"];
+    // 用字面量锁定公开契约，防止实现和测试同时继承错误的常量。
+    if ( limitSchema["default"] != 65'536 ||
+         limitSchema["maximum"] != 1'000'000 )
+        return 15;
+
+    // 夹具只有一个物件。记录实际传给领域层的页宽，避免为测试分配百万物件。
+    auto  boundary = query;
+    auto& args     = boundary["params"]["arguments"];
+    // 删除字段来验证缺省语义，传 null 或显式传 65,536 都不能覆盖这条路径。
+    args.erase("limit");
+    if ( dispatch(boundary)["result"]["isError"] != false ||
+         requestedLimit != 65'536 || reads != 5 )
+        return 16;
+    // 精确上限应被转发，避免客户端在合法最大值上撞到执行器旧限制。
+    args["limit"] = 1'000'000;
+    if ( dispatch(boundary)["result"]["isError"] != false ||
+         requestedLimit != 1'000'000 || reads != 6 )
+        return 17;
+    // 上限按物件计数，与请求中的 JSON 字节数没有关系。
+    // 多一个物件就拒绝，并确认仍未进入编辑器读取回调。
+    // 两个边界请求只改变 limit，其他路由和版本条件保持一致。
+    args["limit"] = 1'000'001;
+    if ( dispatch(boundary)["result"]["isError"] != true || reads != 6 )
+        return 18;
 
     // CTest 以独立进程运行此入口，避免读取器或计数影响其他套件用例。
     // 返回码直接交给 CTest，测试运行不需要启动应用或配置网络权限。
