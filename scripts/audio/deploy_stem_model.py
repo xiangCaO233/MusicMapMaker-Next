@@ -65,6 +65,8 @@ HF = "https://huggingface.co/"
 # Hugging Face 使用内容固定的修订地址，LFS 摘要与部署器读到的字节独立核对。
 BECRUILY_VOCALS = HF + "becruily/mel-band-roformer-vocals/resolve/cce57b846ff188a0d1c7f3af42c0585b33f02eb1/"
 BECRUILY_INST = HF + "becruily/mel-band-roformer-instrumental/resolve/0666986c0e06afaacd658e98fe7f3ac8d16deaab/"
+# 吉他版为单独训练的模型，使用作者发布的配置与权重配对。
+BECRUILY_GUITAR = HF + "becruily/mel-band-roformer-guitar/resolve/e9624f565871f933ac48b7b2af3fbadf763bf438/"
 FOUR_STEMS = ("vocals", "drums", "bass", "other")
 VOCALS_AND_INSTRUMENTAL = ("vocals", "instrumental")
 # inagoy 的检查点使用西班牙语通道名。MMM 清单使用稳定英文 ID。
@@ -142,6 +144,16 @@ MODELS = {
         Artifact(BECRUILY_INST + "config.yaml",
                  "a222235643d329817a1123d82d8eb38392d919e90ed597e053de49c092d3b442"),
         "Instrumental",
+    ),
+    # 上游预测文件名为 Guitar.wav，清单使用小写 guitar，并单独登记去吉他混音。
+    # other 可能含人声，不能沿用人声模型的互补轨标签。
+    "becruily_guitar": Preset(
+        Artifact(BECRUILY_GUITAR + "becruily_guitar.ckpt",
+                 "83472bbf125774af5282d2e0b86df89eaf2dd45e8a4ec8d68e820ebf3e42a83c"),
+        ("guitar", "other"), "mel_band_roformer",
+        Artifact(BECRUILY_GUITAR + "config_guitar_becruily.yaml",
+                 "b681c3f886251b04b666b3f06e87ce65d7ec610e40b5d75915c01782e5444b0e"),
+        "Guitar",
     ),
     # 采用 MSST 目录对应的 UVR 公布的 ViperX 1297 版本。
     # 1297 与作者的其他 BS/Mel 版本使用不同检查点，不能互作镜像。
@@ -466,7 +478,8 @@ def export_msst_waves(preset, source, work, dest):
                     sf.SoundFile(dest / f"{key}.wav", "w", rate, 2, "PCM_16"))
                 # 单目标模型写一条互补轨。使用未量化预测相减，保留源时间轴。
                 if preset.target:
-                    complement = "instrumental" if key == "vocals" else "vocals"
+                    # 互补轨沿用预设清单定义。人声模型和吉他模型的剩余内容不同。
+                    complement, = (stem for stem in preset.stems if stem != key)
                     residual = streams.enter_context(
                         sf.SoundFile(dest / f"{complement}.wav", "w", rate, 2, "PCM_16"))
                 # 使用 libsndfile 的有界块读取，以相同的 PCM 规则写每条声部。

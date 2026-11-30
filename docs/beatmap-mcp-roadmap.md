@@ -75,6 +75,7 @@
 | DrumSep | 先由 HTDemucs 从主音轨提取整组鼓，再细分为底鼓、军鼓、通鼓和镲片（含踩镲） | [DrumSep 作者](https://github.com/inagoy/drumsep) · [MSST 发布资产](https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.5) |
 | KimberleyJSN Mel-Band RoFormer | 提取人声，伴奏由原混音减去人声得到 | [作者权重](https://huggingface.co/KimberleyJSN/melbandroformer) |
 | Becruily Mel-Band RoFormer 人声版与伴奏版 | 分别优先提取人声或伴奏，另一轨取混音差值 | [人声](https://huggingface.co/becruily/mel-band-roformer-vocals) · [伴奏](https://huggingface.co/becruily/mel-band-roformer-instrumental) |
+| Becruily Mel-Band RoFormer 吉他版 | 提取吉他，原混音减去吉他得到其余混音。作者允许非商业使用 | [模型与配置](https://huggingface.co/becruily/mel-band-roformer-guitar/tree/e9624f565871f933ac48b7b2af3fbadf763bf438) · [作者授权答复](https://huggingface.co/becruily/mel-band-roformer-guitar/discussions/9) |
 | ViperX BS-RoFormer 1297 | 提取人声，伴奏由原混音减去人声得到 | [MSST 配置索引](https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/84b1eac0887756b4f1a9d7a1ff49105939749ed2/docs/pretrained_models.md#vocal-models) · [UVR 权重](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models) |
 
 公开的音乐分轨版 SCNet XL 只输出整组鼓。需要进一步拆鼓件时选 DrumSep。已有 MSST 模型仍可通过“高级 · 自定义模型”导入并使用其独立配置。

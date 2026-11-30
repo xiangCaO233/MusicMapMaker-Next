@@ -72,6 +72,13 @@ inline constexpr std::array STEM_MODEL_CATALOG{
                       "人声 · 伴奏",
                       "优先提取伴奏",
                       "Becruily\n伴奏" },
+    // 吉他版输出剩余混音，其中仍可包含人声，因此使用「其余混音」。
+    // 非商业使用提示对应作者公开说明，仅适用于此处固定的吉他预设。
+    StemCatalogEntry{ "becruily_guitar",
+                      "Becruily Mel-Band RoFormer（吉他）",
+                      "吉他 · 其余混音",
+                      "优先提取吉他 · 限非商业使用",
+                      "Becruily\n吉他" },
     StemCatalogEntry{ "viperx_bs_1297",
                       "ViperX BS-RoFormer 1297",
                       "人声 · 伴奏",
