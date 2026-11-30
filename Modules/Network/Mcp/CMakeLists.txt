@@ -22,7 +22,9 @@ add_library(
   src/tools/AudioStemsTool.cpp
   src/tools/AudioSliceTool.cpp
   # 声部目录、任务提交和独立轮询由各自的工具实例提供。
-  src/tools/StemAutomationTools.cpp)
+  src/tools/StemAutomationTools.cpp
+  # 根和子声部共用缓存发现与切换接口。
+  src/tools/StemCacheTool.cpp)
 # 编辑器接入只依赖 include/mcp 下的领域和协议契约。
 target_include_directories(BeatmapMcp
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

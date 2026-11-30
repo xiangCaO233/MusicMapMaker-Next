@@ -69,6 +69,23 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 {"name":"audio_start_separation","arguments":{"resourceKey":"<主音轨键>","modelId":"scnet","stemIds":["drums","bass"]}}
 ```
 
+### 多级声部与缓存选择
+
+`audio_list_stems`、`audio_start_separation`、`audio_slice` 都接受可选的 `stemPath`。省略或传空数组表示主音轨。列表中可继续分离的声部带 `branchKey`；把它追加到当前 `stemPath` 就可读取、分离或切换该声部。子节点的 `stemIds` 只从该层列表选择。对非根节点省略 `stemIds` 读取父声部原声。时间从选定输入的起点计算。
+
+例如从主音轨分出 `vocals` 和 `other`，从列表复制 `other.branchKey`，再把 `stemPath: ["<other 的 branchKey>"]` 加到分离鼓和贝斯的请求。分离完成查询相同路径，再继续追加更深层的键。主音轨为根，最多再选择 6 层子输入。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `audio_list_stem_caches` | `resourceKey`，可选 `stemPath` | 同层的 `caches`，包含 `cacheKey`、模型名、大小、`reusable` 和 `active`。 |
+| `audio_select_stem_cache` | `resourceKey`、`cacheKey`，可选 `stemPath` | 切换该层缓存，恢复它自己的后代并启用该层分轨播放。切换后重新读取声部键，旧代次的键会失效。 |
+
+音频控制器在父调音台下用可折叠边框展示每个声部。展开后可选择模型、切换缓存及使用当前层的调音台。子层分轨替换自己的父声部，继承父层静音、独听和增益，旁支不受影响。需要已落盘的父 WAV 才会提供可继续分离的键。
+
+每层分离输入的身份由原曲版本或父代次中的 WAV 决定。一个模型的新结果发布到独立代次，子缓存随该父 WAV 保存；删除父缓存会一并回收其后代。更换任一级活动模型只替换那条分支，重新选回旧缓存则恢复属于旧代次的后代和各层推子。后台分离与切换缓存先按根到叶锁定活动祖先，避免作业写入已退出的分支。
+
+播放回调借用每层独立的不可变混音状态，沿选中的分支向下合并增益和时间偏移，最终只混入叶级或显式选择的父原声。切换推子、静音、独听和输出模式均不重建播放时间线。文件线程恢复当前选中的各级结果，其他模型缓存留在磁盘，切换时才解码。
+
 ### 谱面目录与查询详情
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。

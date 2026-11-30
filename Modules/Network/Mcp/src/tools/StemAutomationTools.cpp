@@ -67,6 +67,7 @@ public:
     Json parameters() const override
     {
         return {
+            { "stemPath", stemPathSchema() },
             { "resourceKey",
               identifier("A main resourceKey from project_resources or "
                          "chart_settings.") },

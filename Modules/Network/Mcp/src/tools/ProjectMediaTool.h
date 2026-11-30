@@ -3,8 +3,17 @@
 #include "Tool.h"
 #include "mmm/editor/ProjectMediaRead.h"
 
+#include <memory>
+
 namespace MMM::Mcp
 {
+/// @brief 公共层级参数，值为当前节点逐级发现的不透明键数组。
+nlohmann::json stemPathSchema();
+
+/// @brief 读取同一层的可用模型缓存或切换活动缓存。
+std::unique_ptr<const Tool> makeStemCacheTool(Editor::ProjectMediaReader reader,
+                                              bool select);
+
 /// @brief 项目媒体工具的共享响应适配，只持有该工具的独立读取入口。
 /// @details 领域层负责项目授权、参数检查、媒体读取；派生工具定义发现契约。
 class ProjectMediaTool : public Tool

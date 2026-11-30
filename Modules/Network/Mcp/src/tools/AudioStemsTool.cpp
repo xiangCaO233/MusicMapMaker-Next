@@ -32,7 +32,9 @@ public:
     nlohmann::json parameters() const override
     {
         // 不接受由调用方指定的模型路径，以免脱离音频控制器的当前分离状态。
-        return { { "resourceKey",
+        // 可从同一音轨根目录起步，后续用返回的支路键继续查询指定层级。
+        return { { "stemPath", stemPathSchema() },
+                 { "resourceKey",
                    { { "type", "string" },
                      { "minLength", 1 },
                      { "description",

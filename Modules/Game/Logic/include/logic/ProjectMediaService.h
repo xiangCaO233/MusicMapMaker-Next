@@ -62,6 +62,17 @@ struct ProjectUiState;
 std::filesystem::path resolveProjectMainAudio(const ProjectUiState& project,
                                               std::string_view      key);
 
+/// @brief 解析工具传入的层级键数组。省略时选择主音轨，格式错误时为空。
+std::optional<std::vector<std::string>> parseProjectStemPath(
+    const nlohmann::json& arguments);
+
+/// @brief 查询当前节点可用的历史模型缓存，不公开本机路径。
+Editor::ProjectMediaResult readAudioStemCaches(const nlohmann::json& arguments);
+
+/// @brief 在当前节点重新载入所选缓存及其子树，启用分轨播放。
+Editor::ProjectMediaResult selectAudioStemCache(
+    const nlohmann::json& arguments);
+
 /// @brief 读取指定主音轨在音频管理器中的当前分离结果。
 Editor::ProjectMediaResult readAudioStems(const nlohmann::json& arguments);
 

@@ -629,6 +629,7 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
         Audio::storeStemPlaybackResult(*identity, tracks, mix, stop);
     if ( mix.settingsPath.empty() && stop.stop_requested() )
         return std::unexpected("已取消分离。");
+    Audio::attachStemPlaybackBranches(mix, decodePool);
     return mix;
 }
 /// @brief 复用手动与外部分离对模型、源缓存和播放发布的事务边界。

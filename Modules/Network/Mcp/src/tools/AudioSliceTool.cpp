@@ -35,6 +35,7 @@ public:
     {
         // 限制写在发现描述中供自主客户端规划请求；运行时也要校验没有走发现的调用。
         return {
+            { "stemPath", stemPathSchema() },
             { "resourceKey",
               // 键与资源目录、谱面设置和声部工具同一来源，描述不以本机路径为契约。
               { { "type", "string" },

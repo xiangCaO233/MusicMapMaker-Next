@@ -61,6 +61,8 @@ Json readArguments(const sol::optional<sol::table>& args)
                              "startSeconds",
                              "endSeconds",
                              "stemIds",
+                             "stemPath",
+                             "cacheKey",
                              "modelId",
                              "jobId",
                              "deployIfMissing" } ) {
@@ -75,7 +77,8 @@ Json readArguments(const sol::optional<sol::table>& args)
         case sol::type::table:
             // stemIds
             // 的有序列表是唯一支持的嵌套输入。其他表值无法代表数字或键。
-            if ( std::string_view(key) == "stemIds" ) {
+            if ( std::string_view(key) == "stemIds" ||
+                 std::string_view(key) == "stemPath" ) {
                 const auto list = value.as<sol::table>();
                 // 不依赖 Lua 对稀疏表的长度定义。只有完整的 1 起点数组可转换。
                 std::size_t entries = 0;
@@ -175,6 +178,9 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
     bind("audio_list_separation_models", readStemModels);
     bind("audio_start_separation", startStemAutomation);
     bind("audio_separation_status", readStemAutomation);
+    // 查询和切换面向根或指定声部，复用同一个异步领取协议。
+    bind("audio_list_stem_caches", Logic::readAudioStemCaches);
+    bind("audio_select_stem_cache", Logic::selectAudioStemCache);
 #endif
 
     api.set_function("project_media_status", [&lua, &actionActive, slot] {

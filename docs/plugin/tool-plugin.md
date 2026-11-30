@@ -363,3 +363,8 @@ end
 通过 `api.audio_separation_status({jobId = id})` 发起一次状态查询，再通过 `api.project_media_status()` 领取。领取完成的状态查询结果会释放插件的短任务槽，长期部署与分离继续由编辑器管理。成功后按同一个主音轨键查询声部或切片。部署默认允许，可传 `deployIfMissing = false` 仅使用已有绑定。
 
 部署、分离进度和用户取消都在 MMM 主窗口。模型目录字段、任务阶段和终态见 [MCP 声部任务文档](../beatmap-mcp-roadmap.md#委托-mmm-部署模型并分离主音轨)。
+
+
+### 多级声部分离与缓存
+
+`api.audio_list_stems`、`api.audio_slice` 和 `api.audio_start_separation` 都接受可选的 `stemPath` 表。将父列表返回的 `branchKey` 逐级追加到从 1 开始的数组，可以在该节点继续分离或取样。用同一组 `resourceKey` 和 `stemPath` 调用 `api.audio_list_stem_caches` 查询该层缓存，再用列表返回的 `cacheKey` 调用 `api.audio_select_stem_cache`。所有操作的返回值都通过 `api.project_media_status()` 领取。切换后重新列出声部，子键与其父缓存的代次关联。

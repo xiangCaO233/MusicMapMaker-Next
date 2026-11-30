@@ -43,6 +43,18 @@ std::string encodeAudio(std::string_view bytes)
 }
 }  // namespace
 
+/// @brief 发现只声明层级键的形状；解析不能由客户端指定本机路径。
+/// @return 数组中的每一项都来自父声部，省略或空数组即选择根音轨。
+/// @note 层级实际是否可达和代次匹配由应用层检查。
+nlohmann::json stemPathSchema()
+{
+    return { { "type", "array" },
+             { "items", { { "type", "string" }, { "minLength", 1 } } },
+             { "description",
+               "Branch keys from audio_list_stems, in parent-to-child order. "
+               "Omit for the main audio." } };
+}
+
 /// @brief 工具实例独占自己的读取入口，装配与协议测试可注入不同来源。
 /// @details 参数发现由具体工具给出，适配基类不需要知道媒体查询种类。
 ProjectMediaTool::ProjectMediaTool(std::string_view           name,

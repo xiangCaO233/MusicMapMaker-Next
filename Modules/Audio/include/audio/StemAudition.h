@@ -117,10 +117,27 @@ private:
     std::vector<StemAuditionTrack> m_tracks;
 };
 
+class StemPlaybackSource;
+
+/// @brief 限定分离树输入层数，约束实时混音栈和磁盘缓存的嵌套深度。
+inline constexpr std::size_t MAX_STEM_BRANCH_DEPTH = 6;
+
+/// @brief 已持久化 WAV 的子分离入口，随父目录代次生存。
+struct StemPlaybackBranch {
+    /// @brief 对该父代次局部唯一的公开键；父分离替换后旧键不会误选同名新声部。
+    std::string key;
+    /// @brief 父缓存目录下已验证的 WAV，不向工具客户端公开。
+    std::string path;
+    /// @brief 由父快照持有，同一 WAV 的界面、工具和音频回放共用这一来源。
+    std::shared_ptr<StemPlaybackSource> source;
+};
+
 /// @brief 同一主音轨共用的分离结果、播放模式和调音台设置。
 struct StemPlaybackMix {
     /// @brief 后台准备完毕的声部目录；为空时只能播放原版。
     std::shared_ptr<const StemAudition> catalog;
+    /// @brief 与目录索引对齐；无持久化结果或无法读取 WAV 时相应入口为空。
+    std::vector<StemPlaybackBranch> branches;
     /// @brief 目录顺序对应的线性推子值。
     std::vector<float> gains;
     /// @brief 目录顺序对应的通道启用状态。

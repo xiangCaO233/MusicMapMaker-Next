@@ -3,7 +3,7 @@
 #ifndef __ANDROID__
 #    include "StemModelCatalog.h"
 #    include "StemSeparationJob.h"
-#    include "audio/AudioManager.h"
+#    include "audio/StemPlaybackStorage.h"
 #    include "config/AppPaths.h"
 #    include "config/Utf8Path.h"
 #    include "logic/ProjectController.h"
@@ -44,6 +44,8 @@ struct StemRequest {
     std::string m_resourceKey;
     /// @brief 已解析的真实音频路径，只用于本机解码。
     std::string m_source;
+    /// @brief 每个键都绑定父级代次；重跑时重新核对，不能误用同名新声部。
+    std::vector<std::string> m_stemPath;
     /// @brief 固定目录中的模型行。外部入口无权指定解释器、下载 URL 或权重文件。
     std::size_t m_modelIndex{};
     /// @brief 选择的目标 ID。已部署模型的完整分离结果仍写入共用缓存。
@@ -225,28 +227,32 @@ std::expected<Json, std::string> execute(const StemRequest&      request,
          sourcePath(request.m_resourceKey) != request.m_source )
         return std::unexpected(
             "The selected main audio is no longer available.");
-    // 与音频控制器按同一份源文件身份查找对象。即使当前没有打开调音台，
-    // 后续打开的控制器和音频切片仍能找到本次结果。
-    const auto playback =
-        Audio::AudioManager::instance().getStemPlaybackSource(request.m_source);
-    if ( !playback )
-        return std::unexpected("The main audio mixer is unavailable.");
+    // 绑定或安装结束后再解析当前层，父缓存可能已在下载期间切换。
+    // 拿到指针后用祖先锁二次验证，推理和保存阶段不能抢占正在使用的父 WAV。
+    const auto target = Audio::findStemPlaybackTarget(
+        request.m_source, request.m_stemPath, decode);
+    if ( !target )
+        return std::unexpected("The stemPath is unavailable or stale.");
+    const auto parents = Audio::tryLockStemPlaybackAncestors(*target);
+    if ( !parents )
+        return std::unexpected("An ancestor cache changed or is busy.");
     // 同一个原子字段驱动主窗口切换标签；中间不释放模态槽。
     // 只有此前校验完成才显示分离工序，部署失败不会进入这一阶段。
     progress.stage.store(StemSeparationStage::Converting,
                          std::memory_order_relaxed);
     // 推理结果由共用事务保存并发布。提交线程不改变当前试听、静音或独听。
     auto published = separateAndPublishStems(model->model,
-                                             request.m_source,
+                                             target->path,
                                              model->environment,
                                              decode,
                                              progress,
-                                             *playback);
+                                             *target->source);
     if ( !published ) return std::unexpected(std::move(published.error()));
 
     // 回显请求目标和实际发布全集，客户可用精确 ID 调用 audio_slice。
     // 缓存写入失败时仍可使用本次运行的有效内存目录。
     return Json{ { "resourceKey", request.m_resourceKey },
+                 { "stemPath", request.m_stemPath },
                  { "modelId", STEM_MODEL_CATALOG[request.m_modelIndex].id },
                  { "modelKey", model->model.cacheKey },
                  { "requestedStemIds", request.m_targets },
@@ -358,6 +364,15 @@ Editor::ProjectMediaResult startStemAutomation(const Json& args)
     auto* decode  = runtime.get();
     if ( !files || !decode )
         return errorResult("The audio runtime is unavailable.");
+
+    // 开始下载前拒绝无效层级，不消耗时间和空间去处理已无法定位的音源。
+    // 只保存公开键和已授权的根路径，真正启动推理时重新匹配当前分离代次。
+    const auto path = Logic::parseProjectStemPath(args);
+    if ( !path || (!path->empty() && !Audio::findStemPlaybackTarget(
+                                         request.m_source, *path, *decode)) )
+        return errorResult("The stemPath is unavailable or stale.");
+    // 冻结键数组的值。后续客户端请求不影响同一作业的目标树节点。
+    request.m_stemPath = *path;
 
     // 预留任务时仍未启动后台进程，一切失败都能在进入下载安装前返回。
     auto task = std::make_shared<StemTask>();

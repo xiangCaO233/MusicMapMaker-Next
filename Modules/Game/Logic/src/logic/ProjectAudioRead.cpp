@@ -1,8 +1,8 @@
 #include "logic/ProjectMediaService.h"
 
-#include "audio/AudioManager.h"
 #include "audio/AudioTimelineMixerNode.h"
 #include "audio/StemAudition.h"
+#include "audio/StemPlaybackStorage.h"
 #include "config/Utf8Path.h"
 #include "logic/ProjectController.h"
 #include "logic/ProjectUiState.h"
@@ -80,25 +80,18 @@ MainAudioSource selectSource(const Json& args)
     return { std::move(project), Config::pathToUtf8(path), id };
 }
 
-/// @brief 借用音频管理器的分轨快照；未进入音频控制器时也可恢复持久缓存。
-/// @param path 与音频控制器使用同一文件身份的规范路径。
-/// @return 编辑器现存的不可变分离快照；运行时未初始化则为空。
-/// @warning 后台入口，首次恢复可以等待缓存 WAV 解码，不能在绘图或音频线程调用。
-/// @note 恢复已有分离结果不会启动推理，也不会替换已发布的新结果。
-std::shared_ptr<const Audio::StemPlaybackMix> currentStems(
-    const std::string& path)
+/// @brief 按已验证项目原曲和不透明键找到当前层，共用编辑器持久化结果。
+/// @warning 在后台执行，必要时恢复祖先的磁盘缓存。
+/// @param source 项目登记已校验并保活的根输入。
+/// @param keys 来自先前层级目录的稳定键，空数组表示根。
+/// @return 可读取的音源及其绑定对象，无法匹配父代次时为空。
+std::optional<Audio::StemPlaybackTarget> selectTarget(
+    const MainAudioSource& source, const std::vector<std::string>& keys)
 {
-    // 文件任务与 PCM 解码使用不同线程池，等待时不会占住解码任务的线程。
-    auto* decoder = Runtime::AppThreadPool::instance().get();
-    if ( !decoder ) return {};
-    const auto source =
-        Audio::AudioManager::instance().getStemPlaybackSource(path);
-    // 取回的共享来源允许源控制器稍后卸载。本次读取只观察被发布的值。
-    if ( !source ) return {};
-    // restore 在声部源自身合并并发工作，也保留用户当前的新一代结果。
-    // 返回的快照保持 PCM 与 ID 同代，切换模型不会让这次摘录拿到半组。
-    source->restore(path, *decoder);
-    return source->mix();
+    // 查询和任务使用不同的调用线程，实际解码统一由独立应用线程池提供。
+    auto* decode = Runtime::AppThreadPool::instance().get();
+    if ( !decode ) return std::nullopt;
+    return Audio::findStemPlaybackTarget(source.m_path, keys, *decode);
 }
 
 /// @brief 统一构造错误结果，适配器不会把它当成合法的空声部。
@@ -319,6 +312,114 @@ const char* sampleStems(const Audio::StemAudition& catalog,
 }
 }  // namespace
 
+/// @brief 将公用工具参数转成固定有界的层级选择。
+/// @details 只允许短的非空键；目录查找不接受外部名称作为文件路径。
+/// @param arguments MCP 或 Lua 共同提供的结构化对象。
+/// @return 省略字段或空数组返回根路径；非法形状返回空 optional。
+/// @details 先校验个数，再限制单项长度，避免超深或宽输入进入音频缓存恢复。
+std::optional<std::vector<std::string>> parseProjectStemPath(
+    const Json& arguments)
+{
+    // 仅从公共字段提取键。没有提供时兼容之前只读根音轨的客户端。
+    const auto               path = arguments.find("stemPath");
+    std::vector<std::string> keys;
+    if ( path == arguments.end() ) return keys;
+    if ( !path->is_array() || path->size() > Audio::MAX_STEM_BRANCH_DEPTH )
+        return std::nullopt;
+    keys.reserve(path->size());
+    // 不做数字隐式转换。识别真实发布键由共享缓存层的精确匹配决定。
+    for ( const auto& value : *path ) {
+        if ( !value.is_string() ) return std::nullopt;
+        // cacheKey 只由音频缓存 API 解释，显示标签不会变成本机路径。
+        const auto& key = value.get_ref<const std::string&>();
+        if ( key.empty() || key.size() > 32 ) return std::nullopt;
+        keys.push_back(key);
+    }
+    return keys;
+}
+
+/// @brief 读取指定层的历史缓存及当前选中模型。
+/// @param arguments 包含项目主音轨键及可选声部路径。
+/// @return 返回当前层可选的模型及是否活动，空数组表示该层尚未分离。
+/// @warning 后台目录扫描；缓存大小可能需要遍历各代次及后代文件。
+Editor::ProjectMediaResult readAudioStemCaches(const Json& arguments)
+{
+    const auto source = selectSource(arguments);
+    const auto path   = parseProjectStemPath(arguments);
+    if ( !source.m_project || !path )
+        return failure("Invalid resourceKey or stemPath.");
+    // 首先检查层级归属。工具响应只使用公开的
+    // resourceKey/stemPath，实际输入路径不透出。
+    const auto target = selectTarget(source, *path);
+    auto*      decode = Runtime::AppThreadPool::instance().get();
+    if ( !target || !decode )
+        return failure("The stemPath is unavailable or stale.");
+    // 目录列出当前选择而不是遍历任意非活动缓存。没有结果时仍能按同一层继续分离。
+    target->source->restore(target->path, *decode);
+    // 源文件身份与客户端授权以同一次选择为准，项目切换后不交付旧项目的结果。
+    // 存储层既返回已完整保存的缓存，也保留损坏项的占位，调用方因此可识别不可用键。
+    const auto caches = Audio::readStemPlaybackCache(target->path);
+    if ( !caches ||
+         ProjectController::instance().uiSnapshot() != source.m_project )
+        return failure("The stem cache is unavailable.");
+
+    // 活动状态以实际共享播放来源为准，不把内存分离误标成已持久化的结果。
+    const auto active  = target->source->mix();
+    auto       entries = Json::array();
+    // 不公开缓存位置。空 cacheKey 是合法的旧模型缓存标识。
+    // 路径、模型内部环境和源文件内容均为所有者私有，仅公开必要的选择元数据。
+    // reusable 与 active
+    // 独立。导入或换源后的旧结果仍可看见，但会验证是否仍可读取。
+    for ( const auto& cache : *caches ) {
+        entries.push_back(
+            { { "cacheKey", cache.modelKey },
+              { "modelName", cache.modelName },
+              { "sizeBytes", cache.bytes },
+              { "reusable", cache.reusable },
+              { "active",
+                active->catalog && !active->settingsPath.empty() &&
+                    active->cacheModelKey == cache.modelKey } });
+    }
+    return { { { "resourceKey", source.m_key },
+               { "stemPath", *path },
+               { "caches", std::move(entries) } },
+             {} };
+}
+
+/// @brief 切换选择后，同一父快照内的音源句柄向 UI 和实时回调发布新分离子树。
+/// @param arguments 包含原曲键、层级路径及列表返回的精确 cacheKey。
+/// @return 切换成功回显作用层级，工具错误保留可重试的原因。
+/// @warning 后台操作。可能解码整层 PCM 并递归恢复该缓存下的子级。
+Editor::ProjectMediaResult selectAudioStemCache(const Json& arguments)
+{
+    const auto source = selectSource(arguments);
+    const auto path   = parseProjectStemPath(arguments);
+    // 旧版未命名的缓存使用空字符串。字段存在是要求，内容为空也是有效历史键。
+    const auto cache = arguments.find("cacheKey");
+    if ( !source.m_project || !path || cache == arguments.end() ||
+         !cache->is_string() )
+        return failure(
+            "Specify the resourceKey, cacheKey and an optional stemPath.");
+    const auto& key    = cache->get_ref<const std::string&>();
+    auto*       decode = Runtime::AppThreadPool::instance().get();
+    const auto  target = selectTarget(source, *path);
+    if ( !decode || !target ||
+         ProjectController::instance().uiSnapshot() != source.m_project )
+        return failure("The stemPath is unavailable or stale.");
+    // 祖先若刚被切走则拒绝。这样同名旧 WAV 的设置不会覆盖活动分支。
+    // 目标自身随后使用现有的缓存锁，发布与手动分离使用同一事务。
+    const auto parents = Audio::tryLockStemPlaybackAncestors(*target);
+    if ( !parents ) return failure("An ancestor cache changed or is busy.");
+    // 与手工切换共用 per-source 缓存事务；忙碌或损坏时保留现有结果。
+    if ( target->source->activateCachedPlayback(target->path, key, *decode) )
+        return failure("The cache is busy, missing, or invalid.");
+    return { { { "resourceKey", source.m_key },
+               { "stemPath", *path },
+               { "cacheKey", key },
+               { "selected", true } },
+             {} };
+}
+
 /// @brief 列出同主音轨、同一分离结果中的原始声部及对齐位置。
 /// @param arguments 包含当前项目发出的主音轨资源键。
 /// @return 已选模型的声部及状态，未分离时仍返回可读的空列表。
@@ -331,8 +432,16 @@ Editor::ProjectMediaResult readAudioStems(const Json& arguments)
         return failure(
             "Unknown, unavailable, or expired main audio resourceKey.");
     // 没有分轨不属于范围错误，调用方仍可用同一资源键切片原声。
-    const auto mix = currentStems(source.m_path);
-    if ( !mix ) return failure("The audio runtime is unavailable.");
+    const auto path = parseProjectStemPath(arguments);
+    if ( !path ) return failure("Invalid stemPath.");
+    auto*      decode = Runtime::AppThreadPool::instance().get();
+    const auto target = selectTarget(source, *path);
+    if ( !decode || !target )
+        return failure("The stemPath is unavailable or stale.");
+    target->source->restore(target->path, *decode);
+    // 分离结果只来自所选一层。工具不会隐式应用实时听感控制或追加任何祖先的声音。
+    // 需要更深层时，调用者可按已发出的路径继续深入。
+    const auto mix = target->source->mix();
     if ( ProjectController::instance().uiSnapshot() != source.m_project )
         return failure("The project changed during audio lookup.");
 
@@ -353,12 +462,22 @@ Editor::ProjectMediaResult readAudioStems(const Json& arguments)
                   { "gain", mix->gains[index] },
                   { "muted", !mix->enabled[index] },
                   { "solo", mix->solo == index } });
+            // 父代次的子键可直接追加到
+            // stemPath，名称只用于显示与本层的切片选择。
+            // 只有已经落盘的父 WAV 可供后代使用；根旧版缓存也遵守同一规则。
+            // 本层声部的可分离名称可重复出现于不同层，选择键继续用代次隔离。
+            if ( !mix->branches.empty() && mix->branches[index].source ) {
+                tracks.back()["branchKey"] = mix->branches[index].key;
+                tracks.back()["separated"] =
+                    bool(mix->branches[index].source->mix()->catalog);
+            }
             ++index;
         }
     }
     // 顶层携带精确项目键，调用方可回连资源目录或谱面设置。
     return { { { "schemaVersion", 1 },
                { "resourceKey", source.m_key },
+               { "stemPath", *path },
                { "separated", bool(mix->catalog) },
                { "useStems", mix->useStems },
                { "modelKey", mix->cacheModelKey },
@@ -387,6 +506,11 @@ Editor::ProjectMediaResult readAudioSlice(const Json& arguments)
         return failure(
             "Unknown, unavailable, or expired main audio resourceKey.");
 
+    const auto path = parseProjectStemPath(arguments);
+    if ( !path ) return failure("Invalid stemPath.");
+    const auto target = selectTarget(source, *path);
+    if ( !target ) return failure("The stemPath is unavailable or stale.");
+
     const auto       count = static_cast<std::size_t>(last - first);
     ice::AudioBuffer pcm(ice::ICEConfig::internal_format, count);
     // AudioBuffer 能报告实际分配结果，空平面或短容量都不能传给解码后端。
@@ -397,16 +521,20 @@ Editor::ProjectMediaResult readAudioSlice(const Json& arguments)
     const auto  selected = arguments.find("stemIds");
     const bool  original = selected == arguments.end();
     std::string modelKey;
+    // 子级的原声含义是被选父声部，不是回到项目主音轨。
+    // 所有片段报告相对于层级输入的时间，未选择声部时仍保持原接口的写法。
     if ( original ) {
         // 原声不触发分离，也不需要恢复声部的完整 PCM。
         // 返回要求区间内的所有帧，不用无声填充来掩盖错误的曲尾范围。
-        if ( !readOriginal(
-                 source.m_path, static_cast<std::size_t>(first), pcm) )
+        if ( !readOriginal(target->path, static_cast<std::size_t>(first), pcm) )
             return failure("Unable to decode the complete original interval.");
     } else {
         // 依次读取同一代次的模型键和 PCM；返回值可以辨认最终选择的模型。
-        const auto mix = currentStems(source.m_path);
-        if ( !mix || !mix->catalog )
+        auto* decode = Runtime::AppThreadPool::instance().get();
+        if ( !decode ) return failure("The audio runtime is unavailable.");
+        target->source->restore(target->path, *decode);
+        const auto mix = target->source->mix();
+        if ( !mix->catalog )
             return failure(
                 "No stem separation result is active for this audio.");
         if ( const auto* error =
@@ -423,6 +551,7 @@ Editor::ProjectMediaResult readAudioSlice(const Json& arguments)
         return failure("The project changed during audio extraction.");
     return { { { "schemaVersion", 1 },
                { "resourceKey", source.m_key },
+               { "stemPath", *path },
                { "source", original ? "original" : "stems" },
                { "stemIds", original ? Json::array() : *selected },
                { "modelKey", std::move(modelKey) },

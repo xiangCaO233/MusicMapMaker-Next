@@ -41,5 +41,9 @@ struct ProjectStemActions {
     ProjectMediaReader m_start;
     /// @brief 查询任务进度，完成前允许继续使用其他工具。
     ProjectMediaReader m_status;
+    /// @brief 查询根或任意层声部的历史模型缓存。
+    ProjectMediaReader m_caches;
+    /// @brief 切换根或指定声部使用的缓存，恢复独立子树。
+    ProjectMediaReader m_selectCache;
 };
 }  // namespace MMM::Editor

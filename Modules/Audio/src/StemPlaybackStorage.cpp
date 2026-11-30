@@ -1,5 +1,6 @@
 #include "audio/StemPlaybackStorage.h"
 
+#include "audio/AudioManager.h"
 #include "config/AppPaths.h"
 #include "config/StagedFile.h"
 #include "config/Utf8Path.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <fstream>
 #include <mutex>
 #include <system_error>
@@ -44,12 +46,27 @@ std::string cacheKey(std::string_view identity)
     return std::to_string(hash);
 }
 
-/// @brief 按源文件规范路径查找缓存，清单另行校验具体文件版本。
+/// @brief 在配置根下区分项目原曲和由父代次持有的声部 WAV。
+/// @details 子缓存随同父 WAV 的代次目录保留、切换或删除，避免分离新一代时继承旧
+/// PCM。
 std::filesystem::path sourceDirectory(const StemSourceIdentity& identity)
 {
-    // 缓存在本机配置根下；源项目可能只读，目录键也不能泄露原路径层级。
-    return Config::AppPaths::configRootPath() / "stem-playback" /
-           cacheKey(identity.path);
+    namespace fs = std::filesystem;
+    // 配置根可为便携目录或符号链接。与 readStemSourceIdentity 的规范路径比较，
+    // 避免仅凭文件名误将工程中的普通 WAV 当作内部缓存。
+    const auto cache = Config::AppPaths::configRootPath() / "stem-playback";
+    std::error_code error;
+    const auto      root     = fs::weakly_canonical(cache, error);
+    const auto      input    = Config::utf8ToPath(identity.path);
+    const auto      relative = input.lexically_relative(root);
+    const auto generation = Config::pathToUtf8(input.parent_path().filename());
+    // 规范源路径必须位于应用缓存内部且直接属于一个已发布代次。
+    // 以原曲为根的旧缓存继续沿用原先的全局哈希位置。
+    if ( !error && !relative.empty() && !relative.has_root_path() &&
+         *relative.begin() != ".." && input.extension() == ".wav" &&
+         generation.ends_with("-ready") )
+        return input.parent_path() / "branches" / input.stem();
+    return cache / cacheKey(identity.path);
 }
 
 /// @brief 旧版清单和 WAV 位于源目录；新结果按模型键独立存放。
@@ -394,6 +411,8 @@ std::filesystem::path storeStemPlaybackResult(
         return {};
     // 暂存目录也属于本源缓存，清理不能与复制同一目录并发执行。
     const std::lock_guard lock(cacheMutationMutex);
+    // 父声部可能在候锁时被清理；不得把已删除的父代次重新创建成空壳。
+    if ( readStemSourceIdentity(identity.path) != identity ) return {};
     if ( !mix.cacheModelKey.empty() && !safeName(mix.cacheModelKey) ) return {};
     const auto      source    = sourceDirectory(identity);
     const auto      directory = modelDirectory(source, mix.cacheModelKey);
@@ -521,7 +540,118 @@ std::optional<StemPlaybackMix> loadStoredStemPlayback(
     };
     // 调音台可以单独损坏，默认模式仍能播原曲并让用户手工重设。
     restoreSettings(mix);
+    attachStemPlaybackBranches(mix, decodePool);
     return mix;
+}
+
+/// @brief 将真实 WAV 及子来源固定在该父代次，旧格式和新格式走同一恢复路径。
+/// @details 模型切换会替换整个父快照；子来源不会串到同名的另一代声部。
+/// @param mix 尚未发布的父快照，catalog 和 settingsPath 必须属于同一结果。
+/// @param decodePool 用于在文件任务中恢复每层已选结果，不能和调用者共用执行槽。
+/// @note
+/// 旧版原曲结果也可作为父输入。缓存缺失时保留父级的完整混音，孤立层不会伪造。
+void attachStemPlaybackBranches(StemPlaybackMix& mix,
+                                ice::ThreadPool& decodePool)
+{
+    if ( !mix.catalog || mix.settingsPath.empty() ) return;
+    // 使用代次目录定位输出，而不是使用工作任务结束后已清理的临时 WAV 名称空间。
+    const auto generation = mix.settingsPath.parent_path();
+    const auto cache    = Config::AppPaths::configRootPath() / "stem-playback";
+    const auto relative = generation.lexically_relative(cache);
+    // 层次取相对于缓存根的 branches 目录数；父级被删除时不会再向外查找文件。
+    if ( std::ranges::count(relative, std::filesystem::path("branches")) >=
+         static_cast<std::ptrdiff_t>(MAX_STEM_BRANCH_DEPTH) )
+        return;
+    // 即使有单个 WAV
+    // 被移动，其他声部仍保持同一索引，默认为空的支路不会向外发出键。
+    mix.branches.reserve(mix.catalog->tracks().size());
+    for ( const auto& track : mix.catalog->tracks() ) {
+        // 支路对象由判定不可移动的父快照拥有，一层内只创建一次。
+        // 当前实例内切换推子会沿用这一个对象，后代不需要重新绑定。
+        auto& branch = mix.branches.emplace_back();
+        // 使用当前结果的音轨顺序。模型清单与解码结果沿用 WAV
+        // 的文件名，符号链接不视为可用子音源。
+        const auto      name = Config::utf8ToPath(track.id).filename();
+        const auto      wave = generation / name;
+        std::error_code error;
+        // 只允许用本代次实际写出的普通 WAV。内存分轨的临时文件不会作为子输入。
+        if ( std::filesystem::symlink_status(wave, error).type() !=
+                 std::filesystem::file_type::regular ||
+             error )
+            continue;
+        // 目录名用于区分同名的新代次。哈希仅用于发出选择键，解析时只匹配现存条目。
+        branch.key  = cacheKey(Config::pathToUtf8(generation) + "/" +
+                               Config::pathToUtf8(name));
+        branch.path = Config::pathToUtf8(wave);
+        // 子来源由父代次持有。根音轨的全局索引无需无限保留已离开的旧 WAV。
+        branch.source     = std::make_shared<StemPlaybackSource>();
+        const auto nested = generation / "branches" / name.stem();
+        // 普通一层缓存不做多余的解码或源文件身份探测。
+        // 重启时还原该层显式选定的模型及混音；未执行过的支路维持空目录，
+        // 即使之前删除了一条支路的文件，兄弟声部也照常可用。
+        if ( std::filesystem::is_directory(nested, error) && !error )
+            branch.source->restore(branch.path, decodePool);
+    }
+}
+
+/// @brief 通过当前调音台逐级解析子键；不拼接调用方给出的路径。
+/// @param root 由工程登记授权并规范化的主音轨。
+/// @param keys 由当前根或父节点的声部目录给出的键，顺序必须与树层级一致。
+/// @param decodePool 用于按需恢复当前层的已选模型。
+/// @return 目标及祖先来源的所有权快照；工作线程可以锁住该路径后执行变更。
+std::optional<StemPlaybackTarget> findStemPlaybackTarget(
+    const std::string& root, std::span<const std::string> keys,
+    ice::ThreadPool& decodePool)
+{
+    if ( keys.size() > MAX_STEM_BRANCH_DEPTH ) return std::nullopt;
+    auto source = AudioManager::instance().getStemPlaybackSource(root);
+    if ( !source ) return std::nullopt;
+    // 根缺省不触发任何分轨恢复。仅切原声等用途无需加载目标主轨的历史 PCM。
+    StemPlaybackTarget target{ root, std::move(source), {} };
+    for ( const auto& key : keys ) {
+        target.source->restore(target.path, decodePool);
+        const auto mix = target.source->mix();
+        const auto found =
+            std::ranges::find(mix->branches, key, &StemPlaybackBranch::key);
+        // 只接受同代有效的发布结果；更换任何祖先后旧路径会失配。
+        if ( found == mix->branches.end() || !found->source )
+            return std::nullopt;
+        // 保留沿途快照所对应的来源对象，后续缓存事务需要确认所有祖先仍处于活动状态。
+        target.parents.push_back(std::move(target.source));
+        target.path   = found->path;
+        target.source = found->source;
+    }
+    return target;
+}
+
+/// @brief 不阻塞地保留整个选中路径，避免一次缓存切换抢走正在运行的子声部。
+/// @param target 解析时取得的叶节点及其所有祖先，调用方在锁使用期间持有它。
+/// @return 无竞争且整条路径仍接通时返回锁对象，根节点返回已取得的空锁集合。
+/// @details 一层取得后立即校验下一层仍是活动分支，失败按局部 RAII
+/// 退还所有已取得的锁。
+std::optional<std::vector<std::unique_lock<std::mutex>>>
+tryLockStemPlaybackAncestors(const StemPlaybackTarget& target)
+{
+    std::vector<std::unique_lock<std::mutex>> locks;
+    // 根到叶的固定次序覆盖部署之后的发布操作。等待锁可能导致线程池自等，因此竞争立即失败。
+    locks.reserve(target.parents.size());
+    for ( std::size_t level = 0; level < target.parents.size(); ++level ) {
+        const auto& parent = target.parents[level];
+        auto        lock   = parent->tryLockCache();
+        if ( !lock ) return std::nullopt;
+        // 目标解析和加锁之间可能切换缓存；取得父锁后验证真实子对象。
+        const auto& next = level + 1 < target.parents.size()
+                               ? target.parents[level + 1]
+                               : target.source;
+        const auto  mix  = parent->mix();
+        if ( std::ranges::find(
+                 mix->branches, next, &StemPlaybackBranch::source) ==
+             mix->branches.end() )
+            return std::nullopt;
+        // 锁收集到事务返回值而非隐藏静态状态，异常退出或早退都会释放本次祖先链。
+        locks.push_back(std::move(lock));
+    }
+    return locks;
 }
 
 /// @brief 选定一个已验证代次，配置先落盘，重启时才能直接进入分轨模式。

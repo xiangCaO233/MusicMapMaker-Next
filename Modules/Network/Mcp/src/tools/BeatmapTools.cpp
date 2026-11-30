@@ -1,5 +1,6 @@
 #include "BeatmapTools.h"
 
+#include "ProjectMediaTool.h"
 #include "Tool.h"
 
 #include <memory>
@@ -41,6 +42,13 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
         tools.push_back(makeStemModelsTool(std::move(stems.m_models)));
         tools.push_back(makeStemStartTool(std::move(stems.m_start)));
         tools.push_back(makeStemStatusTool(std::move(stems.m_status)));
+    }
+    // 缓存能力单独装配，发现时切换工具声明会改变活动分离结果。
+    // 同时提供读取与切换，客户端可以先发现可用键，再做有明确目标的变更。
+    if ( stems.m_caches && stems.m_selectCache ) {
+        tools.push_back(makeStemCacheTool(std::move(stems.m_caches), false));
+        tools.push_back(
+            makeStemCacheTool(std::move(stems.m_selectCache), true));
     }
     // 装配后注册表只接收抽象实例，无须理解注入的读模型。
     return ToolRegistry(std::move(tools));
