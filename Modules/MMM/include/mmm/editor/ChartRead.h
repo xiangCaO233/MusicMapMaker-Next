@@ -29,6 +29,22 @@ inline constexpr std::size_t DEFAULT_CHART_PAGE_SIZE = 65'536;
 /// @brief 显式指定 limit 时允许复制的最大物件数。
 inline constexpr std::size_t MAX_CHART_PAGE_SIZE = 1'000'000;
 
+/// @brief 区分全谱时间索引与当前主视口查询。
+enum class ChartQueryMode {
+    /// @brief 按全谱时间排序索引分页。
+    All,
+    /// @brief 按当前焦点的主画布查询已发布的可见内容。
+    Visible,
+};
+
+/// @brief MCP 和 Lua 采用相同的模式名称；未识别值由各入口报告。
+inline std::optional<ChartQueryMode> parseChartQueryMode(std::string_view mode)
+{
+    if ( mode == "all" ) return ChartQueryMode::All;
+    if ( mode == "visible" ) return ChartQueryMode::Visible;
+    return std::nullopt;
+}
+
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
 struct ChartObject {
     /// @brief 对外稳定的类型名。
@@ -45,6 +61,22 @@ struct ChartObject {
     bool m_draft = false;
 };
 
+/// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。
+struct ChartTimeRange {
+    /// @brief 可见时间下界，允许音频原点前的负时间。
+    double m_start{};
+    /// @brief 可见时间上界，可能晚于最后一个物件。
+    double m_end{};
+};
+
+/// @brief 可见区域分页的元数据，与返回物件使用同一次读取。
+struct ChartViewport {
+    /// @brief 主画布谱面区域的时间边界。
+    ChartTimeRange m_range;
+    /// @brief 此视野匹配的总物件数，独立于全谱 objectCount。
+    std::size_t m_objectCount{};
+};
+
 /// @brief 单次授权读取的不可变值。跨请求重新取样，不承诺游标冻结。
 struct ChartSnapshot {
     /// @brief 与物件页来自相同临界区的身份和元数据。
@@ -59,5 +91,7 @@ struct ChartSnapshot {
     std::string_view m_source = "editor";
     /// @brief 指定目录项查询时回传对应的工程实例键。
     std::string m_projectKey;
+    /// @brief 仅可见区域查询返回这份元数据。
+    std::optional<ChartViewport> m_viewport;
 };
 }  // namespace MMM::Editor

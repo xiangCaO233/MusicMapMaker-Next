@@ -1,15 +1,19 @@
 #include "logic/ChartReadService.h"
 
 #include "logic/BeatmapSession.h"
+#include "logic/ChartViewportState.h"
 #include "logic/EditorEngine.h"
 #include "logic/SessionTypes.h"
 #include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
+#include "logic/ecs/system/ScrollCache.h"
+#include "logic/session/SessionUtils.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/NoteType.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -89,6 +93,103 @@ const SessionEntry* findOpenChart(const EditorEngine& engine,
     return entry;
 }
 
+/// @brief 复制物件数据，接口值不引用会话组件或关联资源。
+/// @param note 只在会话读取期间借用的物件。
+Editor::ChartObject chartObject(const NoteComponent& note)
+{
+    return { chartObjectTypeName(note.m_type),
+             note.m_timestamp,
+             note.m_duration,
+             note.m_trackIndex,
+             note.m_isSubNote,
+             note.m_isDraft };
+}
+
+/// @brief 检查根物件的时间包络，保留跨越视口边缘的长条和折线。
+/// @details 折线容器的 duration 不一定覆盖末段，全部节点参与包络计算。
+/// @param range 来自同次相机渲染的闭区间。
+/// @return 音符为点、长条及折线为有跨度的根物件，接触边界也计入。
+bool overlapsViewport(const NoteComponent&          note,
+                      const Editor::ChartTimeRange& range)
+{
+    // 音符没有持续时间时仍保留所在时刻；异常负值不把包络扩向过去。
+    double first = note.m_timestamp;
+    double last  = first + std::max(0.0, note.m_duration);
+    // 子节点不保证按时间排列。单个 Hold 子段也可跨入视口。
+    for ( const auto& sub : note.m_subNotes ) {
+        first = std::min(first, sub.timestamp);
+        last  = std::max(last, sub.timestamp + std::max(0.0, sub.duration));
+    }
+    return std::isfinite(first) && std::isfinite(last) &&
+           first <= range.m_end && last >= range.m_start;
+}
+
+/// @brief 从同一会话的主画布发布复制根物件。
+/// @param ctx 受会话锁保护的实时会话。
+/// @param cameraId 选择与主画布渲染相同的积分映射。
+/// @param snapshot 已写入谱面身份和全谱总量的输出。
+/// @return 无有效画布视野时为 false，有视野且无物件时仍成功。
+bool captureViewport(const SessionContext& ctx, const std::string& cameraId,
+                     Editor::ChartSnapshot& snapshot)
+{
+    // 仅消费锁内已发布的数据，不能借用 UI 线程正在归还的快照池槽。
+    const auto* viewport = ctx.noteRegistry.ctx().find<ChartViewportState>();
+    if ( !viewport || !viewport->m_window ||
+         viewport->m_beatmapInstanceId !=
+             reinterpret_cast<std::uintptr_t>(ctx.currentBeatmap.get()) )
+        return false;
+    const auto* cache  = SessionUtils::scrollCacheForCamera(ctx, cameraId);
+    const auto& window = *viewport->m_window;
+    // 反解须与发布时使用同一滚动积分；刚修改时间线时拒绝混用新旧状态。
+    if ( !cache || cache->getRevision() != window.m_revision ) return false;
+
+    // getTime 接受动画坐标，先重放缓存当前倍率，内部反变换后得到原发布坐标。
+    // 这样查询不会因逻辑线程进行下一步缩放补间而改变本帧的窗口。
+    const double scale = cache->getAnimatedZoomScale();
+    const double first = cache->getTime(window.m_bottomY * scale);
+    const double last  = cache->getTime(window.m_topY * scale);
+    if ( !std::isfinite(first) || !std::isfinite(last) ) return false;
+    // 负滚速会交换边界顺序；输出始终为升序秒区间。
+    const Editor::ChartTimeRange range{ std::min(first, last),
+                                        std::max(first, last) };
+    // 复用渲染器的候选集，查询只遍历画布附近的物件。
+    snapshot.m_objects.reserve(viewport->m_candidates.size());
+    // 可见候选已经过渲染端草稿、拖动及判定模式的过滤。
+    for ( const auto entity : viewport->m_candidates ) {
+        const auto* note =
+            ctx.noteRegistry.try_get<const NoteComponent>(entity);
+        // 会话动作可能刚撤销一个候选；过期句柄不能回传。
+        if ( note && !note->m_isSubNote && overlapsViewport(*note, range) )
+            snapshot.m_objects.push_back(chartObject(*note));
+    }
+    // 匹配数在分页前固定，与公开的全谱物件数量分别计量。
+    snapshot.m_viewport.emplace(range, snapshot.m_objects.size());
+    return true;
+}
+
+/// @brief 在会话锁外给筛选后的可见物件建立页顺序。
+/// @details offset 在过滤之后应用，不影响视野的匹配总量。
+/// @param snapshot 已经脱离实时会话的按值结果。
+/// @param offset 可见集合中的零基偏移。
+/// @param limit 由入口检查的最大页宽。
+void pageViewport(Editor::ChartSnapshot& snapshot, std::size_t offset,
+                  std::size_t limit)
+{
+    auto& objects = snapshot.m_objects;
+    // 同时间按轨道排序。同轨的平局保留相机候选中的既有次序。
+    std::stable_sort(
+        objects.begin(), objects.end(), [](const auto& a, const auto& b) {
+            return a.m_time != b.m_time ? a.m_time < b.m_time
+                                        : a.m_lane < b.m_lane;
+        });
+    // 截断比较不直接把 offset 与 limit 相加，极端合法偏移也不会溢出。
+    const auto first = std::min(offset, objects.size());
+    const auto count = std::min(limit, objects.size() - first);
+    // 先截尾再移除前缀，不另分配一份物件页。
+    objects.resize(first + count);
+    objects.erase(objects.begin(), objects.begin() + first);
+}
+
 /// @brief MCP 和 Lua 均从一次低频的编辑器读取捕获同一领域 DTO。
 /// @details 活动物件来自 ECS 的时间索引。保存器和源文件无需参与。
 /// @param offset 当前时间索引中的零基位置，允许落在末尾之外。
@@ -97,19 +198,21 @@ const SessionEntry* findOpenChart(const EditorEngine& engine,
 /// @warning 读取前已由 MCP 或插件动作完成各自入口授权。
 std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
                                                       std::size_t      offset,
-                                                      std::size_t      limit)
+                                                      std::size_t      limit,
+                                                      bool visible = false)
 {
     // 公共服务仍检查上限，以便新入口不能绕过适配器约束。
     if ( limit > Editor::MAX_CHART_PAGE_SIZE ) return std::nullopt;
     // 只获取既有编辑器单例，不为单次请求创建新谱面或会话。
     const auto& engine = EditorEngine::instance();
     // Session 更新和注册表切换共用此锁，避免错配活动索引、标题和 ECS 状态。
-    const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
+    std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
     // 逻辑更新正在写时立即让出，本次访问不会主动延长 UI 的线程等待。
     if ( !lock.owns_lock() ) return std::nullopt;
     // 目录读取和时间线读取复用同样的画布身份与占位项拒绝规则。
     const auto* entry = findOpenChart(engine, chartId);
-    if ( !entry ) return std::nullopt;
+    // 无画布可见会话时无法提供当前视野，旧相机缓存不能替代。
+    if ( !entry || (visible && !entry->isCanvasVisible) ) return std::nullopt;
 
     const auto& ctx = entry->session->getContext();
     // 元数据来自当前活的模型；音符来自尚未写回文件模型的编辑器 ECS。
@@ -131,6 +234,15 @@ std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
     snapshot.m_objectCount = notes.size();
     // 脏状态采用编辑器撤销栈的保存点语义，不读文件时间。
     snapshot.m_dirty = ctx.actionStack.isDirty();
+    // 保留单一身份和状态捕获逻辑，选取后才按模式决定物件来源。
+    if ( visible ) {
+        if ( !captureViewport(ctx, entry->cameraId, snapshot) )
+            return std::nullopt;
+        // 候选转为普通值后立即释放会话锁，排序不妨碍编辑器更新。
+        lock.unlock();
+        pageViewport(snapshot, offset, limit);
+        return snapshot;
+    }
 
     // 先限制起点再做差，超出末尾返回空页，极端偏移也不会溢出。
     // 这是当前位置的读取，不将偏移映射为可长期重用的对象标识。
@@ -145,12 +257,7 @@ std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
                  ctx.noteRegistry.try_get<NoteComponent>(notes[begin + i]) ) {
             // 时间取 ECS 统一秒坐标，避免使用磁盘格式的毫秒字段。
             // 不复制注释、采样路径或可修改的 ECS 对象。
-            snapshot.m_objects.push_back({ chartObjectTypeName(note->m_type),
-                                           note->m_timestamp,
-                                           note->m_duration,
-                                           note->m_trackIndex,
-                                           note->m_isSubNote,
-                                           note->m_isDraft });
+            snapshot.m_objects.push_back(chartObject(*note));
         }
     }
     // 所有字符串和条目均已脱离当前会话。调用者得到结果后可以独立编码。
@@ -163,6 +270,20 @@ std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
                                                      std::size_t limit)
 {
     return captureOpenChart({}, offset, limit);
+}
+
+/// @brief MCP 与 Lua 使用同一查询入口，模式决定范围与可用的谱面选择。
+std::optional<Editor::ChartSnapshot> readChartQuery(std::size_t      offset,
+                                                    std::size_t      limit,
+                                                    std::string_view projectKey,
+                                                    Editor::ChartQueryMode mode)
+{
+    // 普通全谱查询仍走现有目录权限和文件回退路径。
+    if ( mode == Editor::ChartQueryMode::All )
+        return readProjectChart(offset, limit, projectKey);
+    // 画布视野只能来自当前焦点，不能回退到后台或文件数据。
+    if ( !projectKey.empty() ) return std::nullopt;
+    return captureOpenChart({}, offset, limit, true);
 }
 
 /// @brief 从指定打开实例中捕获，目录查询不会改变焦点。

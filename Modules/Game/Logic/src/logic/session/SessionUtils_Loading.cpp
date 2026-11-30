@@ -4,6 +4,7 @@
 #include "common/VideoFrameDecoder.h"
 #include "config/Utf8Path.h"
 #include "log/colorful-log.h"
+#include "logic/ChartViewportState.h"
 #include "logic/EditorEngine.h"
 #include "logic/ProjectDraftLaneService.h"
 #include "logic/ecs/components/InteractionComponent.h"
@@ -113,6 +114,8 @@ void SessionUtils::loadBeatmap(SessionContext&               ctx,
     clearChartObjectSelectionIndex(ctx, ChartObjectKind::AudioSample);
     // 两套 Registry 可包含相同的数值实体号，选择种类必须参与清理，
     // 不能把音符选择集合当作采样选择集合的替代品。
+    // 销毁旧视野的实体引用，地址或实体槽位复用也不能读到上张谱面。
+    ctx.noteRegistry.ctx().erase<ChartViewportState>();
     ctx.noteRegistry.clear();
     ctx.walkthroughPracticeNotes = {};
     ctx.sampleRegistry.clear();

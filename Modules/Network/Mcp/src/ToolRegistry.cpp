@@ -70,7 +70,8 @@ Json chartContext(const Json& args, const ChartReader& reader)
             { { "message", "This tool accepts an empty arguments object." } },
             true);
     // 零页大小让读取端只捕获元数据，避免无谓地复制物件。
-    const auto chart = reader ? reader(0, 0, {}) : std::nullopt;
+    const auto chart =
+        reader ? reader(0, 0, {}, Editor::ChartQueryMode::All) : std::nullopt;
     if ( !chart )
         return toolResult(
             { { "message", "No chart is available in this request's scope." } },
@@ -106,8 +107,29 @@ Json chartQuery(const Json& args, const ChartReader& reader)
     // 枚举当前支持的参数，额外字段不会变成未约束的内部过滤器。
     // 目录键只作为参数透传，MCP 层不把它解码为路径。
     const auto selector = args.find("projectKey");
-    const auto known    = args.contains("offset") + args.contains("limit") +
-                          (selector != args.end());
+    // 额外参数仍须全部识别，不能因增加模式允许未知过滤字段。
+    // 读取器由服务实例注入，模式仅决定访问同一谱面权限范围内的索引。
+    const auto modeField = args.find("mode");
+    const auto known     = args.contains("offset") + args.contains("limit") +
+                           (selector != args.end()) + (modeField != args.end());
+    auto       mode      = std::optional{ Editor::ChartQueryMode::All };
+    if ( modeField != args.end() ) {
+        // 显式传值必须符合发现时的字符串枚举，null 不会触发默认查询。
+        mode = modeField->is_string()
+                   ? Editor::parseChartQueryMode(
+                         modeField->get_ref<const std::string&>())
+                   : std::nullopt;
+        if ( !mode )
+            return toolResult(
+                { { "message", "Chart query mode must be all or visible." } },
+                true);
+    }
+    // 可见视野由人正在看的主画布定义，后台谱面键没有同义相机。
+    if ( *mode == Editor::ChartQueryMode::Visible && selector != args.end() )
+        return toolResult(
+            { { "message",
+                "Visible mode uses the focused chart. Omit projectKey." } },
+            true);
     // 缺省键保留当前焦点行为。显式空键容易把失败的查找误读成焦点查询。
     if ( selector != args.end() &&
          (!selector->is_string() ||
@@ -115,6 +137,7 @@ Json chartQuery(const Json& args, const ChartReader& reader)
         return toolResult(
             { { "message", "Use a nonempty projectKey from project_charts." } },
             true);
+    // 每次查询独立读取视野，MCP 服务实例不缓存用户滚动位置。
     // 只在本次同步调用中借用参数树，工具不保存客户端请求的键。
     const std::string_view key = selector == args.end()
                                      ? std::string_view{}
@@ -130,16 +153,32 @@ Json chartQuery(const Json& args, const ChartReader& reader)
             true);
 
     // 请求只捕获一次。随后整个结果在 MCP 工作线程序列化。
-    const auto chart = reader ? reader(*offset, *limit, key) : std::nullopt;
+    // 同一读取器执行两种模式，工具层只转交已经核对的查询参数。
+    const auto chart =
+        reader ? reader(*offset, *limit, key, *mode) : std::nullopt;
+    // 暂无有效主画布本身是一种工具错误，而非合法的空物件集合。
     if ( !chart )
         return toolResult(
-            { { "message", "No chart is available in this request's scope." } },
+            { { "message",
+                *mode == Editor::ChartQueryMode::Visible
+                    ? "The focused chart viewport is unavailable."
+                    : "No chart is available in this request's scope." } },
             true);
     Json data = context(*chart);
+    // 无可见投影的全谱结果保持兼容，客户端通常无需检查模式字符串。
+    if ( chart->m_viewport ) {
+        // 范围和计数对应当前可见集合，既有 objectCount 仍表示全谱总量。
+        const auto& viewport = *chart->m_viewport;
+        data["viewport"]     = { { "startSeconds", viewport.m_range.m_start },
+                                 { "endSeconds", viewport.m_range.m_end },
+                                 { "objectCount", viewport.m_objectCount } };
+    }
     // 回显观察时使用的起点；超出末尾时原偏移仍保持不变。
+    // 可见模式同样回显原请求偏移，但位置基准是已过滤的集合。
     data["offset"] = *offset;
     // 页和元数据来自同一次读取。编码和内存分配的大部分开销留在协议线程。
     // 空页也使用数组形状，客户端可直接把它视为没有物件的结果。
+    // 根物件与视野相交时允许起点在范围外，编码不二次裁切语义。
     auto objects = Json::array();
     // 按传入快照次序输出而不重新排序。草稿和子物件由每项标志表达。
     for ( const auto& object : chart->m_objects )
@@ -156,9 +195,15 @@ Json chartQuery(const Json& args, const ChartReader& reader)
 /// @brief 描述页参数，与执行时限制共用页上限。
 /// @return 可选参数的约束，按端点公布的领域页上限生成。
 /// @details 公开选择值来自目录，不接受任意文件名。
+/// @note 兼容旧工具声明，默认 all；visible 不接受目录键。
 Json queryParameters()
 {
-    return { { "projectKey",
+    // 发现时公布模式枚举。省略 mode 保持原全谱页响应形状。
+    return { { "mode",
+               { { "type", "string" },
+                 { "enum", { "all", "visible" } },
+                 { "default", "all" } } },
+             { "projectKey",
                { { "type", "string" },
                  { "minLength", 1 },
                  { "description",
@@ -267,7 +312,7 @@ public:
     explicit ChartQueryTool(const ChartReader& reader)
         : Tool("chart_query",
                "Read a page from a project chart by projectKey, or from the "
-               "focused chart.")
+               "focused chart; visible mode follows its canvas.")
         , m_reader(reader)
     {
     }

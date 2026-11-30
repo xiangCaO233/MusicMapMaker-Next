@@ -278,7 +278,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
 #ifndef __ANDROID__
         // 只有显式提供本次实例凭据才启动，缺省实例完全没有监听端口。
         // 工作线程和工具实例由本次 GameLoop 启动所有，不存入静态全局。
-        Mcp::LoopbackServer mcp(Logic::readProjectChart,
+        Mcp::LoopbackServer mcp(Logic::readChartQuery,
                                 Logic::readProjectCharts,
                                 Logic::readProjectTimeline);
         // 令牌由本机启动器配置并随每次实例更新，完整值从不写日志。

@@ -155,14 +155,20 @@ int main()
     int  reads     = 0;
     bool available = true;
     // 捕获回调收到的页宽，响应条数由小夹具决定，不能用于判断参数是否被改写。
-    std::size_t                  requestedLimit = 0;
-    std::string                  requestedKey;
+    std::size_t requestedLimit = 0;
+    std::string requestedKey;
+    // 记录读取器实际收到的模式，以区别参数校验和领域读取。
+    auto requestedMode = MMM::Editor::ChartQueryMode::All;
     const MMM::Mcp::ToolRegistry registry(
-        [&](std::size_t      offset,
-            std::size_t      limit,
-            std::string_view key) -> std::optional<MMM::Editor::ChartSnapshot> {
+        [&](std::size_t                 offset,
+            std::size_t                 limit,
+            std::string_view            key,
+            MMM::Editor::ChartQueryMode mode)
+            -> std::optional<MMM::Editor::ChartSnapshot> {
             // 无 key 的旧工具仍调用相同夹具，回调可按选择返回不同来源。
-            requestedKey   = key;
+            requestedKey = key;
+            // 包括兼容调用在内，每次都应携带清楚的查询枚举。
+            requestedMode  = mode;
             requestedLimit = limit;
             ++reads;
             if ( !available ) return std::nullopt;
@@ -179,6 +185,10 @@ int main()
                 chart.m_projectKey = key;
                 chart.m_source     = "file";
             }
+            // 可见统计与原全谱口径有独立字段，测试不能用页长推断匹配总数。
+            if ( mode == MMM::Editor::ChartQueryMode::Visible )
+                chart.m_viewport =
+                    MMM::Editor::ChartViewport{ { 1.5, 2.5 }, 1 };
             return chart;
         },
         []() -> std::optional<MMM::Editor::ProjectChartCatalog> {
@@ -397,6 +407,38 @@ int main()
     args["limit"] = 1'000'001;
     if ( dispatch(boundary)["result"]["isError"] != true || reads != 6 )
         return 18;
+
+    // 测试新模式通过原工具入口，并保留旧查询的返回形状。
+    // 查全谱时不增加 viewport，避免原有调用把全谱总量误认成画布总量。
+    if ( pageData.contains("viewport") ||
+         definitions[1]["inputSchema"]["properties"]["mode"]["default"] !=
+             "all" )
+        return 25;
+    // 同一请求校验中只加入 mode，观察原 offset 和 limit 行为。
+    auto  viewportCall   = query;
+    auto& viewportArgs   = viewportCall["params"]["arguments"];
+    viewportArgs["mode"] = "visible";
+    // 页对象和值元数据共同跨过工具序列化边界。
+    const auto visibleResult = dispatch(viewportCall);
+    // 视野需要三个字段，不能把页长度作为区域的总量。
+    const auto& visible = visibleResult["result"]["structuredContent"];
+    if ( requestedMode != MMM::Editor::ChartQueryMode::Visible ||
+         visible["viewport"] != Json{ { "startSeconds", 1.5 },
+                                      { "endSeconds", 2.5 },
+                                      { "objectCount", 1 } } ||
+         // 可见返回仍包含原有页对象字段，调用方可复用解析器。
+         visible["objects"].size() != 1 || reads != 7 )
+        return 26;
+    // 显式项目键属于全谱查询，不能用来读取背景画布的旧范围。
+    viewportArgs["projectKey"] = "3:one.osu";
+    if ( dispatch(viewportCall)["result"]["isError"] != true || reads != 7 )
+        return 27;
+    // 错误模式用数字覆盖，检验发现声明与执行校验都采用字符串。
+    viewportArgs.erase("projectKey");
+    viewportArgs["mode"] = 42;
+    // 失败在调用读取器前发生，不得静默以全谱读取非法模式。
+    if ( dispatch(viewportCall)["result"]["isError"] != true || reads != 7 )
+        return 28;
 
     // CTest 以独立进程运行此入口，避免读取器或计数影响其他套件用例。
     // 返回码直接交给 CTest，测试运行不需要启动应用或配置网络权限。

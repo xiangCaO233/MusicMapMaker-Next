@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <string>
 
 namespace MMM::UI
@@ -205,7 +206,8 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
             sol::optional<double>
                 limit,
             sol::optional<std::string>
-                projectKey) {
+                        projectKey,
+            sol::object modeValue) {
             // 文件读取也受动作许可限制，周期性构建不会触发磁盘解析。
             if ( !actionActive )
                 return lua.create_table_with("error",
@@ -215,6 +217,24 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
             if ( projectKey && projectKey->empty() )
                 return lua.create_table_with("error",
                                              "请传入目录返回的非空 projectKey");
+            // 第四个参数不会改变以前三个位置参数的含义。
+            auto mode = std::optional{ Editor::ChartQueryMode::All };
+            // 省略参数匹配普通 Lua 调用，显式空字符串依旧属于非法值。
+            if ( modeValue.valid() ) {
+                // 只有 nil 或缺省使用全谱模式；其余参数按共同字符串枚举验证。
+                mode = modeValue.get_type() == sol::type::string
+                           ? Editor::parseChartQueryMode(
+                                 modeValue.as<std::string>())
+                           : std::nullopt;
+                if ( !mode )
+                    return lua.create_table_with("error",
+                                                 "mode 必须是 all 或 visible");
+            }
+            // 只允许焦点画布提供有效视野，禁止脚本读取任意后台相机。
+            if ( *mode == Editor::ChartQueryMode::Visible && projectKey )
+                return lua.create_table_with(
+                    "error", "可见模式使用焦点谱面，请省略 projectKey");
+            // 偏移在可见模式中针对筛选后的集合，同样从零开始。
             const double first = offset.value_or(0);
             // 缺省与显式页宽分别处理，仅显式请求才使用到百万条上限。
             const double count =
@@ -227,19 +247,39 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
                  std::trunc(count) != count )
                 return lua.create_table_with("error",
                                              "offset 或 limit 超出有效范围");
+            // 请求采用共用领域入口，Lua 本身不读取画布缓冲。
             const auto snapshot =
                 // 转换前已验证整数范围，传输无关的读取器只接受索引。
                 // 传回公共目录键，由相同的 C++ 读取器决定内存还是文件。
-                Logic::readProjectChart(static_cast<std::size_t>(first),
-                                        static_cast<std::size_t>(count),
-                                        projectKey
-                                            ? std::string_view(*projectKey)
-                                            : std::string_view{});
+                Logic::readChartQuery(static_cast<std::size_t>(first),
+                                      static_cast<std::size_t>(count),
+                                      projectKey ? std::string_view(*projectKey)
+                                                 : std::string_view{},
+                                      *mode);
             // 未登记的键、工程切换与读锁繁忙统一表现为本次读取不可用。
+            // 区分当前没有可见画布与视野有结果但没有音符。
             if ( !snapshot )
-                return lua.create_table_with("error", "当前谱面不可读取");
+                return lua.create_table_with(
+                    "error",
+                    *mode == Editor::ChartQueryMode::Visible
+                        ? "当前焦点谱面的主画布视野不可读取"
+                        : "当前谱面不可读取");
             // 元数据与物件页共享同一次读取的来源和标识。
+            // 保持旧表字段与新视野形状同时可用，避免插件依赖额外字符串。
             auto result = chartTable(lua, *snapshot);
+            // 全谱响应不增加字段，旧插件不会因为查询扩展改变分支。
+            if ( snapshot->m_viewport ) {
+                // 视野匹配总量与全谱索引总量分别返回，以便 Lua 对可见集合分页。
+                const auto& viewport = *snapshot->m_viewport;
+                // 视野信息复制成调用方持有的表，随后滚动不会修改该次结果。
+                result["viewport"] =
+                    lua.create_table_with("startSeconds",
+                                          viewport.m_range.m_start,
+                                          "endSeconds",
+                                          viewport.m_range.m_end,
+                                          "objectCount",
+                                          viewport.m_objectCount);
+            }
             // 预留已知页长度，空页仍建立 list 表。
             auto objects = lua.create_table(
                 static_cast<int>(snapshot->m_objects.size()), 0);
@@ -271,6 +311,7 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
             // 列表用于脚本本地遍历，写入列表不会触发任何编辑命令。
             // 返回页和上下文来自同一次请求，即使编辑器随后切换焦点，表也保持原值。
             // 页中的 1 基数数组可直接供 ipairs 使用。
+            // 折线根跨越边界时仍可出现，时间字段保留实际起始位置。
             result["objects"] = objects;
             // 返回后插件持有的仅是值，可用于后续动作中的比较或渲染。
             return result;

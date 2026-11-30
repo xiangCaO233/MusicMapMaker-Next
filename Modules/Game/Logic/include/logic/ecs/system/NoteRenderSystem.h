@@ -16,6 +16,7 @@
 namespace MMM::Logic
 {
 struct CanvasLaneProjection;
+struct ChartViewportState;
 struct TimelineComponent;
 }  // namespace MMM::Logic
 
@@ -54,6 +55,7 @@ public:
      * @param mainViewportHeight 主画布视口高度 (用于预览区缩放对齐)
      * @param hitFXSystem 打击特效系统 (可选)
      * @param previewAreaRatio 触控期间的预览范围；零表示沿用持久配置。
+     * @param chartViewport 原始主画布可选的查询投影，其他相机不提供。
      * @param viewportCache 用于覆盖这份快照的时间位置映射。
      * @warning
      * 热路径：逻辑线程为每个活动视口生成渲染快照时执行；禁止文件系统访问、完整
@@ -71,7 +73,8 @@ public:
         int32_t draftTrackCount, const Config::EditorConfigView& config,
         float              mainViewportHeight = 1000.0f,
         class HitFXSystem* hitFXSystem = nullptr, float previewAreaRatio = 0.0f,
-        const ScrollCache* viewportCache = nullptr);
+        const ScrollCache*  viewportCache = nullptr,
+        ChartViewportState* chartViewport = nullptr);
 
     /// @brief 为导出的单列生成普通轨道、分拍线和正式物件绘制命令。
     /// @param registry 导出私有注册表；包含选中时间范围的正式物件。

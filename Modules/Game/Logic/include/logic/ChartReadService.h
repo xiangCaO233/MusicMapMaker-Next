@@ -20,6 +20,12 @@ namespace MMM::Logic
 /// @warning 只用于显式插件动作或后台只读请求；使用尝试锁，不等待逻辑更新。
 std::optional<Editor::ChartSnapshot> readActiveChart(std::size_t offset,
                                                      std::size_t limit);
+/// @brief MCP 与 Lua 共用的分页入口，可见模式仅用于焦点谱面主画布。
+/// @warning 可见模式读取既有发布，锁外分页排序；全谱模式允许按目录键读文件。
+std::optional<Editor::ChartSnapshot> readChartQuery(
+    std::size_t offset, std::size_t limit, std::string_view projectKey,
+    Editor::ChartQueryMode mode);
+
 /// @brief 复制当前项目的全量谱面目录及焦点指示。
 /// @return 未打开项目、正在切换或编辑器持锁时返回空。
 /// @warning 仅供显式用户动作或后台调用，不读取未打开的谱面文件。

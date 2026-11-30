@@ -267,7 +267,7 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 | --- | --- | --- |
 | `api.project_charts()` | 无 | `projectTitle`、`charts` 和可选的 `focusedChartId`。`charts` 包含完整的项目谱面目录。 |
 | `api.chart_context()` | 无 | 当前焦点谱面的身份、标题、轨数、物件数和未保存状态。 |
-| `api.chart_query(offset, limit, projectKey)` | 偏移默认 0，页容量默认 65,536、上限 1,000,000。第三个参数可省略。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
+| `api.chart_query(offset, limit, projectKey, mode)` | 偏移默认 0，页容量默认 65,536、上限 1,000,000。第三个参数可省略。第四个参数可取 `"all"`（默认）或 `"visible"`。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的条目包含 `projectKey`；打开并载入的谱面另有 `chartId`、`title`、`playerLaneCount` 和 `dirty`。Lua 数组从 1 开始，查询偏移和谱面轨道从 0 开始。 `limit` 是单页的物件条数，编辑器索引里的折线子节点和草稿也各占一条。
 
@@ -294,6 +294,20 @@ end
 ```
 
 外部客户端使用[同一套项目谱面字段](../beatmap-mcp-roadmap.md#项目谱面只读工具)。
+
+### 查询当前画布可见区域
+
+```lua
+local page = api.chart_query(0, 128, nil, "visible")
+if page.error then
+    state.status = page.error
+    return
+end
+state.status = string.format("%.3f–%.3f 秒 · %d 个物件",
+    page.viewport.startSeconds, page.viewport.endSeconds, page.viewport.objectCount)
+```
+
+在 `on_action` 中调用，第三个参数留空以使用当前焦点谱面的主画布。`viewport` 给出最近一次发布的视野与可见物件总数，`objects` 按可见集合分页。跨过边界的长条和折线也会返回，折线子节点归在所属折线内。滚动和缩放会改变后续调用的结果。字段与 [MCP 可见区域查询](../beatmap-mcp-roadmap.md#查询当前画布可见区域)一致。
 
 ### 查询谱面时间线
 

@@ -30,7 +30,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | `project_charts` | 空对象 | 当前工程的 `projectTitle`、`charts`、有活动谱面时的 `focusedChartId`。目录包括已打开和未打开的谱面。 |
 | `chart_context` | 空对象 | 当前焦点谱面的上下文。 |
 | `chart_timeline` | `projectKey`、`kind`（`bpm` 或 `effects`），均必填 | 指定谱面该类别的所有已写时间点。 |
-| `chart_query` | `projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 65,536，上限 1,000,000） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
+| `chart_query` | `mode` 可选（`all` 或 `visible`，默认 `all`），`projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 65,536，上限 1,000,000） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。
 
@@ -47,6 +47,16 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 谱面上下文字段为 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount` 和 `source`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。查询页还带 `offset` 和 `objects`，传入目录键时一并回显 `projectKey`。每个物件包含 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。
 
 Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin.md#读取项目谱面)。
+
+### 查询当前画布可见区域
+
+```json
+{"name":"chart_query","arguments":{"mode":"visible","limit":128}}
+```
+
+`visible` 使用当前焦点谱面的主画布，请省略 `projectKey`。返回 `viewport.startSeconds`、`viewport.endSeconds` 和 `viewport.objectCount`，分别为可见的谱面时间边界与区域匹配总量。滚动、缩放或调整画布尺寸后，下一次请求读取新发布的视野。
+
+`objects` 来自渲染器的根物件候选，按可见时间区间筛选。横跨边界的 Hold 和 Polyline 仍计入，折线子节点不会重复列为独立物件。筛选后按时间、轨道排序，再应用 `offset` 和 `limit`。全谱 `objectCount` 保持原义，翻可见页时使用 `viewport.objectCount`。当前没有可用的主画布视野时返回工具错误。刚切换谱面、编辑器忙碌或卷轴缓存正在刷新时，可以在下一次画布更新后重试。两次请求之间视野可能变化，翻页时可比对区间。采用单个上下边界时间区间；复杂卷轴折返中的离散可见区间暂未单独返回。
 
 ### 时间线查询
 
