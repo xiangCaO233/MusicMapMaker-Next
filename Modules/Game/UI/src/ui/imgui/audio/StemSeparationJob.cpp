@@ -13,11 +13,16 @@
 #    include <SDL3/SDL_properties.h>
 #    include <SDL3/SDL_timer.h>
 #    include <imgui.h>
+#    include <implot.h>
 #    include <nlohmann/json.hpp>
 
+#    include <algorithm>
 #    include <array>
+#    include <chrono>
+#    include <cmath>
 #    include <filesystem>
 #    include <fstream>
+#    include <limits>
 #    include <memory>
 #    include <string_view>
 #    include <system_error>
@@ -31,8 +36,10 @@ namespace
 /// @param name 包内模型标识、后端输出名或发布声部 ID。
 /// @return 限长的 ASCII 标识才返回 true。
 /// @details Python 与 C++ 用同一约束，保证声部在两边可无歧义定位。
+/// @details 标识会用于路径组件和进程之间的清单，无需为本地化显示放宽字符集。
 bool validStemName(std::string_view name)
 {
+    // 验证首字符之前先检查长度，后端不接收空的目标名。
     if ( name.empty() || name.size() > 48 || name[0] < 'a' || name[0] > 'z' ) {
         return false;
     }
@@ -153,7 +160,8 @@ std::expected<StemSeparationModel, std::string> readStemSeparationModel(
         model.stems.push_back(name);
     }
     // 保留冻结快照，避免点击分离时重新读取发生变化的描述文件。
-    model.plan     = plan.dump();
+    model.plan = plan.dump();
+    // 描述路径相同但路由参数发生变化时生成另一套缓存身份。
     model.cacheKey = Audio::makeStemCacheModelKey(
         Config::pathToUtf8(configPath.lexically_normal()) + "\n" + model.plan);
     return model;
@@ -166,12 +174,105 @@ namespace
 /// 因此无需把进度绑定到某个 Dock 标签或复用控制器的生命周期。
 std::shared_ptr<StemSeparationProgress> activeProgress;
 
+/// @brief 仅 UI 线程持有的分离资源历史，限制到最近一分钟。
+struct StemResourceHistory {
+    /// @brief 样本时间，以作业启动为零点。
+    std::array<double, 60> m_time{};
+    /// @brief CPU、物理内存和 GPU 曲线共享同一组采样时间。
+    std::array<std::array<double, 60>, 3> m_values{};
+    /// @brief 数组中已填入的有效位置数。
+    int m_size = 0;
+    /// @brief 当前作业的 UI 时钟起点。
+    double m_startedAt = 0.0;
+    /// @brief 下次检查采样槽的任务内时间，高帧率时不重复尝试互斥。
+    double m_nextRead = 0.0;
+
+    /// @brief 插入整机资源新样本，满时只淘汰最早的一项。
+    /// @warning UI 热路径，只有收到约每秒一次的新样本时才移动固定长度数组。
+    void append(double elapsed, const StemResourceSample& sample)
+    {
+        if ( m_size == static_cast<int>(m_time.size()) ) {
+            // 保持样本时间与三条曲线按同一顺序移动，供 ImPlot 连续读取。
+            std::shift_left(m_time.begin(), m_time.end(), 1);
+            for ( auto& series : m_values )
+                std::shift_left(series.begin(), series.end(), 1);
+            --m_size;
+        }
+        m_time[m_size] = elapsed;
+        const std::array values{ sample.cpu, sample.memory, sample.gpu };
+        for ( std::size_t i = 0; i < values.size(); ++i ) {
+            // 读不到计数器时断开曲线，零仍表示测量有效但设备空闲。
+            m_values[i][m_size] =
+                values[i] >= 0.0F ? values[i]
+                                  : std::numeric_limits<double>::quiet_NaN();
+        }
+        ++m_size;
+    }
+};
+
+/// @brief 通过独立的绘图历史保留后台最新值被消费前的走势。
+StemResourceHistory resourceHistory;
+
+/// @brief 在分离模态内绘制当前作业的整机资源曲线。
+/// @warning UI 热路径。只尝试取锁，后台更新占用值时仍可绘制旧历史。
+void renderResourceHistory(StemSeparationProgress& job, float dpiScale)
+{
+    // 图形上下文随界面启动和销毁，后台采样无须访问该上下文。
+    if ( !ImPlot::GetCurrentContext() ) return;
+    // UI 时钟确定横轴位置；后台采样节流使用单调时钟。
+    const double elapsed = ImGui::GetTime() - resourceHistory.m_startedAt;
+    // 共享槽只存最新值，窗体暂停绘制时后台不会积压待绘制队列。
+    std::optional<StemResourceSample> sample;
+    if ( elapsed >= resourceHistory.m_nextRead ) {
+        // 后台每秒更新一次，界面最多每四分之一秒尝试读取。
+        resourceHistory.m_nextRead = elapsed + 0.25;
+        std::unique_lock lock(job.resourceMutex, std::try_to_lock);
+        // 移出单个采样槽后立即释放互斥，绘图时后台可继续发布数据。
+        if ( lock.owns_lock() ) sample = std::exchange(job.pendingResource, {});
+    }
+    // 消费后槽值清空，帧率高于采样率时不会重复写同一点。
+    if ( sample ) resourceHistory.append(elapsed, *sample);
+    const int count = resourceHistory.m_size;
+    ImGui::TextUnformatted("整机资源占用（含其他进程）");
+    // 首次采样和缺少 GPU 计数器分开提示，CPU 与内存仍可继续绘制。
+    if ( !count ) {
+        ImGui::TextUnformatted("正在采集资源数据…");
+    } else if ( !std::isfinite(resourceHistory.m_values[2][count - 1]) ) {
+        ImGui::TextUnformatted("GPU 占用不可用");
+    }
+    // 进度模态不需要图表获取滚轮或鼠标拖动，取消按钮维持原有交互。
+    if ( !ImPlot::BeginPlot("##StemResources",
+                            ImVec2(420.0F * dpiScale, 180.0F * dpiScale),
+                            ImPlotFlags_NoInputs | ImPlotFlags_NoMenus) )
+        return;
+    // 纵轴固定为百分比，负载变化不因自动缩放而被夸大。
+    ImPlot::SetupAxes("时间（秒）", "占用（%）");
+    // 开始时保留十秒刻度，随后按当前任务时钟滚动。
+    const double right = std::max(10.0, elapsed);
+    ImPlot::SetupAxesLimits(
+        std::max(0.0, right - 60.0), right, 0.0, 100.0, ImPlotCond_Always);
+    // 三个序列同轴比较；硬件峰值序列仅在有计数时出现。
+    constexpr std::array labels{ "CPU", "内存", "GPU（最高占用）" };
+    // 各列使用同一横轴；无数据的一列不占用图例空间。
+    for ( std::size_t i = 0; i < labels.size(); ++i ) {
+        const auto& values = resourceHistory.m_values[i];
+        if ( std::any_of(values.begin(),
+                         values.begin() + count,
+                         [](double value) { return std::isfinite(value); }) )
+            ImPlot::PlotLine(
+                labels[i], resourceHistory.m_time.data(), values.data(), count);
+    }
+    ImPlot::EndPlot();
+}
+}  // namespace
+
 /// @brief 读取 Python 已发布的阶段。该文件也用于验证无控制台进程成功退出。
-/// @param path 当前分离工作区独占的阶段文件。
+/// @param path 当前声部作业独占的阶段文件。
 /// @return 最新 ASCII 阶段名；文件尚未写入时返回空字符串。
 /// @warning 仅从文件线程读取；写入中的空行由下一次轮询自然补齐。
-std::string readWorkerProgress(const std::filesystem::path& path)
+std::string readStemWorkerProgress(const std::filesystem::path& path)
 {
+    // 阶段文件和产物不共用打开句柄，读取不会影响后续目录清理。
     std::ifstream input(path);
     std::string   stage;
     // 文件不存在或暂时不能打开时只略过状态样本，不延迟启动。
@@ -180,19 +281,19 @@ std::string readWorkerProgress(const std::filesystem::path& path)
     return stage;
 }
 
-/// @brief 启动可等待的分离进程。Windows 的后台标志会设置 CREATE_NO_WINDOW。
+/// @brief 启动可等待的声部作业进程。Windows 的后台标志会设置 CREATE_NO_WINDOW。
 /// @param args SDL 使用的 UTF-8 参数数组，以空指针结束。
 /// @return 由调用者销毁的 SDL 进程对象，创建失败时为空。
 /// @details SDL 对后台进程忽略退出码，因此调用者必须核验 Python 的完成标记。
 /// 系统仍保留可等待的进程句柄，取消和回收继续沿用统一的后台等待逻辑。
-SDL_Process* startWorker(const char* const* args)
+SDL_Process* startStemWorker(const char* const* args)
 {
 #    ifdef _WIN32
     // Windows GUI 程序没有继承的控制台，普通 console 子程序会额外创建窗口。
     // 与隐藏启动相关的选项限于 Windows，避免 POSIX 分离进程改变原有生命周期。
     const auto properties = SDL_CreateProperties();
     if ( !properties ) return nullptr;
-    // 参数在 SDL 的接口声明中以 void* 传递，SDL 在启动调用内读取参数。
+    // SDL 以 void* 属性借用 argv，仅在启动调用内读取参数。
     // 任一属性失败都停止启动，不能意外退回会弹出控制台的默认参数。
     SDL_Process* result = nullptr;
     if ( SDL_SetPointerProperty(
@@ -211,16 +312,23 @@ SDL_Process* startWorker(const char* const* args)
     return SDL_CreateProcess(args, false);
 #    endif
 }
-}  // namespace
 
 /// @brief 创建独立任务状态，前一个任务收尾后才接收下一份请求。
-/// @return 当前任务尚未结束时返回空，避免第二项分离抢占已有模态。
+/// @return 当前任务尚未结束时返回空，避免其他作业抢占已有模态。
 /// @warning UI 控制线程的低频动作，后台只在自己的副本上写阶段。
-std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress()
+std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress(
+    StemJobKind kind)
 {
+    // 其他面板也可以发起作业，先取得全局资格才提交后台执行。
     if ( activeProgress ) return {};
     // 每份作业有独立的取消源，前次完成或取消不能传递到新任务。
-    activeProgress = std::make_shared<StemSeparationProgress>();
+    activeProgress = std::make_shared<StemSeparationProgress>(kind);
+    if ( kind == StemJobKind::Separation ) {
+        // 新分离任务从空历史开始，避免前一首歌的负载混入当前图。
+        resourceHistory.m_size      = 0;
+        resourceHistory.m_startedAt = ImGui::GetTime();
+        resourceHistory.m_nextRead  = 0.0;
+    }
     return activeProgress;
 }
 
@@ -228,18 +336,22 @@ std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress()
 /// @param dpiScale 主视口的内容缩放，保持进度条宽度与编辑器一致。
 /// @details 进度条动画只表示当前阶段还有工作。跨阶段顺序由后台事件驱动，
 /// 模型的时长与解码或保存时长可以相差悬殊。
-/// @warning UI 热路径；只从原子阶段和停止源取状态，不访问外部进程。
+/// @warning UI 热路径；读取阶段、停止源和限频资源样本，不访问外部进程。
 void renderStemSeparationProgress(float dpiScale)
 {
     // 借用 UI 线程拥有的对象。状态更新时后台不访问全局指针；
     // 不在每一次渲染中复制共享引用。
-    const auto* job = activeProgress.get();
+    auto* job = activeProgress.get();
     if ( !job ) return;
-    const auto     stage    = job->stage.load(std::memory_order_relaxed);
-    constexpr auto title    = "声部分离进度###MainStemSeparationProgress";
-    const bool     finished = stage == StemSeparationStage::Finished;
+    const auto stage = job->stage.load(std::memory_order_relaxed);
+    // 两种作业使用同一个固定 ID，标题和工序文字可以独立变化。
+    const bool  deploying = job->kind == StemJobKind::Deployment;
+    const char* title = deploying ? "模型部署进度###MainStemSeparationProgress"
+                                  : "声部分离进度###MainStemSeparationProgress";
+    const bool  finished = stage == StemSeparationStage::Finished;
     // 立即失败或投递被拒绝的作业可能在初次绘制前已经结束。
     // 完成状态只负责关闭现有弹窗，不为极短的作业额外闪出一个原生窗口。
+    // 新作业从帧末全局入口打开，即使它的配置面板被关闭也能继续观察和取消。
     if ( !finished && !ImGui::IsPopupOpen(title) ) ImGui::OpenPopup(title);
     // 在主视口居中，独立的停靠控制器不会成为进度框的平台窗口。
     // 定位按主视口坐标请求，跨显示器停靠时不使用控制器的 DPI 坐标。
@@ -257,29 +369,57 @@ void renderStemSeparationProgress(float dpiScale)
         } else {
             // 阶段编号对应实际完成边界；模型未提供分块数时不猜测总百分比。
             // 这些标签描述实际工序，较快工序被跳过时不会读取过时的百分比。
-            constexpr std::array labels{
+            constexpr std::array separationLabels{
                 "准备任务",       "转换主音轨", "运行分离模型",
                 "校验并整理声部", "解码分轨",   "保存分离结果",
             };
-            // Finished 仅用于关闭；阶段枚举其余值和固定标签一一对应。
-            const auto current    = static_cast<std::size_t>(stage);
-            const bool cancelling = job->stop.stop_requested();
-            ImGui::Text(
-                "%zu/%zu  %s", current + 1, labels.size(), labels[current]);
+            // 步骤来自安装器发布的工序边界，各步骤耗时无需预先估计。
+            constexpr std::array deploymentLabels{ "准备部署",
+                                                   "创建独立环境",
+                                                   "安装依赖",
+                                                   "下载并校验权重",
+                                                   "登记模型" };
+            const bool           cancelling = job->stop.stop_requested();
+            if ( deploying ) {
+                // 部署和分离共享准备状态，之后按各自的工序编号。
+                // 工序编号与弹窗文案一一对应，后台可以跨过瞬时阶段。
+                const auto current =
+                    stage == StemSeparationStage::Preparing
+                        ? 0U
+                        : static_cast<unsigned>(stage) -
+                              static_cast<unsigned>(
+                                  StemSeparationStage::CreatingEnvironment) +
+                              1U;
+                ImGui::Text("%u/%zu  %s",
+                            current + 1U,
+                            deploymentLabels.size(),
+                            deploymentLabels[current]);
+            } else {
+                // 分离编号从准备到保存按枚举顺序递进，完成状态在外层关闭窗口。
+                const auto current = static_cast<std::size_t>(stage);
+                ImGui::Text("%zu/%zu  %s",
+                            current + 1,
+                            separationLabels.size(),
+                            separationLabels[current]);
+            }
             // ImGui 的负进度触发动画，避免把处理阶段比例误报成剩余时间。
             const auto indicator = -static_cast<float>(ImGui::GetTime()) - 1.0F;
-            ImGui::ProgressBar(indicator,
-                               ImVec2(360.0F * dpiScale, 0.0F),
-                               cancelling ? "正在取消…" : "");
+            ImGui::ProgressBar(
+                indicator,
+                ImVec2((deploying ? 360.0F : 420.0F) * dpiScale, 0.0F),
+                cancelling ? "正在取消…" : "");
+            // 资源记录仅服务推理观察，部署模态专注环境和权重进度。
+            if ( !deploying ) renderResourceHistory(*job, dpiScale);
             // 发出停止请求后仍保持模态，等进程回收完毕才归还编辑器输入。
             ImGui::BeginDisabled(cancelling);
-            if ( FeedbackButton("取消分离") )
+            if ( FeedbackButton(deploying ? "取消部署" : "取消分离") )
                 activeProgress->stop.request_stop();
             ImGui::EndDisabled();
         }
         ImGui::EndPopup();
     }
     // 已完成的结果仍可在控制器的 future 中读取，释放本指针不影响其结果。
+    // 后台的最终阶段在本次读取后发生时，下帧会关闭并释放模态。
     if ( finished ) activeProgress.reset();
 }
 
@@ -302,6 +442,7 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
 {
     // 此令牌同时覆盖等待外部进程、解码和保存，关闭工程也走这个退出路径。
     const auto stop = progress.stop.get_token();
+    // 进程已退出时不再写取消文件，临时根会统一清理。
     if ( stop.stop_requested() ) return std::unexpected("已取消分离。");
     const auto identity = Audio::readStemSourceIdentity(source);
     if ( !identity ) return std::unexpected("无法读取原音频文件。");
@@ -357,7 +498,7 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
                         nullptr };
     // 设备回调与 UI 都不持有进程对象。它的生命周期限定在这份文件任务中。
     std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> process(
-        startWorker(args), SDL_DestroyProcess);
+        startStemWorker(args), SDL_DestroyProcess);
     // 创建失败没有可消费的结果，不进入后续解码。
     if ( !process ) {
         return std::unexpected("无法启动模型解释器：" +
@@ -369,7 +510,21 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
     int result = 0;
     // 从等待线程写标记，UI 线程只发布 stop_token，控制动作不做磁盘 I/O。
     bool cancellationSent = false;
+    // 计数器在文件线程初始化和读取；100 ms 循环用于取消和阶段标记，
+    // 资源统计只以一秒为间隔发布，避免和推理争抢系统计数器。
+    // GPU 的计数器初始化在后台执行，驱动缺失不会中断正在运行的模型。
+    StemResourceSampler sampler;
+    auto                nextSample = std::chrono::steady_clock::now();
     while ( !SDL_WaitProcess(process.get(), false, &result) ) {
+        const auto now = std::chrono::steady_clock::now();
+        // 从实际采样时间安排下一次，休眠恢复或驱动延迟后不补采。
+        if ( now >= nextSample ) {
+            const auto sample = sampler.sample();
+            // 系统调用完成才获得槽锁，渲染侧只可能遇到轻量赋值。
+            std::scoped_lock lock(progress.resourceMutex);
+            progress.pendingResource = sample;
+            nextSample               = now + std::chrono::seconds(1);
+        }
         if ( stop.stop_requested() && !cancellationSent ) {
             // 让 Python 回收它启动的模型进程，再等待退出。直接杀 Python
             // 会绕过工作目录的析构，并可能留下仍在推理的子进程。
@@ -380,7 +535,8 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
         }
         // Python 的阶段单调推进。偶发读到空文件时保留已知阶段。
         // 轮询可能跨过很短的阶段。界面按最新观测展示，不能为补帧延误结果。
-        const auto stage = readWorkerProgress(progressPath);
+        // 阶段文字与采样独立，以较快频率响应外部工作切换。
+        const auto stage = readStemWorkerProgress(progressPath);
         if ( stage == "convert" )
             progress.stage.store(StemSeparationStage::Converting,
                                  std::memory_order_relaxed);
@@ -397,7 +553,8 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
     // 取消请求在退出状态解读前优先处理，避免向作者报告推理故障。
     // Windows 无窗口进程不能用 SDL 退出码判定成功。此标记只在 Python
     // 完成全部校验及临时目录收尾后发布，崩溃或失败均不会误当作成功。
-    if ( result != 0 || readWorkerProgress(progressPath) != "complete" ) {
+    // POSIX 仍会核对真实退出状态，成功标记本身不覆盖退出失败。
+    if ( result != 0 || readStemWorkerProgress(progressPath) != "complete" ) {
         return std::unexpected(
             "分离进程失败。请检查所选 Python、MSST 和 FFmpeg。");
     }

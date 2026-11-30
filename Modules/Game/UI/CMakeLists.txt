@@ -275,6 +275,7 @@ add_library(
   src/ui/imgui/audio/AudioTrackControllerUI_EQ.cpp
   src/ui/imgui/audio/StemSeparationPanel.cpp
   src/ui/imgui/audio/StemModelCatalog.cpp
+  src/ui/imgui/audio/StemResourceSampler.cpp
   src/ui/imgui/audio/StemSeparationJob.cpp
   src/ui/imgui/audio/ProjectAudioPreviewControls.cpp
   src/ui/imgui/audio/AudioWaveformView.cpp
@@ -373,7 +374,8 @@ target_link_libraries(UI PRIVATE 3rd_miniz)
 
 # Windows 系统文件管理器调用 ShellExecuteW，需要显式链接 Shell32。
 if(WIN32)
-  target_link_libraries(UI PRIVATE shell32)
+  # 分离期间通过 WDDM 性能计数器观察 GPU，引擎支持由系统动态判断。
+  target_link_libraries(UI PRIVATE shell32 pdh)
 endif()
 
 # cmake-format: off

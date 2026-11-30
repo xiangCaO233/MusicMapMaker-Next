@@ -1,13 +1,19 @@
 #pragma once
 
+#include "StemResourceSampler.h"
 #include "audio/StemAudition.h"
 
 #include <atomic>
 #include <expected>
+#include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
+
+struct SDL_Process;
 
 namespace MMM::UI
 {
@@ -60,25 +66,49 @@ enum class StemSeparationStage {
     Validating,
     Decoding,
     Saving,
+    CreatingEnvironment,
+    InstallingDependencies,
+    DownloadingWeights,
+    Registering,
     Finished,
 };
 
-/// @brief 后台分离和主窗口进度区共享的作业状态。
+/// @brief 共用主窗口模态的两种声部作业。
+enum class StemJobKind { Separation, Deployment };
+
+/// @brief 后台作业和主窗口进度区共享的状态。
 struct StemSeparationProgress {
+    /// @brief 作业类型启动后固定，用于选择阶段文案和是否显示资源图。
+    explicit StemSeparationProgress(StemJobKind kind) : kind(kind) {}
+    /// @brief 当前作业的类别，只在构造时设置。
+    const StemJobKind kind;
     /// @brief 当前处理阶段，任务返回时切到 Finished。
     /// @warning 跨线程。文件线程写、UI 每帧读；此信号不承担任何数据发布，
     /// 结果仍通过原 future 和播放状态发布，因此可以使用 relaxed。
     std::atomic<StemSeparationStage> stage{ StemSeparationStage::Preparing };
     /// @brief 用户请求取消后由工作线程结束进程，最终阶段仍由工作线程发布。
     std::stop_source stop;
+    /// @brief 只保护最新采样值，UI 尝试读取失败时沿用上一帧。
+    std::mutex resourceMutex;
+    /// @brief 后台每秒更新一次，UI 消费后清空，同一值不会重复入图。
+    std::optional<StemResourceSample> pendingResource;
 };
 
 /// @brief 预留主窗口唯一的分离模态框，已有任务时返回空。
 /// @warning 只从点击事件调用；返回的所有权覆盖后台作业生命周期。
-std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress();
+std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress(
+    StemJobKind kind = StemJobKind::Separation);
 
-/// @brief 绘制主视口的分离模态框，独立于控制器是否停靠或可见。
-/// @warning UI 每帧调用，只读共享阶段，不等待任务或访问磁盘。
+/// @brief 启动桌面后台作业，Windows 上禁止创建控制台窗口。
+/// @warning 调用端需用完成标记确认结果，Windows 后台启动不会报告退出码。
+SDL_Process* startStemWorker(const char* const* args);
+
+/// @brief 从作业独占的阶段文件读取最新标记。
+/// @warning 只允许后台线程访问。
+std::string readStemWorkerProgress(const std::filesystem::path& path);
+
+/// @brief 绘制主视口的作业模态框，独立于控制器是否停靠或可见。
+/// @warning UI 每帧调用，尝试读取共享阶段和采样，不等待任务或访问磁盘。
 void renderStemSeparationProgress(float dpiScale);
 
 /// @brief 在外部环境内执行分离并将校验通过的结果读入试听目录。

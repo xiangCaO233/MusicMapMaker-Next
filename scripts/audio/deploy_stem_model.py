@@ -247,23 +247,26 @@ def write_demucs_config(directory, model, checkpoint):
     return config
 
 
-def deploy(model, root, cancel_file=None):
+def deploy(model, root, cancel_file=None, progress_file=None):
     """在最终位置创建独立环境，所有文件就绪后发布模型清单。
 
     虚拟环境入口可能带绝对路径。直接在最终目录创建，目录存在时拒绝覆写。
     模型清单最后写入，绑定端可据此区分在途部署与完整部署。
     """
-    # C++ 按候选解释器顺序启动。只有兼容的解释器才允许创建目标目录。
-    if not (3, 11) <= sys.version_info[:2] <= (3, 12):
-        return 42
     # 只有部署模式拥有共享帮助脚本。已安装的推理入口可从独立目录启动。
-    from separate_stems import SeparationCancelled, ensure_not_cancelled, run_child
+    from separate_stems import SeparationCancelled, ensure_not_cancelled, report_progress, run_child
+
+    # Windows 隐藏进程的退出码不可用，写明可尝试下一解释器的条件。
+    if not (3, 11) <= sys.version_info[:2] <= (3, 12):
+        report_progress(progress_file, "unsupported")
+        return 42
 
     ensure_not_cancelled(cancel_file)
     preset = MODELS[model]
     # 排他创建模型根。若另一个任务先建立了该目录，不进入清理分支。
     root.mkdir()
     try:
+        report_progress(progress_file, "environment")
         # 所有 pip 命令显式使用新虚拟环境，基础 Python 只执行创建。
         uv = shutil.which("uv")
         # 部分发行版的 Python 没有 ensurepip。有 uv 时直接向刚创建的虚拟环境安装，
@@ -283,6 +286,7 @@ def deploy(model, root, cancel_file=None):
         pip = ([uv, "--no-config", "pip", "install", "--no-cache", "--python", python]
                if uv else [python, "-m", "pip", "--isolated", "install", "--no-cache-dir"])
         # Linux 和 Windows 选择 CPU wheel，避免默认拉取 GPU 运行库。
+        report_progress(progress_file, "dependencies")
         torch_options = [] if sys.platform == "darwin" else [
             "--index-url", "https://download.pytorch.org/whl/cpu",
         ]
@@ -291,6 +295,7 @@ def deploy(model, root, cancel_file=None):
         install_runtime(preset, root, pip, python, cancel_file)
 
         # 先完成运行时和依赖探针，再下载模型文件。
+        report_progress(progress_file, "weights")
         weights = root / "weights"
         weights.mkdir()
         # 模型清单在校验配置、运行时和所有依赖权重后才会出现。
@@ -306,6 +311,7 @@ def deploy(model, root, cancel_file=None):
         else:
             config = download(preset.config, weights, cancel_file)
         # 从内嵌的安装入口复制，模型可独立于当前运行的 MMM 版本调用。
+        report_progress(progress_file, "register")
         shutil.copyfile(__file__, root / "inference.py")
         # 计划兼容已有分离工作进程。每条声部对应同一模型，可共用一次推理。
         plan = {"version": 1, "tracks": {
@@ -320,6 +326,8 @@ def deploy(model, root, cancel_file=None):
         ensure_not_cancelled(cancel_file)
         # 同目录重命名保证绑定端只能看到完整计划。
         staged.rename(root / "model.json")
+        # 必须在目录可绑定后发布，进程提前退出时不会留下成功标记。
+        report_progress(progress_file, "complete")
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError, SeparationCancelled):
         # 此目录刚由本任务排他创建，不回收用户选中的父目录或其他模型环境。
         shutil.rmtree(root, ignore_errors=True)
@@ -494,7 +502,8 @@ def export_msst_waves(preset, source, work, dest):
 if __name__ == "__main__":
     # 部署与推理使用同一可复制的入口文件，安装后无需引用仓库或临时源码。
     # 部署入口由 MMM 启动。推理参数的解析交给现有工作进程契约。
-    if len(sys.argv) in (4, 5) and sys.argv[1] == "deploy":
-        marker = Path(sys.argv[4]) if len(sys.argv) == 5 else None
-        sys.exit(deploy(sys.argv[2], Path(sys.argv[3]), marker))
+    if len(sys.argv) in (4, 5, 6) and sys.argv[1] == "deploy":
+        marker = Path(sys.argv[4]) if len(sys.argv) >= 5 else None
+        progress = Path(sys.argv[5]) if len(sys.argv) == 6 else None
+        sys.exit(deploy(sys.argv[2], Path(sys.argv[3]), marker, progress))
     inference()

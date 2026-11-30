@@ -54,7 +54,8 @@ public:
     ~MainTrackStemPanel() override
     {
         if ( m_progress ) m_progress->stop.request_stop();
-        m_deploymentStop.request_stop();
+        // 关闭面板时后台仍持有作业，主窗口会等它收尾。
+        if ( m_deploymentProgress ) m_deploymentProgress->stop.request_stop();
     }
 
     /// @brief 绑定当前主轨，在同一控制器内绘制分离与混音。
@@ -236,6 +237,8 @@ private:
             // 取走 future 后可重新发起任务。发布时使用提交那一刻的行号，
             // 目录表当前的选择不会改变持久化键。
             auto deployed = m_deployment.get();
+            // 已返回的任务不应继续暴露同一个取消入口。
+            m_deploymentProgress.reset();
             if ( deployed )
                 useBoundModel(m_deployingIndex, std::move(*deployed), true);
             else
@@ -366,16 +369,6 @@ private:
         drawSeparationControls(dpiScale);
         ImGui::EndDisabled();
 
-        // 安装和推理的取消信号独立，各自只影响当前作业。
-        // 安装包含依赖解析和下载，不把单一阶段的字节数作为总进度。
-        // 取消只请求停止。对应 future 仍保持忙状态，直到工作线程退出，
-        // 避免部署目录仍在写入时又允许该行开始新的部署或删除。
-        if ( m_deployment.valid() ) {
-            ImGui::TextUnformatted("正在下载权重并安装独立环境…");
-            ImGui::SameLine();
-            if ( FeedbackSmallButton("取消部署") )
-                m_deploymentStop.request_stop();
-        }
         if ( m_modelRemoval.valid() ) ImGui::TextUnformatted("正在移除模型…");
         // 统一在触发入口下方报告结果，失败时不清理已有效的模型或音轨。
         if ( !m_error.empty() ) ImGui::TextWrapped("%s", m_error.c_str());
@@ -619,18 +612,33 @@ private:
             m_error = "文件后台服务尚未就绪。";
             return;
         }
-        // 保存行索引用于完成后显示和绑定，后台只捕获值与稳定条目。
+        // 目录选择取消时不进入后台任务或打开进度窗口。
+        // 分离和部署共用主窗口模态，避免不同音频控制器同时抢占。
+        m_deploymentProgress =
+            beginStemSeparationProgress(StemJobKind::Deployment);
+        if ( !m_deploymentProgress ) {
+            m_error = "请等待当前声部任务结束。";
+            return;
+        }
+        // 保存行索引用于完成后绑定；后台持有独立作业状态，不引用面板。
         m_deployingIndex = index;
-        m_deploymentStop = std::stop_source{};
         m_error.clear();
-        // 不让文件线程拿到窗口引用，窗口销毁只需发布停止信号。
-        m_deployment = pool->enqueue([entry  = STEM_MODEL_CATALOG[index],
-                                      parent = std::move(selected),
-                                      stop   = m_deploymentStop.get_token()] {
-            return deployStemModel(entry, parent, stop);
+        m_deployment = pool->enqueue([entry    = STEM_MODEL_CATALOG[index],
+                                      parent   = std::move(selected),
+                                      progress = m_deploymentProgress] {
+            auto result = deployStemModel(entry, parent, *progress);
+            // 成功、退出或取消均在后台收尾后结束模态，避免提早解锁控件。
+            progress->stage.store(StemSeparationStage::Finished,
+                                  std::memory_order_relaxed);
+            return result;
         });
-        // 停机阶段可以拒绝投递，空 future 不能驱动部署进度。
-        if ( !m_deployment.valid() ) m_error = "无法提交部署任务。";
+        if ( !m_deployment.valid() ) {
+            // 停机阶段拒绝投递时由调用线程撤销已占用的模态。
+            m_deploymentProgress->stage.store(StemSeparationStage::Finished,
+                                              std::memory_order_relaxed);
+            m_deploymentProgress.reset();
+            m_error = "无法提交部署任务。";
+        }
     }
 
     /// @brief 绘制同一模型的标识、环境和声部说明，标题可重新选中已有绑定。
@@ -1402,7 +1410,8 @@ private:
     /// @details
     /// 命令提交时捕获本次令牌。请求停止后，安装状态仍需等任务自然收尾，
     /// 释放目录使用权再由轮询解除界面上的忙状态。
-    std::stop_source m_deploymentStop;
+    /// 仅在提交任务至读取结果期间持有部署作业。
+    std::shared_ptr<StemSeparationProgress> m_deploymentProgress;
     /// @brief 本次推理取消信号，工作线程持有自身 token。
     /// @details 这个令牌同时承接用户取消和主轨更换两种停止请求。
     /// 就绪结果是否仍有资格更新当前界面，由独立的源切换状态判断。
