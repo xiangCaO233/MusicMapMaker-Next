@@ -9,6 +9,7 @@
 #include "event/ui/UISettingsTabEvent.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "log/colorful-log.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
@@ -30,13 +31,18 @@
 
 #include <ImGuiFileDialog.h>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <nfd.h>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace MMM::UI
@@ -82,6 +88,49 @@ constexpr std::string_view HOST_ROOM_COVER_TEXTURE_KEY = "##HostRoomCover";
 /// 打开和后续帧 Display 查询均使用同一非本地化标识。
 constexpr const char* ROOM_COVER_FILE_DIALOG_ID =
     "CollaborationRoomCoverPicker";
+
+/// @brief 在房卡中绘制固定一行的标签，裁切时可悬停查看原文。
+/// @param text 目录提供的 UTF-8 文本，可能包含换行。
+/// @param width 分配给标签的宽度。
+/// @param color 标签使用的主题颜色。
+/// @details 标题、房主和人数共用同一行高；房主与人数并排提交时也沿用该基线。
+/// 标签本身不注册交互 ID，避免目录文本中的 ## 被当成 ImGui 的控件标识符。
+/// 从原文首个换行处取显示范围，目录快照仍保留未修改的完整字段。
+/// 使用当前主题字体测量像素宽度，以便不同语言和字号共用相同的布局规则。
+/// @warning UI 热路径：每帧仅为可见房卡测量文本，不复制字符串。
+void drawRoomCardLabel(std::string_view text, float width, ImGuiCol color)
+{
+    // 先提交固定尺寸的布局项，原文的长度和换行均不会增加房卡高度。
+    const ImVec2 min    = ImGui::GetCursorScreenPos();
+    const float  height = ImGui::GetTextLineHeight();
+    ImGui::Dummy(ImVec2(width, height));
+    // 表格单元格被外层裁剪时，仍提交行高，但跳过字体测量和渲染。
+    if ( text.empty() || width <= 0.0F || !ImGui::IsItemVisible() ) return;
+
+    // CRLF 与单独的 CR 或 LF 都结束预览行，避免外部目录数据撑高卡片。
+    const auto   firstLine = text.substr(0, text.find_first_of("\r\n"));
+    const char*  lineEnd   = firstLine.data() + firstLine.size();
+    const ImVec2 size      = ImGui::CalcTextSize(text.data(), lineEnd, false);
+    const ImVec2 max(min.x + width, min.y + height);
+    auto* const  drawList = ImGui::GetWindowDrawList();
+    // 保持裁切边界在单元格内，省略号由 ImGui 按 UTF-8 字形边界排版。
+    // 绘制裁剪与布局项分离，悬浮检测仍使用前面登记的整块标签区域。
+    drawList->PushClipRect(min, max, true);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(color));
+    ImGui::RenderTextEllipsis(
+        drawList, min, max, max.x, text.data(), lineEnd, &size);
+    ImGui::PopStyleColor();
+    drawList->PopClipRect();
+
+    if ( (firstLine.size() != text.size() || size.x > width) &&
+         ImGui::BeginItemTooltip() ) {
+        // 在独立的提示窗口换行，完整名称不参与房卡布局。
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0F);
+        ImGui::TextUnformatted(text.data(), text.data() + text.size());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
 
 /// @brief 将 Unix 毫秒时间换算为固定 UTC+8 的当日时分秒。
 /// @param unixMilliseconds 本机收到消息时记录的绝对时间。
@@ -1103,8 +1152,10 @@ bool CollaborationView::drawIdentitySection(UIManager* sourceManager)
 /// 建立 PendingHostStart，不在 UI
 /// 线程计算摘要；项目或活动谱面随后失效会取消请求。
 ///
-/// 房间目录使用
-/// ImGuiListClipper，只有可见卡片会查询封面负载和排队纹理。加入按钮
+/// 房间目录使用 ImGuiListClipper，只有可见卡片会查询封面负载和排队纹理。
+/// 同一帧内所有卡片使用同一行距，房间名称、房主或容量变化不能影响滚动估算。
+/// 卡片内部为文字各保留一行，点击动作仍从未裁切的目录条目获取房间标识和名称。
+/// 加入按钮
 /// 的禁用条件同时覆盖容量、身份、指纹、挂起动作和本机项目策略。
 void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
                                         bool       creatorValid)
@@ -1359,10 +1410,21 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
             return;
         }
 
-        // 房卡高度按 DPI 固定，供 ImGuiListClipper 精确虚拟化。
+        // 同一帧内房卡等高，供 ImGuiListClipper 精确虚拟化。
         const float dpiScale = std::max(
             1.0F, Config::AppConfig::instance().getWindowContentScale());
-        const float cardHeight = 92.0F * dpiScale;
+        const auto& style = ImGui::GetStyle();
+        // 自定义字号和主题内边距也要给两行文字及按钮留足高度。
+        const float detailsHeight =
+            2.0F * ImGui::GetTextLineHeightWithSpacing() +
+            ImGui::GetFrameHeight();
+        // 子窗口边框、窗口内边距和表格内边距均在控件高度之外。
+        // DPI 基准仍为封面预览预留高度，避免默认房卡变矮。
+        const float cardPadding =
+            2.0F * (style.WindowPadding.y + style.CellPadding.y +
+                    style.ChildBorderSize);
+        const float cardHeight =
+            std::max(92.0F * dpiScale, std::ceil(detailsHeight + cardPadding));
         // 只绘制当前滚动视口覆盖的房间卡。
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(rooms.size()),
@@ -1415,12 +1477,39 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
 
                     // 详情区显示房间名、房主和容量摘要。
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::TextWrapped("%s", room.roomName.c_str());
-                    ImGui::TextDisabled(
-                        "%s  ·  %u/%u",
-                        room.hostCreator.c_str(),
-                        static_cast<unsigned int>(room.participants),
-                        static_cast<unsigned int>(room.capacity));
+                    const float detailsWidth =
+                        std::max(0.0F, ImGui::GetContentRegionAvail().x);
+                    drawRoomCardLabel(
+                        room.roomName, detailsWidth, ImGuiCol_Text);
+
+                    // 人数摘要单独保留宽度，长房主名称也无法遮住容量信息。
+                    // 宽度按 size_t 的最大十进制位数和斜线计算。
+                    // 缓冲区仅用于本帧测量和绘制，不分配或缓存字符串。
+                    std::array<char,
+                               2 * std::numeric_limits<std::size_t>::digits10 +
+                                   3>
+                                occupancyBuffer;
+                    char* const start = occupancyBuffer.data();
+                    char* const end   = start + occupancyBuffer.size();
+                    // 两个无符号值和分隔符各有完整空间，转换不会因容量失败。
+                    char* separator =
+                        std::to_chars(start, end, room.participants).ptr;
+                    *separator++ = '/';
+                    const char* occupancyEnd =
+                        std::to_chars(separator, end, room.capacity).ptr;
+                    const float occupancyWidth =
+                        ImGui::CalcTextSize(start, occupancyEnd).x;
+                    const float hostWidth =
+                        detailsWidth - occupancyWidth - style.ItemSpacing.x;
+                    // 极窄栏优先显示人数，避免同一行的后续控件得到负宽度。
+                    if ( hostWidth > 0.0F ) {
+                        drawRoomCardLabel(
+                            room.hostCreator, hostWidth, ImGuiCol_TextDisabled);
+                        ImGui::SameLine();
+                    }
+                    drawRoomCardLabel(std::string_view(start, occupancyEnd),
+                                      std::min(detailsWidth, occupancyWidth),
+                                      ImGuiCol_TextDisabled);
                     // 达到容量时按钮显示满员并禁用。
                     const bool full = room.participants >= room.capacity;
                     // 访客加入还要求身份、指纹和本地项目策略全部满足。
