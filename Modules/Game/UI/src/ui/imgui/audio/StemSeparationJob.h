@@ -2,7 +2,9 @@
 
 #include "audio/StemAudition.h"
 
+#include <atomic>
 #include <expected>
+#include <memory>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -50,10 +52,40 @@ bool saveStemSeparationEnvironment(
 std::expected<StemSeparationModel, std::string> readStemSeparationModel(
     const std::string& path);
 
+/// @brief 作业的真实处理阶段。模型未报告分块进度时界面显示活动状态。
+enum class StemSeparationStage {
+    Preparing,
+    Converting,
+    Inferring,
+    Validating,
+    Decoding,
+    Saving,
+    Finished,
+};
+
+/// @brief 后台分离和主窗口进度区共享的作业状态。
+struct StemSeparationProgress {
+    /// @brief 当前处理阶段，任务返回时切到 Finished。
+    /// @warning 跨线程。文件线程写、UI 每帧读；此信号不承担任何数据发布，
+    /// 结果仍通过原 future 和播放状态发布，因此可以使用 relaxed。
+    std::atomic<StemSeparationStage> stage{ StemSeparationStage::Preparing };
+    /// @brief 用户请求取消后由工作线程结束进程，最终阶段仍由工作线程发布。
+    std::stop_source stop;
+};
+
+/// @brief 预留主窗口唯一的分离模态框，已有任务时返回空。
+/// @warning 只从点击事件调用；返回的所有权覆盖后台作业生命周期。
+std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress();
+
+/// @brief 绘制主视口的分离模态框，独立于控制器是否停靠或可见。
+/// @warning UI 每帧调用，只读共享阶段，不等待任务或访问磁盘。
+void renderStemSeparationProgress(float dpiScale);
+
 /// @brief 在外部环境内执行分离并将校验通过的结果读入试听目录。
 /// @warning 阻塞调用，只能交给后台文件池。decodePool 必须为独立线程池。
 std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
     const StemSeparationModel& model, const std::string& source,
     const std::string& interpreter, const std::string& backend, bool cpu,
-    ice::ThreadPool& decodePool, std::stop_token stop, bool useStems);
+    ice::ThreadPool& decodePool, StemSeparationProgress& progress,
+    bool useStems);
 }  // namespace MMM::UI

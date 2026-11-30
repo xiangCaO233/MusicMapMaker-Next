@@ -1,4 +1,8 @@
 #include "ui/UIManager.h"
+
+#ifndef __ANDROID__
+#    include "imgui/audio/StemSeparationJob.h"
+#endif
 #include "audio/AudioManager.h"
 #include "config/AppPaths.h"
 #include "config/EditorSettings.h"
@@ -1834,7 +1838,7 @@ void UIManager::onUpdateUI()
     const auto& requestedProfile = Config::AppConfig::instance()
                                        .getEditorSettings()
                                        .m_interactionProfileId;
-    bool keyboardReleased = true;
+    bool        keyboardReleased = true;
     if ( requestedProfile != Interaction::activeProfile().id() ) {
         for ( int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END;
               ++key ) {
@@ -2022,6 +2026,12 @@ void UIManager::onUpdateUI()
         if ( m_impl->m_workspace.m_workspacePresentation->updatesView(name) )
             it->second->update(this);
     }
+
+#ifndef __ANDROID__
+    // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。
+    renderStemSeparationProgress(
+        Config::AppConfig::instance().getWindowContentScale());
+#endif
 
     // 这里仍处于同一 ImGui 帧，插件列表和主编辑区节点均已创建。
     // 用户可把工具窗口拖到画布、时间线或其他窗口，而非只能拖到插件列表。
