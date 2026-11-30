@@ -18,7 +18,7 @@ if(NOT ANDROID)
 endif()
 
 # 协议用例沿用 Network 套件的分派器，避免为小型模块增加完整测试程序。 单个用例仍可用 CTest 的名称筛选，且不需要网络环境。
-mmm_add_test_executable(Mcp BeatmapMcpProtocolTest tests/ProtocolTest.cpp)
+mmm_add_test_executable(Network BeatmapMcpProtocolTest tests/ProtocolTest.cpp)
 target_link_libraries(BeatmapMcpProtocolTest PRIVATE BeatmapMcp)
 mmm_register_test_case(NAME BeatmapMcpProtocolTest COMMAND
                        BeatmapMcpProtocolTest)

@@ -6,6 +6,8 @@
 
 编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由服务实例的凭据门控。
 
+MCP 适配器位于 `Modules/Network/Mcp`，使用独立的 `BeatmapMcp` 构建目标。由应用把谱面读取回调接到 MCP 服务，Lua 插件直接调用同一谱面读取服务。
+
 `ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts` 与 `chart_query`。单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启动只读 MCP

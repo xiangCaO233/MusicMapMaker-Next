@@ -18,7 +18,6 @@ function(mmm_test_suite_name MODULE_NAME TARGET_NAME RESULT_VARIABLE)
     # 基础测试保持较轻的业务依赖闭包。
   elseif(
     MODULE_NAME STREQUAL "Network"
-    OR MODULE_NAME STREQUAL "Mcp"
     OR MODULE_NAME STREQUAL "Collaboration"
     OR MODULE_NAME STREQUAL "CollaborationServer")
     # 联机与 MCP 协议用例共用测试程序，仍逐条通过 CTest 启动独立进程。

@@ -7,6 +7,9 @@ add_library(
 # 联机写谱作为 Network 的内部子模块，统一承载信令、P2P 传输和房间协议。
 add_subdirectory("Collaboration")
 
+# MCP 适配器保留独立链接目标。仅编辑器装配本机工具服务，资源同步无需链接它。
+add_subdirectory("Mcp")
+
 # 公网协作目录与信令中继使用独立可执行文件，部署时不依赖游戏 UI。 APK 只携带客户端，手机启动时不创建服务端命令行进程。
 # 此分支不裁掉编辑器已有的网络与房间客户端接口。
 if(NOT ANDROID)
