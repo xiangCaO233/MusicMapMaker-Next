@@ -36,6 +36,11 @@ target_link_libraries(
   # 启动实现复用 Config 路径服务，公开 Game 头不依赖此服务。
   PRIVATE Config)
 
+# 仅桌面应用启动授权的本机 MCP 实例；Lua 读取路径由 Logic 直接提供。
+if(NOT ANDROID)
+  target_link_libraries(Game PRIVATE BeatmapMcp)
+endif()
+
 # 平台专属系统库保持 PRIVATE 行为；此处 PUBLIC 仅延续现有静态链接闭包需求。
 if(WIN32)
   # 宽字符参数由 Shell32 解析。仅编译该平台的适配实现，通用启动流程不包含系统头。 Windows CRT 单独选择 UTF-8

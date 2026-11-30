@@ -4,9 +4,22 @@
 
 ## 当前实现
 
-`feat/beatmap-mcp` 先落地独立的 C++ 协议核心。采用 MCP 2026-07-28 的逐请求元数据与 `server/discover`，先支持版本错误、探活、工具发现和只读 `chart_context`。工具目录与调用共用注册表。谱面上下文由调用方按本次授权提供同一版快照，包含谱面 ID、打开实例、标题、玩家轨道数和可选修订。领域输出单独用 `schemaVersion` 版本化。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由服务实例的凭据门控。
 
-`BeatmapMcpProtocolTest` 在无端口、无用户配置的情况下验证协议往返、空权限和错误结果。下一批接编辑器的快照发布与实例授权，再接回环 Streamable HTTP。外部客户端互通、旧版握手兼容、读谱分页、媒体和可撤销写入由各自阶段验收。
+`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。首批工具为 `chart_context` 与 `chart_query`。物件页最多 128 条，时间为秒，轨道与偏移从零开始。不同页分别读取当前活动谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+
+### 启动只读 MCP
+
+用一次新的 32 字节随机令牌启动桌面应用，客户端配置相同的 `Authorization: Bearer …`。可使用以下 POSIX 示例，也可在启动器中设置同名环境变量。端口可省略，由系统分配，应用日志中的 `MCP endpoint` 给出真实地址。启动另一个编辑器实例时单独生成令牌。
+
+```bash
+token=$(openssl rand -hex 32)
+MMM_MCP_TOKEN="$token" MMM_MCP_PORT=17863 MusicMapMaker-Next
+```
+
+连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、文件读取与写操作仍对应各自后续阶段。
+
+Lua 用法见[工具插件的活动谱面读取](plugin/tool-plugin.md#读取活动谱面)。
 
 ## 一、现有编辑面与接入顺序
 

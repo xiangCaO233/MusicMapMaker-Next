@@ -48,6 +48,7 @@ add_library(
   src/logic/MczAudioOriginAlignment.cpp
   # 注册表管理会话与渲染同步身份，项目服务管理目录、资源和保存命令。
   src/logic/SessionRegistry.cpp
+  src/logic/ChartReadService.cpp
   src/logic/RenderSyncRegistry.cpp
   src/logic/ProjectDirectoryScanner.cpp
   # 目录扫描和目录变更过滤分别登记，不能只链接其中一个替代完整项目刷新。

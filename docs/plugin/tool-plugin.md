@@ -257,3 +257,29 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 `beatmap_set_imd_note_parameter` 等结构化入口修改。输出路径后缀必须是输入
 格式以外的三种之一，`beatmap_save` 会再次核对后缀。文本格式保存时直接写入
 传入的 `text`，调用方必须保存并传入用户最后编辑的预览全文。
+
+
+## 读取活动谱面
+
+`api.chart_context()` 返回编辑器当前活动谱面的 `chartId`、`generation`、
+`title`、`playerLaneCount`、`objectCount` 和 `dirty`。
+`api.chart_query(offset, limit)` 在相同字段上增加 `offset` 和 `objects`。
+偏移和谱面轨道从零开始，返回的 Lua 数组从一开始。默认读取前 128 条，每页上限
+也是 128。物件含 `type`、`timeSeconds`、`durationSeconds`、`lane`、
+`subNote` 和 `draft`。`objectCount` 包含折线子节点和草稿物件。
+每次请求反映调用时的内存状态，切换谱面或编辑可改变下一页结果。
+
+这两个函数只能在 `on_action` 中调用。没有活动谱面、编辑器正在更新或参数越界
+时返回含 `error` 的表。返回表由插件拥有，修改它不会修改谱面。
+
+```lua
+on_action = function(id, _, api)
+    if id ~= "inspect" then return end
+    local page = api.chart_query(0, 16)
+    if page.error then
+        state.status = page.error
+        return
+    end
+    state.status = page.title .. " · " .. tostring(page.objectCount)
+end
+```

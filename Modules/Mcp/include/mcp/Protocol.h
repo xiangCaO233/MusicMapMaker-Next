@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mcp/ChartContext.h"
+#include "mmm/editor/ChartRead.h"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -10,15 +10,27 @@
 
 namespace MMM::Mcp
 {
-/// @brief 服务入口传入本次请求可访问的只读快照读取器。
-/// @details 返回空值时不暴露谱面身份，授权和快照发布归编辑器处理。
-using ChartContextReader = std::function<std::optional<ChartContext>()>;
+/// @brief 当前服务实例按请求读取活动谱面。
+/// @details 参数为物件偏移和上限。上限为零时只需要上下文。
+/// 暂无谱面或逻辑线程正更新时可返回空，避免协议持有任何实体句柄。
+using ChartReader = std::function<std::optional<Editor::ChartSnapshot>(
+    std::size_t, std::size_t)>;
 
-/// @brief 处理单个 MCP 2026-07-28 请求，生成 JSON-RPC 响应。
-/// @param message 传输层已设定字节上限的 UTF-8 请求体。
-/// @param readChart 此次请求的只读权限所对应的谱面读取器。
-/// @return JSON 响应对象。收到单向消息时返回 JSON null，传输层无需发送响应体。
-/// @warning 在后台调用。解析和回调均不应发生在 UI 或逻辑更新热路径。
-nlohmann::json dispatch(std::string_view          message,
-                        const ChartContextReader& readChart);
+/// @brief HTTP 标准路由头。传输层提供值，直接协议测试可不提供。
+struct RequestHeaders {
+    /// @brief 对应 JSON-RPC method。
+    std::string_view m_method;
+    /// @brief 对应 tools/call 的 name。
+    std::string_view m_name;
+    /// @brief 对应请求元数据中的协议版本。
+    std::string_view m_version;
+};
+
+class ToolRegistry;
+
+/// @brief 解析和分派单个 MCP 请求；没有连接级状态。
+/// @return 单向消息返回 JSON null，其余返回 JSON-RPC 包络。
+/// @warning 供后台线程调用，传输层先限制请求字节数。
+nlohmann::json dispatch(std::string_view message, const ToolRegistry& tools,
+                        const RequestHeaders* headers = nullptr);
 }  // namespace MMM::Mcp

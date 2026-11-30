@@ -1,4 +1,5 @@
 #include "mcp/Protocol.h"
+#include "mcp/ToolRegistry.h"
 
 #include <nlohmann/json.hpp>
 
@@ -35,19 +36,27 @@ Json request(std::string_view method, Json params = Json::object())
 int main()
 {
     // 计数同时判定非法请求是否绕过校验进入谱面接口。
-    int                                reads     = 0;
-    bool                               available = true;
-    const MMM::Mcp::ChartContextReader readChart =
-        [&]() -> std::optional<MMM::Mcp::ChartContext> {
-        // 读取器模拟请求时的授权变化，使用真实谱面外部 ID，无需打开用户文件。
-        ++reads;
-        if ( !available ) return std::nullopt;
-        return MMM::Mcp::ChartContext{ "chart-1", "open-3", 42, "测试谱面", 4 };
-    };
+    int                          reads     = 0;
+    bool                         available = true;
+    const MMM::Mcp::ToolRegistry registry(
+        [&](std::size_t offset,
+            std::size_t limit) -> std::optional<MMM::Editor::ChartSnapshot> {
+            ++reads;
+            if ( !available ) return std::nullopt;
+            // 同一份夹具可同时验证元数据和页结果各自应读到的字段。
+            MMM::Editor::ChartSnapshot chart{
+                { "chart-1", "open-3", 42, "测试谱面", 4 }, 1, true, {}
+            };
+            // 仅上下文调用不要求物件页，查第一页才附带最小音符数据。
+            if ( offset == 0 && limit != 0 )
+                chart.m_objects.push_back(
+                    { "note", 2.0, 0.0, 3, false, false });
+            return chart;
+        });
     // 使用编码后的消息进入公开入口，确保 Unicode 和结构类型经由 JSON 解析。
     // 每次调用都建立新的解析树，同一读取器也不会产生协议会话。
     const auto dispatch = [&](const Json& message) {
-        return MMM::Mcp::dispatch(message.dump(), readChart);
+        return MMM::Mcp::dispatch(message.dump(), registry);
     };
 
     // 工具列表可直接调用，发现能力随后仍返回相同的版本及服务身份。
@@ -56,10 +65,12 @@ int main()
     // 只有标准结果的 tools 数组用于组装后续调用。
     const auto& definitions = tools["result"]["tools"];
     // 确认目录只有当前实际可执行的一项，后续测试不依赖伪造的列表条目。
-    if ( !definitions.is_array() || definitions.size() != 1 ) return 1;
+    if ( !definitions.is_array() || definitions.size() != 2 ) return 1;
     const auto& tool = definitions[0];
     if ( tools["id"] != "round-trip" || tool["name"] != "chart_context" ||
          tool["inputSchema"]["additionalProperties"] != false ||
+         tools["result"]["ttlMs"] != 0 ||
+         tools["result"]["cacheScope"] != "private" ||
          tools["result"].contains("nextCursor") )
         return 1;
 
@@ -138,7 +149,7 @@ int main()
     // 批量消息是无效请求，截断的 JSON 需要单独报告解析失败。
     if ( !dispatch(notification).is_null() ||
          dispatch(Json::array({ call }))["error"]["code"] != -32600 ||
-         MMM::Mcp::dispatch("{", readChart)["error"]["code"] != -32700 ||
+         MMM::Mcp::dispatch("{", registry)["error"]["code"] != -32700 ||
          reads != 2 )
         return 8;
     // 数字 ID 探活应回显相同类型；探活无需授权读取器。
@@ -152,6 +163,32 @@ int main()
          !invalidId["id"].is_null() || invalidId["error"]["code"] != -32600 ||
          reads != 2 )
         return 9;
+
+    // 分页工具返回共享快照中同一批次的未保存状态及物件。
+    available = true;
+    // 调用客户端发现的第二个工具以验证不同入参能经同一分派到达。
+    const auto query = request(
+        "tools/call",
+        { { "name", "chart_query" }, { "arguments", { { "limit", 1 } } } });
+    const auto page = dispatch(query);
+    // 采样时间使用秒，玩家轨道是零基索引。
+    // 测试成功页的对象内容，不只看 RPC 是否返回。
+    // 读取页与未保存标记来自一个共同数据源，便于 Lua 和 MCP 使用同一语义。
+    // 工具查询不需要建立连接状态或为先前的上下文请求分配句柄。
+    const auto& pageData = page["result"]["structuredContent"];
+    // 统计值来自同一份夹具快照，读取计数确保查询只调用一次。
+    if ( pageData["dirty"] != true || pageData["objects"][0]["lane"] != 3 ||
+         pageData["objects"][0]["timeSeconds"] != 2.0 || reads != 3 )
+        return 10;
+    // 路由头与工具名称不一致时，必须在快照读取前拒绝请求。
+    // 使用另一条合法工具名构造不一致，避免仅因名称未知而触发错误。
+    const MMM::Mcp::RequestHeaders wrongHeaders{ "tools/call",
+                                                 "chart_context",
+                                                 "2026-07-28" };
+    const auto                     rejected =
+        MMM::Mcp::dispatch(query.dump(), registry, &wrongHeaders);
+    // 失败时保留不同退出码，以便定位是页输出还是路由校验。
+    if ( rejected["error"]["code"] != -32020 || reads != 3 ) return 11;
 
     // CTest 以独立进程运行此入口，避免读取器或计数影响其他套件用例。
     // 返回码直接交给 CTest，测试运行不需要启动应用或配置网络权限。

@@ -111,6 +111,7 @@ add_library(
   # 声明式 Lua 工具插件只在加载与用户动作时执行脚本。
   # 普通 UI 帧由 C++ 读取缓存控件，不调用脚本或文件系统。
   src/ui/plugin/ToolPluginView.cpp
+  src/ui/plugin/ChartReadLua.cpp
   # 工程拖放入口和欢迎页打开动作。
   src/ui/project/ProjectDropRouter.cpp
   src/ui/imgui/menu/actions/help/OpenWelcomeAction.cpp

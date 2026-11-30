@@ -16,6 +16,13 @@
 #include "graphic/imguivk/VKRenderer.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#ifndef __ANDROID__
+#    include "logic/ChartReadService.h"
+#    include "mcp/LoopbackServer.h"
+#    include <charconv>
+#    include <cstdlib>
+#    include <string_view>
+#endif
 #include "network/collaboration/CollaborationRoom.h"
 #include "platform/StartupCommandLinePath.h"
 #include "runtime/AppThreadPool.h"
@@ -268,6 +275,31 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         // 启动独立逻辑线程 (必须在音频加载后启动，防止字典竞态)
         Logic::EditorEngine::instance().start();
 
+#ifndef __ANDROID__
+        // 只有显式提供本次实例凭据才启动，缺省实例完全没有监听端口。
+        // 工作线程和工具实例由本次 GameLoop 启动所有，不存入静态全局。
+        Mcp::LoopbackServer mcp(Logic::readActiveChart);
+        // 令牌由本机启动器配置并随每次实例更新，完整值从不写日志。
+        if ( const char* token = std::getenv("MMM_MCP_TOKEN");
+             token && *token ) {
+            std::uint16_t          port       = 0;
+            const char*            configured = std::getenv("MMM_MCP_PORT");
+            const std::string_view value      = configured ? configured : "0";
+            const auto             end        = value.data() + value.size();
+            // 完整解析端口范围，非法输入不会降级为另一个隐式端口。
+            const auto parsed = std::from_chars(value.data(), end, port);
+            // 失败时继续编辑，但不会偷偷切换到与客户端约定不同的端口。
+            const auto bound = parsed.ec == std::errc{} && parsed.ptr == end
+                                   ? mcp.start(port, token)
+                                   : 0;
+            if ( bound )
+                // 只发布可连接地址，客户端凭据须由用户独立配置。
+                XINFO("MCP endpoint http://127.0.0.1:{}/mcp", bound);
+            else
+                XERROR("Unable to start the local MCP endpoint");
+        }
+#endif
+
         // 路径适配器统一以空路径表示未指定参数或无法解析，启动仍继续。
         if ( const auto inputPath = readStartupCommandLinePath(argc, argv);
              !inputPath.empty() ) {
@@ -367,6 +399,10 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         m_uiManager.captureProjectWorkspaceState();
         Logic::EditorEngine::instance().saveProject();
 
+#ifndef __ANDROID__
+        // 首先停用实例授权并回收请求线程，随后才能关停编辑器会话。
+        mcp.stop();
+#endif
         // 停止逻辑线程
         Logic::EditorEngine::instance().stop();
 
