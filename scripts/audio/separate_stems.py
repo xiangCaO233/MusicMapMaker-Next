@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -114,13 +115,16 @@ def run_child(command, cancel_file, cwd=None):
     只在子进程退出后向调用者报告取消，避免清理时仍有进程写入暂存目录。
     """
     ensure_not_cancelled(cancel_file)
+    # GUI 的 Python 没有控制台。在 Windows 上明确禁止为 FFmpeg、模型或
+    # 安装器子进程分配新窗口；其他平台传入 0 以保留默认行为。
+    creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     # CLI 普通调用不需要定时检查。GUI 传入标记后才使用有界等待。
     if cancel_file is None:
-        subprocess.run(command, cwd=cwd, check=True)
+        subprocess.run(command, cwd=cwd, check=True, creationflags=creation_flags)
         return
 
     # 标记放在当前作业目录，子进程及其他作业无需共享控制状态。
-    with subprocess.Popen(command, cwd=cwd) as child:
+    with subprocess.Popen(command, cwd=cwd, creationflags=creation_flags) as child:
         while child.poll() is None:
             if cancel_file.exists():
                 # 先给后端正常退出的机会。无响应时强制停止后再清理输出。
@@ -171,7 +175,15 @@ def publish_track(run_dir, target, destination, frames, cancel_file):
         raise ValueError(f"Frame count does not match the mixture: {destination.stem}")
 
 
-def separate(source, plan, backend, output, cpu, convert_input=False, cancel_file=None):
+def report_progress(progress_file, stage):
+    """向主窗口发布阶段。工作结束才发送 complete，供调用者核对退出结果。"""
+    # 命令行调用没有阶段文件。GUI 接受更新中的空读，不会将其判断为任务结束。
+    if progress_file is not None:
+        progress_file.write_text(stage, encoding="ascii")
+
+
+def separate(source, plan, backend, output, cpu, convert_input=False, cancel_file=None,
+             progress_file=None):
     """在临时目录运行各组模型，验证后一次性发布选中的 WAV 和清单。
 
     推理环境由调用者安装，配置和模型加载错误保留原有退出状态。
@@ -198,6 +210,7 @@ def separate(source, plan, backend, output, cpu, convert_input=False, cancel_fil
         # 将原曲复制成固定快照。不同模型看到同一份采样数据。
         # 命令行默认保留原始 PCM 输入，编辑器可接收 MP3、FLAC 等常见来源。
         # 两条路径最终都以同一精确 WAV 帧数作为产物校验基准。
+        report_progress(progress_file, "convert")
         if convert_input:
             # 编辑器接受解码器支持的普通音频，统一转换到模型输入坐标。
             run_child(
@@ -223,6 +236,7 @@ def separate(source, plan, backend, output, cpu, convert_input=False, cancel_fil
             "tracks": [],
         }
         # 串行运行各组可以复用 GPU 显存。多个目标共享权重时只运行一次。
+        report_progress(progress_file, "infer")
         for index, ((model, config, weights), targets) in enumerate(routes.items()):
             # 不同模型可能产生同名 WAV，须隔离临时目录。
             run_dir = work / f"run_{index}"
@@ -254,6 +268,7 @@ def separate(source, plan, backend, output, cpu, convert_input=False, cancel_fil
                     "id": stem, "file": name, "model": model, "target": target,
                     "weights_sha256": weight_hash, "config_sha256": config_hash,
                 })
+        report_progress(progress_file, "validate")
         # 完整性由源文件摘要和统一帧数描述。各声部可用同一范围独听或取样。
         (published / "stems.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -277,13 +292,16 @@ def main():
     parser.add_argument("--backend", required=True, type=Path, help="MSST inference.py")
     # 此参数由应用的后台作业传入。普通 CLI 使用者无需创建控制文件。
     parser.add_argument("--cancel-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--convert-input", action="store_true")
     parser.add_argument("--cpu", action="store_true", help="disable GPU acceleration")
     args = parser.parse_args()
     # 失败仍由工作目录上下文清理中间文件，并同时保留后端原始进度日志。
     try:
         separate(args.source, args.plan, args.backend, args.output, args.cpu,
-                 args.convert_input, args.cancel_file)
+                 args.convert_input, args.cancel_file, args.progress_file)
+        # separate 已退出临时上下文，之后不再写入分离产物。
+        report_progress(args.progress_file, "complete")
     except (OSError, KeyError, TypeError, ValueError, EOFError, wave.Error,
             subprocess.CalledProcessError, SeparationCancelled) as error:
         parser.exit(1, f"Stem separation failed: {error}\n")

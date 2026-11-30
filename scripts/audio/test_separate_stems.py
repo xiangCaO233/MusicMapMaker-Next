@@ -65,6 +65,7 @@ class SeparationTest(unittest.TestCase):
         self.backend = self.root / "inference.py"
         self.output = self.root / "session"
         self.plan = self.root / "plan.json"
+        self.progress = self.root / "progress"
         self.backend.write_text(BACKEND, encoding="utf-8")
         for filename in ("config.yml", "model.ckpt"):
             (self.root / filename).write_bytes(b"test")
@@ -87,7 +88,7 @@ class SeparationTest(unittest.TestCase):
         arguments = [
             sys.executable, "-c", script.read_text(encoding="utf-8"),
             str(self.source), str(self.plan), str(self.output),
-            "--backend", str(self.backend), "--cpu",
+            "--backend", str(self.backend), "--cpu", "--progress-file", str(self.progress),
         ]
         if convert:
             arguments.append("--convert-input")
@@ -102,6 +103,8 @@ class SeparationTest(unittest.TestCase):
             ("drums", "scnet", "drums"),
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Windows 无控制台工作进程依赖完成标记，退出成功还必须发布它。
+        self.assertEqual(self.progress.read_text(encoding="ascii"), "complete")
         self.assertEqual(
             (self.root / "calls").read_text(encoding="utf-8").splitlines(),
             ["mel_band_roformer", "scnet"],
@@ -138,6 +141,7 @@ class SeparationTest(unittest.TestCase):
             sys.executable, "-c", script.read_text(encoding="utf-8"),
             str(self.source), str(self.plan), str(self.output),
             "--backend", str(self.backend), "--cpu", "--cancel-file", str(cancel),
+            "--progress-file", str(self.progress),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as worker:
             try:
                 # 先等替身记录推理进入，避免在进程启动前就满足取消测试。
@@ -145,6 +149,8 @@ class SeparationTest(unittest.TestCase):
                 while not (self.root / "calls").exists():
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
+                # 替身记录开始时，运行阶段已经写好，取消不能推进为完成。
+                self.assertEqual(self.progress.read_text(encoding="ascii"), "infer")
                 cancel.touch()
                 _, error = worker.communicate(timeout=5)
             finally:
@@ -152,6 +158,7 @@ class SeparationTest(unittest.TestCase):
                     worker.kill()
         self.assertNotEqual(worker.returncode, 0)
         self.assertIn("Separation cancelled", error)
+        self.assertEqual(self.progress.read_text(encoding="ascii"), "infer")
         self.assertFalse(self.output.exists())
         self.assertFalse(any(self.root.glob(".mmm-stems-*")))
 
@@ -162,6 +169,8 @@ class SeparationTest(unittest.TestCase):
         ])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Frame count does not match", result.stderr)
+        # 即使第一个模型有效，后续错误也不能生成成功标记。
+        self.assertEqual(self.progress.read_text(encoding="ascii"), "infer")
         self.assertFalse(self.output.exists())
         self.assertFalse(any(self.root.glob(".mmm-stems-*")))
 

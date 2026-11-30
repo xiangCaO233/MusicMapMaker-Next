@@ -53,7 +53,7 @@ public:
     /// 尚未确认的目录操作仅在本实例保存，销毁时不会产生删除请求。
     ~MainTrackStemPanel() override
     {
-        m_separationStop.request_stop();
+        if ( m_progress ) m_progress->stop.request_stop();
         m_deploymentStop.request_stop();
     }
 
@@ -71,7 +71,7 @@ public:
         // 重命名或资源重载时，任何尚未发布的分轨都只属于旧输入。
         if ( root != m_root || relativePath != m_relativePath ) {
             // 停止信号可能晚于推理完成，因此还要标记本次结果不可用。
-            m_separationStop.request_stop();
+            if ( m_progress ) m_progress->stop.request_stop();
             m_discardLoad  = true;
             m_root         = root;
             m_relativePath = relativePath;
@@ -375,10 +375,6 @@ private:
             ImGui::SameLine();
             if ( FeedbackSmallButton("取消部署") )
                 m_deploymentStop.request_stop();
-        }
-        if ( m_load.valid() ) {
-            ImGui::TextUnformatted("正在分离主音轨…");
-            if ( FeedbackButton("取消分离") ) m_separationStop.request_stop();
         }
         if ( m_modelRemoval.valid() ) ImGui::TextUnformatted("正在移除模型…");
         // 统一在触发入口下方报告结果，失败时不清理已有效的模型或音轨。
@@ -1076,44 +1072,64 @@ private:
         // 在提交时才组合根与相对路径，取消或重命名不改后台已持有的路径。
         // 工作线程只持有值快照和应用级池指针，不观察 UI 的后续选择。
         // 每个任务获得新的停止状态，上一任务的取消不会污染下一次启动。
-        m_separationStop = std::stop_source{};
+        m_progress = beginStemSeparationProgress();
+        if ( !m_progress ) {
+            m_error = "已有声部分离任务。";
+            return;
+        }
         m_load = files->enqueue([model       = *m_model,
                                  source      = m_sourcePath,
                                  environment = m_boundEnvironment
                                                    ? *m_boundEnvironment
                                                    : *m_environment,
-                                 stop        = m_separationStop.get_token(),
+                                 progress    = m_progress,
                                  playback    = m_stemSource,
                                  decode]() -> LoadResult {
-            // 按模型文件、音源缓存的顺序尝试取得锁。竞争发生时立即反馈，
-            // 不让等待同一资源的文件作业耗尽执行槽。
-            const auto modelFiles = tryLockStemModelFiles();
-            if ( !modelFiles )
-                return std::unexpected("正在卸载模型，请稍后分离。");
-            // 同源控制器不能在推理或发布期间删除缓存，也不能并行重复推理。
-            const auto lock = playback->tryLockCache();
-            if ( !lock ) return std::unexpected("此音轨已有分离或清理任务。");
-            auto result = runStemSeparation(model,
-                                            source,
-                                            environment.python,
-                                            environment.backend,
-                                            environment.cpu,
-                                            *decode,
-                                            stop,
-                                            playback->mix()->useStems);
-            if ( !result ) return std::unexpected(std::move(result.error()));
-            if ( stop.stop_requested() ) return std::unexpected("已取消分离。");
-            // 推理耗时期间用户可能切换播放模式。结果接入时读取最新值，
-            // 避免刚生成的声部强行切走此刻正在播放的原版主轨。
-            result->useStems  = playback->mix()->useStems;
-            const bool stored = !result->settingsPath.empty();
-            // 发布也属于事务，防止删除后安装仍滞留在 future 内的旧结果。
-            if ( !playback->publish(std::move(*result)) )
-                return std::unexpected("无法准备分轨播放。");
-            playback->queueSettingsSave();
-            return stored;
+            // 所有退出路径都通知主视口收起弹窗，实际结果仍写回原 future。
+            const auto run = [&]() -> LoadResult {
+                const auto stop = progress->stop.get_token();
+                // 按模型文件、音源缓存的顺序尝试取得锁。竞争发生时立即反馈，
+                // 不让等待同一资源的文件作业耗尽执行槽。
+                const auto modelFiles = tryLockStemModelFiles();
+                if ( !modelFiles )
+                    return std::unexpected("正在卸载模型，请稍后分离。");
+                // 同源控制器不能在推理或发布期间删除缓存，也不能并行重复推理。
+                const auto lock = playback->tryLockCache();
+                if ( !lock )
+                    return std::unexpected("此音轨已有分离或清理任务。");
+                auto result = runStemSeparation(model,
+                                                source,
+                                                environment.python,
+                                                environment.backend,
+                                                environment.cpu,
+                                                *decode,
+                                                *progress,
+                                                playback->mix()->useStems);
+                if ( !result )
+                    return std::unexpected(std::move(result.error()));
+                if ( stop.stop_requested() )
+                    return std::unexpected("已取消分离。");
+                // 推理耗时期间用户可能切换播放模式。结果接入时读取最新值，
+                // 避免刚生成的声部强行切走此刻正在播放的原版主轨。
+                result->useStems  = playback->mix()->useStems;
+                const bool stored = !result->settingsPath.empty();
+                // 发布也属于事务，防止删除后安装仍滞留在 future 内的旧结果。
+                if ( !playback->publish(std::move(*result)) )
+                    return std::unexpected("无法准备分轨播放。");
+                playback->queueSettingsSave();
+                return stored;
+            };
+            auto result = run();
+            progress->stage.store(StemSeparationStage::Finished,
+                                  std::memory_order_relaxed);
+            return result;
         });
-        if ( !m_load.valid() ) m_error = "无法提交分离任务。";
+        if ( !m_load.valid() ) {
+            // 投递失败没有后台消费者，由提交者结束主窗口的模态状态。
+            m_progress->stage.store(StemSeparationStage::Finished,
+                                    std::memory_order_relaxed);
+            m_error = "无法提交分离任务。";
+        }
     }
 
     /// @brief 绘制控制谱面主轨的声部推子、启用与独听。
@@ -1390,7 +1406,7 @@ private:
     /// @brief 本次推理取消信号，工作线程持有自身 token。
     /// @details 这个令牌同时承接用户取消和主轨更换两种停止请求。
     /// 就绪结果是否仍有资格更新当前界面，由独立的源切换状态判断。
-    std::stop_source m_separationStop;
+    std::shared_ptr<StemSeparationProgress> m_progress;
 };
 }  // namespace
 
