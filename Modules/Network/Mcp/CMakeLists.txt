@@ -1,8 +1,25 @@
 # 谱面 MCP 协议目标独立于编辑器 UI 和传输。调用者通过当前授权范围提供快照， 协议测试不需要启动编辑器、访问用户目录或打开端口。
-add_library(BeatmapMcp STATIC src/Protocol.cpp src/ToolRegistry.cpp)
+# 桌面与协议测试共用工具装配。各工具单独编译，只有实例装配知道默认工具集合。
+add_library(
+  BeatmapMcp STATIC
+  src/Protocol.cpp
+  # 基类仅处理通用工具契约；注册表可独立于谱面类型构建。
+  src/Tool.cpp
+  src/ToolRegistry.cpp
+  # 默认工具由私有装配入口提供，应用和测试不依赖具体类型声明。
+  src/tools/BeatmapTools.cpp
+  # 上下文字段由两个谱面工具共用，避免输出形状出现漂移。
+  src/tools/ChartContextJson.cpp
+  src/tools/ChartContextTool.cpp
+  src/tools/ChartQueryTool.cpp
+  # 时间线和目录分别拥有数据取得方式，不加入分页工具的依赖。
+  src/tools/ChartTimelineTool.cpp
+  src/tools/ProjectChartsTool.cpp)
 # 编辑器接入只依赖 include/mcp 下的领域和协议契约。
 target_include_directories(BeatmapMcp
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# 工具实现只在适配器内部共享基类头，外部消费者只看到公开服务和协议声明。
+target_include_directories(BeatmapMcp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # 公共接口只见 JSON 前置声明，具体序列化由实现和测试各自引入。
 target_link_libraries(BeatmapMcp PUBLIC 3rd_nlohmann_json MMM)
 
@@ -20,5 +37,8 @@ endif()
 # 协议用例沿用 Network 套件的分派器，避免为小型模块增加完整测试程序。 单个用例仍可用 CTest 的名称筛选，且不需要网络环境。
 mmm_add_test_executable(Network BeatmapMcpProtocolTest tests/ProtocolTest.cpp)
 target_link_libraries(BeatmapMcpProtocolTest PRIVATE BeatmapMcp)
+# 协议用例通过生产工具装配构造目录；私有工具头只对此测试开放。
+target_include_directories(BeatmapMcpProtocolTest
+                           PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 mmm_register_test_case(NAME BeatmapMcpProtocolTest COMMAND
                        BeatmapMcpProtocolTest)

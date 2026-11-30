@@ -1,6 +1,7 @@
 #include "mcp/Protocol.h"
 #include "mcp/ToolRegistry.h"
 #include "mmm/editor/ChartTimeline.h"
+#include "tools/BeatmapTools.h"
 
 #include <nlohmann/json.hpp>
 
@@ -158,8 +159,8 @@ int main()
     std::size_t requestedLimit = 0;
     std::string requestedKey;
     // 记录读取器实际收到的模式，以区别参数校验和领域读取。
-    auto requestedMode = MMM::Editor::ChartQueryMode::All;
-    const MMM::Mcp::ToolRegistry registry(
+    auto       requestedMode = MMM::Editor::ChartQueryMode::All;
+    const auto registry      = MMM::Mcp::makeBeatmapToolRegistry(
         [&](std::size_t                 offset,
             std::size_t                 limit,
             std::string_view            key,

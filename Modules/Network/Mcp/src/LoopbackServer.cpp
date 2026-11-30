@@ -3,6 +3,7 @@
 
 #include "HttpResponseStream.h"
 #include "mcp/ToolRegistry.h"
+#include "tools/BeatmapTools.h"
 
 #include <nlohmann/json.hpp>
 
@@ -312,11 +313,12 @@ struct LoopbackServer::Impl {
 
     /// @brief 为实例移入稳定的工具数据源。
     /// @param reader 可由一个编辑器或隔离测试提供，不能由远端请求替换。
+    /// @param projectCharts 松耦合的只读项目目录数据源。
     /// @param timeline 与目录处于同一授权范围的时间线读取器。
     Impl(ChartReader reader, ProjectChartsReader projectCharts,
          ChartTimelineReader timeline)
-        : m_tools(std::move(reader), std::move(projectCharts),
-                  std::move(timeline))
+        : m_tools(makeBeatmapToolRegistry(
+              std::move(reader), std::move(projectCharts), std::move(timeline)))
     {
     }
 

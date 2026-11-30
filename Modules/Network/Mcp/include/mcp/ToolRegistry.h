@@ -1,7 +1,5 @@
 #pragma once
 
-#include "mcp/Protocol.h"
-
 #include <nlohmann/json_fwd.hpp>
 
 #include <memory>
@@ -17,11 +15,10 @@ class Tool;
 class ToolRegistry
 {
 public:
-    /// @brief 将只读数据源绑定到当前工具实例。
-    ToolRegistry(ChartReader reader, ProjectChartsReader projectCharts,
-                 ChartTimelineReader timeline);
+    /// @brief 接管已装配的工具；调用方提供非空实例，按登记顺序发现。
+    explicit ToolRegistry(std::vector<std::unique_ptr<const Tool>> tools);
 
-    /// @brief 先销毁工具实例，再释放它们借用的读取器。
+    /// @brief 销毁登记的工具实例及其各自持有的依赖。
     ~ToolRegistry();
 
     /// @brief 返回所有当前工具的描述及输入 schema。
@@ -33,8 +30,6 @@ public:
                                       const nlohmann::json& arguments) const;
 
 private:
-    /// @brief 由服务实例持有的快照读取器，不读取客户端提供的任意路径。
-    ChartReader m_reader;
     /// @brief 各工具在实例启动时登记，发出发现结果后保持目录稳定。
     std::vector<std::unique_ptr<const Tool>> m_tools;
 };
