@@ -37,7 +37,7 @@ Environment overrides:
   MINGW_SYSROOT                     MinGW sysroot path
   MINGW_TOOLCHAIN_PREFIX            Default MinGW tool prefix
   MINGW_CLANG_PREBUILT_COMPILER_TAG Default prebuilt compiler tag
-  LLVM_MINGW_ROOT                   Complete llvm-mingw UCRT toolchain root
+  LLVM_MINGW_ROOT                   Override llvm-mingw root (auto-detects /usr/lib/llvm-mingw first)
   WINDOWS_CROSS_ROOT                Default: /mnt/cross/windows
   VULKAN_SDK                        Default: ${WINDOWS_CROSS_ROOT}/VulkanSDK/1.4.363.1
   CMAKE_GENERATOR                   Default: Ninja
@@ -121,14 +121,16 @@ projectPath() {
 # 探测完整 llvm-mingw UCRT 分发根目录。
 detectLlvmMingwRoot() {
     if [[ -n "${LLVM_MINGW_ROOT:-}" ]]; then
-        # 显式环境覆盖拥有最高优先级。
+        # 环境变量覆盖自动探测，随后仍可由命令行参数覆盖。
         printf "%s\n" "${LLVM_MINGW_ROOT}"
         return
     fi
 
     local candidate
-    # 兼容固定版本目录、版本通配目录与系统级安装。
-    for candidate in "${HOME:-}/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64" "${HOME:-}"/llvm-mingw-*-ucrt-*-x86_64 /opt/llvm-mingw; do
+    # debxiang 软件包优先于手动解压的旧版本，以便用 APT 管理工具链更新。
+    for candidate in /usr/lib/llvm-mingw \
+        "${HOME:-}/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64" \
+        "${HOME:-}"/llvm-mingw-*-ucrt-*-x86_64 /opt/llvm-mingw; do
         if [[ -d "${candidate}/bin" ]]; then
             # bin 存在是可作为工具链根的最低条件。
             printf "%s\n" "${candidate}"
@@ -458,6 +460,7 @@ if [[ -n "${llvmMingwRoot}" ]]; then
         exit 1
     fi
     export LLVM_MINGW_ROOT="${llvmMingwRoot}"
+    printf "info: LLVM_MINGW_ROOT=%s\n" "${llvmMingwRoot}"
     # 仅在本脚本进程及子进程中优先选择完整工具链命令。
     export PATH="${llvmMingwRoot}/bin:${PATH}"
 fi
@@ -485,6 +488,19 @@ if [[ -z "${compilerTag}" ]]; then
     exit 1
 fi
 
+buildDir="$(projectPath "${buildDir}")"
+if (( !freshBuild )) && [[ -f "${buildDir}/CMakeCache.txt" ]]; then
+    # CMake 缓存了编译器和配套工具的绝对路径，只改根目录不会让它们重新探测。
+    # 用独立构建树切换工具链，或由调用方显式授权清理旧构建树。
+    # 空根也代表此前走的是系统 Clang 和 MinGW 回退，不能沿用该缓存切到 APT 版。
+    cachedRoot="$(sed -n 's/^LLVM_MINGW_ROOT:[^=]*=//p' "${buildDir}/CMakeCache.txt")"
+    if [[ "${cachedRoot}" != "${llvmMingwRoot}" ]]; then
+        printf "error: llvm-mingw root changed from '%s' to '%s'; use a new --build-dir or --fresh\n" \
+            "${cachedRoot}" "${llvmMingwRoot}" >&2
+        exit 1
+    fi
+fi
+
 if [[ "${sourcesBuild}" == "OFF" ]]; then
     # 消费模式在 CMake 配置前拉取精确 LFS 对象。
     bash "${scriptDir}/../pull-lfs-for-build.sh" \
@@ -496,7 +512,6 @@ if [[ "${sourcesBuild}" == "OFF" ]]; then
         --linkage "${projectLinkage}"
 fi
 
-buildDir="$(projectPath "${buildDir}")"
 # toolchain 与 sysroot 也允许传入项目相对路径。
 toolchainFile="$(projectPath "${toolchainFile}")"
 mingwSysroot="$(projectPath "${mingwSysroot}")"
