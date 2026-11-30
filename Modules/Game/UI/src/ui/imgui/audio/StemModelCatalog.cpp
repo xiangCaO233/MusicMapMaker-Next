@@ -1,6 +1,7 @@
 #include "StemModelCatalog.h"
 
 #ifndef __ANDROID__
+#    include "StemSeparationJob.h"
 #    include "StemSeparationWorker.h"
 #    include "config/AppPaths.h"
 #    include "config/StagedFile.h"
@@ -40,12 +41,16 @@ constexpr auto MODEL_RECEIPT = ".mmm-stem-model";
 /// @brief 用户配置中的模型绑定文件，与外部 MSST 旧设置独立。
 /// @return 当前配置根下的专用 JSON 路径。
 /// @details 跟随配置根隔离，各桌面配置不会共享模型选择。
+/// @warning 配置根由调用线程选择，必须在打开配置文件前确定。
 std::filesystem::path bindingsPath()
 {
     return Config::AppPaths::configRootPath() / "stem-model-bindings.json";
 }
 
 /// @brief 验证独立普通文件的内容，避免把链接目标误认成安装凭证。
+/// @param path 归属凭证或旧版部署的推理入口。
+/// @param expected 安装器写出的完整内容。
+/// @return 普通文件与预期文本一致才返回 true。
 bool matchesModelFile(const std::filesystem::path& path,
                       std::string_view             expected)
 {
@@ -55,9 +60,11 @@ bool matchesModelFile(const std::filesystem::path& path,
          error )
         return false;
     // Windows 部署器可能用文本模式写出 CRLF；比较时按文本流读回。
+    // 先检查大小，误选大文件时不会从头到尾读取文件内容。
     const auto size = std::filesystem::file_size(path, error);
     if ( error || size < expected.size() || size > expected.size() * 2 )
         return false;
+    // 文本模式统一行尾；四迭代器比较同时检查内容和长度。
     std::ifstream stream(path);
     return stream && std::equal(std::istreambuf_iterator<char>(stream),
                                 std::istreambuf_iterator<char>(),
@@ -66,9 +73,13 @@ bool matchesModelFile(const std::filesystem::path& path,
 }
 
 /// @brief 只卸载独立目录；现有旧部署可通过安装器生成的原版推理文件识别。
+/// @param entry 当前目录表项，ID 与安装时创建的子目录同名。
+/// @param root 已清理歧义路径后的模型根。
+/// @return 当前安装凭证或兼容入口匹配才允许清理模型。
 bool isManagedStemModel(const StemCatalogEntry&      entry,
                         const std::filesystem::path& root)
 {
+    // 同名要求叠加凭证验证，不能将用户选定的任意父目录当作安装器所有。
     if ( root.filename() != entry.id ) return false;
     return matchesModelFile(root / MODEL_RECEIPT, entry.id) ||
            matchesModelFile(root / "inference.py",
@@ -76,6 +87,9 @@ bool isManagedStemModel(const StemCatalogEntry&      entry,
 }
 
 /// @brief 按稳定模型 ID 更新绑定。空路径移除键，其他配置保持原样。
+/// @param directory 清空时解绑，不对实际模型文件执行删除。
+/// @return 原配置已由新快照原子替换。
+/// @warning 长期配置变更路径，读取与提交必须持同一把锁。
 bool writeStemModelBinding(const StemCatalogEntry& entry,
                            const std::string&      directory)
 {
@@ -86,6 +100,7 @@ bool writeStemModelBinding(const StemCatalogEntry& entry,
         std::ifstream stream(bindingsPath());
         data = nlohmann::json::parse(stream, nullptr, false);
     }
+    // 空文件或旧格式恢复为空配置，后续按稳定模型 ID 建立新条目。
     if ( !data.is_object() ) data = nlohmann::json::object();
     if ( directory.empty() )
         data.erase(entry.id);
@@ -95,6 +110,7 @@ bool writeStemModelBinding(const StemCatalogEntry& entry,
     Config::StagedOutputFile file(bindingsPath());
     file.stream() << data.dump(2);
     if ( !file.commit() ) return false;
+    // 成功写盘才触发控制器刷新，读入结果仍受配置锁保护。
     bindingsRevision.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -137,21 +153,27 @@ bool saveStemModelBinding(const StemCatalogEntry& entry,
 }
 
 /// @brief 观察是否需要重读磁盘，不通过序号读取任何共享对象。
+/// @return 每次成功写入后递增的修订值，只用于判断缓存是否失效。
 std::uint64_t stemModelBindingsRevision() noexcept
 {
     return bindingsRevision.load(std::memory_order_relaxed);
 }
 
 /// @brief 后台推理和部署共用文件使用权，卸载中不开始读取。
+/// @return 未持锁时调用者应结束此次操作，不等待正在进行的卸载。
 std::shared_lock<std::shared_mutex> tryLockStemModelFiles()
 {
     return std::shared_lock(modelFilesMutex, std::try_to_lock);
 }
 
 /// @brief 统计已绑定模型的目录占用，不访问链接指向的共享运行时。
+/// @param directory 用户已绑定的模型目录，由调用方传入路径快照。
+/// @return 递归访问失败时留空，避免将未统计的目录显示为零字节。
+/// @warning 后台磁盘遍历，避免把权重目录扫描放到模型表绘制中。
 std::optional<StemModelStorage> inspectStemModelStorage(
     const StemCatalogEntry& entry, const std::string& directory)
 {
+    // 与卸载互斥，使扫描不会跟随在途移除的目录。
     const auto lock = tryLockStemModelFiles();
     if ( !lock ) return std::nullopt;
     const auto      path = Config::utf8ToPath(directory);
@@ -161,21 +183,28 @@ std::optional<StemModelStorage> inspectStemModelStorage(
          error )
         return std::nullopt;
     StemModelStorage result{ .managed = isManagedStemModel(entry, path) };
+    // 迭代器不跟随符号链接，外部运行时不计为模型占用。
     std::filesystem::recursive_directory_iterator       file(path, error);
     const std::filesystem::recursive_directory_iterator end;
     for ( ; !error && file != end; file.increment(error) ) {
         if ( std::filesystem::is_regular_file(file->symlink_status(error)) )
             result.bytes += file->file_size(error);
     }
+    // 权限错误时放弃不完整的遍历结果，不显示偏低的空间估计。
     if ( error ) return std::nullopt;
     return result;
 }
 
 /// @brief 重新校验绑定，按所确认的方式卸载或解除关联。
+/// @param entry 提示中已由用户确认的模型表项。
+/// @param directory 用户确认时看到的绑定路径。
+/// @param removeFiles 为 true 时清理受安装器管理的文件。
+/// @warning 必须后台调用；独占锁下会访问配置和模型文件。
 std::expected<void, std::string> removeStemModelBinding(
     const StemCatalogEntry& entry, const std::string& directory,
     bool removeFiles)
 {
+    // 清理前取得独占资格，确保没有推理进程继续读取即将删除的权重。
     const std::unique_lock lock(modelFilesMutex, std::try_to_lock);
     if ( !lock ) return std::unexpected("有模型正在分离或部署，请稍后重试。");
     const auto position =
@@ -209,6 +238,7 @@ std::expected<void, std::string> removeStemModelBinding(
         if ( std::filesystem::is_empty(root, error) && !error )
             std::filesystem::remove(root, error);
     }
+    // 文件清理完成后再更新绑定，途中失败时用户可以从同一条目重试。
     if ( !writeStemModelBinding(entry, {}) )
         return std::unexpected("无法更新模型绑定。请检查配置目录权限。");
     return {};
@@ -229,6 +259,7 @@ std::expected<BoundStemModel, std::string> bindStemModel(
     // canonical 在目录不存在或链接失效时报告原因，选择错误不会覆盖原绑定。
     if ( error ) return std::unexpected("模型目录不可用。");
     // 从环境路径回到模型根目录，以统一找到同一份清单和权重。
+    // 目录选择器可以定位到虚拟环境，清单和推理脚本仍与环境同级。
     if ( root.filename() == "env" ) root = root.parent_path();
 #    ifdef _WIN32
     // Windows venv 入口位于 Scripts，直接交给 SDL 处理原生命令行。
@@ -278,13 +309,15 @@ std::expected<BoundStemModel, std::string> bindStemModel(
 /// @brief 尝试受支持的本机 Python，以后台进程创建目录并安装隔离依赖。
 /// @param entry 当前部署条目，ID 同时用作固定子目录名。
 /// @param parent 作者选择的已存在父目录。
-/// @param stop 后台部署的协作取消信号。
+/// @param progress 模态框和部署线程共享的阶段及取消信号。
 /// @return 已可绑定的模型目录，或缺环境、下载及保存失败的信息。
 /// @warning 后台文件任务。运行 Python、安装依赖和下载权重均可阻塞。
 std::expected<BoundStemModel, std::string> deployStemModel(
     const StemCatalogEntry& entry, const std::string& parent,
-    std::stop_token stop)
+    StemSeparationProgress& progress)
 {
+    // 等待和终止都只依赖作业状态，面板关闭后无需保留 UI 对象。
+    const auto stop      = progress.stop.get_token();
     const auto modelLock = tryLockStemModelFiles();
     if ( !modelLock ) return std::unexpected("正在卸载模型，请稍后部署。");
     std::error_code error;
@@ -323,12 +356,18 @@ std::expected<BoundStemModel, std::string> deployStemModel(
     }
     const auto cancel    = scratch.path() / "cancel";
     const auto cancelArg = Config::pathToUtf8(cancel);
+    // 状态协议写在暂存根，最终环境无须保留安装过程文件。
+    // 每个标记都属于本次作业，不能被另一个部署读取。
+    const auto progressPath = scratch.path() / "progress";
+    const auto progressArg  = Config::pathToUtf8(progressPath);
     // 绝对文件名支持空格与 Unicode；SDL 将 argv 转成目标平台进程参数。
     const auto scriptArg = Config::pathToUtf8(script);
     // 只传目标子目录。脚本无需知道用户配置目录或当前工程。
+    // 目标路径保持一个参数，空格和 Unicode 不需要应用自行转义。
     const auto targetArg = Config::pathToUtf8(destination);
     // PATH 由用户环境提供。仅缺失或版本不支持时尝试下一个解释器。
 #    ifdef _WIN32
+    // Windows 依序探测发行版常见入口，用户无需填写解释器路径。
     constexpr std::array candidates{ "python.exe", "python3.exe" };
 #    else
     constexpr std::array candidates{
@@ -338,16 +377,23 @@ std::expected<BoundStemModel, std::string> deployStemModel(
     // 每次尝试都是直接执行，不经 shell 重解释用户路径或参数。
     for ( const auto* python : candidates ) {
         // 任务可能仍在文件池排队，取消后不得再启动下载。
+        // 停止请求与任务阶段独立，即使尚未打开解释器也可以结束。
         if ( stop.stop_requested() ) return std::unexpected("已取消部署。");
         // 模型 ID 也是部署脚本的白名单键，父目录只作为路径值传递。
-        const char* args[]{ python,   scriptArg.c_str(), "deploy",
-                            entry.id, targetArg.c_str(), cancelArg.c_str(),
+        const char* args[]{ python,
+                            scriptArg.c_str(),
+                            "deploy",
+                            entry.id,
+                            targetArg.c_str(),
+                            cancelArg.c_str(),
+                            progressArg.c_str(),
                             nullptr };
         std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> process(
-            SDL_CreateProcess(args, false), SDL_DestroyProcess);
-        // SDL 继承输出流，以便从桌面程序的启动日志追查安装器错误。
+            startStemWorker(args), SDL_DestroyProcess);
+        // 和分离使用同一启动方式，避免 Windows 部署另弹出控制台。
         // PATH 中缺少候选程序时可以安全尝试下一项，因为此时没有写入。
         if ( !process ) continue;
+        // 隐藏进程仍有可等待句柄，Python 返回后才能回收暂存脚本。
         int code = 0;
         // 子进程持有磁盘目录的清理责任，不能在请求取消后立即删除暂存文件。
         // UI 只发停止信号。控制文件由后台创建，避免渲染线程磁盘写入。
@@ -359,23 +405,52 @@ std::expected<BoundStemModel, std::string> deployStemModel(
                 marker.close();
                 signalled = static_cast<bool>(marker);
             }
+            // 未写入或正在更新的状态保留上一阶段。阶段由实际工序发布，
+            // 依赖解析、下载和校验无需伪装为可比较的百分比。
+            const auto stage = readStemWorkerProgress(progressPath);
+            // 创建虚拟环境先于安装依赖；次序由 Python 工作脚本保证。
+            if ( stage == "environment" )
+                progress.stage.store(StemSeparationStage::CreatingEnvironment,
+                                     std::memory_order_relaxed);
+            else if ( stage == "dependencies" )
+                progress.stage.store(
+                    StemSeparationStage::InstallingDependencies,
+                    std::memory_order_relaxed);
+            else if ( stage == "weights" )
+                progress.stage.store(StemSeparationStage::DownloadingWeights,
+                                     std::memory_order_relaxed);
+            else if ( stage == "register" || stage == "complete" )
+                progress.stage.store(StemSeparationStage::Registering,
+                                     std::memory_order_relaxed);
             // 文件工作线程观察退出，不占用每帧或音频调度线程。
+            // 每个等待周期之后重新检查退出，取消不依赖阶段文件有新内容。
             SDL_Delay(100);
         }
         if ( stop.stop_requested() ) return std::unexpected("已取消部署。");
         // 42 是版本探针不兼容的专用退出码，此时还没有创建环境。
-        if ( code == 42 ) continue;
+        const auto status = readStemWorkerProgress(progressPath);
+        if ( code == 42 || status == "unsupported" ) {
+            // 各候选共用暂存根，不能把上个解释器的版本判定留给下次。
+            // 清理失败则终止，后续候选必须从没有既有标记的状态开始。
+            std::filesystem::remove(progressPath, error);
+            if ( error ) return std::unexpected("无法清理部署阶段文件。");
+            continue;
+        }
+        // Windows 隐藏启动不报告退出状态，只有完成标记能通过验证。
         // 真正安装或下载失败时停止，不用别的解释器覆盖失败现场。
-        if ( code != 0 ) {
+        // 早退、崩溃和缺少标记统一走安装错误，不能写入可用模型绑定。
+        if ( code != 0 || status != "complete" ) {
             return std::unexpected(
                 "部署失败。请检查网络、磁盘空间及 Python venv 支持。");
         }
         // 后端成功后仍走绑定校验。半成品与错误型号都不能发布到界面。
+        // 复核模型 ID 和实际环境路径，暂存标记本身不足以发布。
         auto bound = bindStemModel(entry, targetArg);
         if ( bound ) {
             // 归属凭证让未来更换安装器版本后仍能识别本次部署。
             Config::StagedOutputFile receipt(destination / MODEL_RECEIPT);
             receipt.stream() << entry.id;
+            // 凭证提交用于后续卸载判断，本次绑定仍由完整清单和可用环境确立。
             static_cast<void>(receipt.commit());
         }
         return bound;

@@ -7,7 +7,6 @@
 #include <expected>
 #include <optional>
 #include <shared_mutex>
-#include <stop_token>
 #include <string>
 
 namespace MMM::UI
@@ -140,10 +139,13 @@ bool saveStemModelBinding(const StemCatalogEntry& entry,
 std::expected<BoundStemModel, std::string> bindStemModel(
     const StemCatalogEntry& entry, const std::string& directory);
 
+/// @brief 部署与分离共用作业状态，由主窗口呈现。
+struct StemSeparationProgress;
+
 /// @brief 在所选父目录中部署模型，成功后返回可直接绑定的结果。
 /// @param parent 用户选择的已有父目录，部署器在其中排他创建预设子目录。
 /// @warning 阻塞文件任务。创建的虚拟环境为该模型目录私有。
 std::expected<BoundStemModel, std::string> deployStemModel(
     const StemCatalogEntry& entry, const std::string& parent,
-    std::stop_token stop);
+    StemSeparationProgress& progress);
 }  // namespace MMM::UI
