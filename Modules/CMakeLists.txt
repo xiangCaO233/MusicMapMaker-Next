@@ -14,6 +14,8 @@ add_subdirectory("Config")
 add_subdirectory("MMM")
 add_subdirectory("Runtime")
 add_subdirectory("Network")
+# MCP 协议在应用之前注册，可独立构建并验证授权快照的读取契约。
+add_subdirectory("Mcp")
 # Game 组合编辑器运行逻辑与 UI，Audio 在其后注册独立媒体服务。
 add_subdirectory("Game")
 add_subdirectory("Audio")

@@ -1,0 +1,13 @@
+# 谱面 MCP 协议目标独立于编辑器 UI 和传输。调用者通过当前授权范围提供快照， 协议测试不需要启动编辑器、访问用户目录或打开端口。
+add_library(BeatmapMcp STATIC src/Protocol.cpp)
+# 编辑器接入只依赖 include/mcp 下的领域和协议契约。
+target_include_directories(BeatmapMcp
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# 公共接口只见 JSON 前置声明，具体序列化由实现和测试各自引入。
+target_link_libraries(BeatmapMcp PUBLIC 3rd_nlohmann_json)
+
+# 协议用例沿用 Network 套件的分派器，避免为小型模块增加完整测试程序。 单个用例仍可用 CTest 的名称筛选，且不需要网络环境。
+mmm_add_test_executable(Mcp BeatmapMcpProtocolTest tests/ProtocolTest.cpp)
+target_link_libraries(BeatmapMcpProtocolTest PRIVATE BeatmapMcp)
+mmm_register_test_case(NAME BeatmapMcpProtocolTest COMMAND
+                       BeatmapMcpProtocolTest)

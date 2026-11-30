@@ -2,6 +2,12 @@
 
 **状态：设计提案。** 盘点基线为主仓 `2d23edb3`。目标使用场景是作者选定当前谱面和一个乐句，让模型听这一段音乐，阅读前后段的写法，提出可以比较的编排，最后由同一编辑器执行、试听和撤销。自动写谱也走相同的提案与提交路径，作者可以预先授权指定谱面、区间和操作类型。
 
+## 当前实现
+
+`feat/beatmap-mcp` 先落地独立的 C++ 协议核心。采用 MCP 2026-07-28 的逐请求元数据与 `server/discover`，先支持版本错误、探活、工具发现和只读 `chart_context`。工具目录与调用共用注册表。谱面上下文由调用方按本次授权提供同一版快照，包含谱面 ID、打开实例、标题、玩家轨道数和可选修订。领域输出单独用 `schemaVersion` 版本化。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+
+`BeatmapMcpProtocolTest` 在无端口、无用户配置的情况下验证协议往返、空权限和错误结果。下一批接编辑器的快照发布与实例授权，再接回环 Streamable HTTP。外部客户端互通、旧版握手兼容、读谱分页、媒体和可撤销写入由各自阶段验收。
+
 ## 一、现有编辑面与接入顺序
 
 当前 `LogicCommand` 有 **92 个变体**。其中开始、更新、结束拖动各占一个，房间确认和视口更新也在其中。反过来，测 BPM、检查重叠和格式写出还有独立入口。估算协议规模应统计作者能表达的意图、读取的数据和可验证的写入结果。下表按这个口径盘点。阶段编号见末节。[命令全集](../Modules/Game/Common/include/common/LogicCommandFwd.h) · [命令载荷](../Modules/Game/Common/include/common/LogicCommands.h) · [编辑菜单和工具入口](../Modules/Game/UI/src/ui/imgui/menu/actions)
@@ -127,7 +133,7 @@ MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端�
 | `edit_commit` / `edit_result` | 计划 ID、请求键 → 结果、新修订、对象映射及历史条目 | 逻辑线程；支持断线查询 |
 | `chart_export` | 已授权目标、格式、选项、基线 → 预检或产物任务 | 工程服务；单独授权文件写入 |
 
-工具数量可以保持稳定。每个操作族单独发布版本化 JSON Schema，以带判别字段的联合类型表达参数，例如 `note.create`、`hold.resize`、`selection.mirror`、`timing.insert`、`polyline.replace_path`。查询目录返回当前格式、版本和权限允许的子集。schema 中登记单位、必填字段、批量上限、失败码、撤销语义与样例；从同一注册表生成工具描述、校验与覆盖清单。只读资源可承载长结果，核心工具保留分页读取路径。SDK 与实现语言在 S0 按客户端互通、包体积和三平台可分发性选定。[MCP 工具契约参考](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+工具数量可以保持稳定。每个操作族单独发布版本化 JSON Schema，以带判别字段的联合类型表达参数，例如 `note.create`、`hold.resize`、`selection.mirror`、`timing.insert`、`polyline.replace_path`。查询目录返回当前格式、版本和权限允许的子集。schema 中登记单位、必填字段、批量上限、失败码、撤销语义与样例；从同一注册表生成工具描述、校验与覆盖清单。只读资源可承载长结果，核心工具保留分页读取路径。SDK 与实现语言在 S0 按客户端互通、包体积和三平台可分发性选定。[MCP 工具契约参考](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 
 ## 四、编辑契约与一致性
 

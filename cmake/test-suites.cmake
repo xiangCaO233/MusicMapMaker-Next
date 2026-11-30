@@ -18,11 +18,14 @@ function(mmm_test_suite_name MODULE_NAME TARGET_NAME RESULT_VARIABLE)
     # 基础测试保持较轻的业务依赖闭包。
   elseif(
     MODULE_NAME STREQUAL "Network"
+    OR MODULE_NAME STREQUAL "Mcp"
     OR MODULE_NAME STREQUAL "Collaboration"
     OR MODULE_NAME STREQUAL "CollaborationServer")
-    # 联机客户端和服务端的测试共享一个程序，但仍逐条在独立进程执行。
+    # 联机与 MCP 协议用例共用测试程序，仍逐条通过 CTest 启动独立进程。
+
+    # MCP 用例只进程内调用协议分派，不需要真实监听端口。
     set(SUITE_GROUP Network)
-    # 网络测试的端口与全局状态仍通过进程边界隔离。
+    # 共享套件目标不影响每条用例各自的配置根。 网络测试的端口与全局状态仍通过进程边界隔离。
   else()
     # 其他模块沿用目录分组，方便定位链接冲突和测试失败。
     set(SUITE_GROUP "${MODULE_NAME}")
