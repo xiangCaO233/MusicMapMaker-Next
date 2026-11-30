@@ -16,7 +16,8 @@ namespace MMM::Mcp
 ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ProjectChartsReader         project,
                                      ChartTimelineReader         timeline,
-                                     Editor::ProjectMediaReaders media = {});
+                                     Editor::ProjectMediaReaders media = {},
+                                     Editor::ProjectStemActions  stems = {});
 
 /// @brief 构造活动谱面上下文工具，同一次实例装配共享回调。
 /// @pre reader 由装配器创建并保持非空，内部回调允许为空以报告不可用。
@@ -49,4 +50,13 @@ std::unique_ptr<const Tool> makeAudioStemsTool(
 std::unique_ptr<const Tool> makeAudioSliceTool(
     Editor::ProjectMediaReader reader);
 
+/// @brief 声部模型目录工具，查询能力独立于提交。
+std::unique_ptr<const Tool> makeStemModelsTool(
+    Editor::ProjectMediaReader reader);
+/// @brief 声部分离提交工具，发现注解反映部署和缓存写入。
+std::unique_ptr<const Tool> makeStemStartTool(
+    Editor::ProjectMediaReader reader);
+/// @brief 通过实例内任务 ID 查询部署或分离阶段。
+std::unique_ptr<const Tool> makeStemStatusTool(
+    Editor::ProjectMediaReader reader);
 }  // namespace MMM::Mcp

@@ -2,6 +2,9 @@
 
 #include "logic/ProjectMediaService.h"
 #include "runtime/AppThreadPool.h"
+#ifndef __ANDROID__
+#    include "ui/StemAutomation.h"
+#endif
 
 #include <ice/thread/ThreadPool.hpp>
 #include <sol/sol.hpp>
@@ -57,12 +60,16 @@ Json readArguments(const sol::optional<sol::table>& args)
                              "resourceKey",
                              "startSeconds",
                              "endSeconds",
-                             "stemIds" } ) {
+                             "stemIds",
+                             "modelId",
+                             "jobId",
+                             "deployIfMissing" } ) {
         const sol::object value = args->raw_get<sol::object>(key);
         if ( !value.valid() ) continue;
         // 使用真实 Lua 类型，避免自动数字转换导致 Lua 和 MCP 的参数行为分叉。
         switch ( value.get_type() ) {
         case sol::type::string: result[key] = value.as<std::string>(); break;
+        case sol::type::boolean: result[key] = value.as<bool>(); break;
         case sol::type::number: result[key] = value.as<double>(); break;
         // 散列键、混合类型与稀疏数组不会成为有效声部列表。
         case sol::type::table:
@@ -163,6 +170,12 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
     bind("chart_settings", Logic::readChartSettings);
     bind("audio_list_stems", Logic::readAudioStems);
     bind("audio_slice", Logic::readAudioSlice);
+#ifndef __ANDROID__
+    // 作业仍由插件用户动作提交；接受后的 jobId 可跨后续动作查询。
+    bind("audio_list_separation_models", readStemModels);
+    bind("audio_start_separation", startStemAutomation);
+    bind("audio_separation_status", readStemAutomation);
+#endif
 
     api.set_function("project_media_status", [&lua, &actionActive, slot] {
         // 避免声明式绘制反复构造大型 Lua 对象或消费动作的结果。

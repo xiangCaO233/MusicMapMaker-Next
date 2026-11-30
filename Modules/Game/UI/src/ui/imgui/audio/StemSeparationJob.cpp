@@ -1,4 +1,5 @@
 #include "StemSeparationJob.h"
+#include "StemModelCatalog.h"
 
 #ifndef __ANDROID__
 #    include "StemSeparationWorker.h"
@@ -169,9 +170,19 @@ std::expected<StemSeparationModel, std::string> readStemSeparationModel(
 
 namespace
 {
-/// @brief 主窗口持有当前作业；后台只访问各自捕获的作业对象。
-/// @details 只有 UI 线程更换本指针。窗口关闭后仍由它保留模态，
-/// 因此无需把进度绑定到某个 Dock 标签或复用控制器的生命周期。
+/// @brief 保证任意时刻最多有一个手动或外部作业占用主窗口。
+/// @warning 提交线程争抢，UI 关闭弹窗后释放；用 acquire/release
+/// 串联先后两项作业。
+std::atomic_flag progressOccupied;
+/// @brief 将非 UI 线程提交的单个作业交给帧末主视口。
+/// @warning 提交者只在登记时写，UI 只在观察到 pending 后尝试锁。
+std::mutex pendingProgressMutex;
+/// @brief 受 pendingProgressMutex 保护的待显示对象。
+std::shared_ptr<StemSeparationProgress> pendingProgress;
+/// @brief 低频边沿通知，空闲帧无需进入互斥区。
+/// @warning 提交线程 release 发布，UI acquire 观察是否有待移交的作业。
+std::atomic<bool> progressPending{ false };
+/// @brief 主窗口独占当前模态的显示引用，工作线程只修改对象中的进度。
 std::shared_ptr<StemSeparationProgress> activeProgress;
 
 /// @brief 仅 UI 线程持有的分离资源历史，限制到最近一分钟。
@@ -315,21 +326,19 @@ SDL_Process* startStemWorker(const char* const* args)
 
 /// @brief 创建独立任务状态，前一个任务收尾后才接收下一份请求。
 /// @return 当前任务尚未结束时返回空，避免其他作业抢占已有模态。
-/// @warning UI 控制线程的低频动作，后台只在自己的副本上写阶段。
+/// @warning 提交线程可以是 UI、MCP 或 Lua 文件任务；不访问 ImGui 上下文。
 std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress(
     StemJobKind kind)
 {
-    // 其他面板也可以发起作业，先取得全局资格才提交后台执行。
-    if ( activeProgress ) return {};
-    // 每份作业有独立的取消源，前次完成或取消不能传递到新任务。
-    activeProgress = std::make_shared<StemSeparationProgress>(kind);
-    if ( kind == StemJobKind::Separation ) {
-        // 新分离任务从空历史开始，避免前一首歌的负载混入当前图。
-        resourceHistory.m_size      = 0;
-        resourceHistory.m_startedAt = ImGui::GetTime();
-        resourceHistory.m_nextRead  = 0.0;
-    }
-    return activeProgress;
+    // 预留只做一次原子操作。竞争者不会进入互斥区，也不会影响已有取消令牌。
+    if ( progressOccupied.test_and_set(std::memory_order_acquire) ) return {};
+    // 手工提交来自图形线程，外部可来自另一线程，两者使用同一个待接管槽。
+    auto progress = std::make_shared<StemSeparationProgress>(kind);
+    // 只有取得全局资格的提交者能写待办槽，渲染器在帧末接管显示。
+    const std::scoped_lock lock(pendingProgressMutex);
+    pendingProgress = progress;
+    progressPending.store(true, std::memory_order_release);
+    return progress;
 }
 
 /// @brief 主视口内显示阶段和取消动作，任务真正结束时关闭。
@@ -339,19 +348,38 @@ std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress(
 /// @warning UI 热路径；读取阶段、停止源和限频资源样本，不访问外部进程。
 void renderStemSeparationProgress(float dpiScale)
 {
-    // 借用 UI 线程拥有的对象。状态更新时后台不访问全局指针；
-    // 不在每一次渲染中复制共享引用。
+    // 进度条的常态渲染只借用当前对象，排队的引用从提交线程单向移动至 UI。
+    // 允许错过一帧，避免等待外部工具线程归还互斥区。
+    if ( !activeProgress && progressPending.load(std::memory_order_acquire) ) {
+        // 提交尚未释放锁时下一帧再显示。空闲帧和稳定显示期间不检查该锁。
+        const std::unique_lock lock(pendingProgressMutex, std::try_to_lock);
+        if ( lock.owns_lock() ) {
+            activeProgress = std::move(pendingProgress);
+            progressPending.store(false, std::memory_order_relaxed);
+            // 新作业的采样从空历史开始，部署转入分离时也只显示本次数据。
+            resourceHistory.m_size      = 0;
+            resourceHistory.m_startedAt = ImGui::GetTime();
+            resourceHistory.m_nextRead  = 0.0;
+        }
+    }
     auto* job = activeProgress.get();
     if ( !job ) return;
     const auto stage = job->stage.load(std::memory_order_relaxed);
-    // 两种作业使用同一个固定 ID，标题和工序文字可以独立变化。
-    const bool  deploying = job->kind == StemJobKind::Deployment;
+    // 阶段与类别只读取一次。同一外部作业可在一个模态内从部署切换到分离。
+    // PreparingDeployment 在自动部署前发布，模型已绑定时直接进入分离阶段。
+    // 部署阶段范围与工序表对应，分离标签继续使用原先的枚举编号。
+    const bool deploying = (stage >= StemSeparationStage::PreparingDeployment &&
+                            stage <= StemSeparationStage::Registering) ||
+                           (stage == StemSeparationStage::Preparing &&
+                            job->kind == StemJobKind::Deployment);
     const char* title = deploying ? "模型部署进度###MainStemSeparationProgress"
                                   : "声部分离进度###MainStemSeparationProgress";
     const bool  finished = stage == StemSeparationStage::Finished;
     // 立即失败或投递被拒绝的作业可能在初次绘制前已经结束。
     // 完成状态只负责关闭现有弹窗，不为极短的作业额外闪出一个原生窗口。
     // 新作业从帧末全局入口打开，即使它的配置面板被关闭也能继续观察和取消。
+    // 部署转入分离时仍使用同一 ImGui ID，在交界处不解锁主窗口。
+    // 用户的取消信号由原作业继续持有，阶段切换不会分配新令牌。
     if ( !finished && !ImGui::IsPopupOpen(title) ) ImGui::OpenPopup(title);
     // 在主视口居中，独立的停靠控制器不会成为进度框的平台窗口。
     // 定位按主视口坐标请求，跨显示器停靠时不使用控制器的 DPI 坐标。
@@ -384,7 +412,8 @@ void renderStemSeparationProgress(float dpiScale)
                 // 部署和分离共享准备状态，之后按各自的工序编号。
                 // 工序编号与弹窗文案一一对应，后台可以跨过瞬时阶段。
                 const auto current =
-                    stage == StemSeparationStage::Preparing
+                    (stage == StemSeparationStage::Preparing ||
+                     stage == StemSeparationStage::PreparingDeployment)
                         ? 0U
                         : static_cast<unsigned>(stage) -
                               static_cast<unsigned>(
@@ -420,7 +449,11 @@ void renderStemSeparationProgress(float dpiScale)
     }
     // 已完成的结果仍可在控制器的 future 中读取，释放本指针不影响其结果。
     // 后台的最终阶段在本次读取后发生时，下帧会关闭并释放模态。
-    if ( finished ) activeProgress.reset();
+    if ( finished ) {
+        activeProgress.reset();
+        // 只有在实际关闭模态后才允许下一项任务预留同一窗口。
+        progressOccupied.clear(std::memory_order_release);
+    }
 }
 
 /// @brief 生成当前作业的参数，等待推理结束再打开完整声部。
@@ -597,6 +630,43 @@ std::expected<Audio::StemPlaybackMix, std::string> runStemSeparation(
     if ( mix.settingsPath.empty() && stop.stop_requested() )
         return std::unexpected("已取消分离。");
     return mix;
+}
+/// @brief 复用手动与外部分离对模型、源缓存和播放发布的事务边界。
+/// @details 文件事务在模型文件锁内完成。获取源锁失败时不等待其他分离或删除。
+/// @warning 仅文件池调用，解码池单独执行 PCM 准备。
+std::expected<bool, std::string> separateAndPublishStems(
+    const StemSeparationModel& model, const std::string& source,
+    const StemSeparationEnvironment& environment, ice::ThreadPool& decodePool,
+    StemSeparationProgress& progress, Audio::StemPlaybackSource& playback)
+{
+    // 保持模型文件在推理与发布期间可用。模型目录删除会看到同一锁，竞争立即失败。
+    const auto modelLock = tryLockStemModelFiles();
+    if ( !modelLock ) return std::unexpected("正在卸载模型，请稍后分离。");
+    // 缓存清理与同源发布序列化。推理失败或取消不会替换内存中的调音台。
+    const auto cacheLock = playback.tryLockCache();
+    if ( !cacheLock ) return std::unexpected("此音轨已有分离或清理任务。");
+    auto result = runStemSeparation(model,
+                                    source,
+                                    environment.python,
+                                    environment.backend,
+                                    environment.cpu,
+                                    decodePool,
+                                    progress,
+                                    playback.mix()->useStems);
+    // 推理失败的清单不能替换已有混音。只有完全解码的结果才进入发布阶段。
+    if ( !result ) return std::unexpected(std::move(result.error()));
+    // 磁盘已经提交时，迟到的取消不能让调音台和磁盘选择指向不同代次。
+    // 持久化失败但仍可使用的内存结果，在发布之前继续响应取消。
+    const bool stored = !result->settingsPath.empty();
+    if ( !stored && progress.stop.stop_requested() )
+        return std::unexpected("已取消分离。");
+    // 推理期间的试听切换仍由用户选择。新声部只替换结果目录。
+    result->useStems = playback.mix()->useStems;
+    if ( !playback.publish(std::move(*result)) )
+        return std::unexpected("无法准备分轨播放。");
+    // 已发布的混音通过同源设置队列写出，保持推子编辑与保存顺序一致。
+    playback.queueSettingsSave();
+    return stored;
 }
 }  // namespace MMM::UI
 #endif

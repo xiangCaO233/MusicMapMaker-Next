@@ -27,11 +27,11 @@ Json Tool::definition() const
     auto required = requiredParameters();
     // JSON Schema 只在需要表达非空的必填集合时增加 required。
     if ( !required.empty() ) schema["required"] = std::move(required);
-    // 只读注解归属于服务所有工具的共同契约。
+    // 注解来自各工具的声明，禁止把部署或分离等写任务广告为只读。
     return { { "name", m_name },
              { "description", m_description },
              { "inputSchema", std::move(schema) },
-             { "annotations", { { "readOnlyHint", true } } } };
+             { "annotations", { { "readOnlyHint", m_readOnly } } } };
 }
 
 /// @brief 同时支持结构化内容和只消费文本内容的客户端。

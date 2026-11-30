@@ -354,3 +354,12 @@ if status.state == "success" and status.tool == "audio_slice" then
     local riff, sample_rate = status.wav:sub(1, 4), status.result.sampleRate
 end
 ```
+
+
+## 委托主音轨声部分离
+
+桌面工具插件可通过 `api.audio_list_separation_models()` 读取预设，选定能输出所需声部的模型后，在 `on_action` 中调用 `api.audio_start_separation({resourceKey = key, modelId = "scnet", stemIds = {"bass", "drums"}})`。下一次用户动作调用 `api.project_media_status()`，在 `result.jobId` 取得已接受任务的 ID。
+
+通过 `api.audio_separation_status({jobId = id})` 发起一次状态查询，再通过 `api.project_media_status()` 领取。领取完成的状态查询结果会释放插件的短任务槽，长期部署与分离继续由编辑器管理。成功后按同一个主音轨键查询声部或切片。部署默认允许，可传 `deployIfMissing = false` 仅使用已有绑定。
+
+部署、分离进度和用户取消都在 MMM 主窗口。模型目录字段、任务阶段和终态见 [MCP 声部任务文档](../beatmap-mcp-roadmap.md#委托-mmm-部署模型并分离主音轨)。

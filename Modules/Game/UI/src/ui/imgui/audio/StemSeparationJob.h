@@ -66,6 +66,7 @@ enum class StemSeparationStage {
     Validating,
     Decoding,
     Saving,
+    PreparingDeployment,
     CreatingEnvironment,
     InstallingDependencies,
     DownloadingWeights,
@@ -95,9 +96,17 @@ struct StemSeparationProgress {
 };
 
 /// @brief 预留主窗口唯一的分离模态框，已有任务时返回空。
-/// @warning 只从点击事件调用；返回的所有权覆盖后台作业生命周期。
+/// @warning 控制入口或外部作业提交线程调用；返回值保活后台作业状态。
 std::shared_ptr<StemSeparationProgress> beginStemSeparationProgress(
     StemJobKind kind = StemJobKind::Separation);
+
+/// @brief 分离并发布到共享调音台，保留执行期间调整的试听模式。
+/// @return 成功值表示是否写入持久缓存；失败时保留原来已发布的混音。
+/// @warning 后台文件线程；模型文件锁与源缓存锁以固定顺序获取。
+std::expected<bool, std::string> separateAndPublishStems(
+    const StemSeparationModel& model, const std::string& source,
+    const StemSeparationEnvironment& environment, ice::ThreadPool& decodePool,
+    StemSeparationProgress& progress, Audio::StemPlaybackSource& playback);
 
 /// @brief 启动桌面后台作业，Windows 上禁止创建控制台窗口。
 /// @warning 调用端需用完成标记确认结果，Windows 后台启动不会报告退出码。

@@ -148,10 +148,85 @@ int checkTimeline(const Json&                   definitions,
 }
 }  // namespace
 
+namespace
+{
+/// @brief 验证桌面任务能力单独装配、提交有副作用标注、状态查询独立返回。
+/// @return 非零值定位模型工具发现、提交回包和轮询契约中的失配。
+int verifyStemAutomationTools()
+{
+    // 由测试宿主明确注入任务能力，加载真实套接字、模型或依赖无需参与此测试。
+    // 报告的部署阶段独立于供客户端发现的四个谱面入口和四个音频读取入口。
+    const auto registry = MMM::Mcp::makeBeatmapToolRegistry(
+        {},
+        {},
+        {},
+        {},
+        { [](const Json&) -> MMM::Editor::ProjectMediaResult {
+             return { { { "models", Json::array() } }, {} };
+         },
+          [](const Json& args) -> MMM::Editor::ProjectMediaResult {
+              // 夹具仅检查工具保留请求选择，生产路径通过编辑器单独校验模型与声部。
+              if ( args.value("modelId", "") != "scnet" ||
+                   args["stemIds"] != Json::array({ "bass" }) )
+                  return { { { "error", "Unexpected model selection." } }, {} };
+              // 固定任务 ID 表示服务可以立即回包；结束请求不等价于任务已完成。
+              return { { { "jobId", "7" }, { "state", "accepted" } }, {} };
+          },
+          // 轮询应取得原 ID，测试不允许无参时隐式查询最后一次任务。
+          [](const Json& args) -> MMM::Editor::ProjectMediaResult {
+              return { { { "jobId", args["jobId"] },
+                         { "state", "running" },
+                         { "phase", "downloadingWeights" } },
+                       {} };
+          } });
+    // 检查工具自身的发现属性。提交有部署和缓存副作用，读取进度仍是查询。
+    // 之前发布的工具顺序必须保持，以免影响已有客户端缓存目录。
+    const auto list = registry.list();
+    // 原只读工具保有发现顺序。仅追加的提交操作具有写入副作用。
+    if ( list.size() != 11 ||
+         list[8]["name"] != "audio_list_separation_models" ||
+         list[9]["name"] != "audio_start_separation" ||
+         list[9]["annotations"]["readOnlyHint"] != false ||
+         list[10]["name"] != "audio_separation_status" ||
+         list[10]["annotations"]["readOnlyHint"] != true )
+        return 28;
+    const auto call = [&](std::string_view name, const Json& args) {
+        // 通过正常协议分派，完成的 HTTP 工具调用仍可返回后台任务正在执行。
+        const auto input =
+            request("tools/call", { { "name", name }, { "arguments", args } });
+        return MMM::Mcp::dispatch(input.dump(), registry)["result"];
+    };
+    // 将模型目录键和精确声部 ID 送过 JSON，再由夹具核对收到的参数。
+    // 测试选择单轨，防止注册层把非空数组重写成全模型默认输出。
+    const auto start = call("audio_start_separation",
+                            { { "resourceKey", "3:audio" },
+                              { "modelId", "scnet" },
+                              { "stemIds", Json::array({ "bass" }) } });
+    // 工具层接受只意味着作业入队成功，不等待远端权重下载。
+    // 结果可由同一个客户端轮询，也可以释放 HTTP 后换新连接。
+    if ( start["isError"] != false ||
+         start["structuredContent"]["jobId"] != "7" ||
+         start["structuredContent"]["state"] != "accepted" )
+        return 29;
+    // 独立工具调用中查询，确认状态不会被视为前一次传输的流式尾包。
+    // 夹具模拟当前仍在部署，让回包与原任务 ID 一起返回。
+    const auto status = call("audio_separation_status", { { "jobId", "7" } });
+    // 阶段协议使用稳定字符串，避免向外暴露 UI 的本地化显示文案。
+    if ( status["structuredContent"]["jobId"] != "7" ||
+         status["structuredContent"]["phase"] != "downloadingWeights" )
+        return 30;
+    // 全组发现和两次独立调用均成功，现有只读夹具随后继续执行。
+    return 0;
+}
+}  // namespace
+
 /// @brief 通过实际 JSON 入口验证只读工具发现、结果及错误语义。
 /// @details 谱面来源使用计数回调。通过次数判断参数无效时不会访问会话。
 int main()
 {
+    // 有无自动化能力分别构造实例，只读 夹具中的八个发现项仍需覆盖。
+    // 之后的既有测试继续验证该实例不含未注入的写任务。
+    if ( const int failed = verifyStemAutomationTools() ) return failed;
     // 计数同时判定非法请求是否绕过校验进入谱面接口。
     int  reads     = 0;
     bool available = true;

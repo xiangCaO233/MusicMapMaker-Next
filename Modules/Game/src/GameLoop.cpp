@@ -20,6 +20,8 @@
 #    include "logic/ChartReadService.h"
 #    include "logic/ProjectMediaService.h"
 #    include "mcp/LoopbackServer.h"
+// 桌面实例掌管声部作业生命周期，与本机 MCP 同时装配。
+#    include "ui/StemAutomation.h"
 #    include <charconv>
 #    include <cstdlib>
 #    include <string_view>
@@ -285,7 +287,11 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
                                 { Logic::readProjectResources,
                                   Logic::readChartSettings,
                                   Logic::readAudioStems,
-                                  Logic::readAudioSlice });
+                                  Logic::readAudioSlice },
+                                // 声部任务单独注入，谱面的读取器仍保持原职责。
+                                { UI::readStemModels,
+                                  UI::startStemAutomation,
+                                  UI::readStemAutomation });
         // 令牌由本机启动器配置并随每次实例更新，完整值从不写日志。
         if ( const char* token = std::getenv("MMM_MCP_TOKEN");
              token && *token ) {
@@ -409,6 +415,8 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
 #ifndef __ANDROID__
         // 首先停用实例授权并回收请求线程，随后才能关停编辑器会话。
         mcp.stop();
+        // 已入队的 Lua 声部任务也不能继续部署，尽早通知外部进程取消。
+        UI::stopStemAutomation();
 #endif
         // 停止逻辑线程
         Logic::EditorEngine::instance().stop();

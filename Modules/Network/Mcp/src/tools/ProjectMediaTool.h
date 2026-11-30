@@ -13,9 +13,10 @@ public:
     /// @brief 保存固定工具名称、描述及该实例拥有的只读入口。
     /// @param name 工具发现和调用使用的稳定标识。
     /// @param description 面向客户端的描述。
-    /// @param reader 当前实例的只读读取器。
+    /// @param reader 当前实例的应用层入口。
+    /// @param readOnly 传入工具的发现注解，由实际副作用决定。
     ProjectMediaTool(std::string_view name, std::string_view description,
-                     Editor::ProjectMediaReader reader);
+                     Editor::ProjectMediaReader reader, bool readOnly = true);
 
     /// @brief 执行共享读取器，将二进制 WAV 加入独立的 MCP 音频块。
     /// @return 标准工具结果；错误结果不会携带部分 WAV。

@@ -16,7 +16,8 @@ namespace MMM::Mcp
 ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ProjectChartsReader         project,
                                      ChartTimelineReader         timeline,
-                                     Editor::ProjectMediaReaders media)
+                                     Editor::ProjectMediaReaders media,
+                                     Editor::ProjectStemActions  stems)
 {
     // 共享只发生在实例装配时，请求执行只借用回调，不复制引用计数。
     // 元数据查询和物件查询观察同一个回调状态，包括有状态的测试来源。
@@ -33,6 +34,14 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
     tools.push_back(makeChartSettingsTool(std::move(media.m_settings)));
     tools.push_back(makeAudioStemsTool(std::move(media.m_stems)));
     tools.push_back(makeAudioSliceTool(std::move(media.m_slice)));
+    // 任务能力由桌面宿主独立注入。只读协议实例仍保有原有发现集合。
+    // 整组能力同时注入后才公开，避免客户端接纳任务后无法查询完成状态。
+    // 通过不同实例观察目录，提交和读请求可拥有各自独立的依赖。
+    if ( stems.m_models && stems.m_start && stems.m_status ) {
+        tools.push_back(makeStemModelsTool(std::move(stems.m_models)));
+        tools.push_back(makeStemStartTool(std::move(stems.m_start)));
+        tools.push_back(makeStemStatusTool(std::move(stems.m_status)));
+    }
     // 装配后注册表只接收抽象实例，无须理解注入的读模型。
     return ToolRegistry(std::move(tools));
 }

@@ -9,7 +9,8 @@
 namespace MMM::Editor
 {
 struct ProjectMediaReaders;
-}
+struct ProjectStemActions;
+}  // namespace MMM::Editor
 
 namespace MMM::Mcp
 {
@@ -18,10 +19,12 @@ namespace MMM::Mcp
 class LoopbackServer
 {
 public:
-    /// @brief 绑定该实例的只读谱面提供者。
+    /// @brief 绑定该实例的谱面读取器及允许的声部任务。
     LoopbackServer(ChartReader reader, ProjectChartsReader projectCharts,
                    ChartTimelineReader         timeline,
-                   Editor::ProjectMediaReaders media);
+                   Editor::ProjectMediaReaders media,
+                   /// 声部任务集合由宿主选择是否提供。
+                   Editor::ProjectStemActions stems);
 
     /// @brief 停止接受连接并收回工作线程。
     ~LoopbackServer();

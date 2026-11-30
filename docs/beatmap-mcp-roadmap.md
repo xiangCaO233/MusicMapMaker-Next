@@ -8,9 +8,9 @@
 
 MCP 适配器位于 `Modules/Network/Mcp`，使用独立的 `BeatmapMcp` 构建目标。由应用把谱面读取回调接到 MCP 服务，Lua 插件直接调用同一谱面读取服务。
 
-`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。谱面、资源和音频工具见下文。`chart_query` 单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和授权凭据。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。谱面、资源和音频工具见下文。`chart_query` 单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
-### 启动只读 MCP
+### 启动本机 MCP
 
 用一次新的 32 字节随机令牌启动桌面应用，客户端配置相同的 `Authorization: Bearer …`。可使用以下 POSIX 示例，也可在启动器中设置同名环境变量。端口可省略，由系统分配，应用日志中的 `MCP endpoint` 给出真实地址。启动另一个编辑器实例时单独生成令牌。
 
@@ -19,7 +19,7 @@ token=$(openssl rand -hex 32)
 MMM_MCP_TOKEN="$token" MMM_MCP_PORT=17863 MusicMapMaker-Next
 ```
 
-连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、任意文件访问与写操作仍对应各自后续阶段。
+连接 `http://127.0.0.1:17863/mcp`，传输选 Streamable HTTP，客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环，拒绝浏览器 Origin。退出编辑器即结束本次实例授权。客户端的 OAuth 界面、旧版初始化握手、远程连接、任意文件访问与谱面写入仍对应各自后续阶段。
 
 HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预算只用于发往服务的请求，工具返回的 JSON 或 SSE 结果可以更大。
 
@@ -49,6 +49,24 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 ```json
 {"name":"audio_slice","arguments":{"resourceKey":"<主音轨键>","startSeconds":12,"endSeconds":20,"stemIds":["vocals","drums"]}}
+```
+
+### 委托 MMM 部署模型并分离主音轨
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `audio_list_separation_models` | 空对象 | `models`，每项含 `modelId`、`name`、支持的 `stemIds`、`primaryStemId`（有专门训练目标时）、适用说明 `strengths` 和本机绑定状态 `bound`。 |
+| `audio_start_separation` | `resourceKey`、`modelId`、非空 `stemIds`，可选 `deployIfMissing`（默认 true） | 验证后立即返回 `{jobId, state: "accepted"}`，随后后台部署和分离。 |
+| `audio_separation_status` | `jobId` | 运行时为 `running` 或 `cancelling`，附 `phase`。终态为 `succeeded`、`failed` 或 `cancelled`；成功附 `modelId`、`modelKey`、`resourceKey`、`requestedStemIds`、实际产出 `stemIds` 及缓存状态，失败或取消附 `message`。 |
+
+先选主音轨，再从模型目录选出覆盖所需声部的预设。同一请求使用一个模型，选择的声部必须由该模型输出。MMM 保存该模型完整的分离结果，方便音频控制器和后续查询复用。例如分离贝斯与鼓后，可以把同一个 `resourceKey` 交给 `audio_list_stems`，再挑任意组合调用 `audio_slice`。
+
+已有本机绑定优先复用。模型未绑定且允许部署时，MMM 在自身配置目录的 `stem-models/<modelId>` 下创建独立虚拟环境，并保存经校验的绑定。调用方只选择内置预设，目录、权重地址与解释器由 MMM 管理。已有绑定损坏会返回错误，以便在音频控制器中修复绑定。若本机缺少受支持的 Python，部署会报告原因。
+
+部署和分离共用主窗口的进度模态，与手动任务互斥。部署成功后同一模态切换到分离进度，用户可在当前阶段取消。分离期间现有播放模式仍由用户控制，成功后新声部立即进入同一主音轨的调音台。新模型接管当前分离结果，已保存的旧结果仍可在控制器中切换。 同一编辑器实例保留最近 16 项外部任务以便轮询。任务提交有本机写入副作用，谱面本身保持只读。
+
+```json
+{"name":"audio_start_separation","arguments":{"resourceKey":"<主音轨键>","modelId":"scnet","stemIds":["drums","bass"]}}
 ```
 
 ### 谱面目录与查询详情

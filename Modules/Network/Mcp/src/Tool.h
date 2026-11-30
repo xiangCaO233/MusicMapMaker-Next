@@ -11,11 +11,13 @@ namespace MMM::Mcp
 class Tool
 {
 public:
-    /// @brief 设置工具的固定外部名称、描述和当前只读数据源。
+    /// @brief 设置工具的外部名称、描述及是否具有持久化副作用。
     /// @param name 目录和调用共用的稳定标识。
     /// @param description 面向客户端的工具摘要。
-    Tool(std::string_view name, std::string_view description)
-        : m_name(name), m_description(description)
+    /// @param readOnly 是否只查询数据；作业提交需要在发现时准确声明副作用。
+    Tool(std::string_view name, std::string_view description,
+         bool readOnly = true)
+        : m_name(name), m_description(description), m_readOnly(readOnly)
     {
     }
 
@@ -32,7 +34,7 @@ public:
     /// @brief 工具可额外声明参数必填；已有工具默认允许省略。
     virtual nlohmann::json requiredParameters() const;
 
-    /// @brief 在注册表已选定的只读作用域内执行。
+    /// @brief 在注册表已选定的授权作用域内执行。
     /// @details 各实例可使用自己的依赖和参数验证。
     /// 调用仅返回值结果，不保留请求参数或传输连接。
     virtual nlohmann::json invoke(const nlohmann::json& arguments) const = 0;
@@ -50,5 +52,7 @@ private:
     std::string_view m_name;
     /// @brief 展示给调用方的功能描述。
     std::string_view m_description;
+    /// @brief 工具是否只读，调用时不依据注解实施访问控制。
+    bool m_readOnly;
 };
 }  // namespace MMM::Mcp

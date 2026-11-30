@@ -280,6 +280,8 @@ add_library(
   src/ui/imgui/audio/StemModelCatalog.cpp
   src/ui/imgui/audio/StemResourceSampler.cpp
   src/ui/imgui/audio/StemSeparationJob.cpp
+  # 桌面提供 MCP/Lua 声部作业，移动端通过平台条件排除实现。
+  src/ui/imgui/audio/StemAutomation.cpp
   src/ui/imgui/audio/ProjectAudioPreviewControls.cpp
   src/ui/imgui/audio/AudioWaveformView.cpp
   src/ui/imgui/audio/WaveformAnalysis.cpp

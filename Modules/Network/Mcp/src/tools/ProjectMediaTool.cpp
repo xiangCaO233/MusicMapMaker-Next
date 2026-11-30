@@ -47,9 +47,11 @@ std::string encodeAudio(std::string_view bytes)
 /// @details 参数发现由具体工具给出，适配基类不需要知道媒体查询种类。
 ProjectMediaTool::ProjectMediaTool(std::string_view           name,
                                    std::string_view           description,
-                                   Editor::ProjectMediaReader reader)
+                                   Editor::ProjectMediaReader reader,
+                                   bool                       readOnly)
     // 标识与描述来自具体实例的静态文本。独立数据源随同实例销毁。
-    : Tool(name, description), m_reader(std::move(reader))
+    // 写入标注交给基础工具发现逻辑。具体副作用仍由注入能力实施。
+    : Tool(name, description, readOnly), m_reader(std::move(reader))
 {
 }
 

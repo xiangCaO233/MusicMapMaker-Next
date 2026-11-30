@@ -7,7 +7,7 @@
 
 namespace MMM::Editor
 {
-/// @brief 一个只读媒体查询的值结果，脱离项目和音频对象的生命周期。
+/// @brief 媒体查询或任务调用的值结果，脱离项目和音频对象的生命周期。
 struct ProjectMediaResult {
     /// @brief 结构化字段；失败时含 error，适配器据此报告工具错误。
     nlohmann::json m_data;
@@ -18,7 +18,7 @@ struct ProjectMediaResult {
 /// @brief 跨入口共享的切片时长上限，避免单次请求占用整首歌的输出缓冲。
 inline constexpr double MAX_AUDIO_SLICE_SECONDS = 30.0;
 
-/// @brief 编辑器只读媒体入口。参数与结果以 API 字段为单位组织，二进制单独传递。
+/// @brief 编辑器媒体入口。参数与结果以 API 字段为单位组织，二进制单独传递。
 using ProjectMediaReader =
     std::function<ProjectMediaResult(const nlohmann::json&)>;
 
@@ -32,5 +32,14 @@ struct ProjectMediaReaders {
     ProjectMediaReader m_stems;
     /// @brief 指定主音轨的音频切片。
     ProjectMediaReader m_slice;
+};
+/// @brief 声部任务能力可独立注入；只有提供了该能力的宿主才公开任务工具。
+struct ProjectStemActions {
+    /// @brief 查询内置模型及支持的声部。
+    ProjectMediaReader m_models;
+    /// @brief 提交可能创建模型环境和分离缓存的外部任务。
+    ProjectMediaReader m_start;
+    /// @brief 查询任务进度，完成前允许继续使用其他工具。
+    ProjectMediaReader m_status;
 };
 }  // namespace MMM::Editor

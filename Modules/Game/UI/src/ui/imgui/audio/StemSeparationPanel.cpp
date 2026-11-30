@@ -1093,41 +1093,9 @@ private:
                                  progress    = m_progress,
                                  playback    = m_stemSource,
                                  decode]() -> LoadResult {
-            // 所有退出路径都通知主视口收起弹窗，实际结果仍写回原 future。
-            const auto run = [&]() -> LoadResult {
-                const auto stop = progress->stop.get_token();
-                // 按模型文件、音源缓存的顺序尝试取得锁。竞争发生时立即反馈，
-                // 不让等待同一资源的文件作业耗尽执行槽。
-                const auto modelFiles = tryLockStemModelFiles();
-                if ( !modelFiles )
-                    return std::unexpected("正在卸载模型，请稍后分离。");
-                // 同源控制器不能在推理或发布期间删除缓存，也不能并行重复推理。
-                const auto lock = playback->tryLockCache();
-                if ( !lock )
-                    return std::unexpected("此音轨已有分离或清理任务。");
-                auto result = runStemSeparation(model,
-                                                source,
-                                                environment.python,
-                                                environment.backend,
-                                                environment.cpu,
-                                                *decode,
-                                                *progress,
-                                                playback->mix()->useStems);
-                if ( !result )
-                    return std::unexpected(std::move(result.error()));
-                if ( stop.stop_requested() )
-                    return std::unexpected("已取消分离。");
-                // 推理耗时期间用户可能切换播放模式。结果接入时读取最新值，
-                // 避免刚生成的声部强行切走此刻正在播放的原版主轨。
-                result->useStems  = playback->mix()->useStems;
-                const bool stored = !result->settingsPath.empty();
-                // 发布也属于事务，防止删除后安装仍滞留在 future 内的旧结果。
-                if ( !playback->publish(std::move(*result)) )
-                    return std::unexpected("无法准备分轨播放。");
-                playback->queueSettingsSave();
-                return stored;
-            };
-            auto result = run();
+            // 面板与 MCP/Lua 共用发布事务，future 仍承担面板专用的结果领取。
+            auto result = separateAndPublishStems(
+                model, source, environment, *decode, *progress, *playback);
             progress->stage.store(StemSeparationStage::Finished,
                                   std::memory_order_relaxed);
             return result;
