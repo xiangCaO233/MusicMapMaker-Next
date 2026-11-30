@@ -196,6 +196,9 @@ public:
     /// @return 当前工具公开的字段映射，属性上限与执行时共用领域范围。
     virtual Json parameters() const = 0;
 
+    /// @brief 工具可额外声明参数必填；已有工具默认允许省略。
+    virtual Json requiredParameters() const { return Json::array(); }
+
     /// @brief 在注册表已选定的只读作用域内执行。
     /// @details 各实例可使用自己的依赖和参数验证。
     /// 调用仅返回值结果，不保留请求参数或传输连接。
@@ -205,13 +208,17 @@ public:
     /// @return 支持 tools/list 的独立描述对象。
     Json definition() const
     {
-        // 当前全部工具均为只读，并拒绝声明之外的参数。
+        // 所有工具拒绝额外属性；必填项由具体工具声明。
+        Json schema = { { "type", "object" },
+                        { "properties", parameters() },
+                        { "additionalProperties", false } };
+        // 没有必填字段的旧工具保留原有发现形状。
+        auto required = requiredParameters();
+        // JSON Schema 只在需要表达非空的必填集合时增加 required。
+        if ( !required.empty() ) schema["required"] = std::move(required);
         return { { "name", m_name },
                  { "description", m_description },
-                 { "inputSchema",
-                   { { "type", "object" },
-                     { "properties", parameters() },
-                     { "additionalProperties", false } } },
+                 { "inputSchema", std::move(schema) },
                  { "annotations", { { "readOnlyHint", true } } } };
     }
 
@@ -353,13 +360,89 @@ private:
     /// @brief 目录只读能力归本工具所有，生命周期随服务实例结束。
     ProjectChartsReader m_reader;
 };
+/// @details 输入为固定二元选择，计算和场景读取由应用注入的依赖完成。
+/// @brief 从同一授权工程读取指定谱面的节奏或效果，不依赖其他工具实例。
+class ChartTimelineTool final : public Tool
+{
+public:
+    /// @brief 绑定时间线数据源；请求本身只传目录键和类别。
+    explicit ChartTimelineTool(ChartTimelineReader reader)
+        : Tool("chart_timeline",
+               "Read all authored BPM points and beat transitions, or all "
+               "scroll, jump, HS, stop and other effects for a project chart.")
+        , m_reader(std::move(reader))
+    {
+    }
+
+    /// @note 公开模式不包含本地文件名或内部 ECS 标识。
+    /// @brief 客户端可从发现结果选择公开类别，不需猜测数字枚举。
+    Json parameters() const override
+    {
+        return { { "projectKey", { { "type", "string" }, { "minLength", 1 } } },
+                 { "kind",
+                   { { "type", "string" },
+                     { "enum", { "bpm", "effects" } } } } };
+    }
+
+    /// @brief 时间线必须指明谱面和类别，避免默认读取焦点造成误判。
+    /// @return 客户端校验所需的两个属性名。
+    Json requiredParameters() const override
+    {
+        // 目标键和查询类别缺一不可，已有 chart_query 默认行为不受影响。
+        return Json::array({ "projectKey", "kind" });
+    }
+
+    /// @brief 参数校验通过后才请求编辑器，避免无效查询进入会话或读盘。
+    /// @return 工具错误或完整类别结果，不持有协议请求中的引用。
+    Json invoke(const Json& args) const override
+    {
+        // 目录键以原值传至读取器，工具本身不访问文件。
+        const auto key = args.find("projectKey");
+        // 参数类型与枚举值分开处理，明确区分缺项和不支持的类别。
+        const auto name = args.find("kind");
+        // 工具列表的 schema 与直接调用同样拒绝多余字段。
+        if ( args.size() != 2 || key == args.end() || !key->is_string() ||
+             key->get_ref<const std::string&>().empty() || name == args.end() ||
+             !name->is_string() )
+            return toolResult({ { "message",
+                                  "Provide a project_charts key and kind: bpm "
+                                  "or effects." } },
+                              true);
+        // 解析共用枚举，Lua 与 MCP 接受完全一致的查询类别。
+        const auto kind =
+            Editor::parseChartTimelineKind(name->get_ref<const std::string&>());
+        if ( !kind )
+            return toolResult(
+                { { "message", "Timeline kind must be bpm or effects." } },
+                true);
+        // 忙碌或不可读与合法空时间线有不同结果。
+        // 工具没有上次快照缓存，同一键每次都会观察当前编辑状态。
+        const auto snapshot =
+            m_reader ? m_reader(key->get_ref<const std::string&>(), *kind)
+                     : std::nullopt;
+        if ( !snapshot )
+            return toolResult(
+                { { "message",
+                    "The selected chart timeline is unavailable." } },
+                true);
+        // 公共 DTO 与 Lua 使用同一字段定义，再由 MCP 包装文本回退。
+        return toolResult(Json(*snapshot));
+    }
+
+private:
+    // 实例读依赖是预先绑定的，调用只改变选取参数。
+    /// @brief 保留按目录键读取的依赖，不持有实时会话。
+    ChartTimelineReader m_reader;
+};
 }  // namespace
 
 /// @brief 每个服务构造一套工具实例，注册顺序即发现顺序。
 /// @param reader 提供焦点或指定选择的谱面页。
 /// @param projectCharts 提供完整目录和焦点，不做物件解析。
+/// @param timeline 按同一目录选择提供节奏或效果的读模型。
 ToolRegistry::ToolRegistry(ChartReader         reader,
-                           ProjectChartsReader projectCharts)
+                           ProjectChartsReader projectCharts,
+                           ChartTimelineReader timeline)
     : m_reader(std::move(reader))
 {
     // 只登记对外实现过的能力，编辑器命令不会自动成为工具。
@@ -370,6 +453,8 @@ ToolRegistry::ToolRegistry(ChartReader         reader,
     m_tools.push_back(
         // 目录拥有与物件查询不同的只读依赖，二者共用注册而不会耦合传输。
         std::make_unique<ProjectChartsTool>(std::move(projectCharts)));
+    // 最后追加新能力，现有三个工具的发现顺序保持稳定。
+    m_tools.push_back(std::make_unique<ChartTimelineTool>(std::move(timeline)));
 }
 
 /// @brief 完整工具类型在此可见，先销毁工具再释放读取器。

@@ -1,8 +1,10 @@
 #include "mcp/Protocol.h"
 #include "mcp/ToolRegistry.h"
+#include "mmm/editor/ChartTimeline.h"
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +30,120 @@ Json request(std::string_view method, Json params = Json::object())
              { "id", "round-trip" },
              { "method", method },
              { "params", std::move(params) } };
+}
+/// @brief 跨工具和生产投影两层测试时间线，不需要启动窗口。
+/// @return 指定项目条目的真实 BPM 计算结果或效果列表。
+std::optional<MMM::Editor::ChartTimelineSnapshot> timelineFixture(
+    std::string_view key, MMM::Editor::ChartTimelineKind kind)
+{
+    // 模拟工程键校验，目录本身仍经工具测试返回。
+    if ( key != "3:charts/two.osu" ) return std::nullopt;
+    using namespace MMM::Editor;
+    // 夹具无需读盘且没有渲染器合成的曲线采样点。
+    using MMM::TimingEffect;
+    // 曲线采用默认线性形状；前一半的积分可由梯形面积独立算出。
+    MMM::TimingInterpolation curve;
+    curve.m_duration = 2;
+    // 曲线终值不同于切换瞬时值，确保查询比较的是实际切换时刻。
+    curve.m_endValue = 180;
+    // 第 1 段整拍无变化；同 BPM 在 0.5 拍上重置；先在曲线中途以相同瞬时 BPM
+    // 切换， 然后分别测试整拍和拍内的 BPM 变化。二秒曲线可以识别错误进度换算。
+    // 故意使用乱序事件，因为工具承诺结果按时间排列。
+    auto rows =
+        projectChartTimeline({ { 3.15, 180, TimingEffect::BPM, 7, 0, {} },
+                               { 3.25, 240, TimingEffect::BPM, 7, 0, {} },
+                               { 2.75, 150, TimingEffect::BPM, 7, 0, {} },
+                               { 1.0, 120, TimingEffect::BPM, 4, 0, {} },
+                               { 0.0, 120, TimingEffect::BPM, 4, 0, {} },
+                               { 1.25, 120, TimingEffect::BPM, 4, 0, {} },
+                               { 1.75, 120, TimingEffect::BPM, 3, 0, curve },
+                               { 0.5, 2, TimingEffect::SCROLL, {}, 1, {} },
+                               { 1.10, 50, TimingEffect::JUMP, {}, {}, {} },
+                               { 1.10, 0.5, TimingEffect::HS, {}, {}, {} },
+                               { 1.30, 0.25, TimingEffect::STOP, {}, {}, {} } },
+                             kind);
+    // 使用项目键作为关闭谱面的 chartId，复用已公开的谱面选择规则。
+    return ChartTimelineSnapshot{
+        std::string(key), "Timeline fixture", std::string(key), "file", kind,
+        std::move(rows)
+    };
+}
+
+/// @brief 检查两类结果和隔离的项目键，返回细分失败码。
+int checkTimeline(const Json&                   definitions,
+                  const MMM::Mcp::ToolRegistry& registry)
+{
+    // 旧工具保持此前顺序，因此直接检查新追加成员的发现信息。
+    const auto& tool = definitions[3];
+    // 客户端从工具发现中获知两个必填字段，而非试错判断默认焦点。
+    // 必填字段为稳定外部名称，字段顺序与文档示例一致。
+    if ( tool["name"] != "chart_timeline" ||
+         tool["inputSchema"]["required"] !=
+             Json::array({ "projectKey", "kind" }) )
+        return 19;
+    // 测试请求沿用已验证的协议元数据，失败应来源于业务参数。
+    auto call = request(
+        "tools/call",
+        { { "name", tool["name"] },
+          { "arguments",
+            { { "projectKey", "3:charts/two.osu" }, { "kind", "bpm" } } } });
+    // 使用真实 JSON-RPC 分派核对字段，夹具只替代磁盘和会话数据。
+    const auto result = MMM::Mcp::dispatch(call.dump(), registry);
+    // 工具结构化内容与传输格式独立，断言不会依赖 SSE 分帧。
+    const auto& data = result["result"]["structuredContent"];
+    // 检查类别聚合后的数组，确保效果点不会串入红线结果。
+    const auto& points = data["points"];
+    // 派生范围不取整相位残差；开放末段保留起始拍号。
+    // 从段首到下一红线的两个整拍给出精确范围；半拍重置则推进拍号。
+    if ( data["source"] != "file" || points.size() != 7 ||
+         points[0]["lastBeat"] != 2 || points[0]["beatSpan"] != 2.0 ||
+         points[1]["transition"] != "continuous" ||
+         points[2]["transition"] != "phase_reset" ||
+         points[2]["previousBeatOffset"] != -0.5 ||
+         points[2]["firstBeat"] != 4 ||
+         points[4]["transition"] != "phase_reset" ||
+         // 曲线在该时刻只完成了一半，导出密度不会改变该值。
+         points[4]["previousBpm"] != 150.0 ||
+         points[4]["beatsPerMeasure"] != 7 ||
+         points[5]["transition"] != "tempo_change" ||
+         points[6]["transition"] != "tempo_and_phase_change" ||
+         // 开放终段没有下一红线，即使存在后续音符也不会伪造右端。
+         points[6].contains("endTimeSeconds") )
+        return 20;
+
+    // 效果查询保留同刻不同事件，并独立表示红线对 kiai 的清除。
+    auto& args = call["params"]["arguments"];
+    // 相同项目键应能独立读取另一类时间线。
+    args["kind"] = "effects";
+    // 两项同刻效果均从真实领域投影进入结果。
+    const auto effectResult = MMM::Mcp::dispatch(call.dump(), registry);
+    // 同一偏移上的 Jump 和 HS 独立保留，按类型而非时间戳去重会丢失信息。
+    const auto& effects = effectResult["result"]["structuredContent"]["points"];
+    // 视效值从保存格式传入，停止时间仍以秒表示而不是继承 BPM 数值。
+    if ( effects.size() != 5 || effects[0]["type"] != "scroll" ||
+         effects[1]["type"] != "osu_effect" || effects[1]["osuEffects"] != 0 ||
+         effects[2]["type"] != "jump" || effects[3]["type"] != "hs" ||
+         effects[4]["type"] != "stop" || effects[4]["value"] != 0.25 )
+        return 21;
+    // 类别和目录键均为必填；错误查询不能通过默认值读取焦点。
+    // 缺字段与错误类型同样走工具错误，不进入领域投影。
+    args.erase("kind");
+    if ( MMM::Mcp::dispatch(call.dump(), registry)["result"]["isError"] !=
+         true )
+        return 22;
+    // 参数存在而值无效必须失败，防止误归到另一个类别。
+    args["kind"] = "invalid";
+    if ( MMM::Mcp::dispatch(call.dump(), registry)["result"]["isError"] !=
+         true )
+        return 23;
+    // 先恢复合法类别，以隔离项目键不存在的错误。
+    args["kind"] = "bpm";
+    // 目录键查找失败与合法空时间线在工具结果中有不同含义。
+    args["projectKey"] = "invalid";
+    if ( MMM::Mcp::dispatch(call.dump(), registry)["result"]["isError"] !=
+         true )
+        return 24;
+    return 0;
 }
 }  // namespace
 
@@ -81,7 +197,8 @@ int main()
                     false },
                   { "two.osu", "charts/two.osu", "3:charts/two.osu", "osu" } }
             };
-        });
+        },
+        timelineFixture);
     // 使用编码后的消息进入公开入口，确保 Unicode 和结构类型经由 JSON 解析。
     // 每次调用都建立新的解析树，同一读取器也不会产生协议会话。
     const auto dispatch = [&](const Json& message) {
@@ -91,10 +208,12 @@ int main()
     // 工具列表可直接调用，发现能力随后仍返回相同的版本及服务身份。
     const auto tools = dispatch(request("tools/list"));
     // 正常调用的名字取自本次发现结果，以验证目录与分派没有发生漂移。
+    // 发现增加时间线能力，也须保留只读标记与旧有上下文工具。
     // 只有标准结果的 tools 数组用于组装后续调用。
     const auto& definitions = tools["result"]["tools"];
-    // 确认目录只有当前实际可执行的一项，后续测试不依赖伪造的列表条目。
-    if ( !definitions.is_array() || definitions.size() != 3 ) return 1;
+    // 确认目录只包含明确登记的能力，后续测试不依赖伪造的列表条目。
+    // 新工具追加到现有目录，协议也继续发现全部已发布的旧工具。
+    if ( !definitions.is_array() || definitions.size() != 4 ) return 1;
     const auto& tool = definitions[0];
     if ( tools["id"] != "round-trip" || tool["name"] != "chart_context" ||
          tool["inputSchema"]["additionalProperties"] != false ||
@@ -258,6 +377,7 @@ int main()
          limitSchema["maximum"] != 1'000'000 )
         return 15;
 
+    // 对象页与时间线是独立能力，显式页宽不会改变后面的时间线结果。
     // 夹具只有一个物件。记录实际传给领域层的页宽，避免为测试分配百万物件。
     auto  boundary = query;
     auto& args     = boundary["params"]["arguments"];
@@ -281,5 +401,7 @@ int main()
     // CTest 以独立进程运行此入口，避免读取器或计数影响其他套件用例。
     // 返回码直接交给 CTest，测试运行不需要启动应用或配置网络权限。
     // 所有断言共用一个只读夹具，测试结束后没有会话状态需要复位。
-    return 0;
+    // 将领域检查置于原对象查询测试后，使原退出码仍能单独定位。
+    // 新测试独立返回退出码，仍用同一个服务实例验证发现与调用。
+    return checkTimeline(definitions, registry);
 }

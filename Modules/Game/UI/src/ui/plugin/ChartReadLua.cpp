@@ -3,6 +3,7 @@
 #include "logic/ChartReadService.h"
 #include "mmm/editor/ChartRead.h"
 
+#include <nlohmann/json.hpp>
 #include <sol/sol.hpp>
 
 #include <cmath>
@@ -47,9 +48,45 @@ sol::table chartTable(sol::state& lua, const Editor::ChartSnapshot& snapshot)
     // 每份结果持有独立列表，插件可以在下一次动作前缓存它。
     return result;
 }
+/// @brief 将固定接口投影转换为 Lua 值，复用 MCP 的字段与缺省语义。
+/// @param value 仅接收主程序生成的时间线投影，按域模型递归访问有限的表结构。
+sol::object timelineLuaValue(sol::state& lua, const nlohmann::json& value)
+{
+    // 公开对象一律映射成自己的表，当前 VM 之内没有宿主对象引用。
+    if ( value.is_object() ) {
+        auto table = lua.create_table();
+        // 字段按公开名字保存在当前 VM；nil 与缺省属性统一视为不存在。
+        for ( const auto& [key, item] : value.items() )
+            table[key] = timelineLuaValue(lua, item);
+        return table;
+    }
+    // 曲线控制点和输出数组都使用相同的连续 Lua 表语义。
+    if ( value.is_array() ) {
+        // 使用原时间线次序与 Lua 连续数组，空列表仍可以用 ipairs 遍历。
+        auto table = lua.create_table();
+        // 中间值仅在当前 VM 活动期间使用，数组索引与公共拍号无关。
+        std::size_t index = 1;
+        for ( const auto& item : value )
+            table[index++] = timelineLuaValue(lua, item);
+        return table;
+    }
+    // 类型来自有限的领域 DTO，而非调用方提供的 JSON。
+    if ( value.is_string() )
+        return sol::make_object(lua.lua_state(),
+                                value.get_ref<const std::string&>());
+    // 保留布尔值类型，避免 Lua 中零和 false 的语义混淆。
+    if ( value.is_boolean() )
+        return sol::make_object(lua.lua_state(), value.get<bool>());
+    // Lua 数字表示覆盖公开拍号和时间的小数语义。
+    if ( value.is_number() )
+        return sol::make_object(lua.lua_state(), value.get<double>());
+    // 数学字段缺失时提供 nil，供插件在自有 UI 中选择展示方式。
+    return sol::make_object(lua.lua_state(), sol::lua_nil);
+}
 }  // namespace
 
-/// @brief 两个入口共用编辑器只读服务。Lua 权限继续沿用工具插件动作边界。
+/// @brief 谱面与时间线入口共用编辑器只读服务。Lua
+/// 权限继续沿用工具插件动作边界。
 /// @param api 当前插件暴露的宿主函数表。
 /// @param lua 用于在同一 VM 创建输出表。
 /// @param actionActive 用户动作许可，由插件宿主进入和退出动作时切换。
@@ -58,7 +95,7 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
                       const bool& actionActive)
 {
     // 上下文能力与网络接口同名，但授权来源是宿主插件动作。
-    // 两项只读能力均由宿主注册，不将套接字、文件或任意对象表暴露给插件。
+    // 只读能力均由宿主注册，不将套接字、文件或任意对象表暴露给插件。
     // 闭包借用插件自身的 VM 和动作状态，组件重载时会同旧 VM 一起释放。
     // 用 Lua 函数绑定到插件 api 表，Lua 不必访问全局 C++ 接口。
     api.set_function("chart_context", [&lua, &actionActive]() {
@@ -124,6 +161,39 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
             result["focusedChartId"] = *snapshot->m_focusedChartId;
         return result;
     });
+
+    // 查询结果已限定类型，绑定不注册通用的 JSON 或磁盘 API。
+    // 时间线与物件页使用独立入口；两者共享项目目录与动作许可。
+    // 闭包仍只借用插件 VM 和宿主维护的动作标记。
+    api.set_function(
+        "chart_timeline",
+        [&lua, &actionActive](sol::object projectKey,
+                              sol::object name) -> sol::object {
+            if ( !actionActive )
+                return lua.create_table_with("error",
+                                             "仅可在用户动作中读取时间线");
+            // 显式校验类型，数字或 nil 不会作为谱面键或默认类别。
+            if ( projectKey.get_type() != sol::type::string ||
+                 name.get_type() != sol::type::string )
+                return lua.create_table_with("error",
+                                             "请传入 projectKey 和时间线类别");
+            // projectKey 是原样返回的目录标识，不解释插件提供的任意文件。
+            const auto key = projectKey.as<std::string>();
+            const auto kind =
+                Editor::parseChartTimelineKind(name.as<std::string>());
+            // 必填模式不从焦点和其他默认值猜测，插件常用的空参数返回表错误。
+            if ( key.empty() || !kind )
+                return lua.create_table_with(
+                    "error", "请传入非空 projectKey 与 bpm 或 effects");
+            // 文件读取和会话读取共享领域路径。失败不会返回旧请求缓存。
+            // 只读动作结束后不会留存会话或解析文件的内部对象。
+            const auto snapshot = Logic::readProjectTimeline(key, *kind);
+            if ( !snapshot )
+                return lua.create_table_with("error",
+                                             "指定谱面的时间线不可读取");
+            // 只转换当前请求的值，插件修改返回表不会触发编辑。
+            return timelineLuaValue(lua, nlohmann::json(*snapshot));
+        });
 
     // 查询入口接受可选目录键，同时保持旧脚本的位置参数顺序。
     api.set_function(

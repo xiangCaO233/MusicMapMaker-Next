@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mmm/editor/ChartRead.h"
+#include "mmm/editor/ChartTimeline.h"
 #include "mmm/editor/ProjectChartCatalog.h"
 
 #include <optional>
@@ -32,6 +33,16 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
 std::optional<Editor::ChartSnapshot> readOpenChart(std::string_view chartId,
                                                    std::size_t      offset,
                                                    std::size_t      limit);
+
+/// @brief 查询指定目录键对应的完整节奏线或效果线。
+/// @warning 已打开谱面读当前 ECS；未打开项沿用同一只读项目文件范围。
+std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
+    std::string_view projectKey, Editor::ChartTimelineKind kind);
+
+/// @brief 按画布标识读取实时的已写时间线。
+/// @warning 在尝试锁内只复制所需领域值，排序和节奏积分在锁外执行。
+std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
+    std::string_view chartId, Editor::ChartTimelineKind kind);
 
 /// @brief 将内部物件类型转为公共工具字段。
 std::string_view chartObjectTypeName(NoteType type);

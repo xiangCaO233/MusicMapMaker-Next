@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mmm/editor/ChartRead.h"
+#include "mmm/editor/ChartTimeline.h"
 #include "mmm/editor/ProjectChartCatalog.h"
 
 #include <nlohmann/json_fwd.hpp>
@@ -20,6 +21,11 @@ using ChartReader = std::function<std::optional<Editor::ChartSnapshot>(
 /// @brief 从当前授权实例读取完整项目目录和活动谱面信息。
 using ProjectChartsReader =
     std::function<std::optional<Editor::ProjectChartCatalog>()>;
+
+/// @brief 按工程目录键读取真实节奏或效果点；调用方必须显式选择类别。
+using ChartTimelineReader =
+    std::function<std::optional<Editor::ChartTimelineSnapshot>(
+        std::string_view, Editor::ChartTimelineKind)>;
 
 /// @brief HTTP 标准路由头。传输层提供值，直接协议测试可不提供。
 struct RequestHeaders {

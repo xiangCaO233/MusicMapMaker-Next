@@ -17,6 +17,8 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace MMM::Logic
 {
@@ -186,18 +188,19 @@ std::optional<Editor::ProjectChartCatalog> readProjectCharts()
     // 保持工程顺序，避免前端在焦点变化时重新排列谱面列表。
     return result;
 }
-/// @brief 指定目录项优先读取活动或后台会话；关闭项解析工程内源文件。
-/// @param offset 页起点，使用与当前焦点查询一致的零基索引。
-/// @param limit 同样受公共页容量上限限制。
-/// @param projectKey 由 project_charts 返回的当前工程实例键，缺省表示当前焦点。
-/// @warning 关闭谱面沿用文件解析入口，不持有逻辑或渲染锁。
-std::optional<Editor::ChartSnapshot> readProjectChart(
-    std::size_t offset, std::size_t limit, std::string_view projectKey)
+namespace
 {
-    // 旧版调用不需要先获取目录，原来针对焦点的读路径仍保持轻量。
-    if ( projectKey.empty() ) return readActiveChart(offset, limit);
-    // 领域服务也限制页宽，直接调用 C++ 入口时遵循同样的界限。
-    if ( limit > Editor::MAX_CHART_PAGE_SIZE ) return std::nullopt;
+/// @brief 共用目录键解析和文件归属检查，调用方只提供快照的构建方法。
+/// @details 已登记画布读取失败时绝不回退到磁盘，避免隐藏未保存编辑。
+/// @param projectKey 当前工程目录发出的不透明标识。
+/// @param readOpen 按画布标识读取实时值，忙碌时返回空。
+/// @param readFile 仅接收已确认在根目录内的文件模型。
+/// @return 消费者所需快照，无权限范围或找不到当前条目时为空。
+template<typename Snapshot, typename OpenReader, typename FileReader>
+std::optional<Snapshot> readSelectedChart(std::string_view projectKey,
+                                          OpenReader       readOpen,
+                                          FileReader       readFile)
+{
     const auto project = ProjectController::instance().uiSnapshot();
     if ( !project || !project->m_details ) return std::nullopt;
 
@@ -210,6 +213,7 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
     for ( const auto& chart : charts ) {
         const auto path =
             chartPath(lexicalRoot, Config::utf8ToPath(chart.m_filePath));
+        // 比较只处理服务生成的候选键，外部值不会成为输入路径。
         const auto relative = withinProject(lexicalRoot, path);
         // 公共键只与已登记条目比较，绝不解释调用方提供的文件路径。
         if ( makeProjectKey(*project, Config::pathToUtf8(relative)) ==
@@ -227,10 +231,12 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
     if ( const auto item = opened->find(selectedPath);
          item != opened->end() && item->second.m_chartId ) {
         // 会话忙碌时报不可用，避免读到它已过期的磁盘副本。
-        auto result = readOpenChart(*item->second.m_chartId, offset, limit);
+        // 由查询类型决定具体快照；此处只检查授权和选择是否仍可用。
+        auto result = readOpen(*item->second.m_chartId);
         if ( !result || ProjectController::instance().uiSnapshot() != project )
             return std::nullopt;
         // 会话本身不知道项目目录键，在此补足跨页选择标识。
+        // 从本次目录选择补齐键，读会话不需要再次解析项目路径。
         result->m_projectKey = projectKey;
         return result;
     }
@@ -239,9 +245,11 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
     std::error_code error;
     // 真实根和真实文件双方都完成规范化，再比较归属，避免词法判断绕过链接。
     const auto root = std::filesystem::canonical(project->m_projectRoot, error);
+    // 缺失工程目录时不对子路径做模糊搜索。
     if ( error ) return std::nullopt;
     // 文件可能在列举与读取之间被移动，规范化失败需要返回不可用。
     const auto path = std::filesystem::canonical(selectedPath, error);
+    // 规范化后的路径必须仍属于工程，词法归属不足以约束链接。
     if ( error || withinProject(root, path).empty() ||
          // 目录、设备和其他非普通文件不会进入谱面加载入口。
          !std::filesystem::is_regular_file(path, error) || error )
@@ -250,21 +258,34 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
     // 使用现有格式读取器，仅打开选定谱面。没有会话创建或文件写出。
     const auto map = BeatMap::loadFromFile(path);
     // 空加载结果和相邻的工程切换均不发布谱面信息。
+    // 在文件解析期间切换工程时，结束旧请求，避免把旧项目当成现有范围。
     if ( map.m_baseMapMetadata.map_path.empty() ||
          ProjectController::instance().uiSnapshot() != project )
         return std::nullopt;
 
-    Editor::ChartSnapshot result;
-    // 来源明确为文件。此时不存在编辑器脏标记或会话代次。
+    // 只有源选择通过归属检查时，回调才收到只读的已解析谱面。
+    // 立即投影成独立值；文件模型及其列表不延长至调用方。
+    // 在同一选择内完成文件投影，调用方不需再次从键解析路径。
+    auto result         = readFile(map);
     result.m_source     = "file";
     result.m_projectKey = projectKey;
-    // 关闭谱面无画布标识，用同一目录键标识文件来源。
-    // 文件结果的身份在关闭期间保持稳定；打开会话后改用编辑器标识。
-    result.m_context.m_chartId         = projectKey;
+    return result;
+}
+
+/// @brief 读取关闭谱面的指定物件页，不创建画布。
+/// @param map 已校验来源、只在此函数期间借用的文件模型。
+/// @param offset 查询页起点。
+/// @param limit 领域层已限制的页容量。
+Editor::ChartSnapshot readFileObjects(const BeatMap& map, std::size_t offset,
+                                      std::size_t limit)
+{
+    Editor::ChartSnapshot result;
+    // 文件标题使用格式读取器的显示名，与打开后显示相同。
     result.m_context.m_title           = map.m_baseMapMetadata.name;
     result.m_context.m_playerLaneCount = static_cast<std::uint32_t>(
         std::max(0, map.m_baseMapMetadata.track_count));
     // 总量用于客户端判断是否继续请求；它不受本页对象数量限制。
+    // 页宽限制复制量，不改变总量；关闭谱面仍可查询后续页。
     result.m_objectCount = map.m_allNotes.size();
     // 磁盘索引包含已保存的顶层物件，时间从文件模型的毫秒转为公共契约的秒。
     // 起点在末尾外是合法空页，数量计算以已截断的索引为准。
@@ -286,5 +307,70 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
               false });
     }
     return result;
+}
+}  // namespace
+
+/// @brief 空选择保留焦点查询，显式选择复用项目目录解析。
+std::optional<Editor::ChartSnapshot> readProjectChart(
+    std::size_t offset, std::size_t limit, std::string_view projectKey)
+{
+    // 旧的物件查询允许焦点作为默认选择，目录解析只处理显式键。
+    if ( projectKey.empty() ) return readActiveChart(offset, limit);
+    // 即使从 C++ 调用也维持既有域层页宽限制。
+    if ( limit > Editor::MAX_CHART_PAGE_SIZE ) return std::nullopt;
+    // 传入页参数的只读取值，通用选取器不需要了解音符索引。
+    return readSelectedChart<Editor::ChartSnapshot>(
+        projectKey,
+        [=](std::string_view chartId) {
+            return readOpenChart(chartId, offset, limit);
+        },
+        [=](const BeatMap& map) {
+            auto snapshot                = readFileObjects(map, offset, limit);
+            snapshot.m_context.m_chartId = projectKey;
+            return snapshot;
+        });
+}
+
+/// @brief 选择实时或文件来源，为指定谱面投影同一套节奏与效果字段。
+std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
+    std::string_view projectKey, Editor::ChartTimelineKind kind)
+{
+    // 新工具要求显式选择谱面，空键不隐式指向当前焦点。
+    if ( projectKey.empty() ) return std::nullopt;
+    // 与物件页共用项目选择，未打开谱面不会改变当前焦点。
+    return readSelectedChart<Editor::ChartTimelineSnapshot>(
+        projectKey,
+        [kind](std::string_view chartId) {
+            return readOpenTimeline(chartId, kind);
+        },
+        [=](const BeatMap& map) {
+            // 关闭项没有会话标识，由同一个目录键确认回包身份。
+            Editor::ChartTimelineSnapshot snapshot;
+            snapshot.m_chartId = projectKey;
+            snapshot.m_title   = map.m_baseMapMetadata.name;
+            // 模式只决定输出，不会改变文件里的时间线。
+            snapshot.m_kind = kind;
+            // 拷贝最小点定义，既不为旧文件创建会话，也不生成虚拟采样。
+            std::vector<Editor::ChartTimingPoint> points;
+            // 预留真实事件上界，BPM 模式可在复制前跳过效果点。
+            points.reserve(map.m_timings.size());
+            // 模型时间戳为毫秒，效果值与曲线长度则沿用编辑器原单位。
+            for ( const auto& timing : map.m_timings ) {
+                if ( kind == Editor::ChartTimelineKind::Bpm &&
+                     timing.m_timingEffect != TimingEffect::BPM )
+                    continue;
+                // 同一条曲线定义在文件里只产生一个领域点。
+                points.push_back(
+                    Editor::makeChartTimingPoint(timing.m_timestamp / 1000.0,
+                                                 timing.m_timingEffectParameter,
+                                                 timing.m_timingEffect,
+                                                 timing.m_metadata,
+                                                 timing.m_interpolation));
+            }
+            // 内存和文件路径在投影处合并，两者共享拍号与过渡规则。
+            snapshot.m_rows =
+                Editor::projectChartTimeline(std::move(points), kind);
+            return snapshot;
+        });
 }
 }  // namespace MMM::Logic

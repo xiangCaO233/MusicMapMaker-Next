@@ -8,7 +8,7 @@
 
 MCP 适配器位于 `Modules/Network/Mcp`，使用独立的 `BeatmapMcp` 构建目标。由应用把谱面读取回调接到 MCP 服务，Lua 插件直接调用同一谱面读取服务。
 
-`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts` 与 `chart_query`。单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 管理工具名、入参和处理器。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts`、`chart_query` 与 `chart_timeline`。单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启动只读 MCP
 
@@ -29,6 +29,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | --- | --- | --- |
 | `project_charts` | 空对象 | 当前工程的 `projectTitle`、`charts`、有活动谱面时的 `focusedChartId`。目录包括已打开和未打开的谱面。 |
 | `chart_context` | 空对象 | 当前焦点谱面的上下文。 |
+| `chart_timeline` | `projectKey`、`kind`（`bpm` 或 `effects`），均必填 | 指定谱面该类别的所有已写时间点。 |
 | `chart_query` | `projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 65,536，上限 1,000,000） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。
@@ -46,6 +47,29 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 谱面上下文字段为 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount` 和 `source`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。查询页还带 `offset` 和 `objects`，传入目录键时一并回显 `projectKey`。每个物件包含 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。
 
 Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin.md#读取项目谱面)。
+
+### 时间线查询
+
+将 `project_charts` 返回的键原样传入。已打开谱面读取编辑器内存（包括未保存的时间点），未打开谱面读取保存文件。结果包含 `schemaVersion`、`chartId`、`projectKey`、`title`、`source`、`kind` 和按时间升序排列的完整 `points` 数组。有效谱面没有该类时间点时返回空数组，无法读取时返回工具错误。
+
+```json
+{"name":"chart_timeline","arguments":{"projectKey":"<目录返回的值>","kind":"bpm"}}
+```
+
+| `kind` | `points` 字段 |
+| --- | --- |
+| `bpm` | 每条红线有 `type: "bpm"`、`timeSeconds`、段首 `bpm`、段首 `beatLengthSeconds` 和 `firstBeat`。有下一条红线时附带 `endTimeSeconds`、实际累计拍数 `beatSpan`，并在段内占有拍号时返回包含式终点 `lastBeat`。有来源记录时返回每小节的拍数 `beatsPerMeasure`。 |
+| `effects` | `type` 为 `scroll`、`jump`、`hs`、`stop` 或 `osu_effect`。每项有 `timeSeconds`。Scroll 和 HS 的 `value` 是倍率，Jump 的 `value` 是用于滚动位移的等效毫秒，Stop 的 `value` 是冻结秒数。附带 osu! 特效时返回 `osuEffects` 位掩码，红线的附带效果以独立 `osu_effect` 行返回。 |
+
+BPM 的时间段为左闭右开。拍号从第一条红线的 1 开始，上一段不足一拍的尾部也占一个拍号。同刻红线仍逐条返回，零长度段不占拍号。最后一段省略结束字段。有上一段时，`previousBpm` 是切换前的实际 BPM，`previousBeatOffset` 是切换点相对上一段最近整拍的有符号偏差，单位为拍（整拍容差为 0.000001 拍）。`transition` 可取：
+
+- `initial` 表示第一条红线。
+- `continuous` 表示 BPM 相同且在整拍边界衔接。
+- `tempo_change` 表示 BPM 改变且在整拍边界衔接。
+- `phase_reset` 表示 BPM 相同但在拍内重置。
+- `tempo_and_phase_change` 表示 BPM 改变且在拍内重置。
+
+带插值的点附有 `interpolation`。它沿用原生曲线字段 `duration`（秒）、`end_value`、`curve`、`control`、`samples_per_second`，以及拍域或自定义函数适用时的 `variable`、`beat_step`、`beat_duration`、`function`。BPM 拍数按曲线积分。导出采样率控制写出离散点的密度，时间线查询返回原始红线与采样率，累计拍数不随采样率变化。
 
 ## 一、现有编辑面与接入顺序
 

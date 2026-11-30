@@ -1,0 +1,107 @@
+#pragma once
+
+#include "mmm/timing/TimingEffect.h"
+#include "mmm/timing/TimingInterpolation.h"
+
+#include <nlohmann/json_fwd.hpp>
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace MMM
+{
+class TimingMetadata;
+}
+
+namespace MMM::Editor
+{
+/// @brief 选择输出的时间线类别；每类均保留该类的完整原始事件序列。
+enum class ChartTimelineKind {
+    /// @brief 节拍红线与相邻红线的衔接信息。
+    Bpm,
+    /// @brief Scroll、Jump、HS、Stop 及 osu! 红线附带的效果。
+    Effects,
+};
+
+/// @brief MCP 与 Lua 共用的类别解析，不接受隐式默认值。
+std::optional<ChartTimelineKind> parseChartTimelineKind(std::string_view name);
+
+/// @brief 从 ECS 或存档投影的显式时间点，统一使用秒。
+/// @details 曲线共享的是不可变数学定义，读取方不持有会话或实体。
+struct ChartTimingPoint {
+    /// @brief 谱面时间，允许音频原点之前的负时间。
+    double m_time{};
+    /// @brief BPM、倍率、位移或冻结时间，由效果类别解释。
+    double m_value{};
+    /// @brief 原始事件类别；不把曲线内部采样展开成事件。
+    TimingEffect m_effect{ TimingEffect::BPM };
+    /// @brief 仅保留来源声明的小节拍数。
+    std::optional<int> m_beatsPerMeasure;
+    /// @brief osu! 时间点的原始效果位掩码。
+    std::optional<int> m_osuEffects;
+    /// @brief 可选的原生曲线定义，包含秒域或拍域自变量。
+    std::optional<TimingInterpolation> m_interpolation;
+};
+
+/// @brief 复制显示所需的数值属性；来源没有该字段时保持缺省。
+ChartTimingPoint makeChartTimingPoint(
+    double time, double value, TimingEffect effect,
+    const TimingMetadata&                     metadata,
+    const std::optional<TimingInterpolation>& interpolation);
+
+/// @brief 节奏段的左闭右开时间范围及与上一段的衔接。
+/// @details 从第一条红线的第 1 拍开始，旧段尾部的短拍占一个编号。
+struct ChartTempoSegment {
+    /// @brief 下一条红线所在时间；最后一段延续到谱面的其余部分。
+    std::optional<double> m_endTime;
+    /// @brief 段首 BPM 的标称一拍时长，曲线内的瞬时拍长可改变。
+    double m_beatLength{};
+    /// @brief 此段控制范围的实际累计拍数，可包含小数拍。
+    std::optional<double> m_beatSpan;
+    /// @brief 段首拍号，和上一段的拍号范围衔接。
+    double m_firstBeat{ 1 };
+    /// @brief 最后一个被本段占用的拍号；零长度段或开放段不提供。
+    std::optional<double> m_lastBeat;
+    /// @brief 上一段即将在此时刻结束时的有效 BPM，考虑连续插值。
+    std::optional<double> m_previousBpm;
+    /// @brief 相对上一段最近整拍的有符号偏移，单位为拍。
+    std::optional<double> m_previousBeatOffset;
+    /// @brief 段首衔接分类；取值由稳定的查询协议定义。
+    std::string_view m_transition{ "initial" };
+};
+
+/// @brief 一条时间线查询记录，节奏查询附带溯源和拍号派生数据。
+struct ChartTimelineRow {
+    /// @brief 从编辑会话或存档读取的真实事件。
+    ChartTimingPoint m_point;
+    /// @brief 红线的节奏范围；效果查询中为空。
+    std::optional<ChartTempoSegment> m_tempo;
+};
+
+/// @brief 指定谱面的单次时间线观察结果。
+/// @details 返回值脱离编辑器锁，不需要客户端打开谱面标签。
+struct ChartTimelineSnapshot {
+    /// @brief 当前画布标识；关闭谱面使用项目目录键。
+    std::string m_chartId;
+    /// @brief 用于在 MCP 或 Lua 中确认目标谱面的显示标题。
+    std::string m_title;
+    /// @brief 指向 project_charts 返回的项目条目。
+    std::string m_projectKey;
+    /// @brief editor 为内存数据，file 为保存文件。
+    std::string_view m_source{ "editor" };
+    /// @brief 本结果页的类别，决定各条目所含的派生字段。
+    ChartTimelineKind m_kind{ ChartTimelineKind::Bpm };
+    /// @brief 按时间升序排列的已写时间点。
+    std::vector<ChartTimelineRow> m_rows;
+};
+
+/// @brief 对已复制的领域值计算节奏衔接或选择效果，不依赖会话锁。
+/// @details 只为实际红线计算相位；末段无下一条红线，结束字段省略。
+std::vector<ChartTimelineRow> projectChartTimeline(
+    std::vector<ChartTimingPoint> points, ChartTimelineKind kind);
+
+/// @brief 序列化公共接口形状；Lua 和 MCP 直接使用相同字段。
+void to_json(nlohmann::json& json, const ChartTimelineSnapshot& snapshot);
+}  // namespace MMM::Editor

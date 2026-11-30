@@ -312,8 +312,11 @@ struct LoopbackServer::Impl {
 
     /// @brief 为实例移入稳定的工具数据源。
     /// @param reader 可由一个编辑器或隔离测试提供，不能由远端请求替换。
-    Impl(ChartReader reader, ProjectChartsReader projectCharts)
-        : m_tools(std::move(reader), std::move(projectCharts))
+    /// @param timeline 与目录处于同一授权范围的时间线读取器。
+    Impl(ChartReader reader, ProjectChartsReader projectCharts,
+         ChartTimelineReader timeline)
+        : m_tools(std::move(reader), std::move(projectCharts),
+                  std::move(timeline))
     {
     }
 
@@ -451,9 +454,10 @@ struct LoopbackServer::Impl {
 
 /// @brief 实现持有工具实例，析构时先停止网络线程。
 LoopbackServer::LoopbackServer(ChartReader         reader,
-                               ProjectChartsReader projectCharts)
-    : m_impl(
-          std::make_unique<Impl>(std::move(reader), std::move(projectCharts)))
+                               ProjectChartsReader projectCharts,
+                               ChartTimelineReader timeline)
+    : m_impl(std::make_unique<Impl>(std::move(reader), std::move(projectCharts),
+                                    std::move(timeline)))
 {
 }
 

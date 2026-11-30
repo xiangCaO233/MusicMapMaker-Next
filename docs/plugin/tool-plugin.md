@@ -294,3 +294,23 @@ end
 ```
 
 外部客户端使用[同一套项目谱面字段](../beatmap-mcp-roadmap.md#项目谱面只读工具)。
+
+### 查询谱面时间线
+
+`api.chart_timeline(projectKey, kind)` 在 `on_action` 中使用。两个参数都是必填字符串。先调用 `api.project_charts()` 获取键，再选择 `"bpm"`（红线和节拍衔接）或 `"effects"`（绿线、Jump、HS、Stop 及附带效果）。返回表的 `points` 是 1 起点数组，包含该类全部已写事件。打开的谱面读取未保存的编辑，关闭的谱面读取保存文件。读取失败返回带 `error` 的表。
+
+```lua
+local timeline = api.chart_timeline(chart.projectKey, "bpm")
+if timeline.error then
+    state.status = timeline.error
+    return
+end
+for _, point in ipairs(timeline.points) do
+    if point.transition == "phase_reset" then
+        state.status = string.format("%.3f 秒 · 偏离上一整拍 %.4f 拍",
+                                     point.timeSeconds, point.previousBeatOffset)
+    end
+end
+```
+
+节奏段、拍号、衔接类别和效果参数见[共用时间线字段](../beatmap-mcp-roadmap.md#时间线查询)。

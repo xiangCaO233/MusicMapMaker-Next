@@ -4,6 +4,7 @@
 #include "logic/EditorEngine.h"
 #include "logic/SessionTypes.h"
 #include "logic/ecs/components/NoteComponent.h"
+#include "logic/ecs/components/TimelineComponent.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/NoteType.h"
@@ -15,6 +16,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace MMM::Logic
 {
@@ -57,6 +60,35 @@ std::uint64_t generationFor(const std::shared_ptr<BeatMap>& beatmap)
     return generations.emplace(beatmap, ++generation).first->second;
 }
 
+/// @brief 在会话锁下选定焦点或指定画布，忽略欢迎画布。
+/// @return 借用会话登记项，调用方必须持有注册表锁。
+/// @param engine 提供会话表的应用编辑器。
+/// @param chartId 空值仅表示调用者明确选择焦点入口。
+const SessionEntry* findOpenChart(const EditorEngine& engine,
+                                  std::string_view    chartId)
+{
+    // 活跃项与会话注册表在同一锁下读取。不会借用快照外可能被替换的条目。
+    const auto* entry = engine.getSessionEntry(engine.getActiveSessionIndex());
+    // 无显式选择时无需枚举会话，焦点查询仍走原有快速路径。
+    if ( !chartId.empty() && (!entry || entry->cameraId != chartId) ) {
+        entry            = nullptr;
+        const auto count = engine.getSessionCount();
+        // 只查打开会话，不改变焦点，也不会枚举任何物件。
+        for ( std::int32_t i = 0; i < count; ++i ) {
+            const auto* candidate = engine.getSessionEntry(i);
+            if ( candidate && candidate->cameraId == chartId ) {
+                // 注册表保持画布标识唯一，找到后即可结束查找。
+                entry = candidate;
+                break;
+            }
+        }
+    }
+    // 欢迎画布的占位物件不是用户可读取的谱面数据。
+    if ( !entry || !entry->session || entry->isLogoPlaceholder ) return nullptr;
+
+    return entry;
+}
+
 /// @brief MCP 和 Lua 均从一次低频的编辑器读取捕获同一领域 DTO。
 /// @details 活动物件来自 ECS 的时间索引。保存器和源文件无需参与。
 /// @param offset 当前时间索引中的零基位置，允许落在末尾之外。
@@ -75,25 +107,9 @@ std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
     const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
     // 逻辑更新正在写时立即让出，本次访问不会主动延长 UI 的线程等待。
     if ( !lock.owns_lock() ) return std::nullopt;
-    // 活跃项与会话注册表在同一锁下读取。不会借用快照外可能被替换的条目。
-    const auto* entry = engine.getSessionEntry(engine.getActiveSessionIndex());
-    // 无显式选择时无需枚举会话，焦点查询仍走原有快速路径。
-    if ( !chartId.empty() && (!entry || entry->cameraId != chartId) ) {
-        entry            = nullptr;
-        const auto count = engine.getSessionCount();
-        // 只查打开会话，不改变焦点，也不会枚举任何物件。
-        for ( std::int32_t i = 0; i < count; ++i ) {
-            const auto* candidate = engine.getSessionEntry(i);
-            if ( candidate && candidate->cameraId == chartId ) {
-                // 注册表保持画布标识唯一，找到后即可结束查找。
-                entry = candidate;
-                break;
-            }
-        }
-    }
-    // 欢迎画布的占位物件不是用户可读取的谱面数据。
-    if ( !entry || !entry->session || entry->isLogoPlaceholder )
-        return std::nullopt;
+    // 目录读取和时间线读取复用同样的画布身份与占位项拒绝规则。
+    const auto* entry = findOpenChart(engine, chartId);
+    if ( !entry ) return std::nullopt;
 
     const auto& ctx = entry->session->getContext();
     // 元数据来自当前活的模型；音符来自尚未写回文件模型的编辑器 ECS。
@@ -157,5 +173,55 @@ std::optional<Editor::ChartSnapshot> readOpenChart(std::string_view chartId,
     // 显式会话入口拒绝空标识，防止丢失选择时静默读到另一张谱面。
     if ( chartId.empty() ) return std::nullopt;
     return captureOpenChart(chartId, offset, limit);
+}
+/// @brief 从当前 ECS 复制已写时间点，包括尚未保存的编辑。
+/// @warning 仅显式请求时遍历实际实体。释放锁后排序、积分和编码。
+std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
+    std::string_view chartId, Editor::ChartTimelineKind kind)
+{
+    // 指定项缺失时不使用当前焦点作为替代。
+    if ( chartId.empty() ) return std::nullopt;
+    Editor::ChartTimelineSnapshot snapshot;
+    // 值属于当前请求，跨线程编码不借用会话注册项。
+    std::vector<Editor::ChartTimingPoint> points;
+    {
+        const auto& engine = EditorEngine::instance();
+        // 与音符读取相同，不阻塞等待正在更新的编辑会话。
+        const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
+        if ( !lock.owns_lock() ) return std::nullopt;
+        const auto* entry = findOpenChart(engine, chartId);
+        if ( !entry ) return std::nullopt;
+        // 观察当前实时会话，未保存的新增、移动或删除均源自这里。
+        const auto& context = entry->session->getContext();
+        // 已登记但仍未载入的画布没有可信的时间线。
+        if ( !context.currentBeatmap ) return std::nullopt;
+        snapshot.m_chartId = entry->cameraId;
+        snapshot.m_title   = context.currentBeatmap->m_baseMapMetadata.name;
+        snapshot.m_kind    = kind;
+        // 直接读取当前修订的时间线，不能改用可能仍是上帧的渲染快照。
+        const auto view =
+            context.timelineRegistry.view<const TimelineComponent>();
+        // 预留按实体数计的上界，避免循环中扩容拖长锁持有。
+        points.reserve(view.size());
+        // 直接取真实组件，渲染为插值生成的采样点不会重复计入。
+        for ( const auto entity : view ) {
+            const auto& point = view.get<const TimelineComponent>(entity);
+            // 查询红线时跳过所有非 BPM 点，不复制无关场景属性。
+            if ( kind == Editor::ChartTimelineKind::Bpm &&
+                 point.m_effect != TimingEffect::BPM )
+                continue;
+            // 曲线只复制不可变定义，算法计算留到锁外。
+            points.push_back(
+                Editor::makeChartTimingPoint(point.m_timestamp,
+                                             point.m_value,
+                                             point.m_effect,
+                                             point.m_metadata,
+                                             point.m_interpolation));
+        }
+    }
+    // 公开值与实际 ECS 的生命周期分离，后台服务可以独立排序与计算拍号。
+    // 此处不再访问任何会话字段，计算耗时不会延长持锁区。
+    snapshot.m_rows = Editor::projectChartTimeline(std::move(points), kind);
+    return snapshot;
 }
 }  // namespace MMM::Logic

@@ -14,7 +14,8 @@ class LoopbackServer
 {
 public:
     /// @brief 绑定该实例的只读谱面提供者。
-    LoopbackServer(ChartReader reader, ProjectChartsReader projectCharts);
+    LoopbackServer(ChartReader reader, ProjectChartsReader projectCharts,
+                   ChartTimelineReader timeline);
 
     /// @brief 停止接受连接并收回工作线程。
     ~LoopbackServer();

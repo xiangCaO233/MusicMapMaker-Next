@@ -38,6 +38,8 @@ add_library(
   MMM STATIC
   src/beatmap/BeatMap.cpp
   src/beatmap/BeatmapSpeedTransform.cpp
+  # 时间线读取投影和输出字段由 Lua 与 MCP 共用，领域层无需编辑器依赖。
+  src/editor/ChartTimeline.cpp
   src/note/Note.cpp
   src/note/Hold.cpp
   src/project/AudioResource.cpp
