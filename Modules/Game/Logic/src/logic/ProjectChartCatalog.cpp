@@ -1,4 +1,5 @@
 #include "logic/ChartReadService.h"
+#include "logic/ProjectMediaService.h"
 
 #include "config/Utf8Path.h"
 #include "logic/BeatmapSession.h"
@@ -370,6 +371,36 @@ std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
             // 内存和文件路径在投影处合并，两者共享拍号与过渡规则。
             snapshot.m_rows =
                 Editor::projectChartTimeline(std::move(points), kind);
+            return snapshot;
+        });
+}
+/// @brief 共用目录授权和文件读取，只投影设置与主音轨绑定需要的信息。
+/// @param key 原样传回工程目录给出的项目键。
+/// @return 与实时读取相同形状的元数据副本；空值表示无匹配或编辑器暂不可读。
+/// @warning 关闭谱面读取可能访问磁盘，路径验证和读取均由通用选择器完成。
+std::optional<ChartSettingsSnapshot> readSelectedChartSettings(
+    std::string_view key)
+{
+    if ( key.empty() ) return std::nullopt;
+    // 使用相同的选择器保证已打开但忙碌的会话不会被关闭谱面的文件分支取代。
+    return readSelectedChart<ChartSettingsSnapshot>(
+        key, readOpenChartSettings, [](const BeatMap& map) {
+            ChartSettingsSnapshot snapshot;
+            snapshot.m_base  = map.m_baseMapMetadata;
+            snapshot.m_extra = map.m_metadata;
+            // 文件的采样锚点为毫秒，换算后与实时读取入口对齐。
+            snapshot.m_audio.reserve(map.m_audioSamples.size());
+            for ( const auto& sample : map.m_audioSamples ) {
+                // 未绑定的自动采样和实时入口一样不会构成主音轨关联。
+                // 保留绝对逻辑轨道索引，BGM 区内索引在统一投影时计算。
+                if ( sample.m_audioResourceId.empty() ) continue;
+                snapshot.m_audio.push_back({ sample.m_audioResourceId,
+                                             sample.m_timestamp / 1000.0,
+                                             sample.m_offsetMs,
+                                             sample.m_track,
+                                             sample.m_volume });
+            }
+            // 将读取后端缩减为值结果，调用者可以在同一接口中组合资源清单。
             return snapshot;
         });
 }

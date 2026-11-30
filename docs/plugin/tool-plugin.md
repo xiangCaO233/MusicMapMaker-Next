@@ -328,3 +328,29 @@ end
 ```
 
 节奏段、拍号、衔接类别和效果参数见[共用时间线字段](../beatmap-mcp-roadmap.md#时间线查询)。
+
+## 读取项目资源、谱面设置与音频
+
+四个函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。
+
+| 函数 | 参数 |
+| --- | --- |
+| `api.project_resources()` | 无。返回项目文件和 `audioResources`。 |
+| `api.chart_settings({projectKey = key})` | 键来自 `api.project_charts()`。设置指向的单个歌曲资源是 `configuredMainAudio`，实际 BGM 主音轨和放置位置是 `mainAudioTracks`。 |
+| `api.audio_list_stems({resourceKey = key})` | 使用登记主音轨的 `resourceKey`。声部 ID 从返回的 `stems` 取得。 |
+| `api.audio_slice({resourceKey = key, startSeconds = from, endSeconds = to, stemIds = ids})` | `stemIds` 是从 1 开始的 Lua 字符串数组，省略时取原声。区间基于源时间，最长 30 秒。 |
+
+在后续的 `on_action` 调用 `api.project_media_status()`。无任务返回 `idle`，后台未完成返回 `running`。完成返回 `success` 或 `error`，带 `tool` 与 `result`。失败原因位于 `result.error`。音频切片成功时另外返回 `wav`，它是保留零字节的 Lua 字符串。领取完成结果会释放任务槽。插件可继续保存该表用于后续动作。
+
+```lua
+-- 第一次用户操作提交查询。master_key 来自项目资源或谱面设置。
+local submitted = api.audio_slice({
+    resourceKey = master_key, startSeconds = 10, endSeconds = 14,
+    stemIds = {"vocals"},
+})
+-- 后续用户操作领取；running 时可以稍后再次领取。
+local status = api.project_media_status()
+if status.state == "success" and status.tool == "audio_slice" then
+    local riff, sample_rate = status.wav:sub(1, 4), status.result.sampleRate
+end
+```

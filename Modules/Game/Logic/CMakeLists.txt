@@ -50,6 +50,9 @@ add_library(
   src/logic/SessionRegistry.cpp
   src/logic/ChartReadService.cpp
   src/logic/ProjectChartCatalog.cpp
+  # 媒体只读服务由 MCP 和 Lua 共用，音频解码独立于目录和元数据投影。
+  src/logic/ProjectMediaService.cpp
+  src/logic/ProjectAudioRead.cpp
   src/logic/RenderSyncRegistry.cpp
   src/logic/ProjectDirectoryScanner.cpp
   # 目录扫描和目录变更过滤分别登记，不能只链接其中一个替代完整项目刷新。

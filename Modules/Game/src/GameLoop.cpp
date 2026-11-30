@@ -18,6 +18,7 @@
 #include "logic/EditorEngine.h"
 #ifndef __ANDROID__
 #    include "logic/ChartReadService.h"
+#    include "logic/ProjectMediaService.h"
 #    include "mcp/LoopbackServer.h"
 #    include <charconv>
 #    include <cstdlib>
@@ -280,7 +281,11 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         // 工作线程和工具实例由本次 GameLoop 启动所有，不存入静态全局。
         Mcp::LoopbackServer mcp(Logic::readChartQuery,
                                 Logic::readProjectCharts,
-                                Logic::readProjectTimeline);
+                                Logic::readProjectTimeline,
+                                { Logic::readProjectResources,
+                                  Logic::readChartSettings,
+                                  Logic::readAudioStems,
+                                  Logic::readAudioSlice });
         // 令牌由本机启动器配置并随每次实例更新，完整值从不写日志。
         if ( const char* token = std::getenv("MMM_MCP_TOKEN");
              token && *token ) {

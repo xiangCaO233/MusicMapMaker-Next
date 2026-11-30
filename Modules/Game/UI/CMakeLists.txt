@@ -112,6 +112,8 @@ add_library(
   # 普通 UI 帧由 C++ 读取缓存控件，不调用脚本或文件系统。
   src/ui/plugin/ToolPluginView.cpp
   src/ui/plugin/ChartReadLua.cpp
+  # 媒体只读任务在线程池中执行，Lua 表只在对应虚拟机线程构造。
+  src/ui/plugin/ProjectMediaLua.cpp
   # 工程拖放入口和欢迎页打开动作。
   src/ui/project/ProjectDropRouter.cpp
   src/ui/imgui/menu/actions/help/OpenWelcomeAction.cpp

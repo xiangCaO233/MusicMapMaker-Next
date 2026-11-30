@@ -2,6 +2,7 @@
 
 #include "mcp/Protocol.h"
 #include "mcp/ToolRegistry.h"
+#include "mmm/editor/ProjectMediaRead.h"
 
 #include <memory>
 
@@ -12,9 +13,10 @@ namespace MMM::Mcp
 /// @param chart 用于元数据与物件分页的共用领域读取器。
 /// @param project 用于查阅项目目录和焦点的独立读取器。
 /// @param timeline 用于按类别查询时间轴的独立读取器。
-ToolRegistry makeBeatmapToolRegistry(ChartReader         chart,
-                                     ProjectChartsReader project,
-                                     ChartTimelineReader timeline);
+ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
+                                     ProjectChartsReader         project,
+                                     ChartTimelineReader         timeline,
+                                     Editor::ProjectMediaReaders media = {});
 
 /// @brief 构造活动谱面上下文工具，同一次实例装配共享回调。
 /// @pre reader 由装配器创建并保持非空，内部回调允许为空以报告不可用。
@@ -31,4 +33,20 @@ std::unique_ptr<const Tool> makeProjectChartsTool(ProjectChartsReader reader);
 
 /// @brief 构造只读时间线工具，接管时间线读取回调。
 std::unique_ptr<const Tool> makeChartTimelineTool(ChartTimelineReader reader);
+/// @brief 构造 project_resources 的独立只读工具。
+std::unique_ptr<const Tool> makeProjectResourcesTool(
+    Editor::ProjectMediaReader reader);
+
+/// @brief 构造 chart_settings 的独立只读工具。
+std::unique_ptr<const Tool> makeChartSettingsTool(
+    Editor::ProjectMediaReader reader);
+
+/// @brief 构造 audio_list_stems 的独立只读工具。
+std::unique_ptr<const Tool> makeAudioStemsTool(
+    Editor::ProjectMediaReader reader);
+
+/// @brief 构造 audio_slice 的独立只读工具。
+std::unique_ptr<const Tool> makeAudioSliceTool(
+    Editor::ProjectMediaReader reader);
+
 }  // namespace MMM::Mcp

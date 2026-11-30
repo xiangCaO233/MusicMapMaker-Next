@@ -1,4 +1,6 @@
 #include "logic/ChartReadService.h"
+#include "logic/ProjectMediaService.h"
+#include "logic/ecs/components/SampleComponent.h"
 
 #include "logic/BeatmapSession.h"
 #include "logic/ChartViewportState.h"
@@ -344,5 +346,46 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
     // 此处不再访问任何会话字段，计算耗时不会延长持锁区。
     snapshot.m_rows = Editor::projectChartTimeline(std::move(points), kind);
     return snapshot;
+}
+/// @brief 从实时会话复制未保存的设置及自动采样，资源解析留到锁外。
+/// @param chartId 工程目录已关联的画布身份。
+/// @return 只有画布已载入且可获得会话尝试锁时才返回值。
+/// @warning 此路径在后台按请求调用。持锁只复制字段，不解析资源或执行 I/O。
+/// @details 自动采样映射到轻量值，元数据持有自己的字符串，不借用会话模型。
+std::optional<ChartSettingsSnapshot> readOpenChartSettings(
+    std::string_view chartId)
+{
+    const auto& engine = EditorEngine::instance();
+    // 编辑更新优先，忙时报告不可用，避免返回比当前会话更早的设置。
+    const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
+    if ( !lock.owns_lock() ) return std::nullopt;
+    const auto* entry = findOpenChart(engine, chartId);
+    if ( !entry ) return std::nullopt;
+    const auto& context = entry->session->getContext();
+    if ( !context.currentBeatmap ) return std::nullopt;
+
+    ChartSettingsSnapshot result;
+    result.m_source = "editor";
+    result.m_base   = context.currentBeatmap->m_baseMapMetadata;
+    result.m_extra  = context.currentBeatmap->m_metadata;
+    // 使用会话的当前轨道配置和 ECS 引用，保留偏移与锚点的独立语义。
+    result.m_base.track_count     = context.trackCount;
+    result.m_base.bgm_track_count = context.bgmTrackCount;
+    // 已移除采样不会留在 ECS 视图；尚未绑定资源的草稿也没有可跟随的音轨。
+    // 提前预留上界，避免复制过程中反复扩容延长锁的持有时间。
+    // 读取与 BGM 音频管理器使用相同的自动采样表，玩家命中采样仍在独立的物件表。
+    const auto view = context.sampleRegistry.view<const SampleComponent>();
+    result.m_audio.reserve(view.size());
+    for ( const auto entity : view ) {
+        const auto& sample = view.get<const SampleComponent>(entity);
+        if ( sample.m_audioResourceId.empty() ) continue;
+        // 只复制主音轨关系查询所需字段，不保留可写的采样对象或外部格式属性。
+        result.m_audio.push_back({ sample.m_audioResourceId,
+                                   sample.m_timestamp,
+                                   sample.m_offsetMs,
+                                   sample.m_track,
+                                   sample.m_volume });
+    }
+    return result;
 }
 }  // namespace MMM::Logic

@@ -8,7 +8,7 @@
 
 MCP 适配器位于 `Modules/Network/Mcp`，使用独立的 `BeatmapMcp` 构建目标。由应用把谱面读取回调接到 MCP 服务，Lua 插件直接调用同一谱面读取服务。
 
-`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。现有工具为 `chart_context`、`project_charts`、`chart_query` 与 `chart_timeline`。单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和只读授权。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。谱面、资源和音频工具见下文。`chart_query` 单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启动只读 MCP
 
@@ -31,6 +31,27 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | `chart_context` | 空对象 | 当前焦点谱面的上下文。 |
 | `chart_timeline` | `projectKey`、`kind`（`bpm` 或 `effects`），均必填 | 指定谱面该类别的所有已写时间点。 |
 | `chart_query` | `mode` 可选（`all` 或 `visible`，默认 `all`），`projectKey` 可选，`offset` 可选（默认 0），`limit` 可选（默认 65,536，上限 1,000,000） | 指定谱面的上下文和一页物件。省略 `projectKey` 时查询当前焦点。 |
+
+### 项目资源、谱面设置与音频片段
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `project_resources` | 空对象 | `projectTitle`、`files` 和 `audioResources`。文件清单包含可访问的项目普通文件，跳过符号链接、根目录下的 `.mmm` 和 `.git`。登记音频包括 `resourceKey`、`resourceId`、`relativePath`、`type`（`main` 或 `effect`）和资源配置。 |
+| `chart_settings` | `projectKey` | `metadata`（所有通用设置）、`formatMetadata`（`osu`、`malody`、`rm`、`bms` 的原格式字段）、`configuredMainAudio` 和 `mainAudioTracks`。 |
+| `audio_list_stems` | `resourceKey` | 已选分离结果的 `modelKey`、`modelName`、`durationSeconds`、`separated` 和 `stems`。每条声部有精确 `id`、起止秒数和调音台的推子、静音、独听状态。若没有可用分离结果，`separated` 为 false，列表为空。切回原声试听后，已选分离结果仍可查询。 |
+| `audio_slice` | `resourceKey`、`startSeconds`、`endSeconds`，可选 `stemIds` | 一个标准 MCP 音频内容块（Base64 PCM16 WAV，`audio/wav`）。`structuredContent` 含实际起止秒数、源类型、模型键、声部 ID、采样率、声道数和帧数。 |
+
+先用 `project_charts` 获取 `projectKey`。打开的谱面读实时内存，包括未保存的设置和 BGM 放置；关闭的谱面读保存文件。`configuredMainAudio` 是设置里配置的单个歌曲资源，没有可解析的绑定时为 null。`mainAudioTracks` 列出 BGM 轨道上实际出现的所有 Main 资源，按 `resourceKey` 分组。每条 `placements` 包含 `timeSeconds`、有符号 `offsetMs`、`effectiveStartSeconds`、统一轨道 `track`、BGM 区内轨道 `bgmTrack` 和线性 `gain`，轨道从零开始。配置歌曲可以没有放置，其他主音轨也可以只通过放置参与播放。
+
+`resourceKey` 从 `project_resources` 或 `chart_settings` 原样转交。打开新项目或重开后重新读取键。旧资源指向根外时仍可按 ID 辨认，绝对文件位置不会作为项目路径公开，切片只接受可读取的项目内 Main 资源。
+
+音频切片使用原曲坐标，区间为 `[startSeconds, endSeconds)`，端点分别四舍五入到最近的源帧，单次最长 30 秒。省略 `stemIds` 读取原声；填写数组则按 `audio_list_stems` 返回的精确 ID 选择一个或多个声部，以单位增益混合并在量化时限幅。切片不应用谱面速度、BGM 放置偏移或调音台推子。超出曲尾、空选择、未知或重复 ID 均返回错误。长段可连续请求相邻区间，客户端需要支持音频内容块以消费 WAV。[MCP 音频结果格式](https://csharp.sdk.modelcontextprotocol.io/v1/concepts/tools/tools.html)
+
+```json
+{"name":"audio_slice","arguments":{"resourceKey":"<主音轨键>","startSeconds":12,"endSeconds":20,"stemIds":["vocals","drums"]}}
+```
+
+### 谱面目录与查询详情
 
 目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的工程条目带 `projectKey`。已打开条目另有 `chartId`，载入完成后提供实时 `title`、`playerLaneCount` 和 `dirty`。无焦点时省略 `focusedChartId`，关闭的谱面没有实时字段。
 
@@ -137,7 +158,7 @@ BPM 的时间段为左闭右开。拍号从第一条红线的 1 开始，上一�
 
 **编辑器试听。** 针对原曲和分离结果提供 A/B 切换。分离结果的每轨独立启停，支持独听、全开和全关。任意组合共享播放头、定位、循环区间和速度设置。全关时声部总线静音，播放头照常推进。切换时用短增益过渡，原曲与分轨组合互斥以避免叠加。第一版将这些控制保存为试听状态，谱面的 BGM、键音绑定及导出遵循现有工程设置。现有播放控制已处理键音与草稿/BGM 的静音命令，可从同一播放入口接入独立试听总线。[现有播放控制](../Modules/Game/Logic/include/logic/session/PlaybackController.h)
 
-**MCP 复用。** `audio_list_tracks` 返回当前授权资源的原曲、原生分轨和已生成声部，附稳定 ID、类别、来源及可用区间。`audio_excerpt` 接收一个或多个 ID 和区间，明确请求“逐轨返回”或“按选择混合”。时间输入支持秒或拍，拍区间需绑定节奏图修订。每个结果都附原音频帧区间与谱面时钟映射。客户端可独听第 32～40 拍的人声，也可在同一请求获取鼓和贝斯的独立片段进行对照。编辑器试听与 MCP 切片共用轨道清单和取样逻辑，工具调用不依赖 UI 的启停状态。
+**MCP 与 Lua 复用。** 已接入的 `audio_list_stems` 返回音频管理器当前分离结果的声部 ID 和源时间区间。`audio_slice` 使用同一份声部目录，按源秒数读取原声、独立声部或所选声部的混音。两项均可在编辑器切回原声试听后继续调用。后续可以增加原生分轨目录、单请求返回多份独立切片，以及绑定谱面节奏修订的按拍查询和时钟映射。
 
 **落地顺序。** 先用原始音频和已知对齐的人工分轨实现播放、切片与列表契约，再接模型验证来源对齐和分离质量。这样在模型选型完成前，编辑器和 MCP 已可使用真实多轨素材。第一版回归覆盖任意轨道组合、全关、播放中启停、seek/循环、首尾越界处理、试听与 MCP 取样的一致性，以及分离失败和缓存失效。用有参考分轨的样本测相对延迟和串音，并记录低、中、高配置设备的耗时与峰值内存。模型质量决定某个声部可作何种分析依据。
 
@@ -200,7 +221,7 @@ MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端�
 | --- | --- | --- |
 | `project_charts` / `chart_context` | 工程目录与当前焦点；或直接获取焦点谱面上下文 | 编辑器发布只读上下文 |
 | `chart_query` | 区间、类型、字段、游标 → 有版本的对象、事件、注记或统计页 | 会话快照；跨页沿用同一版本 |
-| `audio_list_tracks` / `audio_excerpt` | 资源 → 声部清单。所选声部、区间与混音选项 → 限长音频及精确时间映射 | 共用编辑器的轨道清单和切片服务 |
+| `audio_list_stems` / `audio_slice` | 主音轨 → 当前分离声部。源秒数与所选声部 → 限长混音 WAV 和实际帧区间 | 共用编辑器的声部目录与切片服务 |
 | `analysis_start` / `job_get` / `job_cancel` | 分析类型、输入引用、参数 → 任务状态、证据或产物引用 | 后台分析；分离、特征、排列分析分别声明支持度 |
 | `edit_preview` | 基线、目标、带类型的操作列表 → 计划 ID、差异、诊断、预览资源 | 领域规划器；适用于人机共同编辑与自动写谱 |
 | `edit_commit` / `edit_result` | 计划 ID、请求键 → 结果、新修订、对象映射及历史条目 | 逻辑线程；支持断线查询 |

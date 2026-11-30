@@ -316,9 +316,10 @@ struct LoopbackServer::Impl {
     /// @param projectCharts 松耦合的只读项目目录数据源。
     /// @param timeline 与目录处于同一授权范围的时间线读取器。
     Impl(ChartReader reader, ProjectChartsReader projectCharts,
-         ChartTimelineReader timeline)
+         ChartTimelineReader timeline, Editor::ProjectMediaReaders media)
         : m_tools(makeBeatmapToolRegistry(
-              std::move(reader), std::move(projectCharts), std::move(timeline)))
+              std::move(reader), std::move(projectCharts), std::move(timeline),
+              std::move(media)))
     {
     }
 
@@ -455,11 +456,12 @@ struct LoopbackServer::Impl {
 };
 
 /// @brief 实现持有工具实例，析构时先停止网络线程。
-LoopbackServer::LoopbackServer(ChartReader         reader,
-                               ProjectChartsReader projectCharts,
-                               ChartTimelineReader timeline)
+LoopbackServer::LoopbackServer(ChartReader                 reader,
+                               ProjectChartsReader         projectCharts,
+                               ChartTimelineReader         timeline,
+                               Editor::ProjectMediaReaders media)
     : m_impl(std::make_unique<Impl>(std::move(reader), std::move(projectCharts),
-                                    std::move(timeline)))
+                                    std::move(timeline), std::move(media)))
 {
 }
 

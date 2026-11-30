@@ -14,7 +14,13 @@ add_library(
   src/tools/ChartQueryTool.cpp
   # 时间线和目录分别拥有数据取得方式，不加入分页工具的依赖。
   src/tools/ChartTimelineTool.cpp
-  src/tools/ProjectChartsTool.cpp)
+  src/tools/ProjectChartsTool.cpp
+  # 各媒体工具拥有独立发现契约，复用 WAV 的 MCP 输出适配。
+  src/tools/ProjectMediaTool.cpp
+  src/tools/ProjectResourcesTool.cpp
+  src/tools/ChartSettingsTool.cpp
+  src/tools/AudioStemsTool.cpp
+  src/tools/AudioSliceTool.cpp)
 # 编辑器接入只依赖 include/mcp 下的领域和协议契约。
 target_include_directories(BeatmapMcp
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

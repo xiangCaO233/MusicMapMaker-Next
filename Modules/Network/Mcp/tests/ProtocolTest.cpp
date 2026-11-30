@@ -209,7 +209,14 @@ int main()
                   { "two.osu", "charts/two.osu", "3:charts/two.osu", "osu" } }
             };
         },
-        timelineFixture);
+        timelineFixture,
+        { {}, {}, {}, [](const Json& args) -> MMM::Editor::ProjectMediaResult {
+             // 二进制夹具跨越 Base64 的三个字节分组，并含一个嵌入的零字节。
+             if ( args.value("resourceKey", "") != "3:master" )
+                 return { { { "error", "Unknown main audio." } }, {} };
+             return { { { "source", "original" }, { "frameCount", 1 } },
+                      std::string("RIFF\0", 5) };
+         } });
     // 使用编码后的消息进入公开入口，确保 Unicode 和结构类型经由 JSON 解析。
     // 每次调用都建立新的解析树，同一读取器也不会产生协议会话。
     const auto dispatch = [&](const Json& message) {
@@ -224,7 +231,49 @@ int main()
     const auto& definitions = tools["result"]["tools"];
     // 确认目录只包含明确登记的能力，后续测试不依赖伪造的列表条目。
     // 新工具追加到现有目录，协议也继续发现全部已发布的旧工具。
-    if ( !definitions.is_array() || definitions.size() != 4 ) return 1;
+    if ( !definitions.is_array() || definitions.size() != 8 ) return 1;
+    // 每个媒体入口独立发现；区间参数只出现在音频切片的描述中。
+    if ( definitions[4]["name"] != "project_resources" ||
+         definitions[5]["name"] != "chart_settings" ||
+         definitions[6]["name"] != "audio_list_stems" ||
+         definitions[7]["name"] != "audio_slice" ||
+         definitions[7]["inputSchema"]["required"] !=
+             Json::array({ "resourceKey", "startSeconds", "endSeconds" }) )
+        return 25;
+    // 通过发现后的工具名走同一分派路径，避免脱离公共结果 envelope
+    // 测私有编码函数。 夹具的 frameCount 代表结构化数据，而 PCM
+    // 表示只存在于第二个内容块。
+    // 参数类型和范围由生产读取器负责，本测试只验证适配层保持输入和媒体键的契约。
+    // 用固定字节序列检查尾组填充和零字节，测试与宿主机实际音频格式无关。
+    // 结构化字段可独立由客户端查询，Base64 只在标准内容数组中出现。
+    const auto clip =
+        dispatch(request("tools/call",
+                         { { "name", "audio_slice" },
+                           { "arguments",
+                             { { "resourceKey", "3:master" },
+                               { "startSeconds", 0 },
+                               { "endSeconds", 0.1 } } } }))["result"];
+    // 文本和结构化元数据独立，音频只出现一次且不截断零字节。
+    if ( clip["isError"] != false ||
+         clip["structuredContent"]["frameCount"] != 1 ||
+         clip["content"].size() != 2 ||
+         clip["content"][1] != Json({ { "type", "audio" },
+                                      { "mimeType", "audio/wav" },
+                                      { "data", "UklGRgA=" } }) )
+        return 26;
+    // 失效资源通过工具错误返回，仍然保留原工具调用的响应结构。
+    // 该情况下无音频内容，也不能产生可能被误解为成功的结构化元数据。
+    // 失败夹具只返回领域错误；该对象不能从正常结果中遗留音频内容。
+    // 校验失败也以普通工具结果交给调用端，客户端仍可继续使用同一连接。
+    const auto badClip = dispatch(request(
+        "tools/call",
+        { { "name", "audio_slice" },
+          { "arguments", { { "resourceKey", "expired" } } } }))["result"];
+    if ( badClip["isError"] != true || badClip.contains("structuredContent") ||
+         badClip["content"].size() != 1 )
+        return 27;
+    // 新增媒体工具不能改变原工具顺序。后续的名称、参数及权限断言保持原有覆盖。
+    // 此处未启动真实服务，网络传输授权仍由原协议入口和实际客户端回归覆盖。
     const auto& tool = definitions[0];
     if ( tools["id"] != "round-trip" || tool["name"] != "chart_context" ||
          tool["inputSchema"]["additionalProperties"] != false ||

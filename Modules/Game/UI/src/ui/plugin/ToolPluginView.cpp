@@ -862,6 +862,7 @@ struct ToolPluginView::Impl {
         // 返回的错误使用字符串或含 error 的表，脚本无需依赖 C++ 异常。
         plugin.api = plugin.lua.create_table();
         bindChartReadLua(plugin.api, plugin.lua, plugin.actionActive);
+        bindProjectMediaLua(plugin.api, plugin.lua, plugin.actionActive);
         plugin.api.set_function(
             "beatmap_read", [&plugin](const std::string& path) {
                 // 读取是一项显式动作，避免恶意 build 在每次控件重建时扫描磁盘。

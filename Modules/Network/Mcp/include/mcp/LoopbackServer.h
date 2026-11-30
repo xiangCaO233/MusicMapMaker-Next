@@ -6,6 +6,11 @@
 #include <memory>
 #include <string_view>
 
+namespace MMM::Editor
+{
+struct ProjectMediaReaders;
+}
+
 namespace MMM::Mcp
 {
 /// @brief 一个编辑器内的本机 MCP 服务实例。
@@ -15,7 +20,8 @@ class LoopbackServer
 public:
     /// @brief 绑定该实例的只读谱面提供者。
     LoopbackServer(ChartReader reader, ProjectChartsReader projectCharts,
-                   ChartTimelineReader timeline);
+                   ChartTimelineReader         timeline,
+                   Editor::ProjectMediaReaders media);
 
     /// @brief 停止接受连接并收回工作线程。
     ~LoopbackServer();
