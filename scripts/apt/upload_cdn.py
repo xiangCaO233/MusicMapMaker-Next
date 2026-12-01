@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 from generate_repository import digest, fail, metadata
 
 
-# /// @brief 发布全部 DEB 并核对对象内容和公开下载内容。
+# /// @brief 发布全部 DEB，按调用者指定的范围核对归档。
 # /// @warning 桶及域名来自受保护的配置，不能由包控制字段指定。
 def main():
     # 上传器只在持有既有凭据的服务器运行，不要求本机拥有云访问权。
@@ -24,6 +24,7 @@ def main():
     # CLI 只接收公开域名和输入包；不提供凭据参数或任意对象路径。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", required=True)
+    parser.add_argument("--skip-download-verification", action="store_true")
     parser.add_argument("debs", nargs="+")
     args = parser.parse_args()
     # 复用已有严格权限和字段校验，不执行配置文件中的 shell 内容。
@@ -59,22 +60,25 @@ def main():
         # 精确前缀列表处理对象不存在的正常情况，不吞掉认证或权限错误。
         objects = client.list_objects_v2(Bucket=values["R2_BUCKET"], Prefix=key)
         exists = any(item["Key"] == key for item in objects.get("Contents", []))
-        if exists:
-            # 版本化对象不可覆盖；差异必须由新的包修订号表达。
-            # 旧对象必须已有可信摘要元数据，不能把未知文件接管为本项目版本。
-            head = client.head_object(Bucket=values["R2_BUCKET"], Key=key)
-            if head["ContentLength"] != size or head.get("Metadata", {}).get("sha256") != checksum:
-                fail("existing CDN package has conflicting contents: " + key)
-        else:
+        if not exists:
             # 保留原有对象键；不使用 website 部署的清理操作管理 DEB 历史。
             client.upload_file(str(source), values["R2_BUCKET"], key, ExtraArgs={
                 "ContentType": "application/vnd.debian.binary-package",
                 "ContentDisposition": "attachment",
                 "CacheControl": "public, max-age=31536000, immutable",
                 "Metadata": {"sha256": checksum}})
-        # 检查上传期间的输入稳定性，再验证 R2 实际字节，不能仅相信元数据。
+        if exists or args.skip_download_verification:
+            # 拒绝同修订内容冲突；跳过正文回读时，新对象也必须确认长度和摘要元数据。
+            head = client.head_object(Bucket=values["R2_BUCKET"], Key=key)
+            if head["ContentLength"] != size or head.get("Metadata", {}).get("sha256") != checksum:
+                fail("CDN package metadata differs from local archive: " + key)
+        # 检查上传期间的输入稳定性，保证发布索引和本地候选的摘要一致。
         if digest(source) != checksum:
             fail("package changed during CDN upload")
+        # 热修复发布不为每份历史包重复下载 R2 与公开 CDN 正文。
+        # APT 客户端仍按签名索引内的摘要验证最终收到的包。
+        if args.skip_download_verification:
+            continue
         body = client.get_object(Bucket=values["R2_BUCKET"], Key=key)["Body"]
         # StreamingBody 生命周期在验证完后结束，不将连接留给后续包。
         actual = hashlib.sha256()

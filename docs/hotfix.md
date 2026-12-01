@@ -6,6 +6,8 @@
 
 `program` / `both` 模式在网页程序发布成功后同步签名 APT 源和 Gentoo overlay；`assets` 模式沿用应用的资源更新，不重建程序包。软件源同步失败会使整个发布任务失败，不能只因网页已切换就宣称完整发布成功。
 
+热修复同步 APT 源时检查本地 DEB 摘要、R2 对象长度和摘要元数据，随后签名并切换索引，无需下载新旧 DEB 的远端正文。
+
 DEB 包保持应用版本不变，以 `0.6.3-2+hotfix.1`、`0.6.3-2+hotfix.2` 递增。包内主 ELF 必须与网页发布的 Linux 程序摘要一致，源码提交、包内记录、控制字段和文件名也必须匹配本次修订。包从原 CI run 的不可变聚合快照取出并随 hotfix Artifact 保存，不从共享 release 缓存猜测。
 
 Gentoo 源码新增 `musicmapmaker-next-0.6.3-r1.ebuild`，固定到不可变的 `v0.6.3-hotfix.1` tag，并在配置时写入相同应用修订。Gentoo 二进制包新增 `musicmapmaker-next-bin-0.6.3-r2.ebuild`（原正式二进制为 r1），绑定同一热修复 DEB 的固定 CDN 地址和 Manifest 摘要。标签只允许新建或复用同 SHA，不移动正式 tag，也不另建正式 Release。
