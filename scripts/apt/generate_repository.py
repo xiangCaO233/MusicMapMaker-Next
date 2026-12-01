@@ -217,10 +217,13 @@ def generate(root, args, state, stage):
     index = stage / "index.html"
     index.write_bytes(download_page(packages, args.suite, args.cdn_base_url))
     generated["index.html"] = index
-    # 先上传并验证全部归档，再签名发布索引，避免 APT 索引指向不存在的 CDN 文件。
+    # 先确认全部归档，再签名发布索引，避免 APT 索引指向不存在的 CDN 文件。
     if args.cdn_uploader:
-        run([args.cdn_python, args.cdn_uploader, "--base-url", args.cdn_base_url,
-             *(str(generated[relative]) for relative in sorted(packages))])
+        command = [args.cdn_python, args.cdn_uploader, "--base-url", args.cdn_base_url]
+        # 热修复沿用归档名和签名规则，仅改变 CDN 核验读取的范围。
+        if args.skip_download_verification:
+            command.append("--skip-download-verification")
+        run([*command, *(str(generated[relative]) for relative in sorted(packages))])
     distribution = stage / "dists" / args.suite
     distribution.mkdir(parents=True)
     for architecture in architectures:
@@ -330,6 +333,8 @@ def main():
     parser.add_argument("--cdn-base-url", default="")
     parser.add_argument("--cdn-uploader", help="server-side R2 upload helper")
     parser.add_argument("--cdn-python", default="python3")
+    parser.add_argument("--skip-download-verification", action="store_true",
+                        help="check R2 metadata without downloading package bodies")
     parser.add_argument("debs", nargs="+", help="DEB files to add; existing versions remain")
     args = parser.parse_args()
     # CDN 地址只接受 HTTPS 域名，不能混入认证材料、查询串或额外路径。

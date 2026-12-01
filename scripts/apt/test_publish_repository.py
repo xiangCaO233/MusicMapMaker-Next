@@ -131,6 +131,7 @@ if pathlib.Path(sys.argv[0]).name == "ssh":
         # 正式入口必须启用 CDN 校验，不能回退到只发布服务器本地归档。
         self.assertIn("--cdn-base-url https://downloads.xiang233.top", publication)
         self.assertIn("--cdn-uploader", publication)
+        self.assertNotIn("--skip-download-verification", publication)
         # 标准仓库根独立于网站部署，mock 不应看到任何服务重启调用。
         self.assertIn("package-0.deb", publication)
         self.assertIn("package-1.deb", publication)
@@ -139,6 +140,15 @@ if pathlib.Path(sys.argv[0]).name == "ssh":
         self.assertEqual(calls[-1][-1], "rm -rf -- /home/podman/.local/share/mmm-apt/incoming.ABC123")
         self.assertIn("HTTPSURL=https://mmm.xiang233.top/apt/", result.stdout.decode())
         self.assertEqual(result.stdout.decode().count("IMPORTED=musicmapmaker-next|0.6.2-1|amd64"), 2)
+
+    # /// @brief 热修复选项必须沿 SSH 传入签名生成器。
+    def test_skip_download_verification(self):
+        result = self.publish("--skip-download-verification", self.deb())
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        publication = next(call[-1] for call in self.calls() if call[-1].startswith("python3 "))
+        # 只调整正文回读，CDN 上传和签名生成仍由同一入口执行。
+        self.assertIn("--skip-download-verification", publication)
+        self.assertIn("--cdn-uploader", publication)
 
     # /// @brief 发布失败仍清理本次 job，并保留发布退出码，禁止删除仓库。
     def test_remote_failure_preserves_repository(self):

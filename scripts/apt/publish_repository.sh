@@ -20,6 +20,7 @@ usage() {
   --signing-key FPR    默认 57C834EEC79F747A4644A4ACB3812C03C3460400
   --repo PATH          默认 /home/podman/data/caddy/web/mmm-apt
   --gnupg-home PATH    默认 /home/podman/.local/share/mmm-apt/gnupg
+  --skip-download-verification  仅核对 CDN 对象的 R2 元数据，不下载正文
   --help               显示帮助
 输入包必须携带与 signing-key 匹配的 /usr/share/keyrings/mmm-archive-keyring.gpg。
 依赖：bash、dpkg-deb、gpg、tar、ssh、scp；远端还需仓库生成器依赖。
@@ -56,11 +57,15 @@ repo=/home/podman/data/caddy/web/mmm-apt
 gnupg_home=/home/podman/.local/share/mmm-apt/gnupg
 # @brief 暂存根固定，不从 caller 的仓库路径猜测清理边界。
 incoming_root=/home/podman/.local/share/mmm-apt
+# @brief 热修复显式跳过下载回读，普通发布继续完整核验。
+cdn_flags=()
 debs=()
 while (($#)); do
     # 选项值仅保存数据；完整解析结束后统一验证，尚未启动外部网络工具。
     case "$1" in
         --help|-h) usage; exit 0 ;;
+        # 固定选项独立于输入包路径，远端只接收白名单中的参数。
+        --skip-download-verification) cdn_flags=(--skip-download-verification); shift ;;
         --remote|--port|--signing-key|--repo|--gnupg-home)
             (($# >= 2)) || fail "missing value for $1"
             case "$1" in
@@ -178,7 +183,7 @@ candidate_job=$("${ssh_command[@]}" "umask 077; mkdir -p $incoming_root; mktemp 
 remote_job=$candidate_job
 # 上传的生成器是当前工作副本，发布行为不依赖远端旧脚本是否存在。
 "${scp_command[@]}" "$generator" "$remote:$remote_job/generate_repository.py"
-# 发布前验证 CDN 实际归档，失败时旧签名索引保持有效。
+# 发布前确认 CDN 归档可用，失败时旧签名索引保持有效。
 "${scp_command[@]}" "$cdn_uploader" "$remote:$remote_job/upload_cdn.py"
 # 远端文件名来自计数器，用户本地文件名不会进入远端命令字符串。
 remote_debs=()
@@ -196,6 +201,7 @@ remote_arguments=(python3 "$remote_job/generate_repository.py" --output "$repo" 
     --cdn-base-url https://downloads.xiang233.top
     --cdn-uploader "$remote_job/upload_cdn.py"
     --cdn-python /home/podman/.local/share/mmm-cdn/venv/bin/python
+    "${cdn_flags[@]}"
     "${remote_debs[@]}")
 # SSH 的远端接口必经 shell，白名单参数保证拼接不会产生新语法。
 # 不引入远端 glob；输入文件集合由上方数组完整确定。
