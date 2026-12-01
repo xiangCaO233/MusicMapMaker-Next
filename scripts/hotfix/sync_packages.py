@@ -30,8 +30,9 @@ def sync(deb, base, revision, commit):
     validate(deb, base, revision, commit, checksum[7:])
     root = Path(__file__).resolve().parents[2]
     # 两次外部操作都使用固定脚本和 argv，路径不经过 shell 拼接。
-    # APT 原入口保留签名、公钥校验和 CDN 下载验证，失败不继续写 Gentoo。
-    subprocess.run(['bash', str(root / 'scripts/apt/publish_repository.sh'), str(Path(deb).resolve())], check=True)
+    # 热修复只查 R2 元数据和长度，保留 APT 签名、公钥及本地包校验。
+    subprocess.run(['bash', str(root / 'scripts/apt/publish_repository.sh'),
+                    '--skip-download-verification', str(Path(deb).resolve())], check=True)
     # Gentoo 的不可变源码 tag 和二进制 Manifest 随后绑定同一修订、提交和 DEB。
     subprocess.run(['bash', str(root / 'scripts/ci/update-gentoo-overlay.sh'),
                     base, commit, str(revision), str(Path(deb).resolve())], check=True)

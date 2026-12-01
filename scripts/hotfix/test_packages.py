@@ -97,6 +97,8 @@ class PackageSyncTest(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             # 第一条命令必须保留 APT 签名发布 helper，不以 git push 代替。
             self.assertTrue(run.call_args_list[0].args[0][1].endswith('publish_repository.sh'))
+            # 热修复调用必须显式选择元数据核验，避免再次下载历史包正文。
+            self.assertEqual(run.call_args_list[0].args[0][2], '--skip-download-verification')
             # 第二条命令才修改 overlay，确保其 URI 指向已验证的公开包。
             self.assertTrue(run.call_args_list[1].args[0][1].endswith('update-gentoo-overlay.sh'))
 
