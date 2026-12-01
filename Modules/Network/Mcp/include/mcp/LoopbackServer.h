@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string_view>
 
 namespace MMM::Editor
 {
@@ -15,7 +14,7 @@ struct ProjectStemActions;
 namespace MMM::Mcp
 {
 /// @brief 一个编辑器内的本机 MCP 服务实例。
-/// @details 拥有监听端口、实例凭据、工具目录和工作线程；析构后旧凭据不再可用。
+/// @details 拥有回环监听端口、工具目录和工作线程；析构前停止接入。
 class LoopbackServer
 {
 public:
@@ -30,10 +29,10 @@ public:
     ~LoopbackServer();
 
     /// @brief 启动绑定到 127.0.0.1 的 TCP 服务。
+    /// @details 成功后本机原生客户端可以直接连接此端口。
     /// @param port 零让系统分配空闲端口。
-    /// @param token 本次启动单独配置的 64 个十六进制字符凭据。
     /// @return 实际端口，失败时为零。
-    std::uint16_t start(std::uint16_t port, std::string_view token);
+    std::uint16_t start(std::uint16_t port);
 
     /// @brief 关闭接入并等待正在处理的有界请求退出，可重复调用。
     void stop();

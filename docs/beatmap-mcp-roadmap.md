@@ -4,19 +4,19 @@
 
 ## 当前实现
 
-编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由服务实例的凭据门控。
+编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由软件设置控制是否启用回环监听。
 
 MCP 适配器位于 `Modules/Network/Mcp`，使用独立的 `BeatmapMcp` 构建目标。由应用把谱面读取回调接到 MCP 服务，Lua 插件直接调用同一谱面读取服务。
 
-`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有监听端口和授权凭据。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。谱面、资源和音频工具见下文。`chart_query` 单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+`ToolRegistry` 持有多态工具实例，按登记顺序发布发现结果并按名称分派。默认工具由 `src/tools/BeatmapTools.cpp` 统一装配，各工具在自己的实现文件中定义参数、读取依赖和响应内容。MCP 协议层处理发现、请求版本与路由头。每个桌面编辑器最多启动一个 `LoopbackServer`，实例持有回环监听端口。`HttpResponseStream` 每请求一份，独立封装单次 JSON 或 SSE 事件输出。谱面、资源和音频工具见下文。`chart_query` 单页默认 65,536 条，显式查询最多 1,000,000 条，时间为秒，轨道与偏移从零开始。每一页读取请求指定的谱面，当前尚无跨请求冻结的快照修订。[MCP 版本规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
 
 ### 启用本机 MCP
 
-在桌面编辑器打开「设置 → 软件 → 通用设置」，勾选「启用本机 MCP」。默认关闭，开关随用户配置保存，当前实例可以直接启停。开启后，同组会显示连接地址和访问令牌的复制按钮。地址列较窄时，悬停在复制按钮上可查看完整地址。关闭时停止接受新请求，已进入执行的调用可以收尾。未自定义令牌时，每次重新开启或重启都会生成新令牌。
+在桌面编辑器打开「设置 → 软件 → 通用设置」，勾选「启用本机 MCP」。默认关闭，开关随用户配置保存，当前实例可以直接启停。开启后，同组会显示连接地址的复制按钮。地址列较窄时，悬停在复制按钮上可查看完整地址。关闭时停止接受新请求，已进入执行的调用可以收尾。退出编辑器也会关闭端点。
 
-客户端选择 Streamable HTTP，将复制的地址设为服务器 URL，并添加 `Authorization: Bearer <访问令牌>` 请求头。客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口只绑定 IPv4 回环并拒绝浏览器 Origin，客户端须在同一台机器运行。退出编辑器即结束本次实例授权。
+客户端选择 Streamable HTTP，将复制的地址设为服务器 URL。同一台机器上的原生 Agent 可以直接连接，无需认证头。客户端需支持 MCP 2026-07-28。官方 TypeScript SDK v2 可设置 `versionNegotiation: { mode: "auto" }` 启用新版协商。入口仅监听 IPv4 回环，校验 `Host` 并拒绝带 `Origin` 的浏览器请求。
 
-已保存为开启状态时，启动器仍可用 `MMM_MCP_PORT` 指定端口、用 `MMM_MCP_TOKEN` 指定 64 个十六进制字符组成的令牌。省略这两个变量，由系统分配空闲端口，应用从系统熵生成令牌。软件设置关闭时，启动变量不会启用监听。
+已保存为开启状态时，可以用 `MMM_MCP_PORT` 指定端口。省略时由系统分配空闲端口。软件设置关闭时，启动变量不会启用监听。
 
 HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预算只用于发往服务的请求，工具返回的 JSON 或 SSE 结果可以更大。
 
@@ -243,11 +243,11 @@ python scripts/audio/separate_stems.py original.wav plan.json output-stems \
 
 ## 三、服务边界与操作目录
 
-**首选接入方式为编辑器内置 Streamable HTTP 端点。** 作者在编辑器中启用本机 MCP，复制当前实例展示的 `http://127.0.0.1:<端口>/mcp` 到支持 HTTP 的 MCP 客户端，并单独配置访问凭据。客户端向该 URL 发送 MCP JSON-RPC 请求。端口可配置，首次成功绑定后记住；多实例或端口占用时显式展示新地址，由作者选择目标实例。服务仅绑定回环地址，校验来访 Origin（如有）和实例凭据，关闭服务即停止接入。
+**首选接入方式为编辑器内置 Streamable HTTP 端点。** 作者在编辑器中启用本机 MCP，将当前实例展示的 `http://127.0.0.1:<端口>/mcp` 设为客户端 URL。本机原生客户端可直接发送 MCP JSON-RPC 请求。每个实例显示自己的监听地址，服务校验回环 `Host` 并拒绝带 `Origin` 的请求。
 
 请求路径为 **本机 MCP 客户端 → 编辑器 HTTP 接入层 → 谱面查询或编辑服务**。接入层在后台处理连接、协议和 DTO；查询读取发布的快照，写入排入逻辑线程，由编辑器维护当前未保存的修改和撤销历史。关闭客户端后仍可继续手工编辑。云端模型由本机客户端代调时也沿用此路径；只有 MCP 客户端自身运行在远端时才需要另行设计可达端点。
 
-MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端按命令启动子进程，本项目的编辑器通常已经由作者打开；直接连接实例可省去桥接进程及平台专用 IPC。S0 记录目标客户端的 URL、认证头和媒体支持情况；遇到仅支持 stdio 的实际客户端时，再评估复用同一 HTTP 端点的薄适配器。协议版本与领域 schema 独立登记。[MCP 传输规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports) · [Filesystem 参考实现](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/index.ts) · [Playwright MCP 独立服务示例](https://github.com/microsoft/playwright-mcp#standalone-mcp-server)
+MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端按命令启动子进程，本项目的编辑器通常已经由作者打开；直接连接实例可省去桥接进程及平台专用 IPC。S0 记录目标客户端的 URL 和媒体支持情况；遇到仅支持 stdio 的实际客户端时，再评估复用同一 HTTP 端点的薄适配器。协议版本与领域 schema 独立登记。[MCP 传输规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports) · [Filesystem 参考实现](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/index.ts) · [Playwright MCP 独立服务示例](https://github.com/microsoft/playwright-mcp#standalone-mcp-server)
 
 | 提议工具 | 主要输入 → 输出 | 执行归属 |
 | --- | --- | --- |
@@ -290,7 +290,7 @@ MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端�
 | 阶段 | 交付物与依赖 | 合入前可复验的结果 |
 | --- | --- | --- |
 | S0 领域盘点与协议冻结 | 建立“现有入口 → 作者意图 → 领域类型 → 可用格式 → 测试”清单；登记 92 个命令以及 UI/文件入口的覆盖、合并或保留理由。冻结 v1 坐标、身份、修订、权限、错误及样例。 | 用同一组 schema 验证合法与非法样例；确认目标客户端支持的协议版本、音频内容、资源读取方式；记录兼容矩阵。 |
-| S1 本机只读 | 完成回环 HTTP 端点、实例选择、快照、分页和能力查询。先覆盖对象、时间线、轨道、音频引用。 | 用支持 URL 的客户端完成工具发现与查询；覆盖端口占用、无效凭据和非法 Origin；两个编辑器实例互不串谱；能读到未保存的编辑；关闭、切谱或翻页期间编辑有确定结果。在大谱播放中比较开启前后帧时间、逻辑更新与峰值内存。 |
+| S1 本机只读 | 完成回环 HTTP 端点、实例选择、快照、分页和能力查询。先覆盖对象、时间线、轨道、音频引用。 | 用支持 URL 的客户端完成工具发现与查询；覆盖无认证头连接、端口占用和非法 Origin；两个编辑器实例互不串谱；能读到未保存的编辑；关闭、切谱或翻页期间编辑有确定结果。在大谱播放中比较开启前后帧时间、逻辑更新与峰值内存。 |
 | 音频前置任务 | 可与 S1/S2 并行。先完成多轨试听、轨道身份和取样，再用本地模型生成四类声部。 | 来自编辑器与 MCP 的相同轨道组合和区间应对齐，模型关闭时仍可试听原曲和原生音轨。 |
 | S2 可撤销的最小写入 | Note/Hold 增改删、预览与原子提交、请求去重。支持人工采纳与有范围的自动提交。 | 同一候选提交两次只生成一批物件；并发手改造成冲突；中途失败无残留。撤销/重做后逐字段比较、保存并重开。 |
 | S3 完整编排语义 | 批量变换、注记、采样、时间线和 Polyline；增加排列读取与路径可视化。 | 用跨区长条、折线两端、变 BPM、STOP、镜像越界、缩轨样例逐项验收；复用[放置与时间线等回归](../Modules/Game/Logic/tests)，补充端到端协议断言。 |

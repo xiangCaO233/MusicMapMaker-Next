@@ -10,7 +10,7 @@
 /// @file McpConnectionSettings.cpp
 /// @brief 通用设置行中的桌面本机服务控件。
 /// @details 仅提供通用设置行右列控件，排版和开关持久化由软件页负责。
-/// 复制凭据需要用户主动点选，正常绘制不显示令牌。
+/// 按钮只复制编辑器公开的回环地址。
 namespace MMM::UI
 {
 namespace
@@ -19,8 +19,8 @@ namespace
 McpConnectionInfo connection;
 }  // namespace
 
-/// @brief 一次替换完整连接信息，避免端口沿用另一轮监听的令牌。
-/// @param info 表示一个完整阶段；非 Ready 状态不携带上轮凭据。
+/// @brief 一次替换阶段和地址，避免设置页显示上一轮的监听端口。
+/// @param info 表示一个完整阶段；非 Ready 状态不携带上轮地址。
 void publishMcpConnection(McpConnectionInfo info)
 {
     // 状态和数据替换在同一个主线程回调内完成，绘制无需跨线程加锁。
@@ -54,18 +54,6 @@ void drawMcpAddress(float width)
     Utils::renderTooltip(address);
 }
 
-/// @brief 根据明确的用户动作复制令牌，并提示客户端认证格式。
-/// @warning 每帧绘制不会访问系统剪贴板，只有点击时才写入。
-void drawMcpToken()
-{
-    // 提示只说明请求头格式，令牌不会被绘制或加入搜索文本。
-    if ( FeedbackButton(
-             TR_CACHE("ui.settings.software.mcp.copy_token").data()) )
-        ImGui::SetClipboardText(connection.token.c_str());
-    Utils::renderTooltip(
-        TR_CACHE("ui.settings.software.mcp.client_hint").data());
-}
-
 /// @brief 在标准设置行显示启停反馈，错误处理说明放入提示以免挤压值列。
 /// @warning 每帧绘制只读状态，不等待后台任务。
 void drawMcpStatus()
@@ -90,7 +78,7 @@ void drawMcpStatus()
         Utils::renderTooltip(
             TR_CACHE("ui.settings.software.mcp.failed_hint").data());
         break;
-    // 关闭时只需要开关，就绪时显示地址与凭据两行。
+    // 关闭时只需要开关，就绪时单独显示地址行。
     // 软件页正常不会为这两个状态登记状态行。
     case McpConnectionPhase::Disabled:
     case McpConnectionPhase::Ready: break;

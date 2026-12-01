@@ -23,7 +23,7 @@ public:
     void stop();
 
 private:
-    /// @brief 在后台执行一次启动，任何失败均不发布地址或凭据。
+    /// @brief 在后台执行一次启动，任何失败均不发布连接地址。
     UI::McpConnectionInfo start();
 
     /// @brief 隔离监听、协议状态和连接的生命周期。

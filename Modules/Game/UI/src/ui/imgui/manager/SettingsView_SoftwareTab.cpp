@@ -943,10 +943,10 @@ void SettingsView::drawSoftwareSettings()
 
         // 运行阶段由主线程发布；绘制不查询套接字，也不等待启停任务。
         const auto phase = mcpConnectionPhase();
-        // Clay 在回调前固定行数；同帧关闭时回调复核意愿并马上隐藏凭据。
+        // Clay 在回调前固定行数；同帧关闭时回调复核意愿并马上隐藏地址。
         // 状态切换从下一帧重排，不在当前布局回调中增删 Clay 节点。
         // 实际地址必须在监听成功后读取，不能从端口配置推测。
-        // 地址和令牌各占一行，窄停靠区也无需并排挤压两个按钮。
+        // 地址按钮使用完整值列，窄停靠区仍可复制实际地址。
         if ( Config::mcpEnabled() && phase == McpConnectionPhase::Ready ) {
             addSettingItem(*sec,
                            rowIndex,
@@ -955,14 +955,6 @@ void SettingsView::drawSoftwareSettings()
                            [](Clay_BoundingBox r, bool) {
                                if ( Config::mcpEnabled() )
                                    drawMcpAddress(r.width);
-                           });
-            addSettingItem(*sec,
-                           rowIndex,
-                           TR_CACHE("ui.settings.software.mcp.token").data(),
-                           maxLabelW,
-                           [](Clay_BoundingBox, bool) {
-                               // 令牌只有点击复制时才会交给系统剪贴板。
-                               if ( Config::mcpEnabled() ) drawMcpToken();
                            });
         } else if ( phase == McpConnectionPhase::Stopping ||
                     (Config::mcpEnabled() &&

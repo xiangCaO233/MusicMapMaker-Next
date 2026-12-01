@@ -20,7 +20,7 @@
         "ui.settings.software.mcp.enabled_hint"
       ],
       "keywords": "mcpEnabled Streamable HTTP LLM",
-      "aliases": "启用本机 MCP 模型客户端 连接地址 访问令牌 Enable Local MCP Model Context Protocol"
+      "aliases": "启用本机 MCP 模型客户端 连接地址 Enable Local MCP Model Context Protocol"
     },
     {
       "tab": "Software",

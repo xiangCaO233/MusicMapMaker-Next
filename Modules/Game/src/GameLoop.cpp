@@ -382,7 +382,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         Logic::EditorEngine::instance().saveProject();
 
 #ifndef __ANDROID__
-        // 首先停用实例授权并回收请求线程，随后才能关停编辑器会话。
+        // 首先关闭本机监听并回收请求线程，随后才能关停编辑器会话。
         mcp.stop();
         // 已入队的 Lua 声部任务也不能继续部署，尽早通知外部进程取消。
         UI::stopStemAutomation();

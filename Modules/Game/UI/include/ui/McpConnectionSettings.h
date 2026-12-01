@@ -9,12 +9,10 @@ enum class McpConnectionPhase { Disabled, Starting, Ready, Stopping, Failed };
 
 /// @brief 运行态连接信息，组合根只在主线程发布。
 struct McpConnectionInfo {
-    /// @brief 当前监听状态，避免已关闭的实例继续展示凭据。
+    /// @brief 当前监听状态，避免已关闭的实例继续展示地址。
     McpConnectionPhase phase{ McpConnectionPhase::Disabled };
     /// @brief Ready 时公开的 IPv4 回环连接地址。
     std::string endpoint;
-    /// @brief 本次监听的临时密钥，仅通过明确的复制动作交给系统剪贴板。
-    std::string token;
 };
 
 /// @brief 主线程接收运行时状态，不访问配置文件或监听句柄。
@@ -28,10 +26,6 @@ McpConnectionPhase mcpConnectionPhase();
 /// @param width Clay 为值列分配的当前宽度。
 /// @warning 每帧绘制，只有点击才写入剪贴板。
 void drawMcpAddress(float width);
-
-/// @brief 绘制令牌复制按钮，认证信息不作为可见文案。
-/// @warning 每帧绘制，只有点击才写入剪贴板。
-void drawMcpToken();
 
 /// @brief 绘制非就绪阶段的简短状态。
 /// @warning 每帧绘制，只读已经发布的阶段。

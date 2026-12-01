@@ -396,7 +396,7 @@ nlohmann::json AppConfig::snapshotForSave() const
         j["audioPresets"]               = presets;
         j["mobileWorkspace"]            = m_state->m_mobileWorkspace;
         j["collaborationParticipantId"] = m_collaborationParticipantId;
-        // 只保存开关。实际端口和每次启用的认证令牌属于运行时。
+        // 只保存开关。实际绑定端口由运行时发布。
         j["mcpEnabled"] = mcpEnabled();
     }
 

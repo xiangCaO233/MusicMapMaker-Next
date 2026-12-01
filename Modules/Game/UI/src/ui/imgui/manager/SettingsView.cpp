@@ -163,7 +163,6 @@ float measureSettingsTabLabelWidth(Event::SettingsTab     tab,
             // Android 不展示本机服务，也不应计入这些名称。
             TR_CACHE("ui.settings.software.mcp.enabled").data(),
             TR_CACHE("ui.settings.software.mcp.address").data(),
-            TR_CACHE("ui.settings.software.mcp.token").data(),
             TR_CACHE("ui.settings.software.mcp.status").data(),
 #endif
             TR_CACHE("ui.settings.software.language").data(),

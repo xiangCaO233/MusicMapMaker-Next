@@ -252,21 +252,6 @@ bool writeAll(NativeSocket socket, std::string_view bytes, std::stop_token stop)
     return bytes.empty();
 }
 
-/// @brief 校验完整 Authorization，校验耗时不随匹配前缀变化。
-/// @param present 客户端提交的完整 Authorization 值。
-/// @param expected 固定实例凭据与 Bearer 前缀的拼接。
-/// @details 长度是公开格式，比较中不记录不匹配的字符或位置。
-bool authorized(std::string_view present, std::string_view expected)
-{
-    if ( present.size() != expected.size() ) return false;
-    // 对固定长度完整累积差异，匹配前缀不会缩短循环。
-    unsigned diff = 0;
-    for ( std::size_t i = 0; i < expected.size(); ++i )
-        diff |= static_cast<unsigned char>(present[i]) ^
-                static_cast<unsigned char>(expected[i]);
-    return diff == 0;
-}
-
 /// @brief 识别明确的 HTTP 媒体类型，不通过子串误判另一个类型。
 /// @param field 客户端 Content-Type 或 Accept 字段。
 /// @param desired 当前实现能够解码或编码的具体媒体类型。
@@ -293,17 +278,15 @@ bool supportsMedia(std::string_view field, std::string_view desired)
 
 /// @brief 监听服务实例的实现。每个请求使用独立的 HTTP 响应流。
 /// @details 监听生命周期独立于协议发现和工具登记。
-/// 只有启动与停止路径修改凭据，工作线程在其间只读这些配置。
+/// Host 在发布工作线程前设置，整个监听周期内保持固定。
 struct LoopbackServer::Impl {
     /// @brief 当前实例的只读工具目录。
     ToolRegistry m_tools;
     /// @brief TCP 监听句柄。结束线程后才关闭。
     LoopbackSocket m_listener;
-    /// @brief 仅服务线程接受连接，启动后不会修改实例认证配置。
+    /// @brief 仅服务线程接受连接，启动后不会修改监听地址。
     /// @warning 此线程不直接写入编辑器，只可调用后台只读值提供者。
     std::jthread m_worker;
-    /// @brief 含 Bearer 前缀的完整预期值，不写日志。
-    std::string m_authorization;
     /// @brief 按真实绑定端口校验 Host，避免端点被当作任意主机访问。
     std::string m_host;
 #if defined(_WIN32)
@@ -314,7 +297,7 @@ struct LoopbackServer::Impl {
     /// @brief 为实例移入稳定的工具数据源。
     /// @param reader 可由一个编辑器或隔离测试提供，不能由远端请求替换。
     /// @param projectCharts 松耦合的只读项目目录数据源。
-    /// @param timeline 与目录处于同一授权范围的时间线读取器。
+    /// @param timeline 与目录使用同一编辑器会话的时间线读取器。
     Impl(ChartReader reader, ProjectChartsReader projectCharts,
          ChartTimelineReader timeline, Editor::ProjectMediaReaders media,
          // 任务入口单独注入，监听与请求传输不读取模型数据。
@@ -329,7 +312,7 @@ struct LoopbackServer::Impl {
     /// @brief 将 HTTP 校验、协议执行和独立响应流串联起来。
     /// @param socket 本次请求独占的 TCP 连接。
     /// @param stop 退出时保持本连接有界并取消尚未发送的响应。
-    /// @details 先确认 HTTP 边界和实例授权，再让协议层查找工具。
+    /// @details 先确认 HTTP 边界和本机入口，再让协议层查找工具。
     /// 失败回复只报告协议本身，不需触发谱面读取或暴露数据。
     void handle(NativeSocket socket, std::stop_token stop)
     {
@@ -343,17 +326,11 @@ struct LoopbackServer::Impl {
             out.reply("400 Bad Request", {}, {});
             return;
         }
-        // 本机适配器面向原生客户端。带 Origin 的浏览器请求不在此授权范围。
+        // 启用后，原生客户端可直接使用本机回环端点；浏览器请求仍然禁用。
+        // Host 必须与监听地址和端口一致，网页域名不能通过本机解析借用该入口。
         if ( request->m_headers.contains("origin") ||
              request->header("host") != m_host ) {
             out.reply("403 Forbidden", {}, {});
-            return;
-        }
-        // 所有读取都按请求校验，包括发现与探活。
-        // 不依据客户端申报的自我身份决定授权。
-        if ( !authorized(request->header("authorization"), m_authorization) ) {
-            out.reply(
-                "401 Unauthorized", {}, {}, "WWW-Authenticate: Bearer\r\n");
             return;
         }
         // TCP 监听仅提供约定的 MCP 路由，没有静态文件或通配目标。
@@ -452,7 +429,7 @@ struct LoopbackServer::Impl {
                        SO_RCVTIMEO,
                        reinterpret_cast<const char*>(&timeout),
                        sizeof(timeout));
-            // 服务层执行一次后自然关闭，后续请求必须重新建立连接并提供凭据。
+            // 服务层执行一次后自然关闭，后续请求须重新建立 TCP 连接。
             handle(client.get(), stop);
         }
     }
@@ -477,20 +454,13 @@ LoopbackServer::~LoopbackServer()
     stop();
 }
 
-/// @brief 只接受明确配置的强随机凭据格式和 IPv4 回环绑定。
+/// @brief 启动仅绑定 IPv4 回环的本机服务。
 /// @param port 零表示内核选取可用回环端口。
-/// @param token 启动器生成的随机值，仅作用于当前实例。
 /// @return 实际端口，失败时停止并释放可能已取得的运行期资源。
-std::uint16_t LoopbackServer::start(std::uint16_t port, std::string_view token)
+std::uint16_t LoopbackServer::start(std::uint16_t port)
 {
-    // 正在运行的实例不允许边处理请求边替换令牌。
-    // 只接受固定长度和字符范围，凭据无法携带额外 HTTP 首部。
-    if ( m_impl->m_worker.joinable() || token.size() != 64 ||
-         !std::ranges::all_of(token, [](char c) {
-             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                    (c >= 'A' && c <= 'F');
-         }) )
-        return 0;
+    // 已启动的实例持有一个监听端口；只有完整停止后才能重新绑定。
+    if ( m_impl->m_worker.joinable() ) return 0;
 #if defined(_WIN32)
     // 运行期初始化失败时禁止创建监听句柄。
     // 成功初始化一次后无论后续成功与否均由 stop 平衡。
@@ -525,11 +495,8 @@ std::uint16_t LoopbackServer::start(std::uint16_t port, std::string_view token)
     // 读取内核实际端口后才构造 Host
     // 白名单，因此临时端口与固定端口使用同一路径。
     const auto bound = ntohs(address.sin_port);
-    // Host 比较使用公开回环 URL，与凭据比较的用途不同。
-    m_impl->m_host          = "127.0.0.1:" + std::to_string(bound);
-    m_impl->m_authorization = "Bearer ";
-    // 比较值在发布线程前组装完成，运行时不会变化。
-    m_impl->m_authorization += token;
+    // 固定服务接受的 Host，随后才发布工作线程，避免读到上一轮端口。
+    m_impl->m_host  = "127.0.0.1:" + std::to_string(bound);
     const auto impl = m_impl.get();
     impl->m_worker =
         // 不把线程句柄交给工具；实例负责全部启动和停止。
@@ -537,7 +504,7 @@ std::uint16_t LoopbackServer::start(std::uint16_t port, std::string_view token)
     return bound;
 }
 
-/// @brief 等待工作线程退出后再释放监听句柄与实例凭据。
+/// @brief 等待工作线程退出后再释放监听句柄。
 void LoopbackServer::stop()
 {
     auto& impl = *m_impl;
@@ -548,8 +515,6 @@ void LoopbackServer::stop()
     }
     // 后台退出后才能销毁句柄，确保系统不会将尚在访问的数值句柄分配给其他资源。
     impl.m_listener.reset();
-    // 此实例不再认证后续请求，下一次启动须重新提供凭据。
-    impl.m_authorization.clear();
 #if defined(_WIN32)
     if ( std::exchange(impl.m_winsock, false) ) WSACleanup();
 #endif
