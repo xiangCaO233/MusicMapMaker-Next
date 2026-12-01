@@ -12,6 +12,7 @@
 #include "logic/session/SessionUtils.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/editor/ChartNoteTools.h"
 #include "mmm/note/NoteType.h"
 
 #include <algorithm>
@@ -297,6 +298,25 @@ std::optional<Editor::ChartSnapshot> readOpenChart(std::string_view chartId,
     if ( chartId.empty() ) return std::nullopt;
     return captureOpenChart(chartId, offset, limit);
 }
+/// @brief 只查找已打开谱面；重载、关闭和欢迎页都不能接收旧写入请求。
+/// @param engine 调用方已锁定的会话注册表入口。
+/// @param chartId 必须是已读快照的画布身份，不从当前焦点推断。
+/// @param generation 已读快照的内部模型代次。
+/// @return 仅当目标身份与代次都匹配才借用会话。
+BeatmapSession* openChartNoteTarget(const EditorEngine& engine,
+                                    std::string_view    chartId,
+                                    std::string_view    generation)
+{
+    if ( chartId.empty() || generation.empty() ) return nullptr;
+    const auto* entry = findOpenChart(engine, chartId);
+    if ( !entry ) return nullptr;
+    const auto& model = entry->session->getContext().currentBeatmap;
+    // 比较海量数字前先复用语言无关的字符串表示，身份格式与 chart_query 一致。
+    if ( !model || generation != std::to_string(generationFor(model)) )
+        return nullptr;
+    return entry->session.get();
+}
+
 /// @brief 从当前 ECS 复制已写时间点，包括尚未保存的编辑。
 /// @warning 仅显式请求时遍历实际实体。释放锁后排序、积分和编码。
 std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
@@ -321,6 +341,9 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
         snapshot.m_chartId = entry->cameraId;
         snapshot.m_title   = context.currentBeatmap->m_baseMapMetadata.name;
         snapshot.m_kind    = kind;
+        // 没有显式红线时，查询端读同一会话的首选 BPM，无需重新获得锁。
+        snapshot.m_fallbackBpm = Editor::chartBeatFallbackBpm(
+            context.currentBeatmap->m_baseMapMetadata.preference_bpm);
         // 直接读取当前修订的时间线，不能改用可能仍是上帧的渲染快照。
         const auto view =
             context.timelineRegistry.view<const TimelineComponent>();

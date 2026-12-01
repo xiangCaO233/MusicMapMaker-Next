@@ -126,6 +126,7 @@ struct CmdCopy;
 
 /// @brief 粘贴指令，完整载荷定义位于 LogicCommands.h。
 struct CmdPaste;
+struct CmdInsertChartNote;
 
 /// @brief 剪切指令，完整载荷定义位于 LogicCommands.h。
 struct CmdCut;
@@ -336,10 +337,10 @@ using LogicCommand = std::variant<
     CmdSetPlaybackSpeed, CmdSetPlaybackPitch, CmdSetKeySoundTrackMute,
     CmdSetKeySoundTrackGain, CmdSetKeySoundEffectGroupGain,
     CmdSetDraftKeySoundAreaMute, CmdSetBgmKeySoundAreaMute, CmdChangeTool,
-    CmdSetMousePosition, CmdUndo, CmdRedo, CmdCopy, CmdPaste, CmdCut,
-    CmdDeleteSelected, CmdRemoveComposeLessonNote, CmdMirrorSelected,
-    CmdAlignSelectedToCommonBeats, CmdSelectAll, CmdSetBrushNoteColor,
-    CmdApplyNoteColorToSelection, CmdSetBrushNotePalette,
+    CmdSetMousePosition, CmdUndo, CmdRedo, CmdCopy, CmdPaste,
+    CmdInsertChartNote, CmdCut, CmdDeleteSelected, CmdRemoveComposeLessonNote,
+    CmdMirrorSelected, CmdAlignSelectedToCommonBeats, CmdSelectAll,
+    CmdSetBrushNoteColor, CmdApplyNoteColorToSelection, CmdSetBrushNotePalette,
     CmdSetBrushAudioResource, CmdApplyNotePaletteToSelection,
     CmdApplyBrushPaletteToEntity, CmdClearNoteColorOverrides,
     CmdClearAllNoteColorOverrides, CmdSaveBeatmap, CmdSaveBeatmapAs,

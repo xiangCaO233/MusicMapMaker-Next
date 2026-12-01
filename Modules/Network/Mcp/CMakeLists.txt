@@ -14,6 +14,8 @@ add_library(
   src/tools/ChartQueryTool.cpp
   # 时间线和目录分别拥有数据取得方式，不加入分页工具的依赖。
   src/tools/ChartTimelineTool.cpp
+  # 共用谱面写入和节拍定位适配器，仅在宿主提供能力时登记。
+  src/tools/ChartNoteTool.cpp
   src/tools/ProjectChartsTool.cpp
   # 各媒体工具拥有独立发现契约，复用 WAV 的 MCP 输出适配。
   src/tools/ProjectMediaTool.cpp

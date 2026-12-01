@@ -1,5 +1,7 @@
 #include "BeatmapTools.h"
 
+#include "ChartNoteTool.h"
+
 #include "ProjectMediaTool.h"
 #include "Tool.h"
 
@@ -14,11 +16,14 @@ namespace MMM::Mcp
 /// @param project 提供授权工程中可见的谱面目录。
 /// @param timeline 提供指定谱面的完整节奏或效果数据。
 /// @param media 提供资源目录、谱面设置与音频片段的共享领域入口。
+/// @param stems 可选的声部工作流，独立于谱面写入。
+/// @param notes 可选的定位和 Note 写入能力，宿主不提供时保持旧发现目录。
 ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ProjectChartsReader         project,
                                      ChartTimelineReader         timeline,
                                      Editor::ProjectMediaReaders media,
-                                     Editor::ProjectStemActions  stems)
+                                     Editor::ProjectStemActions  stems,
+                                     Editor::ChartNoteTools      notes)
 {
     // 共享只发生在实例装配时，请求执行只借用回调，不复制引用计数。
     // 元数据查询和物件查询观察同一个回调状态，包括有状态的测试来源。
@@ -50,6 +55,7 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
         tools.push_back(
             makeStemCacheTool(std::move(stems.m_selectCache), true));
     }
+    appendChartNoteTools(tools, notes);
     // 装配后注册表只接收抽象实例，无须理解注入的读模型。
     return ToolRegistry(std::move(tools));
 }

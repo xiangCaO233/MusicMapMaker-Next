@@ -1,6 +1,7 @@
 #include "McpRuntime.h"
 
 #include "log/colorful-log.h"
+#include "logic/ChartNoteService.h"
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
 #include "ui/StemAutomation.h"
@@ -33,7 +34,11 @@ McpRuntime::McpRuntime()
                  UI::startStemAutomation,
                  UI::readStemAutomation,
                  Logic::readAudioStemCaches,
-                 Logic::selectAudioStemCache })
+                 Logic::selectAudioStemCache },
+               // 编辑适配器只接收可测试的服务函数，权限由会话消费点执行。
+               { Logic::resolveChartBeat,
+                 Logic::submitChartNote,
+                 Logic::readChartNoteStatus })
 {
 }
 

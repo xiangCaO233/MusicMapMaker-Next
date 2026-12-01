@@ -20,6 +20,7 @@
 #include "log/colorful-log.h"
 #include "logic/BeatmapLoadDiagnosticPublisher.h"
 #include "logic/BmsPackageExportService.h"
+#include "logic/ChartNoteService.h"
 #include "logic/EditorEngine.h"
 #include "logic/ImdPackageExportService.h"
 #include "logic/MalodyPackageCompatibility.h"
@@ -3341,6 +3342,10 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdSelectAll> ) {
                     m_interaction->handleCommand(arg);
                 }
+                // 外部 Note 与用户动作同序入队，在此生成标准撤销记录。
+                else if constexpr ( std::is_same_v<T, CmdInsertChartNote> ) {
+                    applyChartNote(*m_ctx, arg);
+                }
                 // ActionController 管理可撤销的数据变更及剪贴板事务。
                 else if constexpr (
                     std::is_same_v<T, CmdUndo> || std::is_same_v<T, CmdRedo> ||
@@ -3405,6 +3410,7 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdUpdateBgmTrackCount> ||
                     std::is_same_v<T, CmdUpdateDraftTrackCount> ||
                     std::is_same_v<T, CmdPaste> ||
+                    std::is_same_v<T, CmdInsertChartNote> ||
                     std::is_same_v<T, CmdDeleteSelected> ||
                     std::is_same_v<T, CmdRemoveComposeLessonNote> ||
                     std::is_same_v<T, CmdMirrorSelected> ||

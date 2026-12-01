@@ -49,6 +49,8 @@ add_library(
   # 注册表管理会话与渲染同步身份，项目服务管理目录、资源和保存命令。
   src/logic/SessionRegistry.cpp
   src/logic/ChartReadService.cpp
+  # Note 提交、拍号定位和回执共用一份编辑器领域服务。
+  src/logic/ChartNoteService.cpp
   src/logic/ProjectChartCatalog.cpp
   # 媒体只读服务由 MCP 和 Lua 共用，音频解码独立于目录和元数据投影。
   src/logic/ProjectMediaService.cpp

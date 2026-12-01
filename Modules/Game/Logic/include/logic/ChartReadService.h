@@ -13,6 +13,15 @@ enum class NoteType;
 
 namespace MMM::Logic
 {
+class BeatmapSession;
+class EditorEngine;
+
+/// @brief 查找此代打开的目标会话，复用读取 API 的代次定义。
+/// @pre 调用者持有 engine 的会话锁；返回指针只可在该锁内用于提交命令。
+BeatmapSession* openChartNoteTarget(const EditorEngine& engine,
+                                    std::string_view    chartId,
+                                    std::string_view    generation);
+
 /// @brief 捕获当前编辑器中的合法活动谱面及有界物件页。
 /// @param offset 物件索引偏移，按当前时间排序视图取值。
 /// @param limit 最多读取的物件数，零表示仅取基本信息。

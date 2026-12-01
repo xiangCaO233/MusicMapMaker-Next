@@ -1,5 +1,6 @@
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
+#include "mmm/editor/ChartNoteTools.h"
 
 #include "config/Utf8Path.h"
 #include "logic/BeatmapSession.h"
@@ -351,6 +352,9 @@ std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
             snapshot.m_title   = map.m_baseMapMetadata.name;
             // 模式只决定输出，不会改变文件里的时间线。
             snapshot.m_kind = kind;
+            // 空红线的文件和实时谱面使用同一首选 BPM 回退规则。
+            snapshot.m_fallbackBpm = Editor::chartBeatFallbackBpm(
+                map.m_baseMapMetadata.preference_bpm);
             // 拷贝最小点定义，既不为旧文件创建会话，也不生成虚拟采样。
             std::vector<Editor::ChartTimingPoint> points;
             // 预留真实事件上界，BPM 模式可在复制前跳过效果点。

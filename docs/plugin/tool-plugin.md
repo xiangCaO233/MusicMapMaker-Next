@@ -329,6 +329,26 @@ end
 
 节奏段、拍号、衔接类别和效果参数见[共用时间线字段](../beatmap-mcp-roadmap.md#时间线查询)。
 
+### 拍位换算与创建 Note
+
+在 `on_action` 中调用 `api.chart_resolve_beat({projectKey = key, measure = 16, beat = 2, subdivision = "1/16"})`。查询提交到后台，在后续用户动作通过 `api.project_media_status()` 领取，秒时间位于 `result.timeSeconds`。拍号和分拍的规则与 [MCP 工具](../beatmap-mcp-roadmap.md#定位拍位与写入-note) 一致。
+
+普通 Note 写入在用户动作中提交，直接返回 `operationId` 或 `error`。后续动作可以用 `api.chart_note_status({operationId = id})` 查询。它返回 `pending`、`succeeded`（附 `timeSeconds` 与 `lane`）或 `failed`（附 `message`）。
+
+```lua
+local chart = api.chart_context()
+if chart.error then return end
+local queued = api.chart_add_note({
+    chartId = chart.chartId,
+    generation = chart.generation,
+    lane = 0,
+    timeSeconds = 12.345678901234,
+})
+state.pending_note = queued.operationId
+```
+
+也可以用 `measure = 16, beat = 2, subdivision = "1/16"` 替换 `timeSeconds`。轨道从 0 开始。写入进入同一撤销栈，不会自动保存谱面。
+
 ## 读取项目资源、谱面设置与音频
 
 四个函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。

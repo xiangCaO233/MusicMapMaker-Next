@@ -1,5 +1,6 @@
 #include "ChartReadLua.h"
 
+#include "logic/ChartNoteService.h"
 #include "logic/ProjectMediaService.h"
 #include "runtime/AppThreadPool.h"
 #ifndef __ANDROID__
@@ -65,7 +66,19 @@ Json readArguments(const sol::optional<sol::table>& args)
                              "cacheKey",
                              "modelId",
                              "jobId",
-                             "deployIfMissing" } ) {
+                             "deployIfMissing",
+                             // 拍号和秒坐标都是标量，不允许插件传递任意嵌套表。
+                             // 会话代次和 ID 用字符串跨 Lua 数字精度边界。
+                             "chartId",
+                             "generation",
+                             "lane",
+                             // 秒值直接复制，域服务决定是否与拍号互斥。
+                             "timeSeconds",
+                             "measure",
+                             "beat",
+                             // 分数字符串不经过 Lua 浮点除法。
+                             "subdivision",
+                             "operationId" } ) {
         const sol::object value = args->raw_get<sol::object>(key);
         if ( !value.valid() ) continue;
         // 使用真实 Lua 类型，避免自动数字转换导致 Lua 和 MCP 的参数行为分叉。
@@ -171,6 +184,13 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
     // 各操作的名称与 MCP 公共契约一致。脚本不经 HTTP，也不需要网络令牌。
     bind("project_resources", Logic::readProjectResources);
     bind("chart_settings", Logic::readChartSettings);
+    // 时间线查询可能读取未打开的谱面文件，与媒体查询共用后台任务槽。
+    // 查询可能打开项目中的关闭谱面，不能用同步写请求路径读取文件。
+    // 以同一 task 槽交付结构化时间，不持有当前插件的 VM。
+    bind("chart_resolve_beat",
+         [](const Json& args) -> Editor::ProjectMediaResult {
+             return { Logic::resolveChartBeat(args), {} };
+         });
     bind("audio_list_stems", Logic::readAudioStems);
     bind("audio_slice", Logic::readAudioSlice);
 #ifndef __ANDROID__
@@ -182,6 +202,27 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
     bind("audio_list_stem_caches", Logic::readAudioStemCaches);
     bind("audio_select_stem_cache", Logic::selectAudioStemCache);
 #endif
+
+    /// @brief 短时编辑入口只提交命令或读回执，同步访问不等待逻辑线程执行。
+    /// @details 共享参数转换，只为节点操作暴露值接口，不发布 C++ 对象。
+    const auto bindNote = [&](std::string_view name,
+                              Json (*invoke)(const Json&)) {
+        api.set_function(
+            std::string(name),
+            [&lua, &actionActive, invoke](sol::optional<sol::table> args) {
+                // 插件构建和渲染回调不能隐式提交写入；仅用户动作阶段开放。
+                // 关闭用户动作许可时不创建队列项，也不读取会话状态。
+                // Lua 轮询与 MCP 轮询不阻塞等待逻辑线程。
+                const auto result =
+                    actionActive
+                        ? invoke(readArguments(args))
+                        : Json{ { "error",
+                                  "仅可在用户动作中提交或查询 Note 操作" } };
+                return projectValueToLua(lua, result);
+            });
+    };
+    bindNote("chart_add_note", Logic::submitChartNote);
+    bindNote("chart_note_status", Logic::readChartNoteStatus);
 
     api.set_function("project_media_status", [&lua, &actionActive, slot] {
         // 避免声明式绘制反复构造大型 Lua 对象或消费动作的结果。

@@ -2,13 +2,14 @@
 
 #include "mcp/Protocol.h"
 #include "mcp/ToolRegistry.h"
+#include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ProjectMediaRead.h"
 
 #include <memory>
 
 namespace MMM::Mcp
 {
-/// @brief 装配一套桌面编辑器的只读谱面工具。
+/// @brief 装配桌面编辑器提供的谱面查询与编辑工具。
 /// @details 声明顺序即发现顺序，服务和协议测试共用同一入口。
 /// @param chart 用于元数据与物件分页的共用领域读取器。
 /// @param project 用于查阅项目目录和焦点的独立读取器。
@@ -17,7 +18,8 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ProjectChartsReader         project,
                                      ChartTimelineReader         timeline,
                                      Editor::ProjectMediaReaders media = {},
-                                     Editor::ProjectStemActions  stems = {});
+                                     Editor::ProjectStemActions  stems = {},
+                                     Editor::ChartNoteTools      notes = {});
 
 /// @brief 构造活动谱面上下文工具，同一次实例装配共享回调。
 /// @pre reader 由装配器创建并保持非空，内部回调允许为空以报告不可用。

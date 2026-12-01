@@ -95,6 +95,8 @@ struct ChartTimelineSnapshot {
     ChartTimelineKind m_kind{ ChartTimelineKind::Bpm };
     /// @brief 按时间升序排列的已写时间点。
     std::vector<ChartTimelineRow> m_rows;
+    /// @brief 没有显式 BPM 点时用于拍号解析的谱面首选 BPM。
+    double m_fallbackBpm{ 120.0 };
 };
 
 /// @brief 对已复制的领域值计算节奏衔接或选择效果，不依赖会话锁。
