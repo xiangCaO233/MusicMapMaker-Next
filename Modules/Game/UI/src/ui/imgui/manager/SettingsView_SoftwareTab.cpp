@@ -11,6 +11,7 @@
 #include "config/EditorConfig.h"
 #include "config/EditorSettings.h"
 #include "config/FontPreferenceValidator.h"
+#include "config/McpPreferences.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
 #include "config/skin/translation/Translation.h"
@@ -24,6 +25,7 @@
 #include "logic/EditorEngine.h"
 #include "logic/session/PlaybackController.h"
 #include "ui/Icons.h"
+#include "ui/McpConnectionSettings.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/MainDockSpaceUI.h"
 #include "ui/imgui/manager/SettingsView.h"
@@ -2545,6 +2547,17 @@ void SettingsView::drawSoftwareSettings()
                        });
     }
 
+#ifndef __ANDROID__
+    // 连接信息随当前桌面实例发布，按钮仅改变已保存的启停意愿。
+    // 客户端开关独立于编辑器配置快照，Lua 插件和项目切换不会带入另一套值。
+    bool mcp = Config::mcpEnabled();
+    if ( drawMcpConnectionSettings(mcp) ) {
+        // 设置值立即交给主循环；期望状态会随普通客户端配置一起保存。
+        Config::setMcpEnabled(mcp);
+        // 不提交谱面逻辑配置命令，启停状态由组合根单独管理。
+        Config::AppConfig::instance().save();
+    }
+#endif
     // 所有展开分组登记完成后统一执行 Clay 布局与 ImGui 回调。
     ImVec2 startPos = ImGui::GetCursorScreenPos();
     // 根布局使用当前剩余宽度，高度由标题和设置行自动计算。

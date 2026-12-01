@@ -509,8 +509,9 @@ std::uint16_t LoopbackServer::start(std::uint16_t port, std::string_view token)
     // getsockname 会覆写地址长度；长度变量保持本次调用独占。
     SocketLength length = sizeof(address);
     // 端口冲突直接失败，避免把用户给定的端口映射到另一个编辑器。
+    // 只放宽系统对已关闭连接残留状态的限制，正在监听的端口仍不得复用。
     if ( listener.get() == INVALID_NATIVE_SOCKET ||
-         !listener.excludeFromChildren() ||
+         !listener.excludeFromChildren() || !listener.allowListenerRestart() ||
          bind(listener.get(),
               reinterpret_cast<const sockaddr*>(&address),
               sizeof(address)) != 0 ||

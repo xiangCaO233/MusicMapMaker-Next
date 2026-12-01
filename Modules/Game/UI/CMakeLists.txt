@@ -267,6 +267,8 @@ add_library(
   src/ui/imgui/manager/SettingsView_ShortcutTab.cpp
   src/ui/imgui/manager/SettingsView_SkinPackage.cpp
   src/ui/imgui/manager/SettingsView_SoftwareTab.cpp
+  # 本机 MCP 设置只消费组合根发布的连接状态。
+  src/ui/imgui/manager/McpConnectionSettings.cpp
   src/ui/imgui/manager/SettingsView_Tabs.cpp
   src/ui/imgui/manager/SettingsView_VisualTab.cpp
   src/ui/imgui/manager/ToolbarView.cpp

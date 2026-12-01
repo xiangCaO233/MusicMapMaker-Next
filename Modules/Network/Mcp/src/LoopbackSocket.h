@@ -70,6 +70,24 @@ public:
 #endif
     }
 
+    /// @brief 允许关闭后立即以原固定端口重新监听，仅在 bind 之前调用。
+    /// @details 旧请求留下的 TCP 状态不能阻止用户重新开启本机服务。
+    bool allowListenerRestart() const
+    {
+#if defined(_WIN32)
+        // Winsock 的 SO_REUSEADDR 可抢占正在监听的端口，使用默认绑定语义。
+        return true;
+#else
+        // POSIX 允许复用处于 TIME_WAIT 的本地地址，仍拒绝占用同地址的活动监听。
+        const int enabled = 1;
+        return setsockopt(m_socket,
+                          SOL_SOCKET,
+                          SO_REUSEADDR,
+                          &enabled,
+                          sizeof(enabled)) == 0;
+#endif
+    }
+
     /// @brief 访问当前句柄，不转移所有权。
     /// @return 平台原始句柄或无效标记，返回值不得单独关闭。
     NativeSocket get() const { return m_socket; }

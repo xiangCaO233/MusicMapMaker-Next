@@ -17,14 +17,9 @@
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
 #ifndef __ANDROID__
-#    include "logic/ChartReadService.h"
-#    include "logic/ProjectMediaService.h"
-#    include "mcp/LoopbackServer.h"
-// 桌面实例掌管声部作业生命周期，与本机 MCP 同时装配。
+#    include "McpRuntime.h"
+#    include "config/McpPreferences.h"
 #    include "ui/StemAutomation.h"
-#    include <charconv>
-#    include <cstdlib>
-#    include <string_view>
 #endif
 #include "network/collaboration/CollaborationRoom.h"
 #include "platform/StartupCommandLinePath.h"
@@ -279,40 +274,8 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         Logic::EditorEngine::instance().start();
 
 #ifndef __ANDROID__
-        // 只有显式提供本次实例凭据才启动，缺省实例完全没有监听端口。
-        // 工作线程和工具实例由本次 GameLoop 启动所有，不存入静态全局。
-        Mcp::LoopbackServer mcp(Logic::readChartQuery,
-                                Logic::readProjectCharts,
-                                Logic::readProjectTimeline,
-                                { Logic::readProjectResources,
-                                  Logic::readChartSettings,
-                                  Logic::readAudioStems,
-                                  Logic::readAudioSlice },
-                                // 声部任务单独注入，谱面的读取器仍保持原职责。
-                                { UI::readStemModels,
-                                  UI::startStemAutomation,
-                                  UI::readStemAutomation,
-                                  Logic::readAudioStemCaches,
-                                  Logic::selectAudioStemCache });
-        // 令牌由本机启动器配置并随每次实例更新，完整值从不写日志。
-        if ( const char* token = std::getenv("MMM_MCP_TOKEN");
-             token && *token ) {
-            std::uint16_t          port       = 0;
-            const char*            configured = std::getenv("MMM_MCP_PORT");
-            const std::string_view value      = configured ? configured : "0";
-            const auto             end        = value.data() + value.size();
-            // 完整解析端口范围，非法输入不会降级为另一个隐式端口。
-            const auto parsed = std::from_chars(value.data(), end, port);
-            // 失败时继续编辑，但不会偷偷切换到与客户端约定不同的端口。
-            const auto bound = parsed.ec == std::errc{} && parsed.ptr == end
-                                   ? mcp.start(port, token)
-                                   : 0;
-            if ( bound )
-                // 只发布可连接地址，客户端凭据须由用户独立配置。
-                XINFO("MCP endpoint http://127.0.0.1:{}/mcp", bound);
-            else
-                XERROR("Unable to start the local MCP endpoint");
-        }
+        // 实例与主循环同寿命。监听和停止任务独立于渲染线程。
+        Game::McpRuntime mcp;
 #endif
 
         // 路径适配器统一以空路径表示未指定参数或无法解析，启动仍继续。
@@ -338,6 +301,10 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         while ( !window.shouldClose() ) {
             // 本帧只读取设置引用，用户修改在下一帧自然生效。
             auto& settings = Config::AppConfig::instance().getEditorSettings();
+
+#ifndef __ANDROID__
+            mcp.update(Config::mcpEnabled());
+#endif
 
             // FIFO 继续负责无撕裂呈现；同时按刷新率做 CPU 侧兜底，避免部分
             // 驱动或合成器未通过 acquire/present 对主循环形成有效背压。

@@ -38,7 +38,9 @@ target_link_libraries(
 
 # 仅桌面应用启动授权的本机 MCP 实例；Lua 读取路径由 Logic 直接提供。
 if(NOT ANDROID)
-  target_link_libraries(Game PRIVATE BeatmapMcp)
+  # 运行时管理服务启停和连接凭据；Android 不装配 TCP 服务。
+  target_sources(Game PRIVATE src/McpRuntime.cpp)
+  target_link_libraries(Game PRIVATE BeatmapMcp 3rd_mbedtls)
 endif()
 
 # 平台专属系统库保持 PRIVATE 行为；此处 PUBLIC 仅延续现有静态链接闭包需求。
