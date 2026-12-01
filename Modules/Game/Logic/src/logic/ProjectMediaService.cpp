@@ -340,6 +340,22 @@ Editor::ProjectMediaResult readChartSettings(const Json& arguments)
              {} };
 }
 
+/// @brief 同代资源键只与项目快照中的 Main 登记项匹配。
+std::optional<MainAudioResourceIdentity> readMainAudioResourceIdentity(
+    const ProjectUiState& project, std::string_view key)
+{
+    if ( !project.m_details ) return std::nullopt;
+    const auto& resources = project.m_details->m_audioResources;
+    const auto  found =
+        std::ranges::find_if(resources, [&](const auto& resource) {
+            return resource.m_type == AudioTrackType::Main &&
+                   !resource.m_id.empty() &&
+                   resourceKey(project, resource) == key;
+        });
+    if ( found == resources.end() ) return std::nullopt;
+    return MainAudioResourceIdentity{ found->m_id, found->m_path };
+}
+
 /// @brief 从已登记的主音轨解析音源键，检查实际文件仍在项目根内。
 /// @param project 由调用方持有，m_details 已确认存在。
 /// @param key 项目列表或谱面设置给出的不透明键。
@@ -348,14 +364,9 @@ Editor::ProjectMediaResult readChartSettings(const Json& arguments)
 std::filesystem::path resolveProjectMainAudio(const ProjectUiState& project,
                                               std::string_view      key)
 {
-    namespace fs = std::filesystem;
-    // 键比较覆盖打开代次和登记身份；Effect 条目不用于主音轨分析。
-    const auto& resources = project.m_details->m_audioResources;
-    const auto  it = std::ranges::find_if(resources, [&](const auto& resource) {
-        return resource.m_type == AudioTrackType::Main &&
-               !resource.m_id.empty() && resourceKey(project, resource) == key;
-    });
-    if ( it == resources.end() ) return {};
+    namespace fs     = std::filesystem;
+    const auto track = readMainAudioResourceIdentity(project, key);
+    if ( !track ) return {};
 
     std::error_code error;
     // 根采用已打开工程的实际位置；登记文件则先用编辑器的兼容路径解析。
@@ -363,10 +374,10 @@ std::filesystem::path resolveProjectMainAudio(const ProjectUiState& project,
     const auto root = fs::canonical(project.m_projectRoot, error);
     if ( error ) return {};
     // 使用与编辑器相同的旧路径解析，同时拒绝根外路径、链接目标和非普通文件。
-    auto path =
-        fs::canonical(ProjectResourceService::resolveProjectPath(
-                          *project.m_details, Config::utf8ToPath(it->m_path)),
-                      error);
+    auto path = fs::canonical(
+        ProjectResourceService::resolveProjectPath(
+            *project.m_details, Config::utf8ToPath(track->m_path)),
+        error);
     if ( error ) return {};
     // 在 realpath 之后再次验证归属。符号链接指向项目外时即使登记存在也拒绝。
     const auto rel = path.lexically_relative(root);

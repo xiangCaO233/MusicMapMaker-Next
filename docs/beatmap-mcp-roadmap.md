@@ -49,6 +49,19 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 {"name":"chart_add_note","arguments":{"chartId":"<打开谱面的标识>","generation":"<打开代次>","lane":0,"measure":16,"beat":2,"subdivision":"1/16"}}
 ```
 
+### 后台新建谱面
+
+`chart_create` 接受从 `project_resources` 获得的 Main 音轨 `resourceKey`。使用 `name` 或 `title` 给谱面命名。可填写 `titleUnicode`、`artist`、`artistUnicode`、`album`、`author`、`version` 和 `trackCount`（1–32）。`metadataFrom` 接受 `project_charts` 的键，可从已打开或关闭的谱面继承这些字段，显式值优先。默认建四轨，新谱面的主音轨始终使用本次选择。
+
+- 提供 `timelineFrom` 时，导入使用同一主音轨的源谱面的时间线，包括全部红线、效果和曲线。从源谱面的实际 BGM 起播位置换算到新谱面的零秒；同一音轨有多个不同的起点时拒绝创建。
+- 省略 `timelineFrom` 和 `bpm` 时，对所选主音轨的前 120 秒运行内置 BPM 检测，写入检测到的首拍相位。检测失败时不创建文件。也可显式填写 `bpm` 以在零秒写入恒定 BPM。
+
+成功返回 `state: "created"`、`projectKey`、`relativePath`、`open: false`、`projectSaved`、`tempoMode`、`bpm` 和 `timingCount`。新谱面文件落盘并加入当前项目，`projectSaved` 单独反映项目配置是否保存成功。整个过程不弹出向导、不打开新标签，不更改当前谱面、选区或播放。临时只读工程和已切换的工程不会被写入。
+
+```json
+{"name":"chart_create","arguments":{"resourceKey":"<主音轨键>","name":"Expert","metadataFrom":"<谱面键>","timelineFrom":"<同音轨谱面键>","trackCount":6}}
+```
+
 ### 项目资源、谱面设置与音频片段
 
 | 工具 | 参数 | 返回 |

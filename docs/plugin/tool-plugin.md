@@ -349,6 +349,10 @@ state.pending_note = queued.operationId
 
 也可以用 `measure = 16, beat = 2, subdivision = "1/16"` 替换 `timeSeconds`。轨道从 0 开始。写入进入同一撤销栈，不会自动保存谱面。
 
+### 后台新建谱面
+
+在 `on_action` 调用 `api.chart_create({resourceKey = audioKey, name = "Expert", metadataFrom = chartKey, timelineFrom = chartKey})`，在后续动作通过 `api.project_media_status()` 领取结果。省略 `timelineFrom` 和 `bpm` 时自动测 BPM。该操作保存新文件并更新项目谱面列表，当前编辑标签、播放和选区保持原状态。结果与参数见 [MCP 后台新建谱面](../beatmap-mcp-roadmap.md#后台新建谱面)。
+
 ## 读取项目资源、谱面设置与音频
 
 四个函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。

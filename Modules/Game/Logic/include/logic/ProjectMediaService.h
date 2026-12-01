@@ -57,6 +57,14 @@ Editor::ProjectMediaResult readProjectResources(
 Editor::ProjectMediaResult readChartSettings(const nlohmann::json& arguments);
 
 struct ProjectUiState;
+struct MainAudioResourceIdentity {
+    std::string m_id;    ///< 收录的主音轨 ID。
+    std::string m_path;  ///< 收录时的相对路径。
+};
+
+/// @brief 还原本次目录键所代表的唯一主音轨登记项。
+std::optional<MainAudioResourceIdentity> readMainAudioResourceIdentity(
+    const ProjectUiState& project, std::string_view key);
 
 /// @brief 从指定工程中解析可读取的主音轨，键只能匹配当前代次的登记项。
 std::filesystem::path resolveProjectMainAudio(const ProjectUiState& project,

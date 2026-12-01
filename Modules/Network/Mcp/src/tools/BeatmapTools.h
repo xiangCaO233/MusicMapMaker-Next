@@ -17,9 +17,10 @@ namespace MMM::Mcp
 ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ProjectChartsReader         project,
                                      ChartTimelineReader         timeline,
-                                     Editor::ProjectMediaReaders media = {},
-                                     Editor::ProjectStemActions  stems = {},
-                                     Editor::ChartNoteTools      notes = {});
+                                     Editor::ProjectMediaReaders media  = {},
+                                     Editor::ProjectStemActions  stems  = {},
+                                     Editor::ChartNoteTools      notes  = {},
+                                     Editor::ProjectMediaReader  create = {});
 
 /// @brief 构造活动谱面上下文工具，同一次实例装配共享回调。
 /// @pre reader 由装配器创建并保持非空，内部回调允许为空以报告不可用。

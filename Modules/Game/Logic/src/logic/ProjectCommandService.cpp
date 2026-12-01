@@ -196,13 +196,16 @@ const AudioResource* findAudioResourceForReference(
     const auto normalizedReference =
         normalizeStoredProjectPath(project, referenceText);
     const auto filename = Config::pathToUtf8(audioReference.filename());
-    // 按项目列表首次命中选择，兼容稳定 ID、旧 basename 和路径三种写法。
+    // 登记的相对路径优先精确匹配，避免旧 basename 抢占同名子目录资源。
     for ( const auto& resource : project.m_audioResources ) {
-        if ( resource.m_id == referenceText || resource.m_id == filename ||
-             normalizeStoredProjectPath(project, resource.m_path) ==
-                 normalizedReference ) {
+        if ( normalizeStoredProjectPath(project, resource.m_path) ==
+             normalizedReference )
             return &resource;
-        }
+    }
+    // 仅找不到路径时才用兼容的资源 ID 或历史文件名。
+    for ( const auto& resource : project.m_audioResources ) {
+        if ( resource.m_id == referenceText || resource.m_id == filename )
+            return &resource;
     }
     return nullptr;
 }
@@ -441,10 +444,10 @@ bool validateTemplatePlayerObjectTracks(const BeatMap& source,
                 const auto& subNote = subNoteReference.get();
                 const bool  valid   = subNote.m_type == NoteType::FLICK
                                           ? isTemplateFlickTrackValid(
-                                             static_cast<const Flick&>(subNote),
-                                             targetPlayerTrackCount)
+                                                static_cast<const Flick&>(subNote),
+                                                targetPlayerTrackCount)
                                           : isTemplateNoteTrackValid(
-                                             subNote, targetPlayerTrackCount);
+                                                subNote, targetPlayerTrackCount);
                 if ( valid ) continue;
 
                 errorMessage = "模板 Polyline 子物件超出新谱面的玩家轨道范围";
@@ -653,6 +656,22 @@ void applyInitialBeatmapTimings(
 ProjectCommandService::CreateBeatmapResult ProjectCommandService::createBeatmap(
     Project& project, const CmdCreateBeatmap& cmd) const
 {
+    // 向导沿用当时应用设置，后台调用可传入独立的快照以避免并发借用。
+    return createBeatmap(project,
+                         cmd,
+                         cmd.baseMeta.author.empty()
+                             ? std::string_view(Config::AppConfig::instance()
+                                                    .getEditorSettings()
+                                                    .defaultCreator)
+                             : std::string_view{});
+}
+
+/// @brief 创建事务仅在作者缺省时应用指定的设置快照。
+/// @warning 异步调用者必须串行化项目所有权和资源列表。
+ProjectCommandService::CreateBeatmapResult ProjectCommandService::createBeatmap(
+    Project& project, const CmdCreateBeatmap& cmd,
+    std::string_view defaultCreator) const
+{
     /// @brief 本次新建谱面的返回结果。
     CreateBeatmapResult result;
 
@@ -660,8 +679,7 @@ ProjectCommandService::CreateBeatmapResult ProjectCommandService::createBeatmap(
     auto meta = cmd.baseMeta;
     // 仅缺省作者使用全局身份，显式填写的作者不因个人配置改变而被重写。
     if ( meta.author.empty() ) {
-        meta.author = Config::normalizeCreatorIdentity(
-            Config::AppConfig::instance().getEditorSettings().defaultCreator);
+        meta.author = Config::normalizeCreatorIdentity(defaultCreator);
     }
     XINFO("Creating new beatmap: {} (Title: {})", meta.name, meta.title);
 

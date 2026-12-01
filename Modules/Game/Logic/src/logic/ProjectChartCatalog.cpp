@@ -1,3 +1,4 @@
+#include "logic/ChartCreationService.h"
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
 #include "mmm/editor/ChartNoteTools.h"
@@ -382,13 +383,27 @@ std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
 /// @param key 原样传回工程目录给出的项目键。
 /// @return 与实时读取相同形状的元数据副本；空值表示无匹配或编辑器暂不可读。
 /// @warning 关闭谱面读取可能访问磁盘，路径验证和读取均由通用选择器完成。
-std::optional<ChartSettingsSnapshot> readSelectedChartSettings(
-    std::string_view key)
+std::optional<ChartSettingsSnapshot> captureChartSettings(
+    std::string_view chartId, std::vector<Timing>* timings);
+
+/// @brief 共用目录选择，在一次可验证的读事务中复制设置与可选 Timing。
+/// @param key 来自当前目录，旧代次不能读取其他工程的模板。
+/// @param timings 非空时为新图复制全部原始 Timing。
+/// @return 成功后返回与可选 Timing 同版本的基础信息。
+static std::optional<ChartSettingsSnapshot> readSelectedSettings(
+    std::string_view key, std::vector<Timing>* timings)
 {
     if ( key.empty() ) return std::nullopt;
     // 使用相同的选择器保证已打开但忙碌的会话不会被关闭谱面的文件分支取代。
     return readSelectedChart<ChartSettingsSnapshot>(
-        key, readOpenChartSettings, [](const BeatMap& map) {
+        key,
+        [timings](std::string_view id) {
+            return captureChartSettings(id, timings);
+        },
+        [timings](const BeatMap& map) {
+            // 文件已有完整 Timing 表，直接复制原生表示和格式信息。
+            if ( timings )
+                timings->assign(map.m_timings.begin(), map.m_timings.end());
             ChartSettingsSnapshot snapshot;
             snapshot.m_base  = map.m_baseMapMetadata;
             snapshot.m_extra = map.m_metadata;
@@ -407,5 +422,32 @@ std::optional<ChartSettingsSnapshot> readSelectedChartSettings(
             // 将读取后端缩减为值结果，调用者可以在同一接口中组合资源清单。
             return snapshot;
         });
+}
+/// @brief 普通设置查询不复制 Timing。
+std::optional<ChartSettingsSnapshot> readSelectedChartSettings(
+    std::string_view key)
+{
+    return readSelectedSettings(key, nullptr);
+}
+
+/// @brief 为创建流程复制元数据和可选时间线，不改变源谱面的编辑状态。
+/// @param timings 由本次创建独占的目标，查询失败时丢弃其中未提交的数据。
+bool readChartCreationSource(std::string_view key, ChartSettingsSnapshot& out,
+                             std::vector<Timing>* timings)
+{
+    auto result = readSelectedSettings(key, timings);
+    if ( !result ) return false;
+    out = std::move(*result);
+    return true;
+}
+
+/// @brief 新文件加入列表后复用目录一贯的键格式。
+/// @param project 仍持有的项目代次和对应目录快照。
+/// @param path 创建事务给出的工程相对路径。
+/// @return 与下一次项目列表查询使用的一致标识。
+std::string chartCreationProjectKey(const ProjectUiState&        project,
+                                    const std::filesystem::path& path)
+{
+    return makeProjectKey(project, Config::pathToUtf8(path));
 }
 }  // namespace MMM::Logic

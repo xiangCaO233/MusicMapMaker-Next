@@ -4,6 +4,7 @@
 #include "logic/ChartNoteService.h"
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
+#include "ui/ChartCreationAutomation.h"
 #include "ui/StemAutomation.h"
 
 #include <charconv>
@@ -38,7 +39,9 @@ McpRuntime::McpRuntime()
                // 编辑适配器只接收可测试的服务函数，权限由会话消费点执行。
                { Logic::resolveChartBeat,
                  Logic::submitChartNote,
-                 Logic::readChartNoteStatus })
+                 Logic::readChartNoteStatus },
+               // 复用 Lua 的无窗口创建入口，BPM 检测不访问编辑器播放节点。
+               UI::createChartFromTools)
 {
 }
 

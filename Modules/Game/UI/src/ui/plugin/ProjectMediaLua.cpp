@@ -3,6 +3,7 @@
 #include "logic/ChartNoteService.h"
 #include "logic/ProjectMediaService.h"
 #include "runtime/AppThreadPool.h"
+#include "ui/ChartCreationAutomation.h"
 #ifndef __ANDROID__
 #    include "ui/StemAutomation.h"
 #endif
@@ -57,28 +58,44 @@ Json readArguments(const sol::optional<sol::table>& args)
     if ( !args ) return result;
     // 使用 raw_get，避免读取参数时触发插件自定义的元方法。
     // 不复制未识别的表字段，任意嵌套对象也不会进入文件线程。
-    for ( const auto key : { "projectKey",
-                             "resourceKey",
-                             "startSeconds",
-                             "endSeconds",
-                             "stemIds",
-                             "stemPath",
-                             "cacheKey",
-                             "modelId",
-                             "jobId",
-                             "deployIfMissing",
-                             // 拍号和秒坐标都是标量，不允许插件传递任意嵌套表。
-                             // 会话代次和 ID 用字符串跨 Lua 数字精度边界。
-                             "chartId",
-                             "generation",
-                             "lane",
-                             // 秒值直接复制，域服务决定是否与拍号互斥。
-                             "timeSeconds",
-                             "measure",
-                             "beat",
-                             // 分数字符串不经过 Lua 浮点除法。
-                             "subdivision",
-                             "operationId" } ) {
+    for ( const auto key :
+          { "projectKey",
+            "resourceKey",
+            "startSeconds",
+            "endSeconds",
+            "stemIds",
+            "stemPath",
+            "cacheKey",
+            "modelId",
+            "jobId",
+            "deployIfMissing",
+            // 拍号和秒坐标都是标量，不允许插件传递任意嵌套表。
+            // 会话代次和 ID 用字符串跨 Lua 数字精度边界。
+            "chartId",
+            "generation",
+            "lane",
+            // 秒值直接复制，域服务决定是否与拍号互斥。
+            "timeSeconds",
+            "measure",
+            "beat",
+            // 分数字符串不经过 Lua 浮点除法。
+            "subdivision",
+            "operationId",
+            // 创建字段只允许同代目录键和基础元数据，不允许文件路径。
+            // 仅复制约定字段；任意嵌套表及宿主路径都不会传给后台创建事务。
+            // 播放和画布状态不属于 Lua 请求。
+            "name",
+            "title",
+            "titleUnicode",
+            "artist",
+            "artistUnicode",
+            "album",
+            "author",
+            "version",
+            "trackCount",
+            "metadataFrom",
+            "timelineFrom",
+            "bpm" } ) {
         const sol::object value = args->raw_get<sol::object>(key);
         if ( !value.valid() ) continue;
         // 使用真实 Lua 类型，避免自动数字转换导致 Lua 和 MCP 的参数行为分叉。
@@ -183,6 +200,10 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
     };
     // 各操作的名称与 MCP 公共契约一致。脚本不经 HTTP，也不需要网络令牌。
     bind("project_resources", Logic::readProjectResources);
+    // 创建和解码都在已有后台槽完成，脚本不会打开向导或切换标签。
+    // 继承、检测和文件生成使用同一作业，不会请求 UI 分段确认。
+    // 完成状态与现有媒体槽一致，插件可在后续动作领取新文件标识。
+    bind("chart_create", createChartFromTools);
     bind("chart_settings", Logic::readChartSettings);
     // 时间线查询可能读取未打开的谱面文件，与媒体查询共用后台任务槽。
     // 查询可能打开项目中的关闭谱面，不能用同步写请求路径读取文件。

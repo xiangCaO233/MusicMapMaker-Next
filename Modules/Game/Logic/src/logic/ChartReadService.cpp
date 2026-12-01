@@ -1,4 +1,5 @@
 #include "logic/ChartReadService.h"
+#include "logic/ChartCreationService.h"
 #include "logic/ProjectMediaService.h"
 #include "logic/ecs/components/SampleComponent.h"
 
@@ -14,6 +15,7 @@
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/note/NoteType.h"
+#include "mmm/timing/Timing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -375,8 +377,11 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
 /// @return 只有画布已载入且可获得会话尝试锁时才返回值。
 /// @warning 此路径在后台按请求调用。持锁只复制字段，不解析资源或执行 I/O。
 /// @details 自动采样映射到轻量值，元数据持有自己的字符串，不借用会话模型。
-std::optional<ChartSettingsSnapshot> readOpenChartSettings(
-    std::string_view chartId)
+/// @param chartId 打开会话标识，遵循原有只读设置查询限制。
+/// @param timings 仅创建流程需要 Timing，省略时普通设置查询保持原成本。
+/// @return 只在同次快照成功时发布基础元数据和 BGM 值。
+std::optional<ChartSettingsSnapshot> captureChartSettings(
+    std::string_view chartId, std::vector<Timing>* timings)
 {
     const auto& engine = EditorEngine::instance();
     // 编辑更新优先，忙时报告不可用，避免返回比当前会话更早的设置。
@@ -409,6 +414,32 @@ std::optional<ChartSettingsSnapshot> readOpenChartSettings(
                                    sample.m_track,
                                    sample.m_volume });
     }
+    // 在相同会话观察中复制节拍和起播位置，避免前后两次编辑破坏音源对齐。
+    // 当前 ECS 可含未保存的红线和曲线，故不可回退到模型的旧存档。
+    // 只复制值，计算和文件写入在调用者处理。
+    if ( timings ) {
+        // ECS 是打开谱面的实时来源。复制原始元数据和插值定义，不同步或修改源
+        // BeatMap。
+        const auto points =
+            context.timelineRegistry.view<const TimelineComponent>();
+        timings->reserve(points.size());
+        for ( const auto entity : points ) {
+            const auto& point     = points.get<const TimelineComponent>(entity);
+            auto&       timing    = timings->emplace_back();
+            timing.m_timestamp    = point.m_timestamp * 1000.0;
+            timing.m_timingEffect = point.m_effect;
+            timing.m_timingEffectParameter = point.m_value;
+            timing.m_metadata              = point.m_metadata;
+            timing.m_interpolation         = point.m_interpolation;
+        }
+    }
     return result;
+}
+
+/// @brief 普通设置读路径与创建源共用身份和 BGM 投影，按需省略 Timing。
+std::optional<ChartSettingsSnapshot> readOpenChartSettings(
+    std::string_view chartId)
+{
+    return captureChartSettings(chartId, nullptr);
 }
 }  // namespace MMM::Logic

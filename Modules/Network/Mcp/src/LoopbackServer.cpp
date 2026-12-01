@@ -302,10 +302,12 @@ struct LoopbackServer::Impl {
          ChartTimelineReader timeline, Editor::ProjectMediaReaders media,
          // 任务入口单独注入，监听与请求传输不读取模型数据。
          // 桌面提供能力后才在发现结果中公开声部作业。
-         Editor::ProjectStemActions stems, Editor::ChartNoteTools notes)
+         Editor::ProjectStemActions stems, Editor::ChartNoteTools notes,
+         // 无会话创建能力的宿主不能通过传输层隐式打开画布。
+         Editor::ProjectMediaReader create)
         : m_tools(makeBeatmapToolRegistry(
               std::move(reader), std::move(projectCharts), std::move(timeline),
-              std::move(media), std::move(stems), notes))
+              std::move(media), std::move(stems), notes, std::move(create)))
     {
     }
 
@@ -441,10 +443,11 @@ LoopbackServer::LoopbackServer(ChartReader                 reader,
                                ChartTimelineReader         timeline,
                                Editor::ProjectMediaReaders media,
                                Editor::ProjectStemActions  stems,
-                               Editor::ChartNoteTools      notes)
+                               Editor::ChartNoteTools      notes,
+                               Editor::ProjectMediaReader  create)
     : m_impl(std::make_unique<Impl>(std::move(reader), std::move(projectCharts),
                                     std::move(timeline), std::move(media),
-                                    std::move(stems), notes))
+                                    std::move(stems), notes, std::move(create)))
 {
 }
 

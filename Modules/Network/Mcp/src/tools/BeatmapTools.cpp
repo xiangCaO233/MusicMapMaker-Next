@@ -23,7 +23,8 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
                                      ChartTimelineReader         timeline,
                                      Editor::ProjectMediaReaders media,
                                      Editor::ProjectStemActions  stems,
-                                     Editor::ChartNoteTools      notes)
+                                     Editor::ChartNoteTools      notes,
+                                     Editor::ProjectMediaReader  create)
 {
     // 共享只发生在实例装配时，请求执行只借用回调，不复制引用计数。
     // 元数据查询和物件查询观察同一个回调状态，包括有状态的测试来源。
@@ -56,6 +57,8 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
             makeStemCacheTool(std::move(stems.m_selectCache), true));
     }
     appendChartNoteTools(tools, notes);
+    // 仅当编辑器宿主显式接入后台项目事务后才对外公开创建工具。
+    if ( create ) tools.push_back(makeChartCreateTool(std::move(create)));
     // 装配后注册表只接收抽象实例，无须理解注入的读模型。
     return ToolRegistry(std::move(tools));
 }

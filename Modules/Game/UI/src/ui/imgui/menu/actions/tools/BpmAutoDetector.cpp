@@ -10,6 +10,16 @@
 
 namespace MMM::UI
 {
+/// @brief 自动检测任务和窗口频谱作业串行创建或销毁 FFTW 计划。
+/// @return 共享同一个库全局 planner 的进程内互斥锁。
+/// @note FFT 执行允许并行，不消费此锁。
+std::mutex& bpmFftPlanMutex()
+{
+    // 函数静态对象避免跨翻译单元初始化顺序问题。
+    static std::mutex mutex;
+    return mutex;
+}
+
 namespace
 {
 /// @brief 自动检测要求的最短音频长度，单位为秒。
@@ -149,16 +159,6 @@ struct BpmEstimate {
     /// @note 由更短可靠周期相对主拍周期的整数倍推断。
     uint32_t division{ 1 };
 };
-
-/// @brief 获取 FFTW planner 互斥锁。
-/// @return 保护 FFTW 全局 planner 状态的互斥锁。
-/// @note FFTW 计划创建和销毁不是线程安全操作，执行已创建计划无需此锁。
-std::mutex& fftwPlanMutex()
-{
-    // 函数静态对象避免跨翻译单元初始化顺序问题。
-    static std::mutex mutex;
-    return mutex;
-}
 
 /// @brief 四舍五入到 32 位整数。
 /// @param value 输入浮点值。
@@ -403,7 +403,7 @@ std::vector<float> autocorr(const std::vector<float>& source, size_t length)
     fftw_plan inversePlan = nullptr;
     {
         // FFTW planner 使用全局状态，创建两个计划期间必须串行化。
-        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
         forwardPlan = fftw_plan_dft_r2c_1d(static_cast<int>(fftSize),
                                            input.data(),
                                            complexSpectrum,
@@ -416,7 +416,7 @@ std::vector<float> autocorr(const std::vector<float>& source, size_t length)
 
     if ( !forwardPlan || !inversePlan ) {
         // 任一计划失败都销毁已成功创建的另一计划。
-        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
         if ( forwardPlan ) {
             fftw_destroy_plan(forwardPlan);
         }
@@ -440,7 +440,7 @@ std::vector<float> autocorr(const std::vector<float>& source, size_t length)
 
     {
         // FFTW 计划销毁同样受全局 planner 锁保护。
-        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
         fftw_destroy_plan(forwardPlan);
         fftw_destroy_plan(inversePlan);
     }

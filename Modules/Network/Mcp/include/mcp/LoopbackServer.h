@@ -2,6 +2,7 @@
 
 #include "mcp/Protocol.h"
 #include "mmm/editor/ChartNoteTools.h"
+#include "mmm/editor/ProjectMediaRead.h"
 
 #include <cstdint>
 #include <memory>
@@ -26,7 +27,8 @@ public:
                    /// 声部任务集合由宿主选择是否提供。
                    Editor::ProjectStemActions stems,
                    /// 拍号和写入能力由宿主注入，可供只读实例省略。
-                   Editor::ChartNoteTools notes = {});
+                   Editor::ChartNoteTools     notes  = {},
+                   Editor::ProjectMediaReader create = {});
 
     /// @brief 停止接受连接并收回工作线程。
     ~LoopbackServer();

@@ -7,6 +7,10 @@
 
 namespace MMM::Mcp
 {
+/// @brief 创建后台谱面，不切换当前编辑标签。
+std::unique_ptr<const Tool> makeChartCreateTool(
+    Editor::ProjectMediaReader create);
+
 /// @brief 公共层级参数，值为当前节点逐级发现的不透明键数组。
 nlohmann::json stemPathSchema();
 
