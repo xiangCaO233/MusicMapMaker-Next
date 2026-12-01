@@ -1,4 +1,4 @@
-"""验证发布恢复的不可变约束、正文校验及可见进度，不访问真实网络。"""
+"""验证发布恢复的不可变约束、本地候选校验及可见进度。"""
 
 import contextlib
 import hashlib
@@ -35,8 +35,9 @@ class PublishRecordTest(unittest.TestCase):
         # 上传对象名保持真实目录形状，覆盖本地镜像路径拼接。
         self.client = MagicMock()
         self.client.list_objects_v2.return_value = {}
-        self.client.get_object.return_value = {'Body': io.BytesIO(self.data)}
-        self.publisher = MagicMock()
+        # 上传和复用共用 HEAD 返回形状，各用例只改动要验证的字段。
+        self.client.head_object.return_value = {
+            'Metadata': {'sha256': self.record['sha256']}, 'ContentLength': len(self.data)}
         self.transfer = object()
 
     def publish(self):
@@ -44,8 +45,8 @@ class PublishRecordTest(unittest.TestCase):
         # 只捕获测试调用的 stdout，仍允许异常传回断言边界。
         # 日志不参与发布成功判定，文件正文与请求另有独立断言。
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            publish_record(self.client, 'bucket', 'cdn.example', self.stage, self.root,
-                           self.record, self.publisher, self.transfer)
+            publish_record(self.client, 'bucket', self.stage, self.root,
+                           self.record, self.transfer)
         return output.getvalue()
 
     def existing(self):
@@ -53,11 +54,9 @@ class PublishRecordTest(unittest.TestCase):
         # 精确键存在而非仅前缀存在，避免将相邻对象误判为已上传。
         # 元数据和长度分别填入，测试可以只篡改其中一个字段。
         self.client.list_objects_v2.return_value = {'Contents': [{'Key': self.key}]}
-        self.client.head_object.return_value = {
-            'Metadata': {'sha256': self.record['sha256']}, 'ContentLength': len(self.data)}
 
     def test_upload_and_verify(self):
-        """上传配置和回调传给 SDK，公开校验完成后才建立镜像。"""
+        """上传配置和回调传给 SDK，确认对象元数据后建立镜像。"""
         # 回调实例和传输配置必须真正传递给 SDK 调用。
         # 仅打印一条开始日志不代表上传器实际具有可见进度。
         output = self.publish()
@@ -65,19 +64,22 @@ class PublishRecordTest(unittest.TestCase):
         self.assertIs(args['Config'], self.transfer)
         self.assertIsInstance(args['Callback'], TransferProgress)
         self.assertEqual(args['ExtraArgs']['Metadata']['sha256'], self.record['sha256'])
-        self.publisher.verify_public.assert_called_once_with('cdn.example', '/' + self.key, self.record['sha256'])
+        self.client.head_object.assert_called_once_with(Bucket='bucket', Key=self.key)
+        self.client.get_object.assert_not_called()
         self.assertEqual((self.root / self.key).read_bytes(), self.data)
         self.assertIn('对象完成', output)
 
     def test_resume_existing_object(self):
-        """恢复跳过上传，但仍完整回读正文并检查公开 CDN。"""
-        # 跳过上传可以节省恢复流量，但不能跳过完整性和公开入口校验。
-        # 两个独立请求断言确保恢复没有退化成只检查对象元数据。
+        """恢复通过 R2 元数据确认原来的对象并生成直连副本。"""
+        # 复用只消耗列表和元数据请求，防止重试再次依赖大文件下载链路。
+        # 本地镜像仍须与暂存候选一致。
         self.existing()
         self.assertIn('复用已有对象', self.publish())
+        # 已存在时保持远端对象原字节，只有本地副本可能需要恢复。
         self.client.upload_file.assert_not_called()
-        self.client.get_object.assert_called_once()
-        self.publisher.verify_public.assert_called_once()
+        self.client.head_object.assert_called_once_with(Bucket='bucket', Key=self.key)
+        self.client.get_object.assert_not_called()
+        self.assertEqual((self.root / self.key).read_bytes(), self.data)
 
     def test_immutable_conflict(self):
         """同修订不同摘要必须拒绝，不能静默覆盖原对象。"""
@@ -90,24 +92,22 @@ class PublishRecordTest(unittest.TestCase):
         self.client.upload_file.assert_not_called()
         self.assertFalse((self.root / self.key).exists())
 
-    def test_corrupt_body(self):
-        """元数据存在仍不能替代正文；损坏正文阻断本地镜像。"""
-        # 元数据完全匹配，仍返回错误正文，独立验证读取路径。
-        # 如果实现信任元数据而省略下载，此例就会错误地产生镜像。
-        self.existing()
-        self.client.get_object.return_value = {'Body': io.BytesIO(b'tampered')}
-        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+    def test_corrupt_stage(self):
+        """本地字节损坏时，在发出任何对象请求前终止发布。"""
+        # 保持长度不变以独立触发摘要差异，防止只检查文件大小。
+        (self.stage / self.key).write_bytes(b'0' * len(self.data))
+        with self.assertRaisesRegex(ValueError, 'staged checksum mismatch'):
             self.publish()
-        self.publisher.verify_public.assert_not_called()
+        self.assertEqual(self.client.mock_calls, [])
         self.assertFalse((self.root / self.key).exists())
 
-    def test_public_failure(self):
-        """公开 CDN 校验失败时不得推进到本地清单可见的状态。"""
-        # R2 上传和回读成功之后，公开入口仍是独立的验收门槛。
-        # CDN 错误必须传播给上层，不能在日志中吞掉后继续发布清单。
-        self.publisher.verify_public.side_effect = ValueError('public checksum mismatch')
-        with self.assertRaisesRegex(ValueError, 'public checksum mismatch'):
+    def test_uploaded_length_mismatch(self):
+        """新上传对象的长度错误时拒绝将它纳入发布。"""
+        # 模拟上传接口成功返回但对象长度错误，确保上传后检查确实执行。
+        self.client.head_object.return_value['ContentLength'] += 1
+        with self.assertRaisesRegex(ValueError, 'immutable object conflict'):
             self.publish()
+        self.client.upload_file.assert_called_once()
         self.assertFalse((self.root / self.key).exists())
 
     def test_progress_retry_and_finish(self):

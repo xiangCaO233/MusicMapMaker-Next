@@ -229,9 +229,9 @@ jobs:
           trap 'rm -f -- "${upload_grants}"' EXIT
           ssh "${ssh_options[@]}" -p 22 podman@xiang233.top "/home/podman/.local/share/mmm-cdn/venv/bin/python '${stage}/tools/publish_assets.py' --stage '${stage}' --root /home/podman/data/caddy/web/mmm --sign-uploads" > "${upload_grants}"
           python3 scripts/hotfix/direct_upload.py --stage hotfix-output --grants "${upload_grants}"
-          # 服务器随后仍逐对象回读正文并校验公开 CDN，通过后才切清单。
+          # 服务器核对对象的 R2 摘要元数据及长度，通过后才切清单。
           # 密钥只留在 podman 主机，CI 不下载或打印 credentials.env。
-          # 上传器先核对原清单、全部制品和公开 CDN 字节，最后切换清单。
+          # 上传器核对原清单及本地候选字节，最后切换清单。
           # 同版本目录不可覆盖不同内容，重试只能复用相同对象。
           # 资产清单先切换，程序清单最后切换，资源须兼容旧修订。
           # 此步骤不重新部署网站，也不调用会改写两个清单的普通 CDN main。

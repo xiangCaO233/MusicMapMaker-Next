@@ -127,7 +127,7 @@ class TransferProgress:
 
 
 # /// @brief 上传并验证一个不可变对象，成功后才写入本地直连副本。
-def publish_record(client, bucket, domain, stage, root, record, publisher, transfer):
+def publish_record(client, bucket, stage, root, record, transfer):
     """恢复复用同摘要对象，不允许覆盖同修订的不同内容。
 
     每个阶段均立即输出，SSH 保活期间也能判断当前是在上传还是校验。
@@ -135,15 +135,16 @@ def publish_record(client, bucket, domain, stage, root, record, publisher, trans
     """
     key = record['key']
     source = Path(stage) / key
+    # 发布前再次校验用于上传和直连镜像的本地字节。
+    if source.stat().st_size != record['size'] or digest(source) != record['sha256']:
+        raise ValueError('staged checksum mismatch')
+    target = Path(root) / key
+    if target.exists() and digest(target) != record['sha256']:
+        raise ValueError('local immutable object conflict')
     print(f'[hotfix] 检查对象 {key} ({record["size"]} bytes)', flush=True)
     objects = client.list_objects_v2(Bucket=bucket, Prefix=key)
-    if any(e['Key'] == key for e in objects.get('Contents', [])):
-        head = client.head_object(Bucket=bucket, Key=key)
-        if (head.get('Metadata', {}).get('sha256') != record['sha256']
-                or head['ContentLength'] != record['size']):
-            raise ValueError('immutable object conflict')
-        print(f'[hotfix] 复用已有对象 {key}', flush=True)
-    else:
+    existing = any(e['Key'] == key for e in objects.get('Contents', []))
+    if not existing:
         # 小于 64MiB 的程序走单次 PUT，避免默认十路分片在弱链路上拥塞。
         # 更大的对象仍支持分片，最大并发由统一 TransferConfig 限制。
         client.upload_file(str(source), bucket, key, Config=transfer,
@@ -151,25 +152,16 @@ def publish_record(client, bucket, domain, stage, root, record, publisher, trans
             'Metadata': {'sha256': record['sha256']},
             'ContentType': 'application/octet-stream',
             'CacheControl': 'public, max-age=31536000, immutable'})
-    print(f'[hotfix] 回读 R2 正文 {key}', flush=True)
-    body = client.get_object(Bucket=bucket, Key=key)['Body']
-    actual = hashlib.sha256()
-    try:
-        for block in iter(lambda: body.read(1024 * 1024), b''):
-            actual.update(block)
-    finally:
-        # 网络或摘要失败同样释放连接，避免恢复时积累失效 socket。
-        body.close()
-    if actual.hexdigest() != record['sha256'] or digest(source) != record['sha256']:
-        raise ValueError('uploaded object checksum mismatch')
-    print(f'[hotfix] 校验公开 CDN {key}', flush=True)
-    publisher.verify_public(domain, '/' + quote(key, safe='/'), record['sha256'])
-    target = Path(root) / key
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # 只有两处正文验证完成后才推进本地镜像，保留原有不可变约束。
-    if target.exists() and digest(target) != record['sha256']:
-        raise ValueError('local immutable object conflict')
-    shutil.copyfile(source, target)
+    # 检查对象的长度和摘要元数据，无需下载 R2 或公开 CDN 的正文。
+    head = client.head_object(Bucket=bucket, Key=key)
+    if (head.get('Metadata', {}).get('sha256') != record['sha256']
+            or head['ContentLength'] != record['size']):
+        raise ValueError('immutable object conflict')
+    if existing:
+        print(f'[hotfix] 复用已有对象 {key}', flush=True)
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
     print(f'[hotfix] 对象完成 {key}', flush=True)
 
 
@@ -208,7 +200,7 @@ def sign_uploads(stage, root):
     """许可仅有效三十分钟，固定对象、长度、摘要元数据及缓存头。
 
     CI 用已有候选直接上传 R2，避开网站服务器的慢速上传出口。
-    后续 publish 仍完整回读 R2/CDN 正文，签名成功不代表发布完成。
+    后续 publish 核对 R2 对象元数据，再更新已选清单。
     本函数的 JSON 输出含限时许可，工作流必须只写私有临时文件。
     """
     documents = validate_bundle(stage, root)
@@ -240,14 +232,14 @@ def publish(stage, root):
     """使用服务器现有身份发布不可变资源，再更新固定清单入口。
 
     密钥始终留在网站服务器，候选目录和主仓不保存凭据。
-    每个新对象要同时通过 R2 正文和公开 CDN 正文校验。
+    发布制品时检查 R2 的摘要元数据和长度。
     对象部分上传成功时可以重跑，已有相同内容会复用。
     已有不同内容会失败，不允许修订号悄悄对应另一份资源。
 
     固定资源清单必须最后发布，客户端不会看到尚不可下载的新对象。
-    CDN 清单使用既有 no-store 发布帮助器，制品使用 immutable 缓存。
+    固定清单继续使用 no-store，版本化制品使用 immutable 缓存。
     本地源清单原子替换前保留摘要命名的旧副本，便于人工恢复。
-    SDK 或公开访问失败不改动本地当前清单。
+    上传失败时保留本地当前清单。
     """
     # 服务器锁串行资源热更新，CI 另与完整网站发布共用 debsrv 发布锁。
     import fcntl
@@ -259,7 +251,7 @@ def publish(stage, root):
         documents = validate_bundle(stage, root)
         client, bucket, domain, publisher = load_backend()
         from boto3.s3.transfer import TransferConfig
-        # 采用公开 SDK 配置接口；与正文摘要校验相互独立。
+        # 采用公开 SDK 配置接口，小程序和大对象使用各自的传输策略。
         # 小程序单连接传输，大对象最多双路并发，减少弱链路拥塞。
         transfer = TransferConfig(multipart_threshold=64 * 1024**2,
                                   multipart_chunksize=16 * 1024**2,
@@ -268,7 +260,7 @@ def publish(stage, root):
         print(f'[hotfix] 共 {len(records)} 个制品，'
               f'{sum(r["size"] for r in records)} bytes', flush=True)
         for record in records:
-            publish_record(client, bucket, domain, stage, root, record, publisher, transfer)
+            publish_record(client, bucket, stage, root, record, transfer)
         # 完整部署尚未共用锁时也能检测其是否改变了本次基线。
         validate_bundle(stage, root)
         for document, plan, manifest_key in documents:
@@ -280,12 +272,14 @@ def publish(stage, root):
             # 只改本次上传对象的 URL，保留未选择资产及平台元数据。
             publisher.rewrite_resources(document, domain, {
                 '/' + r['key']: (r['sha256'], r['size']) for r in plan['uploads']})
-            # JSON 公开校验通过后再切换直连入口，失败保留当前本地清单。
+            # R2 确认写入后才切换直连入口，固定清单无需再次下载。
             print(f'[hotfix] 发布清单 {manifest_key}', flush=True)
-            checksum = publisher.publish_json(client, bucket, manifest_key, document)
-            publisher.verify_public(domain, '/' + manifest_key, checksum)
             if digest(current) != plan['baseline_sha256']:
                 raise ValueError('baseline changed during publication')
+            data = publisher.json_bytes(document)
+            client.put_object(Bucket=bucket, Key=manifest_key, Body=data,
+                              ContentType='application/json', CacheControl='no-store, max-age=0',
+                              Metadata={'sha256': hashlib.sha256(data).hexdigest()})
             publisher.atomic_json(current, document)
             print(f'[hotfix] 清单已切换 {manifest_key}', flush=True)
             # 前一份清单完成后处理下一份，程序入口总是最后发布。
