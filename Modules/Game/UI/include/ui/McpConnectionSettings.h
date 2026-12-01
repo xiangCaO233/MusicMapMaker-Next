@@ -20,7 +20,20 @@ struct McpConnectionInfo {
 /// @brief 主线程接收运行时状态，不访问配置文件或监听句柄。
 void publishMcpConnection(McpConnectionInfo info);
 
-/// @brief 在软件设置绘制开关与连接控件；仅开关变更时返回 true。
-/// @warning UI 热路径，只读主线程状态，复制和设置提交仅由显式点击触发。
-bool drawMcpConnectionSettings(bool& enabled);
+/// @brief 读取已发布的实际服务阶段，供通用设置登记可见行。
+/// @warning 仅在主线程使用，不等待监听任务。
+McpConnectionPhase mcpConnectionPhase();
+
+/// @brief 在标准行的值列绘制地址，窄列显示复制按钮并在悬浮时给出完整地址。
+/// @param width Clay 为值列分配的当前宽度。
+/// @warning 每帧绘制，只有点击才写入剪贴板。
+void drawMcpAddress(float width);
+
+/// @brief 绘制令牌复制按钮，认证信息不作为可见文案。
+/// @warning 每帧绘制，只有点击才写入剪贴板。
+void drawMcpToken();
+
+/// @brief 绘制非就绪阶段的简短状态。
+/// @warning 每帧绘制，只读已经发布的阶段。
+void drawMcpStatus();
 }  // namespace MMM::UI

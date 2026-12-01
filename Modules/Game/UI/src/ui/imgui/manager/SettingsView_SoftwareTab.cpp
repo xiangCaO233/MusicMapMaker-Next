@@ -675,6 +675,8 @@ void SettingsView::drawSoftwareSettings()
     // changed 汇总需要统一发布和持久化的普通配置变化。
     // 即时副作用成功但字段未变化时也不应触发额外保存。
     bool changed = false;
+    // 本机服务属于客户端配置，保存时不必发布谱面逻辑命令。
+    bool mcpChanged = false;
 
     // 根 VBox 每帧重建父子关系，行与 section 对象由 SettingsView 缓存复用。
     // clear 不影响已经编辑的 EditorSettings 数据。
@@ -915,6 +917,68 @@ void SettingsView::drawSoftwareSettings()
                 changed |= FeedbackCheckbox("##ShowUpdateOnStartup",
                                             &settings.m_showUpdateOnStartup);
             });
+
+#ifndef __ANDROID__
+        // MCP 使用通用组已有的行边框、缩进和标签列，折叠组时自然隐藏。
+        // 入口始终排在同一位置，搜索导航可直接展开通用组定位到复选框。
+        // 开关表达用户意愿，实际监听仍由桌面主循环安排。
+        // 折叠或切换软件页只移除控件，服务继续按已保存的意愿运行。
+        addSettingItem(
+            *sec,
+            rowIndex,
+            TR_CACHE("ui.settings.software.mcp.enabled").data(),
+            maxLabelW,
+            [&](Clay_BoundingBox, bool) {
+                // 只在用户实际切换时更新意愿，后台失败由状态行反馈。
+                // 使用隐藏 ID 让左列独占可见标题，复选框与相邻项对齐。
+                // 写入的新值供同帧余下控件和下一轮主循环读取。
+                bool enabled = Config::mcpEnabled();
+                if ( FeedbackCheckbox("##McpEnabled", &enabled) ) {
+                    Config::setMcpEnabled(enabled);
+                    mcpChanged = true;
+                }
+                Utils::renderTooltip(
+                    TR_CACHE("ui.settings.software.mcp.enabled_hint").data());
+            });
+
+        // 运行阶段由主线程发布；绘制不查询套接字，也不等待启停任务。
+        const auto phase = mcpConnectionPhase();
+        // Clay 在回调前固定行数；同帧关闭时回调复核意愿并马上隐藏凭据。
+        // 状态切换从下一帧重排，不在当前布局回调中增删 Clay 节点。
+        // 实际地址必须在监听成功后读取，不能从端口配置推测。
+        // 地址和令牌各占一行，窄停靠区也无需并排挤压两个按钮。
+        if ( Config::mcpEnabled() && phase == McpConnectionPhase::Ready ) {
+            addSettingItem(*sec,
+                           rowIndex,
+                           TR_CACHE("ui.settings.software.mcp.address").data(),
+                           maxLabelW,
+                           [](Clay_BoundingBox r, bool) {
+                               if ( Config::mcpEnabled() )
+                                   drawMcpAddress(r.width);
+                           });
+            addSettingItem(*sec,
+                           rowIndex,
+                           TR_CACHE("ui.settings.software.mcp.token").data(),
+                           maxLabelW,
+                           [](Clay_BoundingBox, bool) {
+                               // 令牌只有点击复制时才会交给系统剪贴板。
+                               if ( Config::mcpEnabled() ) drawMcpToken();
+                           });
+        } else if ( phase == McpConnectionPhase::Stopping ||
+                    (Config::mcpEnabled() &&
+                     (phase == McpConnectionPhase::Starting ||
+                      phase == McpConnectionPhase::Failed)) ) {
+            // 状态同样占用一行，避免错误文本改变相邻设置行的对齐。
+            // 已关闭复选框仍可见收尾状态，直到后台完成当前调用。
+            // 启动失败只在启用意愿仍存在时显示，用户可在同一行重新启用。
+            // 已完全关闭时不再登记状态行，给常用设置留下空间。
+            addSettingItem(*sec,
+                           rowIndex,
+                           TR_CACHE("ui.settings.software.mcp.status").data(),
+                           maxLabelW,
+                           [](Clay_BoundingBox, bool) { drawMcpStatus(); });
+        }
+#endif
 
         // 语言选择使用固定自描述名称，选中后立即切换 Translator。
         addSettingItem(
@@ -2547,17 +2611,6 @@ void SettingsView::drawSoftwareSettings()
                        });
     }
 
-#ifndef __ANDROID__
-    // 连接信息随当前桌面实例发布，按钮仅改变已保存的启停意愿。
-    // 客户端开关独立于编辑器配置快照，Lua 插件和项目切换不会带入另一套值。
-    bool mcp = Config::mcpEnabled();
-    if ( drawMcpConnectionSettings(mcp) ) {
-        // 设置值立即交给主循环；期望状态会随普通客户端配置一起保存。
-        Config::setMcpEnabled(mcp);
-        // 不提交谱面逻辑配置命令，启停状态由组合根单独管理。
-        Config::AppConfig::instance().save();
-    }
-#endif
     // 所有展开分组登记完成后统一执行 Clay 布局与 ImGui 回调。
     ImVec2 startPos = ImGui::GetCursorScreenPos();
     // 根布局使用当前剩余宽度，高度由标题和设置行自动计算。
@@ -2619,9 +2672,11 @@ void SettingsView::drawSoftwareSettings()
         Interaction::dispatchCommand(
             Event::LogicCommandEvent(Logic::CmdUpdateEditorConfig{
                 Config::AppConfig::instance().getEditorConfig() }));
-        // AppConfig 负责序列化路径和失败日志，本页不直接写文件。
-        Config::AppConfig::instance().save();
     }
+    // AppConfig 负责路径和失败日志；两类变更共享本帧的一次保存。
+    // 连接信息不属于客户端配置，仅持久化开关布尔值。
+    // 仅切换 MCP 时不会发布完整编辑器配置事件，谱面会话无需参与。
+    if ( changed || mcpChanged ) Config::AppConfig::instance().save();
 }
 
 }  // namespace MMM::UI
