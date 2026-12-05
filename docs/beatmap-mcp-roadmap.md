@@ -51,13 +51,13 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 ### 批量预览、提交与撤销
 
-打开本地可写谱面，先用 `chart_query` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 带有 `objectId`，可以用它更新或删除对象。关闭谱面、草稿或折线子节点只提供读取数据。
+打开本地可写谱面，先用 `chart_query` 或 `chart_timeline` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 使用 `objectId`；时间线事件使用 `timingId`。关闭谱面、草稿和折线子节点只提供读取数据。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `edit_preview` | `chartId`、`generation`、`baseRevision`（读取时的 `revision`）、`operations`（1–128 项） | `planId` 和按请求顺序排列的 `changes`，每项有 `before`、`after`，新建没有前值，删除没有后值。预览不会分配物件或写入历史。 |
 | `edit_commit` | `planId` | `accepted` 和 `operationId`。同一计划同时或重复提交只执行一次，操作编号保持不变。 |
-| `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId`；错误和冲突说明原因。 |
+| `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId` 或 `timingId`；错误和冲突说明原因。 |
 
 四类物件各支持 `.create`、`.update`、`.delete`，例如 `flick.update`。新建需要零起点的 `lane` 及起点。更新、删除使用 `objectId`，同一物件在一批里只出现一次。所有操作可选 `ref` 供回显。已有根物件的注释、采样和配色沿用原值。
 
@@ -89,6 +89,28 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 ```
 
 提交前逐项复核打开代次、修订、轨道和目标身份。有冲突时整批无改动，需要重新读取并预览；同一计划再次提交不会重放。成功时整批进入同一条编辑历史，编辑器的撤销和重做一次处理全部操作，文件由正常保存流程落盘。计划和回执只在当前进程保留最多 32 项，已排队项不会被逐出。当前批次写入适用于本地可写项目，联机房间、只读项目或正在进行的编辑手势不接受批次写入。
+
+#### 时间线事件
+
+`bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和参数。更新按 `timingId` 指定事件，可改位置、参数或同时改两者。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。
+
+- 位置使用 `timeSeconds` 或 `position`。绝对时间可位于音频原点之前。同一批次的拍位都按预览时的红线换算，批次里的 BPM 改动应用后才影响下一次查询和预览。
+- BPM 的字段是 `bpm`，范围 0.1–10000。其余类型使用 `value`。SCROLL 和 HS 以倍率计，JUMP 以有符号的等效毫秒计，STOP 以正的冻结秒数计。
+- 更新已有时间点时保留源格式元数据和曲线定义。此接口可移动、调整起值或删除已有曲线，曲线的定义字段由编辑器原有入口维护。被修改的拍域曲线按整批修改后的 BPM 重算采样拍轴。同类曲线的内部不能包含其它同类点，也不能与其它同类曲线重叠。校验使用整批修改后的范围，允许移走或删除旧曲线的同时在原范围添加事件。
+- 预览会列出每项的实际前后值。整批原子提交后只推进一次修订，撤销和重做也各只操作一次历史。
+
+```json
+{
+  "chartId": "<chartId>",
+  "generation": "<generation>",
+  "baseRevision": 12,
+  "operations": [
+    {"op": "bpm.update", "timingId": "<红线 ID>", "bpm": 156},
+    {"op": "stop.create", "position": {"measure": 8, "beat": 1}, "value": 0.25},
+    {"op": "jump.delete", "timingId": "<Jump ID>"}
+  ]
+}
+```
 
 ### 后台新建谱面
 
@@ -187,7 +209,7 @@ Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin
 
 ### 时间线查询
 
-将 `project_charts` 返回的键原样传入。已打开谱面读取编辑器内存（包括未保存的时间点），未打开谱面读取保存文件。结果包含 `schemaVersion`、`chartId`、`projectKey`、`title`、`source`、`kind` 和按时间升序排列的完整 `points` 数组。有效谱面没有该类时间点时返回空数组，无法读取时返回工具错误。
+将 `project_charts` 返回的键原样传入。已打开谱面读取编辑器内存（包括未保存的时间点），未打开谱面读取保存文件。结果包含 `schemaVersion`、`chartId`、`projectKey`、`title`、`source`、`kind` 和按时间升序排列的完整 `points` 数组。有效谱面没有该类时间点时返回空数组，无法读取时返回工具错误。已打开谱面还会返回与查询同一时刻的 `generation`、`revision` 和每个可寻址事件的 `timingId`。osu! 红线在效果页中的附带行是派生视图，编辑该红线使用 BPM 页返回的 ID。
 
 ```json
 {"name":"chart_timeline","arguments":{"projectKey":"<目录返回的值>","kind":"bpm"}}

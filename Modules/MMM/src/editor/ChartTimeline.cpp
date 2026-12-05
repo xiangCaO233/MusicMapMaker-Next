@@ -229,6 +229,39 @@ std::vector<ChartTimelineRow> projectChartTimeline(
     return rows;
 }
 
+/// @brief 拼接会话代次与实体版本。读写接口都按此次打开的谱面解释。
+std::string chartTimingId(std::string_view generation, std::uint32_t entity)
+{
+    return std::string(generation) + ":" + std::to_string(entity);
+}
+
+/// @brief 序列化时间点的基础字段，供 BPM、效果查询和前后态复用。
+/// @details 绝对秒、参数单位和格式来源与实际事件一致，不计算红线派生拍号。
+/// 作为 osu! 效果出现的红线没有独立的编辑身份或曲线，避免指向不存在的点。
+nlohmann::json chartTimingPointJson(const ChartTimingPoint& point, bool osuOnly)
+{
+    nlohmann::json item{ { "type",
+                           osuOnly ? "osu_effect"
+                                   : timingEffectToString(point.m_effect) },
+                         { "timeSeconds", point.m_time } };
+    if ( !osuOnly ) {
+        if ( point.m_effect == TimingEffect::BPM ) {
+            item["bpm"] = point.m_value;
+            if ( point.m_beatsPerMeasure )
+                item["beatsPerMeasure"] = *point.m_beatsPerMeasure;
+        } else {
+            item["value"] = point.m_value;
+        }
+        // 曲线沿用原生定义，虚拟采样点没有对应的实际时间线组件。
+        if ( point.m_interpolation )
+            item["interpolation"] = *point.m_interpolation;
+        if ( !point.m_timingId.empty() ) item["timingId"] = point.m_timingId;
+    }
+    // 显式为零的效果位可清除先前状态，不按真假值过滤。
+    if ( point.m_osuEffects ) item["osuEffects"] = *point.m_osuEffects;
+    return item;
+}
+
 /// @brief 将基本身份、类别和实际事件投影为稳定字段。
 /// @param json 同时供 MCP 和 Lua 消费的结构化值。
 /// @param snapshot 已离开会话的读取结果，不为编码回查编辑器。
@@ -245,25 +278,10 @@ void to_json(nlohmann::json& json, const ChartTimelineSnapshot& snapshot)
         const auto& point = row.m_point;
         const bool  osuOnly =
             !row.m_tempo && point.m_effect == TimingEffect::BPM;
-        nlohmann::json value = {
-            { "type",
-              osuOnly ? "osu_effect" : timingEffectToString(point.m_effect) },
-            { "timeSeconds", point.m_time }
-        };
-        // 仅附着于红线的效果无倍率参数，不从所属红线借用 BPM。
-        if ( row.m_tempo ) {
-            value["bpm"] = point.m_value;
-            appendTempo(value, *row.m_tempo);
-            if ( point.m_beatsPerMeasure )
-                value["beatsPerMeasure"] = *point.m_beatsPerMeasure;
-        } else if ( !osuOnly ) {
-            value["value"] = point.m_value;
-        }
-        // 零效果位可代表清除状态，保留来源明确给出的值。
-        if ( point.m_osuEffects ) value["osuEffects"] = *point.m_osuEffects;
-        // 曲线沿用原生定义的可编辑字段与公式，不输出密集的虚拟采样点。
-        if ( !osuOnly && point.m_interpolation )
-            value["interpolation"] = *point.m_interpolation;
+        // 真实事件可以作为批量目标；附带效果行只用于展示红线 kiai 状态。
+        auto value = chartTimingPointJson(point, osuOnly);
+        // 预览冻结的是实际点，只有完整红线查询计算相邻段的衔接。
+        if ( row.m_tempo ) appendTempo(value, *row.m_tempo);
         points.push_back(std::move(value));
     }
     // 结果自带用户选择的键，即使随后切换焦点也不会改变返回的谱面归属。
@@ -274,5 +292,10 @@ void to_json(nlohmann::json& json, const ChartTimelineSnapshot& snapshot)
              { "source", snapshot.m_source },
              { "kind", kind },
              { "points", std::move(points) } };
+    // 文件页面没有活动会话，因此不给出可以用于提交的修订身份。
+    if ( !snapshot.m_generation.empty() ) {
+        json["generation"] = snapshot.m_generation;
+        json["revision"]   = snapshot.m_revision;
+    }
 }
 }  // namespace MMM::Editor

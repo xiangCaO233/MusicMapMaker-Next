@@ -5,6 +5,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +44,8 @@ struct ChartTimingPoint {
     std::optional<int> m_osuEffects;
     /// @brief 可选的原生曲线定义，包含秒域或拍域自变量。
     std::optional<TimingInterpolation> m_interpolation;
+    /// @brief 打开会话的可编辑时间点身份；读文件时为空。
+    std::string m_timingId{};
 };
 
 /// @brief 复制显示所需的数值属性；来源没有该字段时保持缺省。
@@ -97,7 +100,21 @@ struct ChartTimelineSnapshot {
     std::vector<ChartTimelineRow> m_rows;
     /// @brief 没有显式 BPM 点时用于拍号解析的谱面首选 BPM。
     double m_fallbackBpm{ 120.0 };
+    /// @brief 实时会话代次，和 chart_query 使用相同值；文件读取不设置。
+    std::string m_generation{};
+    /// @brief 复制时间点时的谱面修订。可直接作为批量编辑的基线。
+    std::uint64_t m_revision{};
 };
+
+/// @brief 编码会话代次和带版本的实体编号，避免旧谱面 ID 指向新实体。
+/// @note 标识只在当前打开代次内使用，保存格式无需额外身份字段。
+std::string chartTimingId(std::string_view generation, std::uint32_t entity);
+
+/// @brief 将实际事件转换为查询与预览共用的字段，附带原生元数据。
+/// @param point 真实时间点。
+/// @param osuOnly 红线附带特效的派生行。编辑该红线时需使用 BPM 查询。
+nlohmann::json chartTimingPointJson(const ChartTimingPoint& point,
+                                    bool                    osuOnly = false);
 
 /// @brief 对已复制的领域值计算节奏衔接或选择效果，不依赖会话锁。
 /// @details 只为实际红线计算相位；末段无下一条红线，结束字段省略。

@@ -368,6 +368,11 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
         snapshot.m_chartId = entry->cameraId;
         snapshot.m_title   = context.currentBeatmap->m_baseMapMetadata.name;
         snapshot.m_kind    = kind;
+        // 同一尝试锁内捕获代次、修订与点身份，调用方不用跨两次查询拼基线。
+        snapshot.m_generation =
+            std::to_string(generationFor(context.currentBeatmap));
+        // 修改与撤销都会刷新这个修订，旧查询无法直接写回新的谱面状态。
+        snapshot.m_revision = context.actionStack.captureSaveRevision();
         // 没有显式红线时，查询端读同一会话的首选 BPM，无需重新获得锁。
         snapshot.m_fallbackBpm = Editor::chartBeatFallbackBpm(
             context.currentBeatmap->m_baseMapMetadata.preference_bpm);
@@ -390,6 +395,9 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
                                              point.m_effect,
                                              point.m_metadata,
                                              point.m_interpolation));
+            // 完整 entt 身份包含槽位版本；导出的键不依赖时间或类型的展示值。
+            points.back().m_timingId = Editor::chartTimingId(
+                snapshot.m_generation, entt::to_integral(entity));
         }
     }
     // 公开值与实际 ECS 的生命周期分离，后台服务可以独立排序与计算拍号。

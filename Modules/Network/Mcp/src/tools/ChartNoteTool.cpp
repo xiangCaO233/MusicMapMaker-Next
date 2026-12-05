@@ -1,6 +1,7 @@
 #include "ChartNoteTool.h"
 
 #include "Tool.h"
+#include "mmm/timing/BpmNormalization.h"
 
 #include <nlohmann/json.hpp>
 
@@ -149,12 +150,15 @@ public:
     {
     }
 
-    /// @brief 发布批次中各类物件的增删改的字段，坐标组合由领域层严格检查。
+    /// @brief 发布音符和时间线的批量增删改字段，坐标组合由领域层严格检查。
     /// @return 参数名到类型描述的映射，调用框架统一添加最外层对象约束。
     /// @details 每个物件操作在 oneOf 中自带明确的字符串判别字段。
     /// 创建的既有物件键和删除的几何均不在变体内。
     /// @note JSON Schema 用于让客户端发现并构造合法请求；领域服务还会校验
     /// 会话存在性、修订是否相等以及跨段连续性和玩家轨边界。
+    /// 时间线使用有符号源秒，允许首条红线位于音频原点之前。
+    /// 同类曲线的范围冲突依赖现有谱面及本批最终状态，留给领域层判断。
+    /// BPM 和 STOP 的数值限制对发现和实际执行保持一致。
     Json parameters() const override
     {
         const Json key{ { "type", "string" }, { "minLength", 1 } };
@@ -179,37 +183,56 @@ public:
                              { "additionalProperties", false } };
         // 同一坐标词汇用于根和路径终点；动态轨数始终由目标谱面的修订决定。
         const Json lane{ { "type", "integer" }, { "minimum", 0 } };
+        // 时间线的合法源秒可以为负。数值类型跟效果绑定，不能把 JUMP 毫秒
+        // 当成 STOP 秒数，也不能把 BPM 当成无界倍率回填。
+        const Json number{ { "type", "number" } };
+        const Json bpmValue{ { "type", "number" },
+                             { "minimum", MIN_NORMALIZED_BPM },
+                             { "maximum", MAX_NORMALIZED_BPM } };
+        const Json stopValue{ { "type", "number" }, { "exclusiveMinimum", 0 } };
         auto       variants = Json::array();
-        for ( const auto* name : { "note.create",
-                                   "note.update",
-                                   "note.delete",
-                                   "hold.create",
-                                   "hold.update",
-                                   "hold.delete",
-                                   "flick.create",
-                                   "flick.update",
-                                   "flick.delete",
-                                   "polyline.create",
-                                   "polyline.update",
-                                   "polyline.delete" } ) {
+        for ( const auto* name :
+              { "note.create",     "note.update",     "note.delete",
+                "hold.create",     "hold.update",     "hold.delete",
+                "flick.create",    "flick.update",    "flick.delete",
+                "polyline.create", "polyline.update", "polyline.delete",
+                "bpm.create",      "bpm.update",      "bpm.delete",
+                "scroll.create",   "scroll.update",   "scroll.delete",
+                "jump.create",     "jump.update",     "jump.delete",
+                "hs.create",       "hs.update",       "hs.delete",
+                "stop.create",     "stop.update",     "stop.delete" } ) {
             const std::string_view operation(name);
             const bool             create = operation.ends_with(".create");
             const bool             erase  = operation.ends_with(".delete");
             const bool             hold   = operation.starts_with("hold.");
-            // 每类从自己的类型前缀选择允许的几何，四个删除变体都只靠根身份。
+            // 各领域从自己的类型前缀选择有效几何，删除一律只靠查询返回的身份。
             const bool flick    = operation.starts_with("flick.");
             const bool polyline = operation.starts_with("polyline.");
+            const bool bpm      = operation.starts_with("bpm.");
+            const bool stop     = operation.starts_with("stop.");
+            const bool timing =
+                bpm || stop || operation.starts_with("scroll.") ||
+                operation.starts_with("jump.") || operation.starts_with("hs.");
+            const auto id = timing ? "timingId" : "objectId";
+            // 两种身份都来自查询。这样客户端无需猜测当前变体的 ID 来源。
+            const auto value = bpm ? "bpm" : "value";
             Json properties{ { "op", { { "const", name } } }, { "ref", key } };
             auto required = Json::array({ "op" });
             // 修改和删除使用从查询取得的稳定 ID；创建 ID 由编辑器分配。
             if ( !create ) {
-                properties["objectId"] = key;
-                required.push_back("objectId");
+                properties[id] = key;
+                required.push_back(id);
             }
             auto rules = Json::array();
             if ( !erase ) {
-                properties["lane"]        = lane;
-                properties["timeSeconds"] = seconds;
+                if ( timing ) {
+                    properties[value] = bpm    ? bpmValue
+                                        : stop ? stopValue
+                                               : number;
+                } else {
+                    properties["lane"] = lane;
+                }
+                properties["timeSeconds"] = timing ? number : seconds;
                 properties["position"]    = position;
                 rules.push_back(
                     endpointRule("timeSeconds", "position", create));
@@ -229,14 +252,14 @@ public:
                 if ( create ) {
                     // create 时没有可继承的旧值。update
                     // 仍可省略终端以移动已有几何。
-                    required.push_back("lane");
+                    required.push_back(timing ? value : "lane");
                     if ( flick ) required.push_back("endLane");
                     if ( polyline ) required.push_back("segments");
                 } else {
                     // ref 仅用于回显，只有几何字段才能构成有效的更新。
                     auto atLeastOne = Json::array();
                     for ( const auto& field : properties.items() ) {
-                        if ( field.key() == "op" || field.key() == "objectId" ||
+                        if ( field.key() == "op" || field.key() == id ||
                              field.key() == "ref" )
                             continue;
                         atLeastOne.push_back(
@@ -417,9 +440,9 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
          services.m_editResult ) {
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
-            "Validate and freeze a batch of Note, Hold, Flick and Polyline "
-            "creates, updates and "
-            "deletes on an open local chart.",
+            "Validate and freeze a mixed batch of note and timing edits. "
+            "Resolve beat positions against the current chart revision. "
+            "Preview does not modify the chart.",
             EditToolKind::Preview,
             services.m_previewEdit));
         tools.push_back(std::make_unique<ChartEditTool>(

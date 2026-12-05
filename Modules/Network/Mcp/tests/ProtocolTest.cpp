@@ -263,9 +263,9 @@ int verifyChartEditTools()
     // 直接检查注册表的协议定义；后半部分通过 JSON-RPC 入口独立检查派发。
     const auto definitions = registry.list();
     if ( incomplete.list().size() != 8 || definitions.size() != 11 ) return 53;
-    // 发现保留可区分的十二种操作形状，并且只有排队调用具备写入副作用。
+    // 发现保留可区分的二十七种操作形状，并且只有排队调用具备写入副作用。
     const auto& schema = definitions[8]["inputSchema"];
-    // 十二种变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
+    // 全部变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
     const auto& operations = schema["properties"]["operations"];
     const auto& variants   = operations["items"]["oneOf"];
     // 单批最多 128 项，客户端发现的容量约束必须和域层限制一致。
@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 12 ||
+         variants.size() != 27 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -311,6 +311,27 @@ int verifyChartEditTools()
          createSegments[0]["properties"].contains("segmentId") ||
          createSegments[1]["required"] != Json::array({ "type", "endLane" }) ||
          !updateSegments[1]["properties"].contains("segmentId") )
+        return 54;
+    // 时间线和音符仍属于同一个 operations 数组。BPM 命名沿用查询字段，
+    // 其余事件使用 value，并且不能借用对象轨道或任意曲线字段。
+    // 遍历每个效果的三个变体，能发现增加类型时漏掉更新或删除的回归。
+    // 轨道只属于音符，效果参数也不能借用音符的身份字段。
+    for ( int i = 12; i < 27; i += 3 ) {
+        const auto& create   = variants[i]["properties"];
+        const auto& update   = variants[i + 1]["properties"];
+        const auto& erase    = variants[i + 2]["required"];
+        const auto* valueKey = i == 12 ? "bpm" : "value";
+        if ( create.contains("lane") || create.contains("timingId") ||
+             !create.contains(valueKey) || !update.contains("position") ||
+             !update.contains("timingId") || update.contains("objectId") ||
+             erase != Json::array({ "op", "timingId" }) )
+            return 54;
+    }
+    // 秒坐标允许位于音频原点之前。STOP 必须提供正数秒，避免无效冻结事件。
+    // 时间原点限制与音符不同，BPM 范围仍与播放引擎的规范化边界一致。
+    if ( variants[12]["properties"]["timeSeconds"].contains("minimum") ||
+         variants[12]["properties"]["bpm"]["minimum"] != 0.1 ||
+         variants[24]["properties"]["value"]["exclusiveMinimum"] != 0 )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。
