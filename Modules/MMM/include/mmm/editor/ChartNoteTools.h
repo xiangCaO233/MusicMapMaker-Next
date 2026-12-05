@@ -2,11 +2,15 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
 namespace MMM::Editor
 {
+/// @brief 单次新建或替换路径可提交的段数，与工具发现的 schema 共用。
+inline constexpr std::size_t MAX_CHART_POLYLINE_SEGMENTS = 128;
+
 /// @brief 从元数据选择无红线谱面的有效 BPM。
 /// @details 缺失、负值哨兵和非有限值沿用 120，正值使用领域 BPM 范围。
 double chartBeatFallbackBpm(double preference) noexcept;

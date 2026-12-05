@@ -149,12 +149,12 @@ public:
     {
     }
 
-    /// @brief 发布批次中六种操作的字段，坐标组合由领域层严格检查。
+    /// @brief 发布批次中各类物件的增删改的字段，坐标组合由领域层严格检查。
     /// @return 参数名到类型描述的映射，调用框架统一添加最外层对象约束。
     /// @details 每个物件操作在 oneOf 中自带明确的字符串判别字段。
     /// 创建的既有物件键和删除的几何均不在变体内。
     /// @note JSON Schema 用于让客户端发现并构造合法请求；领域服务还会校验
-    /// 会话存在性、修订是否相等以及 Hold 两端时间先后。
+    /// 会话存在性、修订是否相等以及跨段连续性和玩家轨边界。
     Json parameters() const override
     {
         const Json key{ { "type", "string" }, { "minLength", 1 } };
@@ -177,17 +177,28 @@ public:
                                      { "pattern", "^[0-9]+/[0-9]+$" } } } } },
                              { "required", Json::array({ "measure", "beat" }) },
                              { "additionalProperties", false } };
+        // 同一坐标词汇用于根和路径终点；动态轨数始终由目标谱面的修订决定。
+        const Json lane{ { "type", "integer" }, { "minimum", 0 } };
         auto       variants = Json::array();
         for ( const auto* name : { "note.create",
                                    "note.update",
                                    "note.delete",
                                    "hold.create",
                                    "hold.update",
-                                   "hold.delete" } ) {
+                                   "hold.delete",
+                                   "flick.create",
+                                   "flick.update",
+                                   "flick.delete",
+                                   "polyline.create",
+                                   "polyline.update",
+                                   "polyline.delete" } ) {
             const std::string_view operation(name);
             const bool             create = operation.ends_with(".create");
             const bool             erase  = operation.ends_with(".delete");
             const bool             hold   = operation.starts_with("hold.");
+            // 每类从自己的类型前缀选择允许的几何，四个删除变体都只靠根身份。
+            const bool flick    = operation.starts_with("flick.");
+            const bool polyline = operation.starts_with("polyline.");
             Json properties{ { "op", { { "const", name } } }, { "ref", key } };
             auto required = Json::array({ "op" });
             // 修改和删除使用从查询取得的稳定 ID；创建 ID 由编辑器分配。
@@ -197,36 +208,41 @@ public:
             }
             auto rules = Json::array();
             if ( !erase ) {
-                properties["lane"]        = { { "type", "integer" },
-                                              { "minimum", 0 } };
+                properties["lane"]        = lane;
                 properties["timeSeconds"] = seconds;
                 properties["position"]    = position;
                 rules.push_back(
                     endpointRule("timeSeconds", "position", create));
-                if ( create ) {
-                    required.push_back("lane");
-                } else {
-                    // 更新必须至少指定一个几何值，空更新不能形成历史项。
-                    auto atLeastOne = Json::array();
-                    for ( const auto* field :
-                          { "lane", "timeSeconds", "position" } )
-                        atLeastOne.push_back(
-                            { { "required", Json::array({ field }) } });
-                    if ( hold ) {
-                        atLeastOne.push_back(
-                            { { "required", Json::array({ "endSeconds" }) } });
-                        atLeastOne.push_back(
-                            { { "required", Json::array({ "endPosition" }) } });
-                    }
-                    rules.push_back({ { "anyOf", std::move(atLeastOne) } });
-                }
-                // 普通点按无尾点；给 Hold 描述独立端点才能表示调整长度。
-                // 创建时端点必填，更新省略尾点表示领域层沿用当前长度。
+                // 从各类型实际开放的字段生成更新约束，使单独改尾轨或换路径都合法。
                 if ( hold ) {
                     properties["endSeconds"]  = seconds;
                     properties["endPosition"] = position;
                     rules.push_back(
                         endpointRule("endSeconds", "endPosition", create));
+                }
+                // Flick 不包含尾点时间，Polyline
+                // 由明确的有序数组给出完整的路径。
+                if ( flick ) properties["endLane"] = lane;
+                if ( polyline )
+                    properties["segments"] =
+                        pathSchema(create, lane, seconds, position, key);
+                if ( create ) {
+                    // create 时没有可继承的旧值。update
+                    // 仍可省略终端以移动已有几何。
+                    required.push_back("lane");
+                    if ( flick ) required.push_back("endLane");
+                    if ( polyline ) required.push_back("segments");
+                } else {
+                    // ref 仅用于回显，只有几何字段才能构成有效的更新。
+                    auto atLeastOne = Json::array();
+                    for ( const auto& field : properties.items() ) {
+                        if ( field.key() == "op" || field.key() == "objectId" ||
+                             field.key() == "ref" )
+                            continue;
+                        atLeastOne.push_back(
+                            { { "required", Json::array({ field.key() }) } });
+                    }
+                    rules.push_back({ { "anyOf", std::move(atLeastOne) } });
                 }
             }
             // 不认识的属性在具体变体上拒绝，避免把 Hold 尾点误用于 Note。
@@ -297,6 +313,50 @@ private:
                    { { "required", Json::array({ seconds, beat }) } } } };
     }
 
+    /// @brief 声明折线路径的两种端点及允许保留的已有段身份。
+    /// @param create 新建根物件时没有可用的旧段 ID。
+    /// @param lane 玩家轨索引的 schema，实际谱面的上限由领域服务确定。
+    /// @param seconds 端点按源谱面秒数书写时的 schema。
+    /// @param position 端点采用小节和拍位时的 schema。
+    /// @param key 可选的稳定段 ID schema。
+    /// @return 一个非空有序数组，起点由根或前一段的尾点隐式给出。
+    /// @note 相邻段的交替、时间先后和段 ID 归属由领域服务校验。
+    static Json pathSchema(bool create, const Json& lane, const Json& seconds,
+                           const Json& position, const Json& key)
+    {
+        // Hold 的时间端点可用秒或拍位。Flick 始终在同一时刻到另一条轨。
+        // 起点若另行暴露给输入，客户端可能提交与实际连接不一致的坐标。
+        Json hold{ { "type", { { "const", "hold" } } },
+                   { "endSeconds", seconds },
+                   { "endPosition", position } };
+        Json flick{ { "type", { { "const", "flick" } } }, { "endLane", lane } };
+        // 允许更新时逐段复用身份及元数据；新建只能由编辑器分配身份。
+        if ( !create ) {
+            hold["segmentId"]  = key;
+            flick["segmentId"] = key;
+        }
+        // 限定每段只允许对应类型的端点。段类型由名称判别，不按键名猜测。
+        auto variants = Json::array({
+            Json{ { "type", "object" },
+                  { "properties", std::move(hold) },
+                  { "required", Json::array({ "type" }) },
+                  { "additionalProperties", false },
+                  { "allOf",
+                    Json::array({ endpointRule(
+                        "endSeconds", "endPosition", true) }) } },
+            Json{ { "type", "object" },
+                  { "properties", std::move(flick) },
+                  { "required", Json::array({ "type", "endLane" }) },
+                  { "additionalProperties", false } },
+        });
+        // 路径至少要有一个有效端点，空数组不能表示删除根物件。
+        // 整批历史预算还会计入旧路径，只有领域层能判断是否超额。
+        return { { "type", "array" },
+                 { "minItems", 1 },
+                 { "maxItems", Editor::MAX_CHART_POLYLINE_SEGMENTS },
+                 { "items", { { "oneOf", std::move(variants) } } } };
+    }
+
     /// @brief 区分预览标识与可轮询的操作标识，两个值实际相同。
     /// @details 两个工具沿用同一个底层计划，给出的唯一键具有不同的外部语义。
     /// @pre 只由提交和结果工具调用；预览不以既有计划作为输入。
@@ -357,7 +417,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
          services.m_editResult ) {
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
-            "Validate and freeze a batch of Note/Hold creates, updates and "
+            "Validate and freeze a batch of Note, Hold, Flick and Polyline "
+            "creates, updates and "
             "deletes on an open local chart.",
             EditToolKind::Preview,
             services.m_previewEdit));

@@ -263,9 +263,9 @@ int verifyChartEditTools()
     // 直接检查注册表的协议定义；后半部分通过 JSON-RPC 入口独立检查派发。
     const auto definitions = registry.list();
     if ( incomplete.list().size() != 8 || definitions.size() != 11 ) return 53;
-    // 发现保留可区分的六种操作形状，并且只有排队调用具备写入副作用。
+    // 发现保留可区分的十二种操作形状，并且只有排队调用具备写入副作用。
     const auto& schema = definitions[8]["inputSchema"];
-    // 六种变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
+    // 十二种变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
     const auto& operations = schema["properties"]["operations"];
     const auto& variants   = operations["items"]["oneOf"];
     // 单批最多 128 项，客户端发现的容量约束必须和域层限制一致。
@@ -284,11 +284,33 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 6 ||
+         variants.size() != 12 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
          definitions[10]["annotations"]["readOnlyHint"] != true )
+        return 54;
+    // Flick 的尾轨独立于根轨；新建需要端点，删除沿用仅凭根 ID 的输入形状。
+    // 折线的段 schema 用类型区分端点。只有更新允许送回旧段身份以保留属性。
+    // 直接检查具体判别项，避免仓促加宽整个 JSON Schema 使无关类型接收路径字段。
+    const auto& flick       = variants[6];
+    const auto& createdPath = variants[9]["properties"]["segments"];
+    const auto& updatedPath = variants[10]["properties"]["segments"];
+    // 两类段分别有明确的端点形状，客户端可从工具列表构造嵌套输入。
+    const auto& createSegments = createdPath["items"]["oneOf"];
+    const auto& updateSegments = updatedPath["items"]["oneOf"];
+    // 删除变体仍无几何输入；创建拒绝引用已有段 ID，更新才公开该字段。
+    // 工具列表因此能区分新建路径与按原 ID 保留属性的替换。
+    if ( flick["properties"]["op"]["const"] != "flick.create" ||
+         flick["required"] != Json::array({ "op", "lane", "endLane" }) ||
+         variants[9]["properties"]["op"]["const"] != "polyline.create" ||
+         variants[11]["required"] != Json::array({ "op", "objectId" }) ||
+         createdPath["minItems"] != 1 || createdPath["maxItems"] != 128 ||
+         createSegments[0]["properties"]["type"]["const"] != "hold" ||
+         !createSegments[0]["properties"].contains("endPosition") ||
+         createSegments[0]["properties"].contains("segmentId") ||
+         createSegments[1]["required"] != Json::array({ "type", "endLane" }) ||
+         !updateSegments[1]["properties"].contains("segmentId") )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

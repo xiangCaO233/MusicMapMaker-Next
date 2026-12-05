@@ -11,6 +11,7 @@
 #include "logic/SessionTypes.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/note/Flick.h"
 #include "mmm/note/Hold.h"
 #include "mmm/note/Polyline.h"
 #include "mmm/project/Project.h"
@@ -299,15 +300,43 @@ Editor::ChartSnapshot readFileObjects(const BeatMap& map, std::size_t offset,
     result.m_objects.reserve(count);
     for ( std::size_t i = 0; i < count; ++i ) {
         // 已保存的顶层视图顺序由格式解析建立，草稿属于工程会话而非源文件物件。
-        const auto& note = map.m_allNotes[begin + i].get();
-        result.m_objects.push_back(
-            { chartObjectTypeName(note.m_type),
-              note.m_timestamp / 1000.0,
-              // 持续时间与起点采用同一单位，客户端可直接求终点。
-              objectDuration(note) / 1000.0,
-              static_cast<int>(note.m_track),
-              note.m_isSubNote,
-              false });
+        const auto&         note = map.m_allNotes[begin + i].get();
+        Editor::ChartObject object{
+            chartObjectTypeName(note.m_type),
+            note.m_timestamp / 1000.0,
+            // 持续时间与起点采用同一单位，客户端可直接求终点。
+            objectDuration(note) / 1000.0,
+            static_cast<int>(note.m_track),
+            note.m_isSubNote,
+            false
+        };
+        // 关闭谱面从领域类型派生尾轨，保留已保存的左右滑动方向。
+        // 轨差仍是相对值，在协议层才与起轨合成，避免改变文件层数据。
+        if ( note.m_type == NoteType::FLICK ) {
+            object.m_trackDelta = static_cast<const Flick&>(note).m_dtrack;
+        } else if ( note.m_type == NoteType::POLYLINE ) {
+            // 文件的嵌套列表即保存顺序，不与顶层列表里可能独立出现的节点混排。
+            // 根对象跨页时总能一次读到所有段，客户端不用拼接其他对象页。
+            const auto& path = static_cast<const Polyline&>(note).m_subNotes;
+            object.m_segments.reserve(path.size());
+            // 文件读取返回段几何但不提供可提交的会话段身份。
+            for ( const Note& segment : path ) {
+                // Hold 的持续时间和 Flick 的轨差来自不同领域类型。
+                // 对旧谱面的其他段类型也回传起点，使客户端能报告坏路径。
+                const int delta =
+                    segment.m_type == NoteType::FLICK
+                        ? static_cast<const Flick&>(segment).m_dtrack
+                        : 0;
+                // 父和子统一换算为源秒，避免读取关闭谱面时出现千倍时间偏差。
+                // 保持实际段首，便于调用方区分合法连续段与历史文件中的断口。
+                object.m_segments.push_back({ segment.m_type,
+                                              segment.m_timestamp / 1000.,
+                                              objectDuration(segment) / 1000.,
+                                              static_cast<int>(segment.m_track),
+                                              delta });
+            }
+        }
+        result.m_objects.push_back(std::move(object));
     }
     return result;
 }

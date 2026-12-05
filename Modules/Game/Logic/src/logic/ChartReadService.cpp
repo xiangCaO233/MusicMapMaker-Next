@@ -102,18 +102,35 @@ const SessionEntry* findOpenChart(const EditorEngine& engine,
 /// @param note 只在会话读取期间借用的物件。
 Editor::ChartObject chartObject(const NoteComponent& note)
 {
-    return { chartObjectTypeName(note.m_type),
-             note.m_timestamp,
-             note.m_duration,
-             note.m_trackIndex,
-             note.m_isSubNote,
-             note.m_isDraft,
-             // 对象身份只在可接受批量编辑的根 Note/Hold 上公开。
-             !note.m_isDraft && !note.m_isSubNote &&
-                     (note.m_type == NoteType::NOTE ||
-                      note.m_type == NoteType::HOLD)
-                 ? note.m_collaborationId
-                 : std::string{} };
+    Editor::ChartObject object{
+        chartObjectTypeName(note.m_type),
+        note.m_timestamp,
+        note.m_duration,
+        note.m_trackIndex,
+        note.m_isSubNote,
+        note.m_isDraft,
+        // 只公开独立、正式物件的身份；折线段归属于根对象。
+        !note.m_isDraft && !note.m_isSubNote ? note.m_collaborationId
+                                             : std::string{},
+        note.m_dtrack
+    };
+    // 以父组件的内嵌路径为真源；采用渲染索引分页时也保留真实段顺序。
+    // 编辑线程提供的子实体可能按可见性被裁掉，而客户端编辑目标是完整路径。
+    // 读取根的内嵌数据保证整条折线在翻页时始终由同一对象提供。
+    object.m_segments.reserve(note.m_subNotes.size());
+    // 只有正式根的段 ID 可传给 edit_preview，隐藏草稿的会话身份。
+    // 时间、轨和时长不在读取时吸附，保留作者保存的实际几何。
+    for ( const auto& segment : note.m_subNotes ) {
+        object.m_segments.push_back({ segment.type,
+                                      segment.timestamp,
+                                      segment.duration,
+                                      segment.trackIndex,
+                                      segment.dtrack,
+                                      object.m_objectId.empty()
+                                          ? std::string{}
+                                          : segment.collaborationId });
+    }
+    return object;
 }
 
 /// @brief 检查根物件的时间包络，保留跨越视口边缘的长条和折线。

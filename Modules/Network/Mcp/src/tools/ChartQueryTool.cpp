@@ -5,6 +5,8 @@
 
 #include "mmm/editor/ChartRead.h"
 
+#include <cstdint>
+
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
@@ -192,6 +194,44 @@ public:
             // 只有活会话中的可编辑根物件提供稳定标识。
             if ( !object.m_objectId.empty() )
                 row["objectId"] = object.m_objectId;
+            // 异常旧谱面的轨差仍用宽整数报告，避免诊断读取本身发生溢出。
+            // 独立 Flick 和折线的 Flick 投影用同一字段展示绝对尾轨。
+            if ( object.m_type == "flick" )
+                row["endLane"] = static_cast<std::int64_t>(object.m_lane) +
+                                 object.m_trackDelta;
+            // 根的嵌套路径与全谱中的子投影视图用途不同。
+            // 所有段按持久化顺序输出，不根据时间对同一拍的段重排。
+            if ( object.m_type == "polyline" ) {
+                auto segments = Json::array();
+                for ( const auto& segment : object.m_segments ) {
+                    // 起点字段保留真实文件坐标，便于看出旧路径的间断。
+                    Json node{ { "timeSeconds", segment.m_time },
+                               { "lane", segment.m_lane } };
+                    // Hold 的尾点以真实源秒报告；Flick
+                    // 只覆盖与根相同的轨道词汇。
+                    // 这些字段可回填编辑请求，段首仍由路径的前一段确定。
+                    if ( segment.m_type == NoteType::HOLD ) {
+                        node["type"] = "hold";
+                        node["endSeconds"] =
+                            segment.m_time + segment.m_duration;
+                    } else if ( segment.m_type == NoteType::FLICK ) {
+                        node["type"] = "flick";
+                        node["endLane"] =
+                            static_cast<std::int64_t>(segment.m_lane) +
+                            segment.m_trackDelta;
+                    } else {
+                        // 旧文件的非标准点也能读到，避免在报告中消失并掩盖断点。
+                        node["type"] = "note";
+                    }
+                    // 文件页和草稿只有几何；正式会话中的 ID 可用于更新父路径。
+                    if ( !segment.m_id.empty() )
+                        node["segmentId"] = segment.m_id;
+                    segments.push_back(std::move(node));
+                }
+                // 旧的空折线也返回显式空数组，客户端可识别它缺少可用路径。
+                // 此处不尝试生成修复建议或写入编辑历史。
+                row["segments"] = std::move(segments);
+            }
             objects.push_back(std::move(row));
         }
         // 转移页数组，后续打包只处理公开协议数据。

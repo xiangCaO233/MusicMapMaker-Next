@@ -51,7 +51,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 ### 批量预览、提交与撤销
 
-打开本地可写谱面，先用 `chart_query` 取得 `chartId`、`generation` 和 `revision`。正式根 Note/Hold 带有 `objectId`，可以用它更新或删除对象。关闭谱面、草稿或折线子节点只提供读取数据。
+打开本地可写谱面，先用 `chart_query` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 带有 `objectId`，可以用它更新或删除对象。关闭谱面、草稿或折线子节点只提供读取数据。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -59,9 +59,16 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | `edit_commit` | `planId` | `accepted` 和 `operationId`。同一计划同时或重复提交只执行一次，操作编号保持不变。 |
 | `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId`；错误和冲突说明原因。 |
 
-六种 `op` 为 `note.create`、`note.update`、`note.delete`、`hold.create`、`hold.update`、`hold.delete`。新建需要零起点的 `lane` 及起点，Hold 还需要尾点。更新、删除使用 `objectId`，同一物件在一批里只出现一次。更新可以同时改变轨道、起点和 Hold 尾点，移动起点且省略尾点时保留 Hold 时长。已有音符的注释、采样和配色沿用原值。所有操作可选 `ref` 供回显。
+四类物件各支持 `.create`、`.update`、`.delete`，例如 `flick.update`。新建需要零起点的 `lane` 及起点。更新、删除使用 `objectId`，同一物件在一批里只出现一次。所有操作可选 `ref` 供回显。已有根物件的注释、采样和配色沿用原值。
 
-起点用 `timeSeconds` 或 `position: {measure, beat, subdivision?}`，尾点用 `endSeconds` 或 `endPosition`。拍位使用与 `chart_resolve_beat` 相同的小节与拍内分数，预览将它冻结为实际秒数。Hold 尾点必须晚于起点。示例批次：
+- 起点用 `timeSeconds` 或 `position`（含 `measure`、`beat`，可选 `subdivision`）。拍位与 `chart_resolve_beat` 相同，预览冻结为实际秒数。
+- Hold 新建须用 `endSeconds` 或 `endPosition` 给出尾点，尾点必须晚于起点。更新省略尾点时保留时长。
+- Flick 新建须给出绝对尾轨 `endLane`，头尾轨必须不同。更新省略尾轨时保留原来的相对跨轨距离。
+- Polyline 新建须给出非空的有序 `segments`。Hold 段需要 `type: "hold"` 和一个尾点，Flick 段需要 `type: "flick"` 和 `endLane`。每段从上一段尾点（首段从根）开始，两种段须交替。所有端点须在玩家轨范围内。
+- Polyline 更新省略 `segments` 时整体平移。提交替换路径时，段可带同一折线中同类型的已有 `segmentId`，用来保留该段身份、注释、采样和配色。省略 ID 会新建该段，未引用的旧段会删除。查询和预览中的段起点 `lane`、`timeSeconds` 用于展示实际几何，构造编辑请求时只填写尾点和适用的 ID。
+- 单条新路径最多 128 段，整批折线修改前后的段数合计最多 2048。根与子段使用同一条编辑历史。
+
+示例批次：
 
 ```json
 {
@@ -71,7 +78,12 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
   "operations": [
     {"op": "hold.create", "ref": "sustain", "lane": 2, "timeSeconds": 8, "endSeconds": 9.5},
     {"op": "note.update", "objectId": "<first note>", "position": {"measure": 5, "beat": 2}},
-    {"op": "hold.delete", "objectId": "<old hold>"}
+    {"op": "hold.delete", "objectId": "<old hold>"},
+    {"op": "flick.update", "objectId": "<old flick>", "endLane": 3},
+    {"op": "polyline.create", "lane": 0, "timeSeconds": 12, "segments": [
+      {"type": "flick", "endLane": 1},
+      {"type": "hold", "endSeconds": 13}
+    ]}
   ]
 }
 ```

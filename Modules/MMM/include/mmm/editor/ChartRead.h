@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mmm/note/NoteType.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -45,6 +47,26 @@ inline std::optional<ChartQueryMode> parseChartQueryMode(std::string_view mode)
     return std::nullopt;
 }
 
+/// @brief 折线中一段正交几何，无采样或格式元数据。
+/// @details 保留各段的实际起点供旧谱面诊断。编辑器为每段附加稳定标识，
+/// 路径替换可凭此标识继续使用段原有的非几何属性。
+struct ChartSegment {
+    /// @brief Hold 或 Flick；旧谱面可能含不能作为新路径写入的段。
+    NoteType m_type{};
+    /// @brief 实际段首，单位为秒。
+    double m_time{};
+    /// @brief Hold 的时长，单位为秒。
+    double m_duration{};
+    /// @brief 段首玩家轨。
+    int m_lane{};
+    /// @brief Flick 的有符号轨差。
+    int m_trackDelta{};
+    /// @brief 已打开会话的段标识，文件读取时为空。
+    std::string m_id{};
+    /// @brief 比较路径的几何及各段身份，用于提交时复核。
+    bool operator==(const ChartSegment&) const = default;
+};
+
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
 struct ChartObject {
     /// @brief 对外稳定的类型名。
@@ -61,6 +83,10 @@ struct ChartObject {
     bool m_draft = false;
     /// @brief 正式根 Note/Hold 的逻辑身份；不可编辑的来源留空。
     std::string m_objectId;
+    /// @brief Flick 的有符号轨差；普通点按及长条不使用。
+    int m_trackDelta{};
+    /// @brief 折线子段按父模型顺序返回，只有根物件携带路径。
+    std::vector<ChartSegment> m_segments{};
 };
 
 /// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。
