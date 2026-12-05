@@ -17,7 +17,7 @@ struct ChartContext {
     std::string m_chartId;
     /// @brief 此次打开实例的标识，关闭重开后由编辑器重新分配。
     std::string m_generation;
-    /// @brief 快照所属修订；首次接入期间可缺省，不能用作写入基线。
+    /// @brief 会话编辑修订，用于预览写入的基线；文件读取时缺省。
     std::optional<std::uint64_t> m_revision;
     /// @brief 当前快照中的谱面标题，允许为空。
     std::string m_title;
@@ -59,6 +59,8 @@ struct ChartObject {
     bool m_subNote = false;
     /// @brief 草稿物件与可导出的正式物件分别标识。
     bool m_draft = false;
+    /// @brief 正式根 Note/Hold 的逻辑身份；不可编辑的来源留空。
+    std::string m_objectId;
 };
 
 /// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。

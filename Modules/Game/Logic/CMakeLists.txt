@@ -51,6 +51,8 @@ add_library(
   src/logic/ChartReadService.cpp
   # Note 提交、拍号定位和回执共用一份编辑器领域服务。
   src/logic/ChartNoteService.cpp
+  # 批次计划由显式 MCP 请求产生，复用会话历史原子应用。
+  src/logic/ChartEditService.cpp
   # 新建谱面的后台准备逻辑独立于向导窗口和命令路由。
   src/logic/ChartCreationService.cpp
   src/logic/ProjectChartCatalog.cpp

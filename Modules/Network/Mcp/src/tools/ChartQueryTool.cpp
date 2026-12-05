@@ -182,13 +182,18 @@ public:
         auto objects = Json::array();
         // 可见页可以含跨过边界的长物件，类型与时长直接使用领域快照。
         // 按传入快照次序输出而不重新排序。草稿和子物件由每项标志表达。
-        for ( const auto& object : chart->m_objects )
-            objects.push_back({ { "type", object.m_type },
-                                { "timeSeconds", object.m_time },
-                                { "durationSeconds", object.m_duration },
-                                { "lane", object.m_lane },
-                                { "subNote", object.m_subNote },
-                                { "draft", object.m_draft } });
+        for ( const auto& object : chart->m_objects ) {
+            auto row = Json({ { "type", object.m_type },
+                              { "timeSeconds", object.m_time },
+                              { "durationSeconds", object.m_duration },
+                              { "lane", object.m_lane },
+                              { "subNote", object.m_subNote },
+                              { "draft", object.m_draft } });
+            // 只有活会话中的可编辑根物件提供稳定标识。
+            if ( !object.m_objectId.empty() )
+                row["objectId"] = object.m_objectId;
+            objects.push_back(std::move(row));
+        }
         // 转移页数组，后续打包只处理公开协议数据。
         data["objects"] = std::move(objects);
         // 统一包络同时服务只读文本客户端与结构化客户端。

@@ -101,12 +101,14 @@ std::string_view text(const Json& args, const char* field)
                : std::string_view{};
 }
 
+}  // namespace
+
 /// @brief 将当前时间线复制为可用于查询端和写入端的统一红线输入。
 /// @warning 只在一条已出队的拍位写入命令执行时调用。
 /// @param ctx 正由逻辑线程持有的会话上下文。
 /// @return 原始 BPM 定义的值列表，可安全排序而不重排 ECS。
 /// @note 消费时直接看当前命令序列已经应用的红线，不能借用一帧前的画布数据。
-std::vector<Editor::ChartTimingPoint> currentTempoPoints(
+std::vector<Editor::ChartTimingPoint> captureChartTempoPoints(
     const SessionContext& ctx)
 {
     const auto view = ctx.timelineRegistry.view<const TimelineComponent>();
@@ -137,7 +139,7 @@ std::vector<Editor::ChartTimingPoint> currentTempoPoints(
 /// @return 目标秒数；输入指向截断区间或不可表示位置时返回空。
 /// @note BPM 段内的拍号由已有投影累计，本函数不重新发明相位取整规则。
 /// @warning 显式调用才扫描红线，渲染、鼠标吸附和普通 update 不调用此函数。
-std::optional<double> resolveBeatTime(
+std::optional<double> resolveChartBeatTime(
     const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm,
     const Editor::ChartBeatPosition& position)
 {
@@ -222,7 +224,6 @@ std::optional<double> resolveBeatTime(
         return std::nullopt;
     return time;
 }
-}  // namespace
 
 /// @brief 写入载荷固定在指定谱面模型，不因焦点变化或重载重新寻址。
 struct ChartNoteJob {
@@ -273,8 +274,8 @@ nlohmann::json resolveChartBeat(const Json& args)
         readProjectTimeline(key, Editor::ChartTimelineKind::Bpm);
     if ( !timeline ) return fail("The selected chart timeline is unavailable.");
     // 按值接收来源，时间运算不需要继续持有编辑器的会话锁。
-    const auto time =
-        resolveBeatTime(timeline->m_rows, timeline->m_fallbackBpm, *position);
+    const auto time = resolveChartBeatTime(
+        timeline->m_rows, timeline->m_fallbackBpm, *position);
     if ( !time ) return fail("Beat position does not exist in this chart.");
     return { { "projectKey", key },
              { "timeSeconds", *time },
@@ -454,8 +455,8 @@ void applyChartNote(SessionContext& ctx, const CmdInsertChartNote& cmd)
     } else {
         // 此处看到队列内已经执行的 BPM 命令，查询、插入遵循同一换算。
         const auto rows = Editor::projectChartTimeline(
-            currentTempoPoints(ctx), Editor::ChartTimelineKind::Bpm);
-        time = resolveBeatTime(
+            captureChartTempoPoints(ctx), Editor::ChartTimelineKind::Bpm);
+        time = resolveChartBeatTime(
             rows,
             Editor::chartBeatFallbackBpm(
                 ctx.currentBeatmap->m_baseMapMetadata.preference_bpm),

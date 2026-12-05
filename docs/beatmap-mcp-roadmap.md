@@ -49,6 +49,35 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 {"name":"chart_add_note","arguments":{"chartId":"<打开谱面的标识>","generation":"<打开代次>","lane":0,"measure":16,"beat":2,"subdivision":"1/16"}}
 ```
 
+### 批量预览、提交与撤销
+
+打开本地可写谱面，先用 `chart_query` 取得 `chartId`、`generation` 和 `revision`。正式根 Note/Hold 带有 `objectId`，可以用它更新或删除对象。关闭谱面、草稿或折线子节点只提供读取数据。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `edit_preview` | `chartId`、`generation`、`baseRevision`（读取时的 `revision`）、`operations`（1–128 项） | `planId` 和按请求顺序排列的 `changes`，每项有 `before`、`after`，新建没有前值，删除没有后值。预览不会分配物件或写入历史。 |
+| `edit_commit` | `planId` | `accepted` 和 `operationId`。同一计划同时或重复提交只执行一次，操作编号保持不变。 |
+| `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId`；错误和冲突说明原因。 |
+
+六种 `op` 为 `note.create`、`note.update`、`note.delete`、`hold.create`、`hold.update`、`hold.delete`。新建需要零起点的 `lane` 及起点，Hold 还需要尾点。更新、删除使用 `objectId`，同一物件在一批里只出现一次。更新可以同时改变轨道、起点和 Hold 尾点，移动起点且省略尾点时保留 Hold 时长。已有音符的注释、采样和配色沿用原值。所有操作可选 `ref` 供回显。
+
+起点用 `timeSeconds` 或 `position: {measure, beat, subdivision?}`，尾点用 `endSeconds` 或 `endPosition`。拍位使用与 `chart_resolve_beat` 相同的小节与拍内分数，预览将它冻结为实际秒数。Hold 尾点必须晚于起点。示例批次：
+
+```json
+{
+  "chartId": "<chartId>",
+  "generation": "<generation>",
+  "baseRevision": 12,
+  "operations": [
+    {"op": "hold.create", "ref": "sustain", "lane": 2, "timeSeconds": 8, "endSeconds": 9.5},
+    {"op": "note.update", "objectId": "<first note>", "position": {"measure": 5, "beat": 2}},
+    {"op": "hold.delete", "objectId": "<old hold>"}
+  ]
+}
+```
+
+提交前逐项复核打开代次、修订、轨道和目标身份。有冲突时整批无改动，需要重新读取并预览；同一计划再次提交不会重放。成功时整批进入同一条编辑历史，编辑器的撤销和重做一次处理全部操作，文件由正常保存流程落盘。计划和回执只在当前进程保留最多 32 项，已排队项不会被逐出。当前批次写入适用于本地可写项目，联机房间、只读项目或正在进行的编辑手势不接受批次写入。
+
 ### 后台新建谱面
 
 `chart_create` 接受从 `project_resources` 获得的 Main 音轨 `resourceKey`。使用 `name` 或 `title` 给谱面命名。可填写 `titleUnicode`、`artist`、`artistUnicode`、`album`、`author`、`version` 和 `trackCount`（1–32）。`metadataFrom` 接受 `project_charts` 的键，可从已打开或关闭的谱面继承这些字段，显式值优先。默认建四轨，新谱面的主音轨始终使用本次选择。
@@ -130,7 +159,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 查询返回 `source: "editor"` 时反映打开会话的内存状态，包括未保存编辑。返回 `source: "file"` 时，物件来自未打开谱面的保存文件，只包含保存后的顶层物件。查询不会打开标签或切换焦点。翻页继续使用同一 `projectKey`，下一页偏移为 `offset + objects.length`。切换或重新打开工程后重新取目录。无法读取时返回 `isError: true`。独立分页调用读取当时的状态，编辑或保存可改变后续页。
 
-谱面上下文字段为 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount` 和 `source`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。查询页还带 `offset` 和 `objects`，传入目录键时一并回显 `projectKey`。每个物件包含 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。
+谱面上下文字段为 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount` 和 `source`，已打开谱面的快照另带编辑历史修订 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。查询页还带 `offset` 和 `objects`，传入目录键时一并回显 `projectKey`。每个物件包含 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。
 
 Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin.md#读取项目谱面)。
 

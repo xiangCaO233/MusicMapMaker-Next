@@ -30,10 +30,15 @@ std::optional<ChartBeatPosition> parseChartBeatPosition(
 /// @note 回调仅读取参数对象，连接和虚拟机句柄不进入领域服务。
 using ChartNoteTool = nlohmann::json (*)(const nlohmann::json&);
 
-/// @brief 桌面实例注入的读、写与写入结果查询，Lua 使用相同入口。
+/// @brief 桌面实例注入的读、写与写入结果查询。
+/// @details Lua 的单 Note 入口继续复用领域服务；批次三项由 MCP 成组发现。
+/// 任意批次回调缺失时，测试宿主仍可以提供既有的单物件查询和写入。
 struct ChartNoteTools {
     ChartNoteTool m_resolveBeat{};  ///< 读取指定谱面的拍号坐标。
     ChartNoteTool m_addNote{};      ///< 提交单个普通 Note 的写入请求。
     ChartNoteTool m_noteStatus{};   ///< 观察提交的实际应用结果。
+    ChartNoteTool m_previewEdit{};  ///< 冻结一组校验过的 Note/Hold 差异。
+    ChartNoteTool m_commitEdit{};   ///< 将同一计划至多投递一次。
+    ChartNoteTool m_editResult{};   ///< 查询整批修改的实际应用结果。
 };
 }  // namespace MMM::Editor

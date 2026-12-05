@@ -23,7 +23,7 @@ Json chartContextJson(const Editor::ChartSnapshot& snapshot)
                           { "playerLaneCount", chart.m_playerLaneCount },
                           { "objectCount", snapshot.m_objectCount },
                           { "dirty", snapshot.m_dirty } };
-    // 当前尚无覆盖全谱的编辑修订，缺省不能伪装成写入基线。
+    // 已打开谱面携带会话编辑修订，文件读取没有可提交的基线。
     if ( chart.m_revision ) data["revision"] = *chart.m_revision;
     // 同一工具可返回内存和文件两种数据，页客户端以此区分是否含未保存编辑。
     // 来源用于区分会话数据和保存文件，编码无需访问文件系统。

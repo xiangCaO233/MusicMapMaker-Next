@@ -218,6 +218,110 @@ int verifyStemAutomationTools()
     // 全组发现和两次独立调用均成功，现有只读夹具随后继续执行。
     return 0;
 }
+/// @brief 验证批量入口必须成组发现，且预览、提交和结果分别分派。
+/// @details 逻辑和历史由独立工程验收；此处防止客户端发现和路由的协议回归。
+/// 只注入三个无状态回调，使用真实协议层走一次列表发现及每个工具的调用。
+/// 夹具和实际编辑器复用装配函数，保证测试不会手工创建一个仅供测试的注册表。
+/// @return 各种失败使用独立码，便于区分发现、参数契约和分派。
+/// @note 旧的八项夹具继续验证只有读谱服务时可独立工作。
+/// 批量工具不改变旧的谱面查询、音频能力或 MCP 版本协商。
+int verifyChartEditTools()
+{
+    // 局部别名只用于这组可选回调；空回调不应产生一个可调用的占位工具。
+    using Kind = MMM::Editor::ChartNoteTools;
+    // 没有结果入口的宿主不能接纳客户端无法追踪的写请求。
+    // 回显预览参数以对照原始请求，断言路由层没有改变坐标或丢失修订字段。
+    const auto preview = [](const Json& args) -> Json {
+        return { { "state", "prepared" }, { "received", args } };
+    };
+    // 表示本次调用只接受计划；它不在提交回包里声称编辑已经应用。
+    const auto commit = [](const Json& args) -> Json {
+        return { { "state", "accepted" }, { "operationId", args["planId"] } };
+    };
+    // 用可轮询的冲突作为终态，避免测试只覆盖顺利成功的一种回执。
+    const auto result = [](const Json& args) -> Json {
+        return { { "state", "conflict" },
+                 { "operationId", args["operationId"] } };
+    };
+    const auto registry =
+        MMM::Mcp::makeBeatmapToolRegistry({},
+                                          {},
+                                          {},
+                                          {},
+                                          {},
+                                          Kind{ .m_previewEdit = preview,
+                                                .m_commitEdit  = commit,
+                                                .m_editResult  = result });
+    // 状态回调缺失时，旧读谱能力仍应完整可用。
+    const auto incomplete = MMM::Mcp::makeBeatmapToolRegistry(
+        {},
+        {},
+        {},
+        {},
+        {},
+        Kind{ .m_previewEdit = preview, .m_commitEdit = commit });
+    // 直接检查注册表的协议定义；后半部分通过 JSON-RPC 入口独立检查派发。
+    const auto definitions = registry.list();
+    if ( incomplete.list().size() != 8 || definitions.size() != 11 ) return 53;
+    // 发现保留可区分的六种操作形状，并且只有排队调用具备写入副作用。
+    const auto& schema = definitions[8]["inputSchema"];
+    // 六种变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
+    const auto& operations = schema["properties"]["operations"];
+    const auto& variants   = operations["items"]["oneOf"];
+    // 单批最多 128 项，客户端发现的容量约束必须和域层限制一致。
+    // 空批次应该在形成预览前被拒绝，不进入历史。
+    if ( operations["minItems"] != 1 || operations["maxItems"] != 128 )
+        return 54;
+    // 现有对象只能凭稳定 ID 改动，因此创建不暴露可自选的对象地址。
+    // Hold 的两个端点可各自使用不同坐标，但必须在同一个变体中表达。
+    // 测试以判别名核对具体类型，避免把随机操作数等同于能力覆盖。
+
+    // 允许客户端在发现阶段看出 Hold 需要独立尾点，提交不是任意 JSON 动作通路。
+    // 比较工具注解是为了防止客户端把实际写入错误列为只读可随意调用。
+    if ( definitions[8]["name"] != "edit_preview" ||
+         definitions[9]["name"] != "edit_commit" ||
+         definitions[10]["name"] != "edit_result" ||
+         schema["required"] !=
+             Json::array(
+                 { "chartId", "generation", "baseRevision", "operations" }) ||
+         variants.size() != 6 ||
+         variants[3]["properties"]["op"]["const"] != "hold.create" ||
+         definitions[9]["annotations"]["readOnlyHint"] != false ||
+         definitions[8]["annotations"]["readOnlyHint"] != true ||
+         definitions[10]["annotations"]["readOnlyHint"] != true )
+        return 54;
+    // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
+    // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。
+    const auto call = [&](const char* name, Json args) -> Json {
+        return MMM::Mcp::dispatch(
+            request("tools/call",
+                    { { "name", name }, { "arguments", std::move(args) } })
+                .dump(),
+            registry)["result"]["structuredContent"];
+    };
+    // 保留调用者提供的准确布局和基线，终态冲突仍属于可读取的回执。
+    // 演示夹具故意传具体 Hold 操作，能发现把 operations
+    // 内部重编码成文本的回归。 此处无需实际渲染谱面或启动 HTTP
+    // 监听，端到端几何由独立项目验证。
+    const Json arguments{ { "chartId", "chart" },
+                          { "generation", "2" },
+                          { "baseRevision", 13 },
+                          { "operations",
+                            Json::array({ Json{ { "op", "hold.create" },
+                                                { "lane", 1 },
+                                                { "timeSeconds", 1.0 },
+                                                { "endSeconds", 2.0 } } }) } };
+    // 使用同一个 ID 贯通排队和失败结果；冲突应始终出现在结构化成功包络内。
+    // 验证只读查询和实际提交的参数键没有反置，否则客户端重试会丢失计划身份。
+    if ( call("edit_preview", arguments)["received"] != arguments ||
+         call("edit_commit", { { "planId", "edit-1" } })["operationId"] !=
+             "edit-1" ||
+         call("edit_result", { { "operationId", "edit-1" } })["state"] !=
+             "conflict" )
+        return 55;
+    // 不借用未开启的编辑状态，旧的只读发现测试可在同一进程接着运行。
+    return 0;
+}
 }  // namespace
 
 /// @brief 通过实际 JSON 入口验证只读工具发现、结果及错误语义。
@@ -227,6 +331,7 @@ int main()
     // 有无自动化能力分别构造实例，只读 夹具中的八个发现项仍需覆盖。
     // 之后的既有测试继续验证该实例不含未注入的写任务。
     if ( const int failed = verifyStemAutomationTools() ) return failed;
+    if ( const int failed = verifyChartEditTools() ) return failed;
     // 计数同时判定非法请求是否绕过校验进入谱面接口。
     int  reads     = 0;
     bool available = true;

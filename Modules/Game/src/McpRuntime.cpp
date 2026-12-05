@@ -1,6 +1,7 @@
 #include "McpRuntime.h"
 
 #include "log/colorful-log.h"
+#include "logic/ChartEditService.h"
 #include "logic/ChartNoteService.h"
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
@@ -37,9 +38,13 @@ McpRuntime::McpRuntime()
                  Logic::readAudioStemCaches,
                  Logic::selectAudioStemCache },
                // 编辑适配器只接收可测试的服务函数，权限由会话消费点执行。
+               // 批量提交依赖同一打开会话；启停 TCP 不重置已排队的计划。
                { Logic::resolveChartBeat,
                  Logic::submitChartNote,
-                 Logic::readChartNoteStatus },
+                 Logic::readChartNoteStatus,
+                 Logic::previewChartEdit,
+                 Logic::commitChartEdit,
+                 Logic::readChartEditResult },
                // 复用 Lua 的无窗口创建入口，BPM 检测不访问编辑器播放节点。
                UI::createChartFromTools)
 {

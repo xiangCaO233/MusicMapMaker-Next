@@ -32,6 +32,8 @@ class ChartNoteTool final : public Tool
 {
 public:
     /// @brief 名称、说明和只读提示随工具实例固定。
+    /// @details 发现结果说明调用工具是否改动当前谱面。
+    /// 动态会话状态属于域层，不作为注册表状态常驻。
     /// @param name MCP 协议中的稳定方法名。
     /// @param description 描述输入、应用和查询流程的简短可发现文本。
     /// @param kind 决定参数对象和只读注解。
@@ -45,6 +47,9 @@ public:
     }
 
     /// @brief 描述拍号的整数坐标、分数字符串与秒坐标选项。
+    /// @details 单 Note
+    /// 和批量工具共享小节、拍和分拍含义；单次工具保留已发布的扁平字段。
+    /// 单次入口看不到批量计划及其状态，因此不会误把计划 ID 当作旧操作编号。
     /// @return 参数名到 schema 的映射，由基类封装成完整对象。
     /// @note 互斥模式由共享服务校验，Lua 也不能绕过。
     Json parameters() const override
@@ -118,6 +123,195 @@ private:
     NoteToolKind          m_kind;      ///< 发现时生成相应参数集合。
     Editor::ChartNoteTool m_callback;  ///< 宿主的稳定入口，登记后不可为空。
 };
+/// @brief 三个批量入口共享通用包络；只有提交会修改谱面。
+/// @details 预览虽会登记一个短期计划，但不会应用模型变更。
+/// 结果工具只是查看回执，在持有计划 ID 的多个连接之间可以重复调用。
+enum class EditToolKind { Preview, Commit, Result };
+
+/// @brief 遵守工具发现与执行的同一个参数契约，并把领域回包统一封装。
+/// @details 适配器只声明能力和分派参数，实际会话代次和坐标校验在逻辑层。
+/// 同一个传输请求可以读取结果；执行工作由编辑器队列独立完成。
+/// @note 客户端可使用发现得到的 schema 自动补全字段，领域执行仍校验所有输入。
+/// 可由测试宿主注入回调，不依赖编辑应用是否打开窗口或启用服务。
+class ChartEditTool final : public Tool
+{
+public:
+    /// @brief 固定工具用途和服务回调，预览与回执均标为只读。
+    /// @param name 客户端从工具目录获得的稳定方法名。
+    /// @param description 介绍本动作的时序和与其他工具的交接方式。
+    /// @param kind 决定参数结构和是否会改变谱面。
+    /// @param callback 绑定对应的领域服务，不依赖连接对象的寿命。
+    ChartEditTool(std::string_view name, std::string_view description,
+                  EditToolKind kind, Editor::ChartNoteTool callback)
+        : Tool(name, description, kind != EditToolKind::Commit)
+        , m_kind(kind)
+        , m_callback(callback)
+    {
+    }
+
+    /// @brief 发布批次中六种操作的字段，坐标组合由领域层严格检查。
+    /// @return 参数名到类型描述的映射，调用框架统一添加最外层对象约束。
+    /// @details 每个物件操作在 oneOf 中自带明确的字符串判别字段。
+    /// 创建的既有物件键和删除的几何均不在变体内。
+    /// @note JSON Schema 用于让客户端发现并构造合法请求；领域服务还会校验
+    /// 会话存在性、修订是否相等以及 Hold 两端时间先后。
+    Json parameters() const override
+    {
+        const Json key{ { "type", "string" }, { "minLength", 1 } };
+        // 编号查找是单一键；它不接受可用来替换已冻结差异的位置参数。
+        // 预览独立声明整批基线字段，以便客户端先读再规划。
+        if ( m_kind != EditToolKind::Preview ) return { { idField(), key } };
+        // 秒数使用 JSON number，保留亚毫秒精度。拍位索引则必须是整数。
+        // 尾点 schema 复用这份结构，服务端用相同坐标规则解析两端。
+        const Json seconds{ { "type", "number" }, { "minimum", 0 } };
+        const Json index{ { "type", "integer" },
+                          { "minimum", 1 },
+                          { "maximum", 1'000'000 } };
+        // 与单 Note 工具共用小节、拍号和拍内分数的表示。
+        const Json position{ { "type", "object" },
+                             { "properties",
+                               { { "measure", index },
+                                 { "beat", index },
+                                 { "subdivision",
+                                   { { "type", "string" },
+                                     { "pattern", "^[0-9]+/[0-9]+$" } } } } },
+                             { "required", Json::array({ "measure", "beat" }) },
+                             { "additionalProperties", false } };
+        auto       variants = Json::array();
+        for ( const auto* name : { "note.create",
+                                   "note.update",
+                                   "note.delete",
+                                   "hold.create",
+                                   "hold.update",
+                                   "hold.delete" } ) {
+            const std::string_view operation(name);
+            const bool             create = operation.ends_with(".create");
+            const bool             erase  = operation.ends_with(".delete");
+            const bool             hold   = operation.starts_with("hold.");
+            Json properties{ { "op", { { "const", name } } }, { "ref", key } };
+            auto required = Json::array({ "op" });
+            // 修改和删除使用从查询取得的稳定 ID；创建 ID 由编辑器分配。
+            if ( !create ) {
+                properties["objectId"] = key;
+                required.push_back("objectId");
+            }
+            auto rules = Json::array();
+            if ( !erase ) {
+                properties["lane"]        = { { "type", "integer" },
+                                              { "minimum", 0 } };
+                properties["timeSeconds"] = seconds;
+                properties["position"]    = position;
+                rules.push_back(
+                    endpointRule("timeSeconds", "position", create));
+                if ( create ) {
+                    required.push_back("lane");
+                } else {
+                    // 更新必须至少指定一个几何值，空更新不能形成历史项。
+                    auto atLeastOne = Json::array();
+                    for ( const auto* field :
+                          { "lane", "timeSeconds", "position" } )
+                        atLeastOne.push_back(
+                            { { "required", Json::array({ field }) } });
+                    if ( hold ) {
+                        atLeastOne.push_back(
+                            { { "required", Json::array({ "endSeconds" }) } });
+                        atLeastOne.push_back(
+                            { { "required", Json::array({ "endPosition" }) } });
+                    }
+                    rules.push_back({ { "anyOf", std::move(atLeastOne) } });
+                }
+                // 普通点按无尾点；给 Hold 描述独立端点才能表示调整长度。
+                // 创建时端点必填，更新省略尾点表示领域层沿用当前长度。
+                if ( hold ) {
+                    properties["endSeconds"]  = seconds;
+                    properties["endPosition"] = position;
+                    rules.push_back(
+                        endpointRule("endSeconds", "endPosition", create));
+                }
+            }
+            // 不认识的属性在具体变体上拒绝，避免把 Hold 尾点误用于 Note。
+            // 分离字段规则便于客户端在提交前识别缺少 ID 或混用坐标。
+            Json schema{ { "type", "object" },
+                         { "properties", std::move(properties) },
+                         { "required", std::move(required) },
+                         { "additionalProperties", false } };
+            if ( !rules.empty() ) schema["allOf"] = std::move(rules);
+            variants.push_back(std::move(schema));
+        }
+        // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
+        // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
+        return { { "chartId", key },
+                 { "generation", key },
+                 { "baseRevision",
+                   { { "type", "integer" }, { "minimum", 0 } } },
+                 { "operations",
+                   { { "type", "array" },
+                     { "minItems", 1 },
+                     { "maxItems", 128 },
+                     { "items", { { "oneOf", std::move(variants) } } } } } };
+    }
+
+    /// @brief 预览显式绑定会话修订；提交与回执各只接收一个稳定编号。
+    /// @return 固定必填项；各操作内部的前置字段由独立变体声明。
+    /// @note baseRevision 与 chart_query 的 revision
+    /// 相同；工具描述不提供隐式最新值。
+    /// 需要重试时提交原计划，而无需重新发送可能已过时的编辑列表。
+    Json requiredParameters() const override
+    {
+        if ( m_kind == EditToolKind::Preview )
+            return Json::array(
+                { "chartId", "generation", "baseRevision", "operations" });
+        return Json::array({ idField() });
+    }
+
+    /// @brief 协议适配不接触编辑线程，执行终态由逻辑层提供。
+    /// @param args 协议传入的参数对象，直接交给已注入的领域服务。
+    /// @return 能力级错误设置 isError；冲突仍是一条合法的执行结果。
+    /// @note 早期拒绝和排队后失败可由客户端区分对待。
+    Json invoke(const Json& args) const override
+    {
+        auto       data   = m_callback(args);
+        const bool failed = data.contains("error");
+        return toolResult(std::move(data), failed);
+    }
+
+private:
+    /// @brief 生成端点的互斥约束；新建需要一个坐标，更新可以省略。
+    /// @param seconds 代表该端点绝对秒数的字段名。
+    /// @param beat 代表该端点小节位置的字段名。
+    /// @param required 创建时为真，两种坐标必须选其一；更新可沿用原值。
+    /// @return 可放进相应操作 allOf 的子 schema。
+    static Json endpointRule(const char* seconds, const char* beat,
+                             bool required)
+    {
+        // oneOf 同时表达缺省不合法和提供两种坐标不合法。
+        // 更新使用 not 拒绝两种键同现，但允许两者一同缺省。
+        if ( required )
+            return {
+                { "oneOf",
+                  Json::array(
+                      { Json{ { "required", Json::array({ seconds }) } },
+                        Json{ { "required", Json::array({ beat }) } } }) }
+            };
+        return { { "not",
+                   { { "required", Json::array({ seconds, beat }) } } } };
+    }
+
+    /// @brief 区分预览标识与可轮询的操作标识，两个值实际相同。
+    /// @details 两个工具沿用同一个底层计划，给出的唯一键具有不同的外部语义。
+    /// @pre 只由提交和结果工具调用；预览不以既有计划作为输入。
+    /// @return 对应工具唯一的参数键。
+    const char* idField() const
+    {
+        // 响应把同一编号转换为轮询角色，客户端不会为每次重试分配新的 ID。
+        return m_kind == EditToolKind::Commit ? "planId" : "operationId";
+    }
+
+    EditToolKind m_kind;  ///< 生成参数和读写声明。
+    /// @brief 绑定唯一领域入口，回调无权扩展或重新登记工具。
+    Editor::ChartNoteTool m_callback;
+};
+
 }  // namespace
 
 /// @brief 将可用服务追加到原有目录，保留既有工具的发现顺序。
@@ -154,6 +348,31 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
             "seconds and lane.",
             NoteToolKind::Status,
             services.m_noteStatus));
+    }
+    // 批次必须同时具备预览、排队和回执；缺失任何入口均不提供部分能力。
+    // 现有单 Note 和只读工具不要求批次宿主回调，保持原能力的发现顺序。
+    // 批次预览和结果不会直接变更谱面，仅提交工具声明写入副作用。
+    // 已启用批次的宿主按操作顺序公开三个入口，方便发现结果中的说明交叉引用。
+    if ( services.m_previewEdit && services.m_commitEdit &&
+         services.m_editResult ) {
+        tools.push_back(std::make_unique<ChartEditTool>(
+            "edit_preview",
+            "Validate and freeze a batch of Note/Hold creates, updates and "
+            "deletes on an open local chart.",
+            EditToolKind::Preview,
+            services.m_previewEdit));
+        tools.push_back(std::make_unique<ChartEditTool>(
+            "edit_commit",
+            "Queue one prepared edit as a single undoable action. Retrying the "
+            "same plan is safe.",
+            EditToolKind::Commit,
+            services.m_commitEdit));
+        tools.push_back(std::make_unique<ChartEditTool>(
+            "edit_result",
+            "Read whether a batch was applied, rejected or conflicted, and get "
+            "the resulting object IDs.",
+            EditToolKind::Result,
+            services.m_editResult));
     }
 }
 }  // namespace MMM::Mcp

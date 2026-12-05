@@ -607,6 +607,15 @@ struct CmdInsertChartNote {
     std::shared_ptr<ChartNoteJob> m_job;
 };
 
+/// @brief 外部编辑计划及其执行回执在逻辑模块内定义。
+struct ChartEditJob;
+
+/// @brief 把已预览的 Note/Hold 变更交给会话，一次生成整批撤销项。
+struct CmdApplyChartEdit {
+    /// @brief 排队期间保活计划与回执，命令丢弃时结束未完成回执。
+    std::shared_ptr<ChartEditJob> m_job;
+};
+
 /**
  * @brief 剪切指令
  */

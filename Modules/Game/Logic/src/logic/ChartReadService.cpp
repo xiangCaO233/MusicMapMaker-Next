@@ -107,7 +107,13 @@ Editor::ChartObject chartObject(const NoteComponent& note)
              note.m_duration,
              note.m_trackIndex,
              note.m_isSubNote,
-             note.m_isDraft };
+             note.m_isDraft,
+             // 对象身份只在可接受批量编辑的根 Note/Hold 上公开。
+             !note.m_isDraft && !note.m_isSubNote &&
+                     (note.m_type == NoteType::NOTE ||
+                      note.m_type == NoteType::HOLD)
+                 ? note.m_collaborationId
+                 : std::string{} };
 }
 
 /// @brief 检查根物件的时间包络，保留跨越视口边缘的长条和折线。
@@ -233,6 +239,8 @@ std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
     // 代次和脏标记作用不同，不能拿脏标记作为某次编辑的修订。
     snapshot.m_context.m_generation = std::to_string(generationFor(beatmap));
     snapshot.m_context.m_title      = beatmap->m_baseMapMetadata.name;
+    // 修订与本页共用会话锁；撤销回旧内容时也不会复用先前的修订。
+    snapshot.m_context.m_revision = ctx.actionStack.captureSaveRevision();
     snapshot.m_context.m_playerLaneCount =
         static_cast<std::uint32_t>(std::max(0, ctx.trackCount));
     // 对象数按索引口径统计，包含草稿与子节点。客户端使用逐项标志区分。
