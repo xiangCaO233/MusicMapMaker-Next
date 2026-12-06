@@ -263,7 +263,7 @@ int verifyChartEditTools()
     // 直接检查注册表的协议定义；后半部分通过 JSON-RPC 入口独立检查派发。
     const auto definitions = registry.list();
     if ( incomplete.list().size() != 8 || definitions.size() != 11 ) return 53;
-    // 发现保留可区分的二十七种操作形状，并且只有排队调用具备写入副作用。
+    // 发现保留可区分的三十一种操作形状，并且只有排队调用具备写入副作用。
     const auto& schema = definitions[8]["inputSchema"];
     // 全部变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
     const auto& operations = schema["properties"]["operations"];
@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 27 ||
+         variants.size() != 31 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -332,6 +332,28 @@ int verifyChartEditTools()
     if ( variants[12]["properties"]["timeSeconds"].contains("minimum") ||
          variants[12]["properties"]["bpm"]["minimum"] != 0.1 ||
          variants[24]["properties"]["value"]["exclusiveMinimum"] != 0 )
+        return 54;
+    // 变换以正式根 ID 形成集合，一次操作可关联多条预览和回执记录。
+    // 移动和复制使用有符号偏移。量化的网格由请求给出，镜像没有额外参数。
+    const auto& move   = variants[27];
+    const auto& copy   = variants[28];
+    const auto& mirror = variants[29];
+    // 用最后一个变体检查显式网格和上限，防止分母由客户端默认为零。
+    // 组内 ID 的重复约束由发现与领域同时实施。
+    const auto& quantize = variants[30];
+    // 量化只接受一个明确网格，防止客户端误把秒或轨偏移填进此变体。
+    // 镜像同样只需根 ID 集合，方向和宽度由目标谱面决定。
+    // 集合的重复身份限制应在工具发现中和实际校验一致。
+    if ( move["properties"]["op"]["const"] != "objects.move" ||
+         !move["properties"]["objectIds"]["uniqueItems"].get<bool>() ||
+         move["anyOf"].size() != 2 ||
+         copy["properties"]["op"]["const"] != "objects.copy" ||
+         copy.contains("anyOf") ||
+         mirror["properties"]["op"]["const"] != "objects.mirror" ||
+         mirror["properties"].contains("deltaLanes") ||
+         quantize["required"] !=
+             Json::array({ "op", "objectIds", "divisionsPerBeat" }) ||
+         quantize["properties"]["divisionsPerBeat"]["maximum"] != 192 )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

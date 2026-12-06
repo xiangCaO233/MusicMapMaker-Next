@@ -154,6 +154,10 @@ public:
     /// @return 参数名到类型描述的映射，调用框架统一添加最外层对象约束。
     /// @details 每个物件操作在 oneOf 中自带明确的字符串判别字段。
     /// 创建的既有物件键和删除的几何均不在变体内。
+    /// @details 组操作使用正式根 ID 数组，支持混合音符类型。每组可生成
+    /// 多条可查看的前后变化；共用外层基线以防交叉操作引入歧义。
+    /// 镜像和量化的实际轨道域与 BPM 必须在同一个修订上读取。
+    /// 复制不接受自选新 ID，由逻辑历史生成根及子段的稳定身份。
     /// @note JSON Schema 用于让客户端发现并构造合法请求；领域服务还会校验
     /// 会话存在性、修订是否相等以及跨段连续性和玩家轨边界。
     /// 时间线使用有符号源秒，允许首条红线位于音频原点之前。
@@ -275,6 +279,65 @@ public:
                          { "required", std::move(required) },
                          { "additionalProperties", false } };
             if ( !rules.empty() ) schema["allOf"] = std::move(rules);
+            variants.push_back(std::move(schema));
+        }
+        // 变换组一次声明目标和共同参数。工具仍将它与增删改放在同一个历史批次。
+        // id 数组同时表达成员集合与回执顺序，不能用 UI 选区或画布区域替代。
+        // 领域层也限制所有展开条目的总数，客户端无法靠多组绕过批次预算。
+        // 使用唯一 ID 明确每组成员，预览按输入顺序报告每个对象的结果。
+        const Json targets{ { "type", "array" },
+                            { "items", key },
+                            { "minItems", 1 },
+                            { "maxItems", 128 },
+                            { "uniqueItems", true } };
+        // 各变换只接受对应字段，域校验仍限制合并后的整批大小。
+        for ( const auto* name : { "objects.move",
+                                   "objects.copy",
+                                   "objects.mirror",
+                                   "objects.quantize" } ) {
+            // 组内没有统一的音符类型，由读到的正式根决定对象实际形状。
+            // 不为移动、镜像和量化建立独立队列工具。
+            const std::string_view op(name);
+            Json                   properties{ { "op", { { "const", name } } },
+                                               { "objectIds", targets },
+                                               { "ref", key } };
+            // 查询到的根 ID 为必填；ref 只需在组级提供一次，允许逐成员回显。
+            auto required = Json::array({ "op", "objectIds" });
+            if ( op == "objects.move" || op == "objects.copy" ) {
+                // 秒和轨偏移可以为负。谱面边界和 Flick 尾轨由领域层校验。
+                // 位移字段对每个成员一致，允许负值，不要求读屏幕上的插入点。
+                properties["deltaSeconds"] = number;
+                properties["deltaLanes"]   = { { "type", "integer" } };
+            }
+            if ( op == "objects.quantize" ) {
+                // 一个拍内可以均分为一格，等价于只对齐整拍及红线边界。
+                properties["divisionsPerBeat"] = {
+                    { "type", "integer" },
+                    { "minimum", 1 },
+                    { "maximum", Editor::MAX_CHART_QUANTIZE_DIVISIONS }
+                };
+                // 不指定网格时拒绝量化，避免软件或皮肤配置改变同一请求的结果。
+                required.push_back("divisionsPerBeat");
+            }
+            Json schema{ { "type", "object" },
+                         { "properties", std::move(properties) },
+                         { "required", std::move(required) },
+                         { "additionalProperties", false } };
+            // 镜像不接受片段轨宽参数，领域直接读取当前谱面玩家轨数量。
+            // 移动的两个字段可以同时存在，只需其中一个不是零。
+            if ( op == "objects.move" ) {
+                // 与复制不同，原地移动必须包含有效偏移，空组不能生成历史。
+                schema["anyOf"] = Json::array(
+                    { Json{ { "required", Json::array({ "deltaSeconds" }) },
+                            { "properties",
+                              { { "deltaSeconds",
+                                  { { "not", { { "const", 0 } } } } } } } },
+                      Json{ { "required", Json::array({ "deltaLanes" }) },
+                            { "properties",
+                              { { "deltaLanes",
+                                  { { "not", { { "const", 0 } } } } } } } } });
+            }
+            // 变换与已有每种音符和效果变体共用同一个判别数组，因此能原子混用。
             variants.push_back(std::move(schema));
         }
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
@@ -440,7 +503,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
          services.m_editResult ) {
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
-            "Validate and freeze a mixed batch of note and timing edits. "
+            "Preview one mixed batch of note edits, object transforms and "
+            "timing edits. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",
             EditToolKind::Preview,

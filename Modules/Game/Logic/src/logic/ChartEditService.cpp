@@ -29,12 +29,14 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -107,6 +109,25 @@ struct SegmentInput {
     std::variant<Position, int> m_endpoint;
 };
 
+/// @brief 针对一组已存在的正式音符执行同一种变换。
+/// @details 移动、镜像、量化写回已有对象；复制只读取源并创建新根和新段。
+/// 各种变换同步绑定到同一个编辑计划，不能分次读取当前谱面。
+enum class TransformKind { Move, Copy, Mirror, Quantize };
+
+/// @brief 组内共享的数值约束，不访问现有选区或剪贴板。
+/// @details 同一组使用完全相同的位移或网格。不在组内转换相对轨或秒数，
+/// 每个来源最终仍在实际玩家轨和真实 BPM 范围内独立验证。
+struct Transform {
+    /// @brief 决定几何变换及是否需要建立新身份。
+    TransformKind m_kind;
+    /// @brief 源谱面秒偏移，负值向前移动。
+    double m_seconds{};
+    /// @brief 有符号玩家轨偏移，正值向右。
+    int m_lanes{};
+    /// @brief 量化每拍格数；其它操作不读取。
+    int m_divisions{};
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -136,6 +157,11 @@ struct Operation {
     std::optional<TimingEffect> m_timingEffect;
     /// @brief 创建必填，更新省略时沿用原值。
     std::optional<double> m_timingValue;
+    /// @brief 批量变换已展开为按源物件寻址的操作。
+    std::optional<Transform> m_transform;
+    /// @brief 批量成员共享调用方在 operations 中的原始下标。
+    /// @note 展开后的索引只用于内部数组，不泄露给协议回执。
+    std::size_t m_requestIndex{};
 };
 
 /// @brief 可撤销的完整时间线状态，包括已有曲线及格式字段。
@@ -178,6 +204,13 @@ struct Change {
     bool m_translatePolyline{};
     /// @brief 时间线走独立注册表，不能与音符几何同时存在。
     std::optional<TimingChange> m_timing{};
+    /// @brief 源操作下标；组内每个成员各返回一条差异。
+    std::size_t m_requestIndex{};
+    /// @brief 保留 m_before 作源复核，历史仍记录为创建。
+    /// @note 前态存在不意味着源会被修改或恢复。复制的新 ID 在成功后才公开。
+    bool m_copy{};
+    /// @brief 已经符合变换规则的成员只出现在回执中。
+    bool m_unchanged{};
 };
 
 /// @brief 计划仅允许从 prepared 进入一次队列，其余状态是可查询结果。
@@ -273,6 +306,100 @@ std::string_view text(const Json& object, const char* field)
     return it != object.end() && it->is_string()
                ? std::string_view(it->get_ref<const std::string&>())
                : std::string_view{};
+}
+
+/// @brief 识别四种物件变换，基础增删改仍使用各自的类型前缀。
+/// @param name 原样借用的 op 字段，再由调用者验证对应的形状。
+/// @return 属于正式根物件变换时返回其类型；其它名称由旧解析路径处理。
+std::optional<TransformKind> transformKind(std::string_view name)
+{
+    if ( name == "objects.move" ) return TransformKind::Move;
+    if ( name == "objects.copy" ) return TransformKind::Copy;
+    if ( name == "objects.mirror" ) return TransformKind::Mirror;
+    if ( name == "objects.quantize" ) return TransformKind::Quantize;
+    return std::nullopt;
+}
+
+/// @brief 在锁外把变换组展开为有限数量的独立目标。
+/// @param value 当前批次中的一个请求对象。
+/// @param kind 已识别的变换类型。
+/// @param index 原始请求下标，预览和回执均用此下标关联结果。
+/// @param parsed 按调用方提供的目标顺序追加的操作。
+/// @return 非空时为拒绝理由；任何成员无效都会放弃整批解析结果。
+const char* parseTransform(const Json& value, TransformKind kind,
+                           std::size_t index, std::vector<Operation>& parsed)
+{
+    // 请求组在扩展前计入剩余预算，避免单个操作描述符生成无限动作或预览结果。
+    // 数组顺序决定同组回执顺序，不从散列索引的迭代次序回推。
+    const auto ids = value.find("objectIds");
+    if ( ids == value.end() || !ids->is_array() || ids->empty() ||
+         ids->size() > MAX_OPERATIONS - parsed.size() )
+        return "Provide objectIds within the 128-object batch limit.";
+    const auto ref = text(value, "ref");
+    if ( value.contains("ref") && (ref.empty() || ref.size() > 128) )
+        return "ref must be a non-empty string of at most 128 bytes.";
+    Transform   transform{ kind };
+    std::size_t fields = 2 + value.contains("ref");
+    if ( kind == TransformKind::Move || kind == TransformKind::Copy ) {
+        // 偏移只由请求控制，不从画布插入点或项目配置读取。
+        if ( const auto seconds = value.find("deltaSeconds");
+             seconds != value.end() ) {
+            if ( !seconds->is_number() )
+                return "deltaSeconds must be a number.";
+            // 偏移在此可以为负。施加后的所有时刻才按绝对谱面边界判断。
+            transform.m_seconds = seconds->get<double>();
+            if ( !std::isfinite(transform.m_seconds) ||
+                 std::abs(transform.m_seconds) > MAX_SECONDS )
+                return "deltaSeconds is outside the supported range.";
+            ++fields;
+        }
+        if ( const auto lanes = value.find("deltaLanes");
+             lanes != value.end() ) {
+            if ( !lanes->is_number_integer() ||
+                 lanes->get<double>() < std::numeric_limits<int>::min() ||
+                 lanes->get<double>() > std::numeric_limits<int>::max() )
+                return "deltaLanes must be a signed integer in range.";
+            // 仅保存无损整数偏移，加上旧轨道时仍用宽整数独立检查尾轨。
+            transform.m_lanes = lanes->get<int>();
+            ++fields;
+        }
+        if ( kind == TransformKind::Move && transform.m_seconds == 0.0 &&
+             transform.m_lanes == 0 )
+            return "Move requires a nonzero time or lane offset.";
+    }
+    if ( kind == TransformKind::Quantize ) {
+        // 精度显式声明，防止当前皮肤的分拍线改变同一请求的语义。
+        const auto divisions = value.find("divisionsPerBeat");
+        if ( divisions == value.end() || !divisions->is_number_integer() ||
+             divisions->get<double>() < 1 ||
+             divisions->get<double>() > Editor::MAX_CHART_QUANTIZE_DIVISIONS )
+            return "divisionsPerBeat must be an integer from 1 to 192.";
+        transform.m_divisions = divisions->get<int>();
+        ++fields;
+    }
+    // 变换字段互斥。无关键必须报错，以免把镜像和量化的命令混当成无效参数。
+    // 构造每个操作前核对所有已识别的字段，未知键不会被悄悄丢弃。
+    if ( value.size() != fields )
+        return "Unexpected field for object transform.";
+
+    // 同一复制组不能重复列出来源；不同复制组可以读取同一源的基线。
+    std::unordered_set<std::string_view> seen;
+    // 不允许在同一组中重复源，跨组则由全批的读写索引约束。
+    for ( const auto& id : *ids ) {
+        if ( !id.is_string() ) return "Each objectId must be a string.";
+        const std::string_view source = id.get_ref<const std::string&>();
+        if ( source.empty() || !seen.insert(source).second )
+            return "The transform group contains an empty or repeated "
+                   "objectId.";
+        Operation op;
+        op.m_name         = text(value, "op");
+        op.m_objectId     = source;
+        op.m_ref          = ref;
+        op.m_transform    = transform;
+        op.m_requestIndex = index;
+        parsed.push_back(std::move(op));
+    }
+    return nullptr;
 }
 
 /// @brief 与 Note 创建保持一致，坐标必须非负且可换成毫秒。
@@ -731,8 +858,8 @@ const char* captureTimingBaseline(EditPlan&             plan,
 /// @details 对象查找只走一次注册表，多个 update/delete 不重复扫描同一谱面。
 /// @note 用尝试锁处理编辑繁忙；调用方仍可在同一修订上重试。
 const char* captureBaseline(
-    EditPlan&                                                plan,
-    const std::unordered_map<std::string_view, std::size_t>& targets,
+    EditPlan&                                                     plan,
+    const std::unordered_multimap<std::string_view, std::size_t>& targets,
     bool needsTempo, std::vector<Editor::ChartTimingPoint>& tempo,
     double& fallbackBpm, TimingBaseline& timingBaseline)
 {
@@ -770,30 +897,37 @@ const char* captureBaseline(
 
     // 第一次扫描定位根对象。只有命中折线时，再单独索引旧子投影。
     std::unordered_map<entt::entity, Change*> polylines;
+    // 变换的组已经展开，目标映射只借用本次请求中的 ID。
+    // 仅在编辑句柄已经确认且状态一致时读取域组件。
     // 在拷贝完整路径之前验证旧数据长度，防止畸形存档使预览持会话锁
     // 复制大量动态字符串。后续在锁外结合新路径复查同一预算。
     std::size_t capturedSegments = 0;
     const auto  view             = ctx.noteRegistry.view<const NoteComponent>();
     for ( const auto entity : view ) {
-        const auto& note  = view.get<const NoteComponent>(entity);
-        const auto  found = targets.find(note.m_collaborationId);
-        if ( found == targets.end() ) continue;
-        // before 首次出现同步锁存该实体的句柄；再次出现同 ID 则拒绝歧义。
-        // 后续不会把误匹配的草稿或折线子节点当作正式 Note/Hold。
-        auto& change = plan.m_changes[found->second];
-        if ( !matches(note, change) || change.m_before )
-            return "Object identity is ambiguous or is not a matching root "
-                   "object.";
-        capturedSegments += note.m_subNotes.size();
-        if ( capturedSegments > MAX_BATCH_SEGMENTS )
-            return "Batch exceeds the 2048-segment geometry budget.";
-        change.m_entity = entity;
-        change.m_before = geometry(note);
-        if ( change.m_type == NoteType::POLYLINE ) {
-            // 以父路径长度建立索引，旧谱面若缺投影也保留一个明确的空位置。
-            // 只有路径编辑会访问这些句柄，普通音符不会分配对应容器空间。
-            change.m_children.resize(note.m_subNotes.size(), entt::null);
-            polylines.emplace(entity, &change);
+        const auto& note = view.get<const NoteComponent>(entity);
+        // 一个源可以被多个复制组读取并被一次原地变更使用；所有组共享旧基线。
+        // 同一根的每个读操作都要保留前态，应用阶段据此核对它仍属于相同谱面修订。
+        const auto [first, last] = targets.equal_range(note.m_collaborationId);
+        for ( auto found = first; found != last; ++found ) {
+            auto& change = plan.m_changes[found->second];
+            // 变换可以混合多种音符，实际根类型在定位后确定；单项增删改仍验明类型。
+            if ( change.m_operation.starts_with("objects.") )
+                change.m_type = note.m_type;
+            if ( !matches(note, change) || change.m_before )
+                return "Object identity is ambiguous or is not a matching root "
+                       "object.";
+            // 同一源多次复制会各占一份几何预算，不能通过重复引用放大提交资源。
+            capturedSegments += note.m_subNotes.size();
+            if ( capturedSegments > MAX_BATCH_SEGMENTS )
+                return "Batch exceeds the 2048-segment geometry budget.";
+            change.m_entity = entity;
+            change.m_before = geometry(note);
+            // 复制只读父组件的原始路径，无需复用或删除源的拾取子实体。
+            // 原地变换的子实体依旧由现有根管理，以保留拾取和选择身份。
+            if ( change.m_type == NoteType::POLYLINE && !change.m_copy ) {
+                change.m_children.resize(note.m_subNotes.size(), entt::null);
+                polylines.emplace(entity, &change);
+            }
         }
     }
     // 找不到已有对象是整批拒绝；不能让缺失项在执行时自动退化成创建。
@@ -853,6 +987,34 @@ bool matchesChild(const NoteComponent& child, entt::entity root,
            child.m_duration == segment.m_duration &&
            child.m_trackIndex == segment.m_lane &&
            child.m_dtrack == segment.m_trackDelta;
+}
+
+/// @brief 用编辑器的正交路径约束复核根位置、每一段及其相邻端点。
+/// @param after 已求值的折线实例，段按路径顺序保存。
+/// @param lanes 玩家轨数量；所有根、起点和尾轨都位于此域内。
+bool validPolyline(const Geometry& after, int lanes)
+{
+    // 公共校验统一接受 Hold/Flick 交替、连续且各端点在同一玩家轨域内的路径。
+    // 只填几何字段，真实元数据在提交用旧段快照恢复。
+    std::vector<NoteComponent::SubNote> canonical;
+    canonical.reserve(after.m_segments.size());
+    for ( const auto& segment : after.m_segments ) {
+        // 单独限制可表示的时间范围。有限且为正的 duration 在巨大起点
+        // 上仍可能舍入成同一时刻，不能据此生成无长度的一段。
+        if ( !validSeconds(segment.m_time) ||
+             (segment.m_type == NoteType::HOLD &&
+              (!validSeconds(segment.m_time + segment.m_duration) ||
+               segment.m_time + segment.m_duration <= segment.m_time)) )
+            return false;
+        // 临时只初始化几何，原生校验无需样本句柄或渲染状态。
+        canonical.push_back({ .type       = segment.m_type,
+                              .timestamp  = segment.m_time,
+                              .duration   = segment.m_duration,
+                              .trackIndex = segment.m_lane,
+                              .dtrack     = segment.m_trackDelta });
+    }
+    return Common::isCanonicalPolyline(
+        canonical, after.m_time, after.m_lane, 0, lanes - 1);
 }
 
 /// @brief 解析路径或移动整条旧路径，并复用编辑器的原生正交校验。
@@ -938,27 +1100,7 @@ bool makePolylinePath(Geometry& after, const Geometry* source,
         }
     }
 
-    // 公共校验统一接受 Hold/Flick 交替、连续且各端点在同一玩家轨域内的路径。
-    // 只填几何字段，真实元数据在提交用旧段快照恢复。
-    std::vector<NoteComponent::SubNote> canonical;
-    canonical.reserve(after.m_segments.size());
-    for ( const auto& segment : after.m_segments ) {
-        // 单独限制可表示的时间范围。有限且为正的 duration 在巨大起点
-        // 上仍可能舍入成同一时刻，不能据此生成无长度的一段。
-        if ( !validSeconds(segment.m_time) ||
-             (segment.m_type == NoteType::HOLD &&
-              (!validSeconds(segment.m_time + segment.m_duration) ||
-               segment.m_time + segment.m_duration <= segment.m_time)) )
-            return false;
-        // 临时只初始化几何，原生校验无需样本句柄或渲染状态。
-        canonical.push_back({ .type       = segment.m_type,
-                              .timestamp  = segment.m_time,
-                              .duration   = segment.m_duration,
-                              .trackIndex = segment.m_lane,
-                              .dtrack     = segment.m_trackDelta });
-    }
-    return Common::isCanonicalPolyline(
-        canonical, after.m_time, after.m_lane, 0, lanes - 1);
+    return validPolyline(after, lanes);
 }
 
 /// @brief 使用批次冻结的红线解释时间坐标，绝对秒无需再次定位。
@@ -1141,6 +1283,164 @@ std::optional<Geometry> makeAfter(
     return after;
 }
 
+/// @brief 在冻结的 BPM 时间线上寻找距源秒最近的分拍或下一条红线。
+/// @param time 已有物件的时间，单位为源谱面秒。
+/// @param divisions 每拍的步数，解析层已验证。
+/// @param rows 按时间排序的有效红线及其节奏区间。
+/// @param fallbackBpm 没有红线时以零秒和首选 BPM 形成网格。
+/// @return 最近的可放置时间；无有限分拍坐标时为空。
+/// @details 实际秒距离决定吸附结果；加速和减速曲线内不能只舍入拍数。
+/// 给定一个非负时间，曲线拍数严格单调，向下和向上分拍足以包围该时间。
+/// 邻接的旧段不会更近：当前红线本身已经有一个不晚于输入的网格端点。
+/// @warning 仅显式预览调用，二分查找红线及曲线反解均在会话锁外。
+/// 距离相同取早的点。切换红线会定义新网格，作为旧区间的末端候选。
+std::optional<double> quantizedTime(
+    double time, int divisions,
+    const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm)
+{
+    if ( !validSeconds(time) ) return std::nullopt;
+    const auto next = std::upper_bound(
+        rows.begin(), rows.end(), time, [](double seconds, const auto& row) {
+            return seconds < row.m_point.m_time;
+        });
+    // 空谱的节奏原点是零，和 chart_resolve_beat 的回退规则一致。
+    TimelineComponent bpm{ 0.0, TimingEffect::BPM, fallbackBpm };
+    if ( !rows.empty() ) {
+        // 首红线前延用其节奏；同刻红线取最后一条，与拍位定位一致。
+        const auto& point =
+            (next == rows.begin() ? rows.front() : *std::prev(next)).m_point;
+        bpm.m_timestamp     = point.m_time;
+        bpm.m_value         = point.m_value;
+        bpm.m_interpolation = point.m_interpolation;
+    }
+    // 先积分得到连续拍数，再反解两个相邻格。直接用标称 BPM 会丢失连续曲线。
+    const double steps = timelineBeatsAt(bpm, time, fallbackBpm) * divisions;
+    // 累计拍数的乘积可能在极端输入下超出有限范围；这时无法比较分拍。
+    if ( !std::isfinite(steps) ) return std::nullopt;
+    // 旧节奏的候选不能超过新节奏的第一拍，最后一个红线段只有谱面秒范围限制。
+    const double limit =
+        next == rows.end() ? MAX_SECONDS : next->m_point.m_time;
+    // 下一红线即使截断旧拍，也可以参与选择；更远的未来网格不必枚举。
+    // 若原位置位于下一红线前的截断拍，仍可选择该红线本身。
+    const std::array candidates{
+        timelineTimeAtBeat(bpm, std::floor(steps) / divisions, fallbackBpm),
+        timelineTimeAtBeat(bpm, std::ceil(steps) / divisions, fallbackBpm),
+        next == rows.end() ? std::numeric_limits<double>::infinity() : limit
+    };
+    std::optional<double> best;
+    for ( double candidate : candidates ) {
+        // 不跨入下一条红线之后的旧网格，也不把负时间夹成虚假的零秒网格。
+        if ( !validSeconds(candidate) || candidate > limit ) continue;
+        // 相同距离采用较早候选，保证同一基线在重试时结果可预测。
+        if ( !best || std::abs(candidate - time) < std::abs(*best - time) ||
+             (std::abs(candidate - time) == std::abs(*best - time) &&
+              candidate < *best) )
+            best = candidate;
+    }
+    // 曲线反解的浮点误差不能让已吸附的端点不断生成新历史。
+    // 只保留足够接近同一格的输入秒，不能将其它无效候选回退为原时刻。
+    if ( best && std::abs(*best - time) < 1e-9 ) return time;
+    return best;
+}
+
+/// @brief 对一项根物件求值。折线路径只改变坐标，段次序保持不变。
+/// @param change 包含已复核源类型和几何的计划条目。
+/// @param transform 同组共享的偏移、镜像规则或量化精度。
+/// @param lanes 当前完整玩家轨数量，镜像以玩家区中线为轴。
+/// @param rows 冻结的节奏时间线，供量化使用。
+/// @param fallbackBpm 无有效红线时的首选 BPM。
+/// @return 可提交的完整几何，越界或坍缩则返回空。
+/// @pre 已从 ECS 读取源且标明类型，路径按原段次序排列。
+/// @note 复制不携带旧段身份。几何冻结后，子段的回填仍能按原下标找属性。
+/// 横向变换使用整个玩家轨宽度，避免旧选区大小或侧面 BGM 轨影响计算。
+std::optional<Geometry> transformGeometry(
+    const Change& change, const Transform& transform, int lanes,
+    const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm)
+{
+    // 变换保留旧几何用于一致性复核；不能通过移动操作悄悄修复整个坏折线。
+    const auto& source = *change.m_before;
+    auto        after  = source;
+    if ( change.m_type == NoteType::POLYLINE && !validPolyline(source, lanes) )
+        return std::nullopt;
+    if ( transform.m_kind == TransformKind::Quantize ) {
+        const auto snap = [&](double time) {
+            return quantizedTime(
+                time, transform.m_divisions, rows, fallbackBpm);
+        };
+        // 根起点也是第一段起点。只计算一次，避免两次曲线反解导致细小缝隙。
+        const auto start = snap(source.m_time);
+        if ( !start ) return std::nullopt;
+        after.m_time = *start;
+        if ( change.m_type == NoteType::HOLD ) {
+            // 分开吸附首尾，保留跨红线的长条。两个端点落同格会破坏类型约束。
+            const auto end = snap(source.m_time + source.m_duration);
+            if ( !end || *end <= *start ) return std::nullopt;
+            after.m_duration = *end - *start;
+        }
+        // 每个共享端点只求一次。滑段不占时间，后续纵段沿用该时刻，
+        // 确保折线即便跨 BPM 或拍内重置仍保持连续且不交换段次序。
+        double cursor = *start;
+        for ( auto& segment : after.m_segments ) {
+            // 读取改写前的真实尾点再吸附，不能用已经对齐的起点叠旧时长。
+            if ( segment.m_type == NoteType::HOLD ) {
+                const auto end = snap(segment.m_time + segment.m_duration);
+                if ( !end || *end <= cursor ) return std::nullopt;
+                segment.m_duration = *end - cursor;
+            }
+            segment.m_time = cursor;
+            // 下段使用可表示的实际秒位置，而非独立计算相同理论端点。
+            if ( segment.m_type == NoteType::HOLD )
+                cursor += segment.m_duration;
+        }
+    } else {
+        // 镜像对根和段施加同一中轴，纯时间偏移则不会改变任何 Flick 方向。
+        const bool mirror = transform.m_kind == TransformKind::Mirror;
+        // 先以宽整数计算首尾轨，不能因无符号输入或坏存档轨差回绕到有效轨。
+        // 镜像和轨偏移皆用同一映射处理首尾，避免向左 Flick 的方向被绝对值抹去。
+        const auto mapLane = [&](std::int64_t lane) {
+            return mirror ? static_cast<std::int64_t>(lanes) - 1 - lane
+                          : lane + transform.m_lanes;
+        };
+        const auto map = [&](double& time, int& lane, int& delta, bool flick) {
+            const auto head = mapLane(lane);
+            const auto tail = mapLane(static_cast<std::int64_t>(lane) + delta);
+            if ( head < 0 || head >= lanes ||
+                 (flick && (tail < 0 || tail >= lanes || tail == head)) )
+                return false;
+            // 只在起轨和必要的终轨都可写时窄化，镜像自动翻转 Flick 方向。
+            lane = static_cast<int>(head);
+            if ( flick ) delta = static_cast<int>(tail - head);
+            // 所有段使用同一秒偏移，不根据鼠标吸附或当前播放位置再换算。
+            time += transform.m_seconds;
+            return validSeconds(time);
+        };
+        if ( !map(after.m_time,
+                  after.m_lane,
+                  after.m_trackDelta,
+                  change.m_type == NoteType::FLICK) )
+            return std::nullopt;
+        for ( auto& segment : after.m_segments ) {
+            if ( !map(segment.m_time,
+                      segment.m_lane,
+                      segment.m_trackDelta,
+                      segment.m_type == NoteType::FLICK) )
+                return std::nullopt;
+            // 新段尚未分配身份，预览不能把旧段 ID 当作复制结果。
+            if ( change.m_copy ) segment.m_id.clear();
+        }
+    }
+    // 几何在一次预览内通过全形约束，随后原子提交只执行验证过的值。
+    if ( after.m_lane < 0 || after.m_lane >= lanes ||
+         (change.m_type == NoteType::HOLD &&
+          (!validSeconds(after.m_time + after.m_duration) ||
+           after.m_time + after.m_duration <= after.m_time)) ||
+         (change.m_type == NoteType::FLICK &&
+          !validFlick(after.m_lane, after.m_trackDelta, lanes)) ||
+         (change.m_type == NoteType::POLYLINE && !validPolyline(after, lanes)) )
+        return std::nullopt;
+    return after;
+}
+
 /// @brief 把冻结几何编码为预览差异；null 表示这一侧不存在对象。
 /// @param geometry 已冻结的前态或后态。
 /// @return 固定字段的几何对象；输出中的 null 和省略字段语义不同。
@@ -1258,20 +1558,44 @@ Json previewChartEdit(const Json& args)
     plan->m_revision   = revision->get<std::uint64_t>();
     std::vector<Operation> parsed;
     parsed.reserve(operations->size());
-    plan->m_changes.reserve(operations->size());
-    // 键借用仍由本次 RPC 拥有的原始字符串；真正的计划另持有独立副本。
-    // 这样可以在会话锁外完成索引分配，回执在请求结束后也能独立存活。
-    std::unordered_map<std::string_view, std::size_t> targets;
-    bool                                              needsTempo = false;
-    for ( const auto& value : *operations ) {
-        const auto op = parseOperation(value);
-        if ( !op )
-            return { { "error", op.error() }, { "index", parsed.size() } };
-        // 每个已有对象只允许一个操作，可在同一个 update 中同时修改轨道和两端。
-        if ( !op->m_timingEffect && !op->m_objectId.empty() &&
-             !targets.emplace(op->m_objectId, parsed.size()).second )
-            return { { "error", "Each objectId may occur only once." },
-                     { "index", parsed.size() } };
+    // 第一轮只验证和展开协议形状。效果及音符等普通操作占用一个展开槽。
+    for ( std::size_t index = 0; index < operations->size(); ++index ) {
+        const auto& value = (*operations)[index];
+        if ( const auto kind = transformKind(text(value, "op")) ) {
+            if ( const auto* error =
+                     parseTransform(value, *kind, index, parsed) )
+                return { { "error", error }, { "index", index } };
+        } else {
+            if ( parsed.size() >= MAX_OPERATIONS )
+                return { { "error", "Batch exceeds 128 expanded operations." },
+                         { "index", index } };
+            auto op = parseOperation(value);
+            if ( !op ) return { { "error", op.error() }, { "index", index } };
+            op->m_requestIndex = index;
+            parsed.push_back(std::move(*op));
+        }
+    }
+    plan->m_changes.reserve(parsed.size());
+    // 来源和原地写入分开索引。允许边复制旧值边修改来源，
+    // 同一个实体仍只能有一条原地动作，避免撤销依赖请求顺序。
+    std::unordered_multimap<std::string_view, std::size_t> targets;
+    std::unordered_set<std::string_view>                   writes;
+    bool                                                   needsTempo = false;
+    // 第二轮冻结来源引用和写入规则，决定哪些操作需要读取基线红线。
+    for ( const auto& operation : parsed ) {
+        const auto* op = &operation;
+        const bool  copying =
+            op->m_transform && op->m_transform->m_kind == TransformKind::Copy;
+        // 复制始终从基线读取，即使待提交的另一个动作随后移动或删除该源。
+        if ( !op->m_timingEffect && !op->m_objectId.empty() ) {
+            if ( !copying && !writes.insert(op->m_objectId).second )
+                return { { "error",
+                           "Each objectId may be modified only once." },
+                         { "index", op->m_requestIndex } };
+            targets.emplace(op->m_objectId, plan->m_changes.size());
+        }
+        needsTempo |= op->m_transform &&
+                      op->m_transform->m_kind == TransformKind::Quantize;
         needsTempo |=
             (op->m_start &&
              std::holds_alternative<Editor::ChartBeatPosition>(*op->m_start)) ||
@@ -1290,13 +1614,14 @@ Json previewChartEdit(const Json& args)
             }
         }
         auto& change = plan->m_changes.emplace_back(
-            Change{ .m_objectId  = std::string(op->m_objectId),
-                    .m_ref       = std::string(op->m_ref),
-                    .m_operation = std::string(op->m_name),
-                    .m_type      = op->m_type });
+            Change{ .m_objectId     = std::string(op->m_objectId),
+                    .m_ref          = std::string(op->m_ref),
+                    .m_operation    = std::string(op->m_name),
+                    .m_type         = op->m_type,
+                    .m_requestIndex = op->m_requestIndex,
+                    .m_copy         = copying });
         if ( op->m_timingEffect )
             change.m_timing.emplace(TimingChange{ *op->m_timingEffect });
-        parsed.push_back(*op);
     }
     std::vector<Editor::ChartTimingPoint> tempo;
     double                                fallbackBpm{};
@@ -1324,7 +1649,7 @@ Json previewChartEdit(const Json& args)
                     return {
                         { "error",
                           "Invalid or unchanged timing geometry or value." },
-                        { "index", index }
+                        { "index", op.m_requestIndex }
                     };
                 const auto placement = timelinePlacement(*timing->m_after);
                 // placements 仅含不变的旧点和先前操作的新点。所有被移动或删除的
@@ -1336,12 +1661,27 @@ Json previewChartEdit(const Json& args)
                     return { { "error",
                                "Timing overlaps another point or interpolation "
                                "of the same effect." },
-                             { "index", index } };
+                             { "index", op.m_requestIndex } };
                 placements.push_back(placement);
             }
             continue;
         }
-        if ( !op.m_delete ) {
+        if ( op.m_transform ) {
+            // 组内每个成员独立校验，但失败从未进入可提交计划。
+            // 复制和移动的共同偏移都应用在这一个冻结基线上。
+            change.m_after = transformGeometry(
+                change, *op.m_transform, plan->m_trackCount, rows, fallbackBpm);
+            if ( !change.m_after )
+                return { { "error",
+                           "Object transform is outside the chart or collapses "
+                           "a hold segment." },
+                         { "index", op.m_requestIndex } };
+            // 几何变换不重排路径，应用时可以按段位置保留原属性和子实体关系。
+            change.m_translatePolyline = change.m_type == NoteType::POLYLINE;
+            // 已对齐或位于镜像轴的成员保留对应行；原位复制仍然是新建。
+            change.m_unchanged =
+                !change.m_copy && change.m_after == change.m_before;
+        } else if ( !op.m_delete ) {
             // 任何一项不满足领域几何，整批都不会登记成可提交计划。
             // 保存整体平移意图。平移和显式替换可能几何相同，却对无 ID 的
             // 旧段有不同含义：平移沿用属性，替换的无 ID 段由编辑器新建。
@@ -1354,7 +1694,7 @@ Json previewChartEdit(const Json& args)
                 return { { "error",
                            "Invalid or unchanged geometry for the selected "
                            "track or beat." },
-                         { "index", index } };
+                         { "index", op.m_requestIndex } };
         }
         // 新旧路径都需进入历史，评估变更后的预算而非只限制输入数组长度。
         if ( change.m_before )
@@ -1363,15 +1703,20 @@ Json previewChartEdit(const Json& args)
         if ( segmentCount > MAX_BATCH_SEGMENTS )
             return { { "error",
                        "Batch exceeds the 2048-segment geometry budget." },
-                     { "index", index } };
+                     { "index", op.m_requestIndex } };
     }
+    // 完全没有变更时不分配计划；部分已对齐成员可读回但不产生历史条目。
+    // 若同批有时间线事件或复制动作，仍提交其正常变化。
+    // 复制始终产生新对象，只有每项都是原地无变化时才拒绝整个计划。
+    if ( std::ranges::all_of(plan->m_changes, &Change::m_unchanged) )
+        return fail("No objects would change.");
     // 所有后态确定后才绑定最终拍轴，旧状态保持原来的采样定义以供撤销。
     if ( const auto bad = prepareTimingBeatCurves(
              *plan, timingBaseline.m_redLines, fallbackBpm) )
         return {
             { "error",
               "Cannot rebind a timing curve to the resulting BPM timeline." },
-            { "index", *bad }
+            { "index", plan->m_changes[*bad].m_requestIndex }
         };
 
     // 拍轴绑定可能更新派生段长，此时才编码真正进入提交动作的前后状态。
@@ -1381,17 +1726,27 @@ Json previewChartEdit(const Json& args)
     for ( std::size_t index = 0; index < plan->m_changes.size(); ++index ) {
         const auto& change = plan->m_changes[index];
         const auto& timing = change.m_timing;
-        Json        row{ { "index", index },
-                         { "op", change.m_operation },
-                         { "before",
-                           timing ? timingJson(timing->m_before)
-                                  : geometryJson(change.m_before) },
-                         { "after",
-                           timing ? timingJson(timing->m_after)
-                                  : geometryJson(change.m_after) } };
-        // 只有既有实体有身份，新增的 ID 在成功回执返回。
-        if ( !change.m_objectId.empty() )
-            row[timing ? "timingId" : "objectId"] = change.m_objectId;
+        // 复制的冻结前态只用于校验来源，目标实体的公开前态和普通创建一样为空。
+        Json before;
+        if ( !change.m_copy )
+            before = timing ? timingJson(timing->m_before)
+                            : geometryJson(change.m_before);
+        Json row{ { "index", change.m_requestIndex },
+                  { "op", change.m_operation },
+                  { "before", std::move(before) },
+                  { "after",
+                    timing ? timingJson(timing->m_after)
+                           : geometryJson(change.m_after) } };
+        // 已有身份可在预览回显。复制来源具备独立键，避免与尚未创建的目标混淆。
+        const auto* idField = "objectId";
+        if ( timing ) idField = "timingId";
+        if ( change.m_copy ) idField = "sourceObjectId";
+        if ( !change.m_objectId.empty() ) row[idField] = change.m_objectId;
+        // 已对齐的成员仍映射到原请求组，用于解释为何没有实际动作。
+        if ( change.m_unchanged ) row["changed"] = false;
+        // 组可包含混合类型，客户端无需从操作名猜测某一成员的对象类型。
+        if ( change.m_operation.starts_with("objects.") )
+            row["type"] = chartObjectTypeName(change.m_type);
         if ( !change.m_ref.empty() ) row["ref"] = change.m_ref;
         diff.push_back(std::move(row));
     }
@@ -1503,13 +1858,16 @@ Json readChartEditResult(const Json& args)
             const auto& change = plan->m_changes[index];
             // 删除和更新使用原身份；新建使用逻辑线程生成的真实 ID。
             // 条目索引照原请求回显，可以混查两种注册表而无需排序。
-            const bool hadTarget = change.m_timing
-                                       ? change.m_timing->m_before.has_value()
-                                       : change.m_before.has_value();
-            Json       row{ { "index", index },
-                            { change.m_timing ? "timingId" : "objectId",
-                              hadTarget ? change.m_objectId
-                                        : plan->m_newIds[index] } };
+            const bool hadTarget =
+                change.m_timing ? change.m_timing->m_before.has_value()
+                                : change.m_before.has_value() && !change.m_copy;
+            Json row{ { "index", change.m_requestIndex },
+                      { change.m_timing ? "timingId" : "objectId",
+                        hadTarget ? change.m_objectId
+                                  : plan->m_newIds[index] } };
+            // 复制回执同时返回来源和新根 ID，查询时不会把源当成新建的副本。
+            if ( change.m_copy ) row["sourceObjectId"] = change.m_objectId;
+            if ( change.m_unchanged ) row["changed"] = false;
             if ( !change.m_ref.empty() ) row["ref"] = change.m_ref;
             changes.push_back(std::move(row));
         }
@@ -1544,6 +1902,11 @@ void appendPolylineEntries(entt::registry& registry, const Change& change,
         const auto& segments = change.m_after->m_segments;
         sources.reserve(segments.size());
         auto& path = root.after->m_subNotes;
+        // 复制模式下 after 已从源组件构造。先移开旧段，逐项保留注记及样本设置。
+        // 这些源段只配对属性，不提供任何目标拾取句柄或旧身份。
+        std::vector<NoteComponent::SubNote> copiedPath;
+        // 移开后复用根的段容器来写新几何，避免读取已经被覆盖的段属性。
+        if ( change.m_copy ) copiedPath = std::move(path);
         path.clear();
         path.reserve(segments.size());
         // 先建立根的完整路径，让下阶段新建投影可直接读取真实段内容。
@@ -1554,8 +1917,16 @@ void appendPolylineEntries(entt::registry& registry, const Change& change,
             // 平移的下标关系为一一对应；完全替换时以 ID 匹配，
             // 同一段在新路径里即使移动到另一位置也保留原来的组件数据。
             if ( change.m_translatePolyline ) {
-                source  = sources.size();
-                segment = root.before->m_subNotes[*source];
+                const auto index = sources.size();
+                if ( change.m_copy ) {
+                    // 克隆折线使用副本自带的旧段属性，新父和新子共享新分配的身份。
+                    segment = copiedPath[index];
+                    // Metadata 与注记保留，子段身份交给新根的创建动作统一分配。
+                    segment.collaborationId.clear();
+                } else {
+                    source  = index;
+                    segment = root.before->m_subNotes[index];
+                }
             } else if ( !geometry.m_id.empty() && root.before ) {
                 // 预览已验证段标识属于原折线；同一次 update 内不会重用同一段。
                 const auto past =
@@ -1687,6 +2058,7 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
             continue;
         }
         // 新建不拥有旧实体，创建根和投影都留给整批复核后的下一轮。
+        // 复制也带已有源，因此和更新一样先验证旧根及版本，再生成新实体。
         if ( !change.m_before ) continue;
         const auto* note = reg.try_get<const NoteComponent>(change.m_entity);
         // 修订之外再核对实体身份及几何，避免历史重建或临时替换误写旧句柄。
@@ -1747,17 +2119,24 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
                 { entity, timing->m_before, timing->m_after });
             continue;
         }
+        // 预览仍列出未变化的成员；它们不需要重建索引，也不进入撤销栈。
+        if ( change.m_unchanged ) continue;
         BatchNoteAction::Entry entry{ .entity = change.m_entity };
-        if ( change.m_before ) {
+        if ( change.m_before && !change.m_copy ) {
             entry.before = reg.get<const NoteComponent>(change.m_entity);
         } else {
             entry.entity = reg.create();
+            // 副本和普通创建使用相同的回执索引，ID 由历史动作正式分配。
             created.emplace_back(index, entry.entity);
         }
         // 复制完整当前组件应用更新，可保留预览不暴露的注释、采样和配色。
         // 新建走默认组件，与既有普通 Note 动作一致，不继承用户当前画笔。
         if ( change.m_after ) {
-            entry.after               = entry.before.value_or(NoteComponent{});
+            // 复制读取动作之前的源属性，即使本批也修改或删除了该源。
+            // 源的完整有效组件快照此时仍存在，所有条目准备后才执行历史。
+            entry.after = change.m_copy
+                              ? reg.get<const NoteComponent>(change.m_entity)
+                              : entry.before.value_or(NoteComponent{});
             entry.after->m_type       = change.m_type;
             entry.after->m_timestamp  = change.m_after->m_time;
             entry.after->m_duration   = change.m_after->m_duration;

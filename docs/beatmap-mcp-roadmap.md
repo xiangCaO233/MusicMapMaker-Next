@@ -90,6 +90,35 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 提交前逐项复核打开代次、修订、轨道和目标身份。有冲突时整批无改动，需要重新读取并预览；同一计划再次提交不会重放。成功时整批进入同一条编辑历史，编辑器的撤销和重做一次处理全部操作，文件由正常保存流程落盘。计划和回执只在当前进程保留最多 32 项，已排队项不会被逐出。当前批次写入适用于本地可写项目，联机房间、只读项目或正在进行的编辑手势不接受批次写入。
 
+#### 批量移动、复制、镜像和量化
+
+从 `chart_query` 取正式根 Note、Hold、Flick、Polyline 的 `objectId`，按所需顺序放入 `objectIds`。同一批次可以混合变换、音符增删改和时间线事件。展开所有变换组后，本批仍最多有 128 个成员。操作不会读取或改变编辑器当前选区和剪贴板。
+
+| 操作 | 参数和行为 |
+| --- | --- |
+| `objects.move` | `deltaSeconds` 及 `deltaLanes` 均可省略，至少提供一个非零值。负值向前或向左。整条长条、滑键和折线随根平移。 |
+| `objects.copy` | 可用相同字段偏移，全部省略时在原位复制。每个副本及其折线子段得到新 ID，保留源采样、颜色和内嵌批注。源可以同时被同批另一组修改，复制始终取预览基线上的旧值。 |
+| `objects.mirror` | 按整个玩家轨区的中线左右反转。Flick 和折线的横段同时反转方向。 |
+| `objects.quantize` | `divisionsPerBeat` 为 1–192。按冻结的 BPM 及其曲线寻找源秒上最近的分拍，等距时选靠前的点。红线可作为新网格的起点。Hold 的两端分别吸附，折线相邻段共用同一端点。 |
+
+越过零秒、轨道越界或量化让任一长条或纵段失去正时长时，整批预览会报错。每个已有物件在同一批内最多接受一次原地写入，也可以被不同复制组读取。完全没有变化的批次会被拒绝。部分成员已经对齐或位于镜像轴上时，其条目带 `changed: false`。
+
+预览和回执为每个组成员各返回一项，`index` 仍是原始操作在 `operations` 里的下标。用 `objectId` 匹配原地变换，用 `sourceObjectId` 匹配复制来源。复制的 `before` 为 `null`，新 ID 在提交成功后的回执中以 `objectId` 返回。
+
+```json
+{
+  "chartId": "<chartId>",
+  "generation": "<generation>",
+  "baseRevision": 12,
+  "operations": [
+    {"op": "objects.move", "objectIds": ["<note>", "<hold>"], "deltaSeconds": 1.25},
+    {"op": "objects.copy", "objectIds": ["<note>"], "deltaLanes": 1},
+    {"op": "objects.mirror", "objectIds": ["<flick>"]},
+    {"op": "objects.quantize", "objectIds": ["<polyline>"], "divisionsPerBeat": 4}
+  ]
+}
+```
+
 #### 时间线事件
 
 `bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和参数。更新按 `timingId` 指定事件，可改位置、参数或同时改两者。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。

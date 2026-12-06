@@ -8,6 +8,9 @@
 
 namespace MMM::Editor
 {
+/// @brief 限制量化网格每拍的格数，供协议发现和执行共用。
+inline constexpr int MAX_CHART_QUANTIZE_DIVISIONS = 192;
+
 /// @brief 单次新建或替换路径可提交的段数，与工具发现的 schema 共用。
 inline constexpr std::size_t MAX_CHART_POLYLINE_SEGMENTS = 128;
 
