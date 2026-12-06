@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 52 ||
+         variants.size() != 53 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -298,6 +298,19 @@ int verifyChartEditTools()
          application["template"]["properties"]["version"]["const"] != 1 ||
          application["template"]["properties"]["points"]["maxItems"] != 128 ||
          application["range"]["allOf"][1]["oneOf"][1]["required"] !=
+             Json::array({ "endPosition" }) )
+        return 54;
+    // 保速变体同时需要一个起点和一个终点，各自接受秒值或拍位。
+    // 目标值使用标准 BPM 字段，由一次区间请求推导实际红绿线成员。
+    // 不检查某个具体谱面是否已有参考 BPM，这属于服务层的状态校验。
+    // 使用独立的端点约束证明发现结果不会把一个坐标同时解释为起点和终点。
+    const auto& compensation = variants[52];
+    if ( compensation["properties"]["op"]["const"] !=
+             "bpm.set_with_scroll_compensation" ||
+         compensation["required"] != Json::array({ "op", "bpm" }) ||
+         compensation["allOf"][0]["oneOf"][0]["required"] !=
+             Json::array({ "startSeconds" }) ||
+         compensation["allOf"][1]["oneOf"][1]["required"] !=
              Json::array({ "endPosition" }) )
         return 54;
     // Flick 的尾轨独立于根轨；新建需要端点，删除沿用仅凭根 ID 的输入形状。

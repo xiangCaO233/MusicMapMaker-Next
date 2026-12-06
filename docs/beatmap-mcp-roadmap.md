@@ -270,6 +270,24 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 模板可与其它编辑混用。待新增的点沿用现有同类时间点和插值段的冲突规则，同批可移动或删除冲突项。预览按模板原序逐点返回差异，`index` 是输入操作下标，`templateIndex` 是模板内从零开始的下标。提交回执按相同下标返回新建的 `timingId`。模板点各占一个展开名额，整批上限 128 项。一次撤销可恢复整批前态。
 
+#### 修改 BPM 并补偿流速
+
+`bpm.set_with_scroll_compensation` 将半开区间 `[start, end)` 内的 BPM 统一为指定值，保留已有红线的时刻和来源属性。起点可用 `startSeconds` 或 `startPosition`，终点可用 `endSeconds` 或 `endPosition`，两端都必填。拍位按编辑前的节拍解析。
+
+```json
+{
+  "op": "bpm.set_with_scroll_compensation",
+  "ref": "chorus-tempo",
+  "bpm": 180,
+  "startPosition": {"measure": 5, "beat": 1},
+  "endSeconds": 32
+}
+```
+
+在固定参考 BPM 下，基础流速与 `BPM × SV` 成正比。补偿会按旧红绿线的速度变化重新计算 SV，保留停滚和反向滚动，必要时在起点补红线并在终点恢复原 BPM 和有效 SV。音符时间保持不变，节拍网格和依赖 BPM 的拍域曲线按最终红线重新计算。
+
+谱面须已有显式参考 BPM。与范围内部交叠的 BPM 或 SCROLL 插值段无法用普通绿线精确补偿，预览会拒绝整批。每批可指定一个补偿范围，并与音符或其他类型的事件编辑一起提交；其它 BPM 或 SCROLL 写入需另批执行。预览和回执按原始 `index` 和可选的 `ref` 关联所有生成的红绿线，每个实际变更占用一个展开名额。
+
 ### 后台新建谱面
 
 `chart_create` 接受从 `project_resources` 获得的 Main 音轨 `resourceKey`。使用 `name` 或 `title` 给谱面命名。可填写 `titleUnicode`、`artist`、`artistUnicode`、`album`、`author`、`version` 和 `trackCount`（1–32）。`metadataFrom` 接受 `project_charts` 的键，可从已打开或关闭的谱面继承这些字段，显式值优先。默认建四轨，新谱面的主音轨始终使用本次选择。

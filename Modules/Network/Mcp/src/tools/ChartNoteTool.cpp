@@ -795,6 +795,33 @@ public:
                 Json::array(
                     { endpointRule("timeSeconds", "position", true) }) },
               { "additionalProperties", false } });
+        // 保速改 BPM 是区间操作。两端分别使用秒或拍位，和已有时间线动作
+        // 共用秒值定义，因此可编辑音频原点之前的谱面。
+        // 范围终点恢复旧状态，生成的恢复点同样计入整批展开名额。
+        // 调用方只提供目标 BPM，补偿倍率及其生效时刻来自谱面的旧红绿线。
+        // 参考 BPM 必须已显式设置，避免最长 BPM 段变化影响区间外速度。
+        // 曲线能否避免交集仅能由预览根据具体谱面及两端实际秒数决定。
+        // 回包以原操作下标关联红线和所有补偿绿线，保留独立的事件 ID。
+        // 其它 BPM/SV 写入与补偿目标相冲突，混合批次在领域层检查。
+        variants.push_back(
+            { { "type", "object" },
+              { "description",
+                "Set BPM in [start, end) and preserve its existing base scroll "
+                "speed." },
+              { "properties",
+                { { "op", { { "const", "bpm.set_with_scroll_compensation" } } },
+                  { "ref", key },
+                  { "bpm", bpmValue },
+                  { "startSeconds", number },
+                  { "startPosition", position },
+                  { "endSeconds", number },
+                  { "endPosition", position } } },
+              { "required", { "op", "bpm" } },
+              { "allOf",
+                Json::array(
+                    { endpointRule("startSeconds", "startPosition", true),
+                      endpointRule("endSeconds", "endPosition", true) }) },
+              { "additionalProperties", false } });
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -1031,6 +1058,7 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
             "Preview one mixed batch of player and draft note edits, object "
             "transforms, chart annotations, object properties, automatic BGM "
             "samples, timing points, interpolation, timeline templates, "
+            "bounded BPM edits with scroll compensation, "
             "and chart settings. "
             "Preview reports objects affected by track reductions. "
             "Resolve beat positions against the current chart revision. "

@@ -23,6 +23,7 @@
 #include "logic/session/SampleAction.h"
 #include "logic/session/TimelineAction.h"
 #include "logic/session/TimelinePlacement.h"
+#include "logic/session/TimelineSpeedCompensation.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/beatmap/BeatMap.h"
@@ -299,6 +300,17 @@ struct TemplateMember {
     std::size_t m_group;      ///< 当前请求中已解码的模板组。
     std::size_t m_point;      ///< 原模板的点序号，用于回执和错误定位。
     bool        m_beatCurve;  ///< 捕获不变红线以便在最终拍轴上重建曲线。
+};
+
+/// @brief 一次保速改红线请求，坐标在同一编辑前节拍上解析。
+/// @details 只改变半开区间内的节奏。红线和补偿绿线都展开成完整的时间线差异。
+/// @note 区间端点可能使用拍位；请求关联值只在同步预览期间借用。
+struct BpmCompensation {
+    Position         m_start;         ///< 包含左边界。
+    Position         m_end;           ///< 右边界恢复原 BPM 和有效 SV。
+    double           m_bpm;           ///< 区间内统一的新 BPM。
+    std::string_view m_ref;           ///< 生成的成员共享调用方关联值。
+    std::size_t      m_requestIndex;  ///< 生成的成员共享原始输入下标。
 };
 
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
@@ -1119,6 +1131,37 @@ bool validTimingValue(TimingEffect effect, double value)
     return true;
 }
 
+/// @brief 校验保速编辑的参数形状、数值和互斥端点。
+/// @param value 已识别了操作名的请求对象。
+/// @param index 外层批次位置，所有生成的事件均回显此索引。
+/// @return 有效时保留两端的原始坐标；跨度和实际占用在捕获谱面后检查。
+std::expected<BpmCompensation, const char*> parseBpmCompensation(
+    const Json& value, std::size_t index)
+{
+    // 采用普通红线编辑的数值约束，避免运行时规范化使实际 BPM 偏离请求。
+    const auto bpm = value.find("bpm");
+    if ( bpm == value.end() || !bpm->is_number() ||
+         !validTimingValue(TimingEffect::BPM, bpm->get<double>()) )
+        return std::unexpected("A normalized numeric BPM is required.");
+    // 与普通时间线动作一样允许音频零点之前的事件。两端各自使用秒或拍位，
+    // 不允许同时给出两种位置，也不会隐式限制在谱面声明长度内。
+    const auto start =
+        parsePosition(value, "startSeconds", "startPosition", true);
+    if ( !start ) return std::unexpected(start.error());
+    const auto end = parsePosition(value, "endSeconds", "endPosition", true);
+    if ( !end ) return std::unexpected(end.error());
+    if ( !*start || !*end )
+        return std::unexpected(
+            "A compensated BPM edit requires both endpoints.");
+    // 端点已独立检查，按已知字段数可拒绝容易被误解为补偿选项的未知键。
+    const auto ref = text(value, "ref");
+    if ( (value.contains("ref") && (ref.empty() || ref.size() > 128)) ||
+         value.size() != 4U + !ref.empty() )
+        return std::unexpected(
+            "Unexpected BPM compensation field or invalid ref.");
+    return BpmCompensation{ **start, **end, bpm->get<double>(), ref, index };
+}
+
 /// @brief 校验曲线补丁的字段形状；最终范围、拍轴和函数在预览后段求值。
 /// @details 只读取公开的原生字段。解析不持锁，也不能从当前画布获取默认轴。
 /// 缺省定义可以用于新建，已有定义则在之后按字段合并。
@@ -1738,6 +1781,11 @@ struct TimingBaseline {
     /// 原红线将变化时捕获依赖曲线，防止组合出不可播放或不可保存的时间线。
     /// @note 前态包含实体版本，后态在锁外准备；派生差异仍归入同一个历史动作。
     std::vector<BatchTimelineAction::Entry> m_dependents;
+    /// @brief 保速范围依赖生效的所有红绿线，保留同刻真实事件的注册表顺序。
+    /// @note 只有显式保速请求会收集，普通时间线预览不复制其它效果的曲线或数据。
+    std::vector<SpeedTimingPoint> m_speedPoints;
+    /// @brief 保速使用与 ScrollCache 一致的显式固定参考 BPM。
+    std::optional<double> m_speedReference;
 };
 
 /// @brief 查明是否需要按红线重新绑定指定效果的曲线自变量。
@@ -1776,9 +1824,10 @@ const char* captureTimingBaseline(EditPlan&                     plan,
                                   const entt::registry&         registry,
                                   TimingBaseline&               baseline)
 {
-    bool                             hasTiming     = false;
-    bool                             needsBeatAxis = false;
-    bool                             editsRedLine  = false;
+    // 保速动作尚未展开，但一定需要红绿线，并有可能重绑其它拍域曲线。
+    bool hasTiming     = baseline.m_speedReference.has_value();
+    bool needsBeatAxis = false;
+    bool editsRedLine  = hasTiming;
     std::unordered_set<entt::entity> replaced;
     for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
         auto& change = plan.m_changes[index];
@@ -1823,7 +1872,13 @@ const char* captureTimingBaseline(EditPlan&                     plan,
         // 显式操作的曲线已从旧范围剔除，并在锁外按照其终态准备一次。
         // 旧拍域只在红线有操作时保留整组件，以免普通秒域编辑复制无关函数。
         baseline.m_placements.push_back(timelinePlacement(point));
-        if ( (needsBeatAxis || editsRedLine) &&
+        // 保速操作在锁外才知道哪些红线变化，此时留存带实体版本的原组件，
+        // 后续过滤将被覆盖的红线，避免旧点与最终拍轴同时生效。
+        if ( baseline.m_speedReference &&
+             (point.m_effect == TimingEffect::BPM ||
+              point.m_effect == TimingEffect::SCROLL) )
+            baseline.m_speedPoints.push_back({ entity, point });
+        if ( !baseline.m_speedReference && (needsBeatAxis || editsRedLine) &&
              point.m_effect == TimingEffect::BPM )
             baseline.m_redLines.push_back(redLine(point));
         if ( editsRedLine && hasBeatCurve(point) )
@@ -2331,7 +2386,7 @@ const char* captureAnnotations(EditPlan&                     plan,
 const char* captureBaseline(
     EditPlan&                                                     plan,
     const std::unordered_multimap<std::string_view, std::size_t>& targets,
-    const std::vector<Operation>& operations, bool needsTempo,
+    const std::vector<Operation>& operations, bool needsTempo, bool keepSpeed,
     std::vector<Editor::ChartTimingPoint>& tempo, double& fallbackBpm,
     TimingBaseline& timingBaseline, SamplePreviewContext& samplePreview)
 {
@@ -2379,6 +2434,20 @@ const char* captureBaseline(
     // 拍位坐标依赖编辑之前的红线。效果范围和拍域曲线使用最终时间线。
     fallbackBpm = Editor::chartBeatFallbackBpm(
         ctx.currentBeatmap->m_baseMapMetadata.preference_bpm);
+    // 参考值与修订及红绿线快照共用会话锁。
+    // 这项额外捕获仅在出现保速请求时启用。
+    if ( keepSpeed ) {
+        // 隐式参考值由最长 BPM 段决定；编辑它可能改变范围外全谱速度，
+        // 固定参考值后才能保证不额外写入元数据或区间以外的补偿。
+        const double reference =
+            ctx.currentBeatmap->m_baseMapMetadata.preference_bpm;
+        if ( !std::isfinite(reference) || reference <= 0 )
+            return "BPM compensation requires an explicit chart reference BPM.";
+        // 空时间线采用未叠加滑条倍率的后备速度，新写入红线会启用普通映射。
+        if ( ctx.timelineRegistry.view<const TimelineComponent>().empty() )
+            return "BPM compensation requires an existing chart timeline.";
+        timingBaseline.m_speedReference = normalizeBpmValue(reference);
+    }
     // 没有任何拍位输入时，不计算修改前的完整 BPM 分段。
     if ( needsTempo ) tempo = captureChartTempoPoints(ctx);
     // 三种领域从同一个修订捕获；例如同批红线变动迟于采样拍位解析生效。
@@ -2749,6 +2818,70 @@ prepareTemplateApplications(
         }
     }
     return result;
+}
+
+/// @brief 将区间保速结果展开为现有批量时间线动作。
+/// @param edit 保存范围、目标 BPM 及生成成员的原始请求下标。
+/// @param baseline 编辑前的红绿线和用于重绑拍域的基线。
+/// @param rows 与其它编辑共享的原始小节投影。
+/// @param fallbackBpm 拍位查询使用的谱面缺省节奏。
+/// @param budget 剩余展开名额，包括范围终点生成的恢复项。
+/// @param plan 接收完整前后态；失败时不会发布计划。
+/// @param operations 保持与 plan 中的差异同序，用于之后的拍域验证。
+/// @return 空指针表示成功，否则返回不能精确完成的原因。
+const char* appendBpmCompensation(
+    const BpmCompensation& edit, TimingBaseline& baseline,
+    const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm,
+    std::size_t budget, EditPlan& plan, std::vector<Operation>& operations)
+{
+    // 两端均使用原红线，即使终点本身将由一条新的恢复红线占用。
+    const auto start = resolveEditPosition(edit.m_start, rows, fallbackBpm);
+    const auto end   = resolveEditPosition(edit.m_end, rows, fallbackBpm);
+    if ( !start || !end || !validTimingSeconds(*start) ||
+         !validTimingSeconds(*end) || *end - *start <= 1e-9 )
+        return "BPM compensation needs an increasing time range.";
+    // 两端浮点时间已确定。规划器只读源快照，不读取任何活跃实体。
+    auto changes =
+        planBpmRangeWithScrollCompensation(baseline.m_speedPoints,
+                                           *start,
+                                           *end,
+                                           edit.m_bpm,
+                                           *baseline.m_speedReference,
+                                           budget);
+    if ( !changes ) return changes.error();
+    if ( changes->empty() ) return "No BPM or SCROLL would change.";
+
+    // 只把原地改写过的红线从拍轴基线移除。新旧红线不能同时参与积分，
+    // 否则同刻覆盖顺序可能让预览中的派生段长与应用后不一致。
+    // 同批普通编辑不会再触及红绿线；这里只需记住实际被补偿写入的旧红线。
+    std::unordered_set<entt::entity> replacedRedLines;
+    for ( auto& change : *changes ) {
+        const auto effect = change.after->m_effect;
+        if ( effect == TimingEffect::BPM && change.before )
+            replacedRedLines.insert(change.entity);
+        // 两种效果沿用同一套 timingId 回执。恢复点的 before 为空，
+        // 仍作为同一用户操作的独立成员计费并显示在预览里。
+        auto& diff          = plan.m_changes.emplace_back();
+        diff.m_ref          = edit.m_ref;
+        diff.m_operation    = "bpm.set_with_scroll_compensation";
+        diff.m_requestIndex = edit.m_requestIndex;
+        diff.m_entity       = change.entity;
+        if ( change.before )
+            diff.m_objectId = Editor::chartTimingId(
+                plan.m_generation, entt::to_integral(change.entity));
+        diff.m_timing.emplace(TimingChange{
+            effect, std::move(change.before), std::move(change.after) });
+        // 已展开的事件没有独立字段补丁。保持下标对应，让原有编译器继续
+        // 用新的完整红线集验证同批提交或未显式改动的拍域曲线。
+        operations.emplace_back();
+    }
+    // 未变更的红线保持快照中的相对顺序。
+    // 保留未变红线的曲线定义，拍域依赖也可能跨越区间外的原有红线。
+    for ( const auto& entry : baseline.m_speedPoints )
+        if ( entry.m_component.m_effect == TimingEffect::BPM &&
+             !replacedRedLines.contains(entry.m_entity) )
+            baseline.m_redLines.push_back(redLine(entry.m_component));
+    return nullptr;
 }
 
 /// @brief 比较同一采样的持久化值及身份，用于预览去重和提交复核。
@@ -3876,7 +4009,10 @@ Json previewChartEdit(const Json& args)
     parsed.reserve(operations->size());
     // 展开时以索引关联组和成员，数组扩容不影响成员寻址。
     std::vector<TemplateApplication> templateGroups;
-    std::size_t                      expanded = 0;
+    // 保速操作要等旧红绿线与范围冻结后才知道实际写入项数。
+    // 生成点和普通操作共享展开上限；外层区间请求仍占原始请求数组中的一项。
+    std::optional<BpmCompensation> compensation;
+    std::size_t                    expanded = 0;
     // 第一轮只验证和展开协议形状。效果及音符等普通操作占用一个展开槽。
     // 属性的实际目标数可能多于合并后的根数，按子段和根各自计入展开预算。
     for ( std::size_t index = 0; index < operations->size(); ++index ) {
@@ -3886,6 +4022,16 @@ Json previewChartEdit(const Json& args)
             if ( const auto* error =
                      parseProperties(value, index, expanded, parsed, *plan) )
                 return { { "error", error }, { "index", index } };
+        } else if ( name == "bpm.set_with_scroll_compensation" ) {
+            if ( compensation )
+                return { { "error",
+                           "Use one BPM compensation range per batch." },
+                         { "index", index } };
+            // 区间内的生效事件数取决于谱面，不能在字段验证阶段预先分配写入条目。
+            auto requested = parseBpmCompensation(value, index);
+            if ( !requested )
+                return { { "error", requested.error() }, { "index", index } };
+            compensation = *requested;
         } else if ( name == "timing.apply_template" ) {
             auto group = parseTemplateApplication(
                 value, index, MAX_OPERATIONS - expanded);
@@ -3931,6 +4077,17 @@ Json previewChartEdit(const Json& args)
             ++expanded;
         }
     }
+    if ( compensation ) {
+        // 保速目标以提交前的速度为准。其它红绿线操作会改写同一持续状态，
+        // 包括范围前的事件；在组合出两个不同来源的最终速度前拒绝歧义。
+        for ( const auto& op : parsed )
+            if ( op.m_timingEffect == TimingEffect::BPM ||
+                 op.m_timingEffect == TimingEffect::SCROLL )
+                return { { "error",
+                           "BPM compensation cannot be combined with other BPM "
+                           "or SCROLL edits." },
+                         { "index", op.m_requestIndex } };
+    }
     plan->m_changes.reserve(parsed.size());
     // 来源和原地写入分开索引。允许边复制旧值边修改来源，
     // 同一个实体仍只能有一条原地动作，避免撤销依赖请求顺序。
@@ -3940,7 +4097,7 @@ Json previewChartEdit(const Json& args)
     std::unordered_set<std::string_view>                   writes;
     std::unordered_set<std::string_view>                   draftWrites;
     std::unordered_set<std::string_view>                   annotationWrites;
-    bool                                                   needsTempo = false;
+    bool needsTempo = compensation.has_value();
     // 第二轮冻结来源引用和写入规则，决定哪些操作需要读取基线红线。
     // 采样使用同一份节拍基线，但身份独立于时间线和玩家物件。
     for ( const auto& operation : parsed ) {
@@ -4024,6 +4181,7 @@ Json previewChartEdit(const Json& args)
                                               targets,
                                               parsed,
                                               needsTempo,
+                                              compensation.has_value(),
                                               tempo,
                                               fallbackBpm,
                                               timingBaseline,
@@ -4193,6 +4351,20 @@ Json previewChartEdit(const Json& args)
                  *plan, change, parsed[index], rows, fallbackBpm) )
             return { { "error", error }, { "index", change.m_requestIndex } };
     }
+    // BPM 只改变拍轴的后态；本批其它按拍定位的操作已经按前态冻结完毕。
+    // 补偿失败时，前面已验证的音符和效果也仍只是内存候选，整个计划未发布。
+    // 先展开补偿，再进行通用的拍域重绑和新旧值校验。
+    if ( compensation )
+        if ( const auto* error =
+                 appendBpmCompensation(*compensation,
+                                       timingBaseline,
+                                       rows,
+                                       fallbackBpm,
+                                       MAX_OPERATIONS - expanded,
+                                       *plan,
+                                       parsed) )
+            return { { "error", error },
+                     { "index", compensation->m_requestIndex } };
     // 完全没有变更时不分配计划；部分已对齐成员可读回但不产生历史条目。
     // 若同批有时间线事件或复制动作，仍提交其正常变化。
     // 复制始终产生新对象，只有每项都是原地无变化时才拒绝整个计划。

@@ -33,6 +33,7 @@
 #include "logic/session/SessionUtils.h"
 #include "logic/session/TimelineAction.h"
 #include "logic/session/TimelinePlacement.h"
+#include "logic/session/TimelineSpeedCompensation.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/timing/BpmNormalization.h"
@@ -1114,10 +1115,8 @@ bool appendSpeedPreservingScrolls(
         // 滑条倍率前后相同；参考 BPM 不同时仍须参与精确换算。
         // 旧 SV 可为零或负值，补偿必须保留停止或反向滚动的符号。
         // 即使 BPM 都合法，极端输入的倍率乘积仍可能超出 double 范围。
-        const long double adjusted =
-            static_cast<long double>(oldScroll) * oldBpm * newReference /
-            (static_cast<long double>(oldReference) * newBpm);
-        const double targetScroll = static_cast<double>(adjusted);
+        const double targetScroll = compensatedScrollMultiplier(
+            oldBpm, oldScroll, oldReference, newBpm, newReference);
         if ( !std::isfinite(targetScroll) ||
              !isValidTimelineValue(::MMM::TimingEffect::SCROLL, targetScroll) )
             return false;
