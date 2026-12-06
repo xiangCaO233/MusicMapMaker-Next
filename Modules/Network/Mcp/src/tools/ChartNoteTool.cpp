@@ -713,6 +713,88 @@ public:
                                  { "required", std::move(required) },
                                  { "additionalProperties", false } });
         }
+        // 模板使用原生目录导出的定义，保存格式的元数据和曲线不走单点补丁。
+        // 输入先选择锚点，范围两端再独立选择各自的坐标表示。
+        // 下界缺省等于锚点；显式下界用于容纳原模板中早于基准的点。
+        // 上界必须声明，以免一个空范围被解释为不限制写入。
+        // 定义中的 offset 和 end 使用统一的相对轴，所以可以为负，
+        // 外层三个绝对坐标沿用现有的非负秒数与小节位置约束。
+        // 普通点的 end 采用原生导出格式；段落必须携带完整原生 interpolation，
+        // 不能使用更新既有事件时的局部补丁或 null。
+        // STOP 使用正秒数参数，范围边界只校验它的触发位置。
+        // 元数据是按来源分组的原生数组，字段值完整性由模板读取器检查。
+        // 曲线的缓存和目标拍长不属于 MCP 要求调用方重复计算的数据。
+        const Json nativePoint{
+            { "type", "object" },
+            { "properties",
+              { { "offset", { { "type", "number" } } },
+                { "end", { { "type", "number" } } },
+                { "effect",
+                  { { "enum", { "bpm", "scroll", "jump", "hs", "stop" } } } },
+                { "value", { { "type", "number" } } },
+                { "metadata", { { "type", "array" }, { "maxItems", 3 } } },
+                { "interpolation", { { "type", "object" } } } } },
+            { "required", { "offset", "end", "effect", "value" } }
+        };
+        // v1 是模板定义的版本，不随工具协议日期变化。
+        // anchor 指向数组中零偏移的点，允许数组开头为基准之前的对象。
+        // 数组成员上限受这项工具能提交的历史容量限制，独立于个人目录容量。
+        // 名称供客户端及原生目录辨识，不能用它替代实际定义或从本机隐式查找。
+        const Json timingTemplate{
+            { "type", "object" },
+            { "properties",
+              { { "version", { { "const", 1 } } },
+                { "name",
+                  { { "type", "string" },
+                    { "minLength", 1 },
+                    { "maxLength", 256 } } },
+                { "variable", { { "enum", { "time", "beat" } } } },
+                { "anchor", { { "type", "integer" }, { "minimum", 0 } } },
+                { "points",
+                  { { "type", "array" },
+                    { "minItems", 1 },
+                    { "maxItems", 128 },
+                    { "items", nativePoint } } } } },
+            { "required",
+              { "version", "name", "variable", "anchor", "points" } }
+        };
+        // 范围为闭区间，节点结束恰好在上界时也能应用。
+        // 只约束候选范围，不能因范围长度不同而缩放偏移或裁剪段落。
+        // 两种坐标同时给出仍不允许，和普通时间线编辑保持一致。
+        // 范围上界是坐标，不能把长度数值直接当作终点偏移。
+        const Json timingTemplateRange{
+            { "type", "object" },
+            { "properties",
+              { { "startSeconds", seconds },
+                { "startPosition", position },
+                { "endSeconds", seconds },
+                { "endPosition", position } } },
+            { "allOf",
+              Json::array(
+                  { endpointRule("startSeconds", "startPosition", false),
+                    endpointRule("endSeconds", "endPosition", true) }) },
+            { "additionalProperties", false }
+        };
+        // 原生模板结构中的段落细节和相对位置由领域读取器验证。
+        // 数组内每个模板点都计入展开预算，而不是整组只占一个名额。
+        // 预览结果按模板原序返回新增项，可直接与提交后的 timingId 对应。
+        // 编辑前 BPM 用于定位，曲线运行时的拍轴由整批结束后的 BPM 决定。
+        // 不单独注册模板提交工具，计划仍能与音符或已有时间点编辑组合。
+        // 外层关闭额外属性，避免不识别的参数静默改变放置语义。
+        variants.push_back(
+            { { "type", "object" },
+              { "properties",
+                { { "op", { { "const", "timing.apply_template" } } },
+                  { "ref", key },
+                  { "timeSeconds", seconds },
+                  { "position", position },
+                  { "template", timingTemplate },
+                  { "range", timingTemplateRange } } },
+              { "required", { "op", "template" } },
+              { "allOf",
+                Json::array(
+                    { endpointRule("timeSeconds", "position", true) }) },
+              { "additionalProperties", false } });
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -948,7 +1030,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
             "edit_preview",
             "Preview one mixed batch of player and draft note edits, object "
             "transforms, chart annotations, object properties, automatic BGM "
-            "samples, timing points and interpolation, and chart settings. "
+            "samples, timing points, interpolation, timeline templates, "
+            "and chart settings. "
             "Preview reports objects affected by track reductions. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",

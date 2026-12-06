@@ -245,6 +245,31 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 原生 `.mmm` 文件保存完整曲线定义。外部格式沿用既有导出采样规则。
 
+#### 应用时间线模板
+
+`timing.apply_template` 接受从时间线模板目录导出的原生 v1 定义。若导出的是模板库，传入 `templates` 中的一项。使用 `timeSeconds` 或 `position` 指定模板中零偏移的基准点。按秒模板保留秒偏移，按拍模板使用编辑前的 BPM 时间线换算落点。拍域插值曲线按整批提交后的 BPM 重新绑定。
+
+`range` 可选，指定后须提供 `endSeconds` 或 `endPosition`。下界默认是基准点，可传 `startSeconds` 或 `startPosition` 容纳基准点之前的内容。范围两端均可落点，也允许插值段刚好结束在上界。范围只限制写入位置，模板保持原有偏移，任一时间点或插值段超界都会拒绝整批。
+
+```json
+{
+  "op": "timing.apply_template",
+  "ref": "chorus",
+  "timeSeconds": 10,
+  "range": {"startSeconds": 9, "endSeconds": 12},
+  "template": {
+    "version": 1, "name": "Chorus", "variable": "time", "anchor": 1,
+    "points": [
+      {"offset": -1, "end": -1, "effect": "hs", "value": 1},
+      {"offset": 0, "end": 0, "effect": "scroll", "value": 1.25},
+      {"offset": 2, "end": 2, "effect": "stop", "value": 0.25}
+    ]
+  }
+}
+```
+
+模板可与其它编辑混用。待新增的点沿用现有同类时间点和插值段的冲突规则，同批可移动或删除冲突项。预览按模板原序逐点返回差异，`index` 是输入操作下标，`templateIndex` 是模板内从零开始的下标。提交回执按相同下标返回新建的 `timingId`。模板点各占一个展开名额，整批上限 128 项。一次撤销可恢复整批前态。
+
 ### 后台新建谱面
 
 `chart_create` 接受从 `project_resources` 获得的 Main 音轨 `resourceKey`。使用 `name` 或 `title` 给谱面命名。可填写 `titleUnicode`、`artist`、`artistUnicode`、`album`、`author`、`version` 和 `trackCount`（1–32）。`metadataFrom` 接受 `project_charts` 的键，可从已打开或关闭的谱面继承这些字段，显式值优先。默认建四轨，新谱面的主音轨始终使用本次选择。

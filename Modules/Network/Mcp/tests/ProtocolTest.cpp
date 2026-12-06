@@ -263,7 +263,7 @@ int verifyChartEditTools()
     // 直接检查注册表的协议定义；后半部分通过 JSON-RPC 入口独立检查派发。
     const auto definitions = registry.list();
     if ( incomplete.list().size() != 8 || definitions.size() != 11 ) return 53;
-    // 发现保留可区分的三十一种操作形状，并且只有排队调用具备写入副作用。
+    // 每种可编辑对象都有可区分的操作形状，并且只有排队调用具备写入副作用。
     const auto& schema = definitions[8]["inputSchema"];
     // 全部变体使用同一个 op 字段区分，客户端无需试探不同的工具名。
     const auto& operations = schema["properties"]["operations"];
@@ -284,11 +284,21 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 51 ||
+         variants.size() != 52 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
          definitions[10]["annotations"]["readOnlyHint"] != true )
+        return 54;
+    // 模板应用由原生定义及锚点驱动，范围若存在则必须给出唯一上界。
+    // 保留模板文件版本及点数限制，让客户端可在提交 JSON 前识别格式。
+    // 一次模板调用可展开多条回执，发现层只计入一个请求变体。
+    const auto& application = variants[51]["properties"];
+    if ( application["op"]["const"] != "timing.apply_template" ||
+         application["template"]["properties"]["version"]["const"] != 1 ||
+         application["template"]["properties"]["points"]["maxItems"] != 128 ||
+         application["range"]["allOf"][1]["oneOf"][1]["required"] !=
+             Json::array({ "endPosition" }) )
         return 54;
     // Flick 的尾轨独立于根轨；新建需要端点，删除沿用仅凭根 ID 的输入形状。
     // 折线的段 schema 用类型区分端点。只有更新允许送回旧段身份以保留属性。

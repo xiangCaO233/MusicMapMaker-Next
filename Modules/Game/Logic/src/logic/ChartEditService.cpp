@@ -42,6 +42,7 @@
 #include "mmm/timing/TimingFunction.h"
 #include "mmm/timing/TimingInterpolation.h"
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
+#include "mmm/timing/TimingTemplate.h"
 
 #include <entt/entity/entity.hpp>
 #include <entt/entity/registry.hpp>
@@ -278,6 +279,28 @@ struct InterpolationEdit {
     std::string_view m_function;
 };
 
+/// @brief 一次模板应用的共同坐标，由同一谱面基线反解。
+/// @details 范围为闭区间，只限制写入位置；未指定下界时从锚点起算。
+/// 基准可以是组内任一点，范围下界独立于基准以容纳负偏移。
+/// 一个组只保留一份定义；各成员借组号和下标寻址。
+/// @note 只在预览构造期间存在。提交冻结后的组件，不重新读取或定位模板。
+struct TemplateApplication {
+    TimingTemplate          m_definition;    ///< 原生定义，包含负偏移和曲线。
+    Position                m_anchor;        ///< 模板零偏移对应的目标位置。
+    std::optional<Position> m_start;         ///< 有范围时可覆盖默认下界。
+    std::optional<Position> m_end;           ///< 缺省时不限制整体范围。
+    std::size_t             m_requestIndex;  ///< 模板级校验失败的原始输入索引。
+};
+
+/// @brief 用稳定的组内索引展开模板，不让预览令牌持有调用方 JSON。
+/// @details 原始请求下标用于定位操作，点序号用于在该操作内定位成员。
+/// 分开储存可避免前面有对象变换时将展开下标误认为模板下标。
+struct TemplateMember {
+    std::size_t m_group;      ///< 当前请求中已解码的模板组。
+    std::size_t m_point;      ///< 原模板的点序号，用于回执和错误定位。
+    bool        m_beatCurve;  ///< 捕获不变红线以便在最终拍轴上重建曲线。
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -311,6 +334,8 @@ struct Operation {
     std::optional<double> m_timingValue;
     /// @brief 局部改动或清除插值，不覆盖所属事件的格式元数据。
     std::optional<InterpolationEdit> m_interpolation;
+    /// @brief 模板成员使用完整原生值，不经单点的字段补丁。
+    std::optional<TemplateMember> m_templateMember;
     /// @brief 有值表示自动采样增删改，删除不含任何后态字段。
     std::optional<SampleEdit> m_sample;
     /// @brief 非空表示谱面级补丁，无物件 ID 可寻址。
@@ -491,6 +516,8 @@ struct Change {
     std::vector<PropertyChange> m_properties;
     /// @brief 源操作下标；组内每个成员各返回一条差异。
     std::size_t m_requestIndex{};
+    /// @brief 有值时标识同一输入操作中生成的第几个原生模板点。
+    std::optional<std::size_t> m_templateIndex;
     /// @brief 保留 m_before 作源复核，历史仍记录为创建。
     /// @note 前态存在不意味着源会被修改或恢复。复制的新 ID 在成功后才公开。
     bool m_copy{};
@@ -926,6 +953,67 @@ std::expected<std::optional<Position>, const char*> parsePosition(
     if ( const auto parsed = Editor::parseChartBeatPosition(*beat) )
         return Position(*parsed);
     return std::unexpected("Invalid beat position.");
+}
+
+/// @brief 校验模板、锚点和可选的目标范围，原生格式不经过有损转换。
+/// @details 在读取可能包含公式的定义前先检查展开预算。缺少范围上界时
+/// 不接受孤立的下界，两个端点可分别使用绝对秒或拍位。
+/// @param value 由批次解析器确认操作名的单项 JSON 请求。
+/// @param index 未展开的请求下标，后续定位失败仍返回这个编号。
+/// @param budget 此批剩余的展开名额，模板的每个点占一个。
+/// @return 拥有原生定义和未求值坐标；无效输入不会捕获会话或生成计划。
+std::expected<TemplateApplication, std::string> parseTemplateApplication(
+    const Json& value, std::size_t index, std::size_t budget)
+{
+    // 入口读取实际定义，无须访问用户目录。
+    // 同一份 JSON 能用在多个宿主，名称不参与定位。
+    const auto definition = value.find("template");
+    if ( definition == value.end() || !definition->is_object() )
+        return std::unexpected("A native timing template object is required.");
+    // 仅模板有明确且非空的 points 数组时才读公式。已展开的其它操作也占预算。
+    const auto points = definition->find("points");
+    if ( points != definition->end() && points->is_array() &&
+         points->size() > budget )
+        return std::unexpected("Batch exceeds 128 expanded operations.");
+    const auto anchor = parsePosition(value, "timeSeconds", "position");
+    if ( !anchor ) return std::unexpected(anchor.error());
+    if ( !*anchor )
+        return std::unexpected("A timing template anchor is required.");
+    const auto ref = text(value, "ref");
+    if ( value.contains("ref") && (ref.empty() || ref.size() > 128) )
+        return std::unexpected("ref requires 1 to 128 bytes.");
+    const auto range = value.find("range");
+    // 内层模板允许原生读取器兼容扩展字段，外层编辑操作严格检查字段，
+    // 防止拼错边界或位置键的请求仍可写入谱面。
+    if ( value.size() != 3U + !ref.empty() + (range != value.end()) )
+        return std::unexpected("Unknown timing template application field.");
+    // 保留可选端点直到拍位解析。未提供下界时沿用实际锚点，而非固定零秒。
+    std::optional<Position> start;
+    std::optional<Position> end;
+    if ( range != value.end() ) {
+        // 显式范围即使含错误键也不能退回无边界模式。
+        // 两个端点各自互斥，允许锚点、下界和上界使用不同表示。
+        if ( !range->is_object() )
+            return std::unexpected("Timing template range must be an object.");
+        const auto lower =
+            parsePosition(*range, "startSeconds", "startPosition");
+        if ( !lower ) return std::unexpected(lower.error());
+        const auto upper = parsePosition(*range, "endSeconds", "endPosition");
+        if ( !upper ) return std::unexpected(upper.error());
+        if ( !*upper || range->size() != 1U + lower->has_value() )
+            return std::unexpected(
+                "Timing template range requires an end and accepts one start.");
+        // 未声明下界时允许从锚点起算；有负偏移的模板可显式向前扩展。
+        start = *lower;
+        end   = *upper;
+    }
+    // 由原生解析器统一解释枚举、存储单位和数学表达式。
+    // MCP 只新增定位约束，不重新实现模板文件格式。
+    auto loaded = readTimingTemplate(*definition);
+    if ( !loaded ) return std::unexpected(std::move(loaded.error()));
+    return TemplateApplication{
+        std::move(*loaded), **anchor, start, end, index
+    };
 }
 
 /// @brief 仅接受可无损表示且符号符合轨道域的整数；谱面范围稍后校验。
@@ -1702,6 +1790,10 @@ const char* captureTimingBaseline(EditPlan&                     plan,
         // 新建拍域曲线没有旧组件，仍需要同一基线的未改红线。
         // 局部补丁未指定轴时在捕获前态后补查，普通点及秒域仍走原来的轻量检查。
         needsBeatAxis |= curve && curve->m_variable == TimingVariable::Beat;
+        // 模板携带完整曲线，没有 interpolation 补丁可用于判断自变量。
+        // 拍轴仍需要不变红线，即使整个批次没有显式修改任何 BPM。
+        const auto& member = operations[index].m_templateMember;
+        needsBeatAxis |= member && member->m_beatCurve;
         if ( change.m_objectId.empty() ) continue;
         const auto  entity = timingEntity(change.m_objectId, plan.m_generation);
         const auto* point =
@@ -2554,6 +2646,109 @@ std::optional<double> resolveEditPosition(
     if ( const auto* seconds = std::get_if<double>(&position) ) return *seconds;
     return resolveChartBeatTime(
         rows, fallbackBpm, std::get<Editor::ChartBeatPosition>(position));
+}
+
+/// @brief 用同一批次前的红线冻结模板的绝对位置和完整组件。
+/// @details 范围是写入边界；点或插值段越界即拒绝整批。原始偏移
+/// 仍由模板的定位轴决定，尤其不能用范围长度缩放模板。
+/// @param groups 在协议解析阶段保留的原始模板组。
+/// @param baseline 捕获到的原始红线序列，用于积分连续拍偏移。
+/// @param rows 由同一基线投影的小节和拍位，用于解释调用方坐标。
+/// @param fallbackBpm 当前谱面的回退节奏。
+/// @return 以组和原生点下标寻址的候选组件，尚未检查谱面内占用冲突。
+/// @warning 只在显式预览的会话锁外运行，拍域曲线最终绑定由后态统一处理。
+std::expected<std::vector<std::vector<TimelineComponent>>, Json>
+prepareTemplateApplications(
+    const std::vector<TemplateApplication>&      groups,
+    const std::vector<Editor::ChartTimingPoint>& baseline,
+    const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm)
+{
+    // 无模板时跳过原生节奏转换，沿用普通批次的节拍投影开销。
+    if ( groups.empty() ) return {};
+    // 所有组共用同一次 BPM 捕获，前一组新增的 BPM 不应移动后一组的目标。
+    std::vector<Timing> tempo;
+    tempo.reserve(baseline.size());
+    // 保留原红线及曲线，而不用查询结果中用于显示的离散采样替代拍轴积分。
+    for ( const auto& point : baseline ) {
+        Timing line;
+        line.m_timestamp             = point.m_time * 1000.0;
+        line.m_bpm                   = point.m_value;
+        line.m_timingEffectParameter = point.m_value;
+        line.m_interpolation         = point.m_interpolation;
+        tempo.push_back(std::move(line));
+    }
+    // 预留组数，组内组件按模板点数分配。
+    // 禁止部分组先转成可提交差异，直到每组均已找到合法放置范围。
+    std::vector<std::vector<TimelineComponent>> result;
+    result.reserve(groups.size());
+    for ( const auto& group : groups ) {
+        // 区分模板级错误和成员错误，同时保留原始请求位置。
+        const auto reject = [&](const std::string& error) {
+            return Json{ { "error", error },
+                         { "index", group.m_requestIndex } };
+        };
+        const auto anchor =
+            resolveEditPosition(group.m_anchor, rows, fallbackBpm);
+        if ( !anchor || !validSeconds(*anchor) )
+            return std::unexpected(reject("Invalid timing template anchor."));
+        // 拍位解析可能返回首条红线之前的时间。即使坐标结构合法，
+        // 换算后的锚点及上下界还须落在模板支持的非负时间轴。
+        const auto start =
+            group.m_start
+                ? resolveEditPosition(*group.m_start, rows, fallbackBpm)
+                : anchor;
+        const auto end =
+            group.m_end ? resolveEditPosition(*group.m_end, rows, fallbackBpm)
+                        : std::optional<double>(MAX_SECONDS);
+        if ( !start || !end || !validSeconds(*start) || !validSeconds(*end) ||
+             (group.m_end && *start >= *end) )
+            return std::unexpected(reject("Invalid timing template range."));
+        auto placed = placeTimingTemplate(group.m_definition,
+                                          *anchor,
+                                          tempo,
+                                          fallbackBpm,
+                                          TimingTemplateBeatBinding::Deferred);
+        if ( !placed ) return std::unexpected(reject(placed.error()));
+        // 这里仍未触及会话状态；下一组无效时本组候选也会随错误销毁。
+        auto& members = result.emplace_back();
+        // 组内顺序必须与原生定义一致，不能在这里按时间排序。
+        // 范围比较只读放置后的组件，不依赖模板源谱面的时长。
+        members.reserve(placed->size());
+        for ( auto& line : *placed ) {
+            // 复制格式来源字段并保留原生表达式，最终状态及历史使用同一组件。
+            TimelineComponent point{ .m_timestamp = line.m_timestamp / 1000.0,
+                                     .m_effect    = line.m_timingEffect,
+                                     .m_value    = line.m_timingEffectParameter,
+                                     .m_metadata = std::move(line.m_metadata),
+                                     .m_interpolation =
+                                         std::move(line.m_interpolation) };
+            const auto        placement = timelinePlacement(point);
+            // 检查完整段而非仅段首。边界与同类段重叠检测用相同的秒误差。
+            // STOP 只检查触发时刻，停顿时长属于效果参数，不延长谱面区间。
+            // 域层保证起点非负。应用层还要约束尾点和引擎值域。
+            // 目标使用同一时间线数值范围，模板不能绕开普通编辑的 BPM 限制。
+            const bool invalid =
+                !validSeconds(placement.m_end) ||
+                (point.m_interpolation &&
+                 placement.m_end <= placement.m_start) ||
+                !validTimingValue(point.m_effect, point.m_value);
+            const bool outside =
+                group.m_end && (placement.m_start < *start - 1e-9 ||
+                                placement.m_end > *end + 1e-9);
+            if ( invalid || outside ) {
+                // 候选只存在于本地，先前通过的成员不会因当前成员失败而落盘。
+                // 使用已通过成员数可直接指向失败的定义行。
+                auto error =
+                    reject(invalid ? "Invalid timing template point or value."
+                                   : "Timing template point is outside the "
+                                     "requested range.");
+                error["templateIndex"] = members.size();
+                return std::unexpected(std::move(error));
+            }
+            members.push_back(std::move(point));
+        }
+    }
+    return result;
 }
 
 /// @brief 比较同一采样的持久化值及身份，用于预览去重和提交复核。
@@ -3679,7 +3874,9 @@ Json previewChartEdit(const Json& args)
     plan->m_revision   = revision->get<std::uint64_t>();
     std::vector<Operation> parsed;
     parsed.reserve(operations->size());
-    std::size_t expanded = 0;
+    // 展开时以索引关联组和成员，数组扩容不影响成员寻址。
+    std::vector<TemplateApplication> templateGroups;
+    std::size_t                      expanded = 0;
     // 第一轮只验证和展开协议形状。效果及音符等普通操作占用一个展开槽。
     // 属性的实际目标数可能多于合并后的根数，按子段和根各自计入展开预算。
     for ( std::size_t index = 0; index < operations->size(); ++index ) {
@@ -3689,6 +3886,34 @@ Json previewChartEdit(const Json& args)
             if ( const auto* error =
                      parseProperties(value, index, expanded, parsed, *plan) )
                 return { { "error", error }, { "index", index } };
+        } else if ( name == "timing.apply_template" ) {
+            auto group = parseTemplateApplication(
+                value, index, MAX_OPERATIONS - expanded);
+            if ( !group )
+                return { { "error", std::move(group.error()) },
+                         { "index", index } };
+            const auto& points = group->m_definition.m_points;
+            // 每个原生点进入普通时间线动作，独立分配 ID 并一起写入历史。
+            // 先登记事件类型，基线捕获才能在模板新增红线时发现原有拍域依赖项。
+            for ( std::size_t point = 0; point < points.size(); ++point ) {
+                const auto& line = points[point].m_timing;
+                auto&       op   = parsed.emplace_back();
+                op.m_name        = name;
+                // 组内成员回显同一个调用方关联值，具体点另用原生下标区分。
+                op.m_ref          = text(value, "ref");
+                op.m_timingEffect = line.m_timingEffect;
+                // 此处只记拍轴需求，不复制含缓存的曲线；最终组件在锁外构造。
+                op.m_templateMember.emplace(
+                    templateGroups.size(),
+                    point,
+                    line.m_interpolation && line.m_interpolation->m_variable ==
+                                                TimingVariable::Beat);
+                op.m_requestIndex = index;
+            }
+            // 先扣除展开名额，再继续解析同批输入。
+            // 后续操作无法通过共用 ref 把独立写入合并成一个名额。
+            expanded += points.size();
+            templateGroups.push_back(std::move(*group));
         } else if ( const auto kind = transformKind(name) ) {
             const auto previousSize = parsed.size();
             if ( const auto* error = parseTransform(
@@ -3744,6 +3969,8 @@ Json previewChartEdit(const Json& args)
         }
         needsTempo |= op->m_transform &&
                       op->m_transform->m_kind == TransformKind::Quantize;
+        // 模板既可能以拍位定位锚点和范围，也可能用拍数表示内部偏移。
+        needsTempo |= op->m_templateMember.has_value();
         needsTempo |=
             (op->m_start &&
              std::holds_alternative<Editor::ChartBeatPosition>(*op->m_start)) ||
@@ -3769,6 +3996,8 @@ Json previewChartEdit(const Json& args)
                     .m_draft        = op->m_draft,
                     .m_requestIndex = op->m_requestIndex,
                     .m_copy         = copying });
+        if ( op->m_templateMember )
+            change.m_templateIndex = op->m_templateMember->m_point;
         // 每批只有一个最终布局，避免两个设置操作对空轨和迁移顺序给出相反定义。
         if ( op->m_settings ) {
             if ( plan->m_settingsIndex )
@@ -3802,8 +4031,18 @@ Json previewChartEdit(const Json& args)
         return fail(reason);
     // 共用只读查询的分段规则；两端经过相同的拍号变化与曲线处理。
     // 大量依赖同一模板红线的操作共享一次排序及投影。
+    // 普通批次移交红线容器。模板还需要原始红线解释连续拍偏移，
+    // 不能从查询结果的小节序号推回旧的拍积分。
+    // 仅含模板时保留原始红线；投影本身会排序并消耗传入容器，
+    // 其它批次继续转移容器所有权。
     const auto rows = Editor::projectChartTimeline(
-        std::move(tempo), Editor::ChartTimelineKind::Bpm);
+        templateGroups.empty() ? std::move(tempo) : tempo,
+        Editor::ChartTimelineKind::Bpm);
+    // 原生放置处理模板特有的偏移及函数缩放。
+    // 会话占用由后续整批检测，此处不需要读取任何活跃实体。
+    auto templatePlacements =
+        prepareTemplateApplications(templateGroups, tempo, rows, fallbackBpm);
+    if ( !templatePlacements ) return std::move(templatePlacements.error());
     // 几何验证使用同一份捕获的红线，更新不读取下一帧刚发生的新 BPM。
     // 物件 diff 在锁外构造；客户端可能收到已经过时的合法预览，由提交复核。
     // 只校验受本批影响的范围。既有旧谱面的未触及冲突不会被顺带改写。
@@ -3861,22 +4100,39 @@ Json previewChartEdit(const Json& args)
         }
         if ( auto& timing = change.m_timing ) {
             if ( !op.m_delete ) {
-                auto after = makeTimingAfter(op, *timing, rows, fallbackBpm);
-                if ( !after )
-                    return { { "error", std::move(after.error()) },
-                             { "index", op.m_requestIndex } };
-                timing->m_after      = std::move(*after);
+                // 模板成员已在共同锚点求值，普通点才应用局部字段补丁。
+                // 统一候选范围表处理两类来源的交叉冲突。
+                // 拍轴绑定在冲突检查之后。此处先用实际秒边界拒绝重叠，
+                // 无效方案不会为整个最终 BPM 序列重新构造所有拍域曲线。
+                if ( const auto& member = op.m_templateMember ) {
+                    timing->m_after = std::move((
+                        *templatePlacements)[member->m_group][member->m_point]);
+                } else {
+                    auto after =
+                        makeTimingAfter(op, *timing, rows, fallbackBpm);
+                    if ( !after )
+                        return { { "error", std::move(after.error()) },
+                                 { "index", op.m_requestIndex } };
+                    timing->m_after = std::move(*after);
+                }
                 const auto placement = timelinePlacement(*timing->m_after);
                 // placements 仅含不变的旧点和先前操作的新点。所有被移动或删除的
                 // 旧区间都已排除，允许一次迁移相邻事件，也不会由 JSON
                 // 顺序决定成败。
                 if ( std::ranges::any_of(placements, [&](const auto& other) {
                          return timelineRangesConflict(placement, other);
-                     }) )
-                    return { { "error",
-                               "Timing overlaps another point or interpolation "
-                               "of the same effect." },
-                             { "index", op.m_requestIndex } };
+                     }) ) {
+                    Json error{
+                        { "error",
+                          "Timing overlaps another point or interpolation "
+                          "of the same effect." },
+                        { "index", op.m_requestIndex }
+                    };
+                    // 同一组可包含多个同类点，局部下标可指出实际冲突的成员。
+                    if ( change.m_templateIndex )
+                        error["templateIndex"] = *change.m_templateIndex;
+                    return error;
+                }
                 placements.push_back(placement);
             }
             continue;
@@ -3973,6 +4229,9 @@ Json previewChartEdit(const Json& args)
         // 复制的冻结前态只用于校验来源，目标实体的公开前态和普通创建一样为空。
         Json row{ { "index", change.m_requestIndex },
                   { "op", change.m_operation } };
+        // 同一原始输入下的多条差异仍能分别与模板点及新增实体对应。
+        if ( change.m_templateIndex )
+            row["templateIndex"] = *change.m_templateIndex;
         // 作为同批一条差异返回，受影响清单统合三个轨道域。
         if ( index == plan->m_settingsIndex ) {
             row["before"] = settingsJson(plan->m_settings->m_before);
@@ -4171,6 +4430,9 @@ Json readChartEditResult(const Json& args)
                     ? change.m_annotation->m_before.has_value()
                     : change.m_before.has_value() && !change.m_copy;
             Json row{ { "index", change.m_requestIndex } };
+            // 新建实体 ID 只在成功回执出现，模板点序号沿用预览的索引。
+            if ( change.m_templateIndex )
+                row["templateIndex"] = *change.m_templateIndex;
             // 谱面设置作用于计划绑定的谱面，不分配任何物件身份。
             // 设置回执沿用原操作下标和 ref，避免空字符串看起来像新对象 ID。
             // 批注和物件使用各自身份键，使调用方可从同一回执读取真正的新增项。

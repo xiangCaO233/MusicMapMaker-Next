@@ -48,13 +48,23 @@ std::expected<TimingTemplate, std::string> makeTimingTemplate(
 /// @return 索引无效时返回 false，原模板保持不变。
 bool reanchorTimingTemplate(TimingTemplate& value, std::size_t anchor);
 
+/// @brief 决定由单组放置还是由上层事务绑定目标曲线拍轴。
+/// @details
+/// 整批编辑须等红线后态齐全再绑定；模板位置本身始终用传入的旧节奏解析。
+enum class TimingTemplateBeatBinding {
+    Complete,  ///< 使用原红线和本组新增红线校验并绑定。
+    Deferred   ///< 调用方必须用整批最终红线校验并绑定后才能写入。
+};
+
 /// @brief 将模板放置到指定秒数，返回毫秒时间戳的独立 Timing。
 /// @details 负落点、损坏参数、内部交叠和非法段落使整个组失败。
 /// 目标已有物件的冲突由逻辑提交入口进一步校验。
-/// @note 低频操作；插值拍轴只在此处重新绑定，不在预览帧中构造。
+/// @param binding 缺省独立完成拍轴；事务可将这一步推迟至最终红线就绪。
+/// @note 低频操作；不会在绘制预览帧中构造插值拍轴。
 std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
     const TimingTemplate& value, double anchorSeconds,
-    std::span<const Timing> tempo, double fallbackBpm = 120.0);
+    std::span<const Timing> tempo, double fallbackBpm = 120.0,
+    TimingTemplateBeatBinding binding = TimingTemplateBeatBinding::Complete);
 
 /// @brief 将稳定定义写为 JSON，不保存实体和运行时拍轴缓存。
 void to_json(nlohmann::json& output, const TimingTemplate& value);
