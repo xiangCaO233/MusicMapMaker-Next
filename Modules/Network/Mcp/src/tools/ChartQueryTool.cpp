@@ -210,7 +210,8 @@ public:
                               { "draft", object.m_draft } });
             // 只有活会话中的可编辑根物件提供稳定标识。
             if ( !object.m_objectId.empty() )
-                row["objectId"] = object.m_objectId;
+                row[object.m_draft ? "draftId" : "objectId"] =
+                    object.m_objectId;
             writeProperties(row, object.m_properties);
             // 异常旧谱面的轨差仍用宽整数报告，避免诊断读取本身发生溢出。
             // 独立 Flick 和折线的 Flick 投影用同一字段展示绝对尾轨。

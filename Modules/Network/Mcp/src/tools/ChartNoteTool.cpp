@@ -175,6 +175,10 @@ public:
     /// 同一时刻、同轨可有多个合法事件，协议不以位置推断修改对象。
     /// 实际起播时间是预览派生值，输入只接受谱面锚点和独立的毫秒偏移。
     /// 资源类别、BGM 布局和暂停状态留给实时域校验。
+    /// @details 草稿根对象使用 chart_query 提供的 draftId，独立于 objectId。
+    /// 创建由编辑器分配身份；更新路径可携带该根已有的 segmentId。
+    /// 根轨、独立 Flick 尾轨和折线内横段尾轨都采用负轨坐标。
+    /// 是否落在保留的草稿区取决于同批最终布局，不能在发现阶段给出固定左边界。
     Json parameters() const override
     {
         const Json key{ { "type", "string" }, { "minLength", 1 } };
@@ -199,6 +203,8 @@ public:
                              { "additionalProperties", false } };
         // 同一坐标词汇用于根和路径终点；动态轨数始终由目标谱面的修订决定。
         const Json lane{ { "type", "integer" }, { "minimum", 0 } };
+        // 草稿从 -1 向左编号，具体左界由谱面和同批布局决定。
+        const Json draftLane{ { "type", "integer" }, { "maximum", -1 } };
         // 时间线的合法源秒可以为负。数值类型跟效果绑定，不能把 JUMP 毫秒
         // 当成 STOP 秒数，也不能把 BPM 当成无界倍率回填。
         const Json number{ { "type", "number" } };
@@ -207,20 +213,17 @@ public:
                              { "maximum", MAX_NORMALIZED_BPM } };
         const Json stopValue{ { "type", "number" }, { "exclusiveMinimum", 0 } };
         auto       variants = Json::array();
-        for ( const auto* name :
-              { "note.create",     "note.update",     "note.delete",
-                "hold.create",     "hold.update",     "hold.delete",
-                "flick.create",    "flick.update",    "flick.delete",
-                "polyline.create", "polyline.update", "polyline.delete",
-                "bpm.create",      "bpm.update",      "bpm.delete",
-                "scroll.create",   "scroll.update",   "scroll.delete",
-                "jump.create",     "jump.update",     "jump.delete",
-                "hs.create",       "hs.update",       "hs.delete",
-                "stop.create",     "stop.update",     "stop.delete" } ) {
-            const std::string_view operation(name);
-            const bool             create = operation.ends_with(".create");
-            const bool             erase  = operation.ends_with(".delete");
-            const bool             hold   = operation.starts_with("hold.");
+        // 草稿物件复用玩家物件的几何规则，只替换稳定 ID 字段与轨号范围。
+        const auto appendVariant = [&](std::string_view name) {
+            // 判别项保存完整名称；去掉领域前缀后再识别几何形状。
+            auto       operation = name;
+            const bool draft     = operation.starts_with("draft.");
+            if ( draft )
+                operation.remove_prefix(std::string_view("draft.").size());
+            const auto& track  = draft ? draftLane : lane;
+            const bool  create = operation.ends_with(".create");
+            const bool  erase  = operation.ends_with(".delete");
+            const bool  hold   = operation.starts_with("hold.");
             // 各领域从自己的类型前缀选择有效几何，删除一律只靠查询返回的身份。
             const bool flick    = operation.starts_with("flick.");
             const bool polyline = operation.starts_with("polyline.");
@@ -229,8 +232,10 @@ public:
             const bool timing =
                 bpm || stop || operation.starts_with("scroll.") ||
                 operation.starts_with("jump.") || operation.starts_with("hs.");
-            const auto id = timing ? "timingId" : "objectId";
-            // 两种身份都来自查询。这样客户端无需猜测当前变体的 ID 来源。
+            const auto id = timing  ? "timingId"
+                            : draft ? "draftId"
+                                    : "objectId";
+            // 字段明确区分时间线、草稿和玩家物件的查询身份。
             const auto value = bpm ? "bpm" : "value";
             Json properties{ { "op", { { "const", name } } }, { "ref", key } };
             auto required = Json::array({ "op" });
@@ -246,7 +251,7 @@ public:
                                         : stop ? stopValue
                                                : number;
                 } else {
-                    properties["lane"] = lane;
+                    properties["lane"] = track;
                 }
                 properties["timeSeconds"] = timing ? number : seconds;
                 properties["position"]    = position;
@@ -261,10 +266,11 @@ public:
                 }
                 // Flick 不包含尾点时间，Polyline
                 // 由明确的有序数组给出完整的路径。
-                if ( flick ) properties["endLane"] = lane;
+                if ( flick ) properties["endLane"] = track;
+                // 路径复用根轨域的 schema，避免允许横段跨出根物件的区域。
                 if ( polyline )
                     properties["segments"] =
-                        pathSchema(create, lane, seconds, position, key);
+                        pathSchema(create, track, seconds, position, key);
                 if ( create ) {
                     // create 时没有可继承的旧值。update
                     // 仍可省略终端以移动已有几何。
@@ -292,7 +298,18 @@ public:
                          { "additionalProperties", false } };
             if ( !rules.empty() ) schema["allOf"] = std::move(rules);
             variants.push_back(std::move(schema));
-        }
+        };
+        for ( const auto* name :
+              { "note.create",     "note.update",     "note.delete",
+                "hold.create",     "hold.update",     "hold.delete",
+                "flick.create",    "flick.update",    "flick.delete",
+                "polyline.create", "polyline.update", "polyline.delete",
+                "bpm.create",      "bpm.update",      "bpm.delete",
+                "scroll.create",   "scroll.update",   "scroll.delete",
+                "jump.create",     "jump.update",     "jump.delete",
+                "hs.create",       "hs.update",       "hs.delete",
+                "stop.create",     "stop.update",     "stop.delete" } )
+            appendVariant(name);
         // 变换组一次声明目标和共同参数。工具仍将它与增删改放在同一个历史批次。
         // id 数组同时表达成员集合与回执顺序，不能用 UI 选区或画布区域替代。
         // 领域层也限制所有展开条目的总数，客户端无法靠多组绕过批次预算。
@@ -540,6 +557,21 @@ public:
                              { "required", Json::array({ "op" }) },
                              { "anyOf", std::move(settingsFields) },
                              { "additionalProperties", false } });
+        // 保持已发现的操作顺序，草稿变体复用同一组几何和必填字段约束。
+        // 草稿可以和 chart.update 共用一个批次，不能声明为独立请求。
+        for ( const auto* name : { "draft.note.create",
+                                   "draft.note.update",
+                                   "draft.note.delete",
+                                   "draft.hold.create",
+                                   "draft.hold.update",
+                                   "draft.hold.delete",
+                                   "draft.flick.create",
+                                   "draft.flick.update",
+                                   "draft.flick.delete",
+                                   "draft.polyline.create",
+                                   "draft.polyline.update",
+                                   "draft.polyline.delete" } )
+            appendVariant(name);
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -703,10 +735,10 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
          services.m_editResult ) {
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
-            "Preview one mixed batch of note edits, object transforms, "
-            "annotation, sample binding, automatic BGM sample, timing and "
-            "chart "
-            "settings edits. Preview reports objects affected by track "
+            "Preview one mixed batch of player and draft note edits, object "
+            "transforms, annotation, sample binding, automatic BGM samples, "
+            "timing and chart settings. Preview reports objects affected by "
+            "track "
             "reductions. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",

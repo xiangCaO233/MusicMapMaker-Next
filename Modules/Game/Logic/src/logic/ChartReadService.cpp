@@ -109,9 +109,8 @@ Editor::ChartObject chartObject(const NoteComponent& note)
         note.m_trackIndex,
         note.m_isSubNote,
         note.m_isDraft,
-        // 只公开独立、正式物件的身份；折线段归属于根对象。
-        !note.m_isDraft && !note.m_isSubNote ? note.m_collaborationId
-                                             : std::string{},
+        // 两个轨道域都读取根身份，子投影只能从父路径寻址。
+        !note.m_isSubNote ? note.m_collaborationId : std::string{},
         note.m_dtrack
     };
     // 值快照离开会话锁后才序列化，不能借用组件的字符串或资源绑定。
@@ -121,7 +120,7 @@ Editor::ChartObject chartObject(const NoteComponent& note)
     // 编辑线程提供的子实体可能按可见性被裁掉，而客户端编辑目标是完整路径。
     // 读取根的内嵌数据保证整条折线在翻页时始终由同一对象提供。
     object.m_segments.reserve(note.m_subNotes.size());
-    // 只有正式根的段 ID 可传给 edit_preview，隐藏草稿的会话身份。
+    // 根物件的段 ID 供相应域的 edit_preview 更新复用。
     // 时间、轨和时长不在读取时吸附，保留作者保存的实际几何。
     for ( const auto& segment : note.m_subNotes ) {
         object.m_segments.push_back(

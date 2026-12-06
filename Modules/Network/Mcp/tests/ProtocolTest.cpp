@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 36 ||
+         variants.size() != 48 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -405,6 +405,42 @@ int verifyChartEditTools()
          fields["draftLaneCount"]["minimum"] != 1 ||
          chartUpdate["required"] != Json::array({ "op" }) ||
          chartUpdate["anyOf"].size() != 6 || fields.contains("chartId") )
+        return 54;
+    // 逐项核对操作判别字段，保证四类草稿的三种动作可被客户端正确发现。
+    // 以已有玩家变体推导草稿名称，同时锁定追加的顺序和前缀。
+    for ( std::size_t i = 0; i < 12; ++i ) {
+        const auto& formal = variants[i]["properties"]["op"]["const"];
+        const auto& draft  = variants[36 + i]["properties"]["op"]["const"];
+        if ( draft != "draft." + formal.get<std::string>() ) return 54;
+    }
+    // 创建身份由服务分配；更新和删除只识别 draftId。
+    // 左界随布局变化，发现阶段只固定靠右的草稿列。
+    for ( std::size_t i = 0; i < 12; i += 3 ) {
+        const auto& create = variants[36 + i]["properties"];
+        const auto& update = variants[37 + i];
+        const auto& erase  = variants[38 + i];
+        if ( create["lane"]["maximum"] != -1 ||
+             create["lane"].contains("minimum") || create.contains("draftId") ||
+             update["properties"].contains("objectId") ||
+             update["required"] != Json::array({ "op", "draftId" }) ||
+             erase["required"] != Json::array({ "op", "draftId" }) )
+            return 54;
+    }
+    // 独立 Flick 和折线的横段各有终点约束，根轨的测试无法覆盖它们。
+    // 创建路径没有可复用的段，更新时才公布已有段 ID。
+    // 按负轨边界校验形状，不需要从工程加载实体或宽度。
+    // 更新路径可复用子段 ID，用于保留原段的采样绑定和批注。
+    // 本断言只核对 schema，轨道和旧段的可达性由运行时预览处理。
+    // 发现中的左界不写死，以同批 chart.update 的最终宽度为准。
+    // 负号也适用于独立横键，避免客户端误用玩家区的终点字段定义。
+    const auto& draftPath =
+        variants[46]["properties"]["segments"]["items"]["oneOf"];
+    const auto& newPath =
+        variants[45]["properties"]["segments"]["items"]["oneOf"];
+    if ( variants[42]["properties"]["endLane"]["maximum"] != -1 ||
+         draftPath[1]["properties"]["endLane"]["maximum"] != -1 ||
+         newPath[1]["properties"].contains("segmentId") ||
+         !draftPath[1]["properties"].contains("segmentId") )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

@@ -100,7 +100,7 @@ struct ChartObject {
     bool m_subNote = false;
     /// @brief 草稿物件与可导出的正式物件分别标识。
     bool m_draft = false;
-    /// @brief 正式根 Note/Hold 的逻辑身份；不可编辑的来源留空。
+    /// @brief 根物件在所属轨道域内的逻辑身份；不可编辑的来源留空。
     std::string m_objectId;
     /// @brief Flick 的有符号轨差；普通点按及长条不使用。
     int m_trackDelta{};

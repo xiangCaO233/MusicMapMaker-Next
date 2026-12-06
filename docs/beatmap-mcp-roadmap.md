@@ -51,7 +51,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 ### 批量预览、提交与撤销
 
-打开本地可写谱面，先用 `chart_query` 或 `chart_timeline` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 使用 `objectId`，时间线事件使用 `timingId`。折线子段通过所属根和路径中的 `segmentId` 寻址。关闭谱面和草稿仅提供读取。
+打开本地可写谱面，先用 `chart_query` 或 `chart_timeline` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 使用 `objectId`，时间线事件使用 `timingId`。折线子段通过所属根和路径中的 `segmentId` 寻址。草稿根物件使用 `draftId`。关闭谱面仅提供读取。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -163,11 +163,26 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 - 玩家轨数支持 1–32，BGM 可以缩到零轨，草稿至少保留一轨。BGM 轨号从零开始，草稿保留靠右的负轨号。改变玩家轨数保留 BGM 相对轨和草稿负轨位置。
 - 缩轨的 `affectedObjects` 列出轨道域、对象 ID、锚点、越界轨及结果。Flick 的尾轨和折线子段也会检查，折线只按根报告一次。
-- 同批可显式移动或删除受影响的玩家物件及 BGM 采样，预览显示 `moved` 或 `deleted`。如果最终仍越界，预览返回 `blocked` 和完整清单，无可提交计划。草稿占用可先在编辑器里移走。扩展后的轨道可供同批新建使用。
+- 同批可显式移动或删除受影响的玩家物件、BGM 采样及草稿物件，预览显示 `moved` 或 `deleted`。如果最终仍越界，预览返回 `blocked` 和完整清单，无可提交计划。扩展后的轨道可供同批新建使用。
 - 改变轨数时须暂停播放。文本、布局与同批物件共用一次提交、撤销和重做。
 
 ```json
 {"op":"chart.update","title":"曲名","author":"谱师","difficulty":"Another","playerLaneCount":4,"bgmLaneCount":2,"draftLaneCount":3}
+```
+
+#### 草稿轨物件
+
+`draft.note`、`draft.hold`、`draft.flick` 和 `draft.polyline` 均支持 `.create`、`.update`、`.delete`。更新和删除使用 `chart_query` 返回的根 `draftId`，折线更新仍用 `segmentId` 保留已有子段。几何字段与同类型玩家物件一致，`lane` 和 `endLane` 使用从 `-draftLaneCount` 到 `-1` 的轨号。
+
+同批可以先声明缩轨，再用更新或删除清理占用。预览按最终布局检查每个保留物件的根轨和尾轨，受影响的旧物件使用 `draftId` 定位。新建草稿在提交成功后分配 `draftId`。草稿物件和宽度随工程草稿数据保存。
+
+```json
+[
+  {"op":"chart.update","draftLaneCount":2},
+  {"op":"draft.flick.update","draftId":"<move>","lane":-2,"endLane":-1},
+  {"op":"draft.hold.delete","draftId":"<remove>"},
+  {"op":"draft.note.create","lane":-1,"timeSeconds":8.25}
+]
 ```
 
 #### 时间线事件
