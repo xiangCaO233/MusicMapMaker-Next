@@ -18,10 +18,12 @@ public:
     /// @note Tool 不缓存会话，因此同一实例可读到之后的未保存改动。
     explicit ChartSettingsTool(Editor::ProjectMediaReader reader)
         // 只转移查询函数。实例不持有编辑器会话、活动模型或连接对象。
-        : ProjectMediaTool("chart_settings",
-                           "Read chart metadata, its configured song, and "
-                           "actual main-audio placements on BGM lanes.",
-                           std::move(reader))
+        : ProjectMediaTool(
+              "chart_settings",
+              "Read chart metadata, its configured song, and "
+              "all automatic BGM samples with edit identities "
+              "for open charts, and grouped main-audio placements.",
+              std::move(reader))
     {
     }
 

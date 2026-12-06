@@ -187,14 +187,17 @@ Json projectFiles(const std::filesystem::path& root, std::error_code& error)
     return files;
 }
 
-/// @brief 只发布解析为 Main 的引用，同一资源的多个播放位置分组返回。
+/// @brief 生成完整 BGM 采样表，并额外按 Main 资源聚合现有主音轨结果。
 /// @param project 用于旧格式路径匹配和新格式资源 ID 匹配。
 /// @param chart 可修改排列的请求局部副本；排序不会改变谱面本身。
 /// @param configured 接收单个歌曲设置关联；无匹配时保持 null。
+/// @param samples 接收所有 BGM 区内事件，包括尚未绑定或无法解析旧引用的事件。
 /// @return 实际出现在 BGM 区的 Main 资源，每组带独立的放置数组。
 /// @note 元数据与 BGM 事件分开返回，编辑歌曲提示不会隐式创建一个放置。
-Json mainAudioTracks(const ProjectUiState&  project,
-                     ChartSettingsSnapshot& chart, Json& configured)
+/// 复用同一次引用解析，既不暴露未匹配的本机路径，也不丢失可修复的旧采样。
+Json chartAudioTracks(const ProjectUiState&  project,
+                      ChartSettingsSnapshot& chart, Json& configured,
+                      Json& samples)
 {
     // 对齐采样顺序后批量解析旧路径和新 ID，只建立一次工程资源索引。
     std::ranges::stable_sort(
@@ -237,30 +240,43 @@ Json mainAudioTracks(const ProjectUiState&  project,
     // 多个 BGM 轨道引用同一资源时，共享目录行和配置，只增加放置记录。
     std::map<std::string_view, std::size_t> indices;
     for ( std::size_t i = 0; i < chart.m_audio.size(); ++i ) {
-        const auto* resource = resolved[i];
-        if ( !resource || resource->m_type != AudioTrackType::Main ) continue;
         const auto& item = chart.m_audio[i];
-        if ( item.m_track < playerLanes ||
-             (bgmLanes != 0 && item.m_track - playerLanes >= bgmLanes) )
+        if ( item.m_track < playerLanes ) continue;
+        const auto bgmTrack = item.m_track - playerLanes;
+        const auto effectiveStart =
+            item.m_timeSeconds + static_cast<double>(item.m_offsetMs) / 1000.0;
+        const auto* resource = resolved[i];
+        // 独立表按事件返回，重合的采样或一次资源的多次放置都有自己的身份。
+        // 缺少资源时仍输出锚点、偏移和增益，用户可以重新绑定或者删除该事件。
+        Json row{ { "timeSeconds", item.m_timeSeconds },
+                  { "effectiveStartSeconds", effectiveStart },
+                  { "offsetMs", item.m_offsetMs },
+                  { "bgmTrack", bgmTrack },
+                  { "resourceId", resource ? Json(resource->m_id) : Json{} },
+                  { "volume", item.m_gain } };
+        if ( !item.m_sampleId.empty() ) row["sampleId"] = item.m_sampleId;
+        samples.push_back(std::move(row));
+        // 原有 Main 音轨输出保持其轨道范围和分组规则，自动采样列表展示全部
+        // BGM。
+        if ( !resource || resource->m_type != AudioTrackType::Main ||
+             (bgmLanes != 0 && bgmTrack >= bgmLanes) )
             continue;
         // 以放置的出现顺序建立组，组内继续保持锚点顺序。
         // 越界轨道不被归到一个猜测的 BGM 槽中。
         const auto [pos, inserted] =
             indices.try_emplace(resource->m_id, tracks.size());
         if ( inserted ) {
-            auto row          = audioResource(project, *resource);
-            row["placements"] = Json::array();
-            tracks.push_back(std::move(row));
+            auto track          = audioResource(project, *resource);
+            track["placements"] = Json::array();
+            tracks.push_back(std::move(track));
         }
         // 有符号 offset 是放置偏移，不能解释成从文件内部跳过的时长。
         tracks[pos->second]["placements"].push_back(
             { { "timeSeconds", item.m_timeSeconds },
               { "offsetMs", item.m_offsetMs },
-              { "effectiveStartSeconds",
-                item.m_timeSeconds +
-                    static_cast<double>(item.m_offsetMs) / 1000.0 },
+              { "effectiveStartSeconds", effectiveStart },
               { "track", item.m_track },
-              { "bgmTrack", item.m_track - playerLanes },
+              { "bgmTrack", bgmTrack },
               { "gain", item.m_gain } });
     }
     return tracks;
@@ -329,15 +345,23 @@ Editor::ProjectMediaResult readChartSettings(const Json& arguments)
     Json configured = nullptr;
     // 元数据保留单值。实际 BGM
     // 分组使用采样引用，能表达同资源重叠播放或交替版本。
-    auto tracks = mainAudioTracks(*project, *chart, configured);
-    return { { { "schemaVersion", 1 },
-               { "projectKey", chart->m_projectKey },
-               { "source", chart->m_source },
-               { "metadata", baseSettings(*project, chart->m_base) },
-               { "formatMetadata", formatSettings(chart->m_extra) },
-               { "configuredMainAudio", std::move(configured) },
-               { "mainAudioTracks", std::move(tracks) } },
-             {} };
+    auto samples = Json::array();
+    auto tracks  = chartAudioTracks(*project, *chart, configured, samples);
+    Json result{ { "schemaVersion", 1 },
+                 { "projectKey", chart->m_projectKey },
+                 { "source", chart->m_source },
+                 { "metadata", baseSettings(*project, chart->m_base) },
+                 { "formatMetadata", formatSettings(chart->m_extra) },
+                 { "configuredMainAudio", std::move(configured) },
+                 { "mainAudioTracks", std::move(tracks) },
+                 { "audioSamples", std::move(samples) } };
+    // 编辑基线必须与这份数组一起读取。磁盘查询不携带可用于提交的身份。
+    if ( chart->m_revision ) {
+        result["chartId"]    = std::move(chart->m_chartId);
+        result["generation"] = std::move(chart->m_generation);
+        result["revision"]   = *chart->m_revision;
+    }
+    return { std::move(result), {} };
 }
 
 /// @brief 同代资源键只与项目快照中的 Main 登记项匹配。

@@ -13,7 +13,8 @@
 
 namespace MMM::Logic
 {
-/// @brief 主音轨绑定所需的最小采样投影，避免在会话锁内复制扩展字段。
+/// @brief BGM 音轨和自动采样共用的最小读模型。
+/// @details 在会话锁内只复制可按值使用的字段。扩展元数据由写入动作保留。
 struct ChartAudioPlacement {
     /// @brief 资源 ID 或旧格式保存的文件引用。
     std::string m_reference;
@@ -25,6 +26,8 @@ struct ChartAudioPlacement {
     std::uint32_t m_track{};
     /// @brief 物件的线性播放增益。
     float m_gain{};
+    /// @brief 可编辑会话的稳定采样 ID；关闭谱面时为空。
+    std::string m_sampleId{};
 };
 
 /// @brief 已脱离谱面会话的设置和音频绑定。
@@ -33,11 +36,17 @@ struct ChartSettingsSnapshot {
     std::string m_projectKey;
     /// @brief 打开时从活动会话读取，否则来自保存文件。
     std::string_view m_source;
+    /// @brief 打开的谱面身份与修订；与下方采样来自同一持锁快照。
+    std::string m_chartId;
+    /// @brief 同一编辑器进程内的谱面打开代次，用于废弃旧编辑计划。
+    std::string m_generation;
+    /// @brief 关闭谱面只读文件，不提供可提交的基线修订。
+    std::optional<std::uint64_t> m_revision;
     /// @brief 通用设置。
     BaseMapMeta m_base;
     /// @brief 来源专有字段。
     MapMetadata m_extra;
-    /// @brief 自动采样的位置与引用，调用方在锁外解析主音轨。
+    /// @brief 自动采样的位置与引用，调用方在锁外解析项目资源。
     std::vector<ChartAudioPlacement> m_audio;
 };
 

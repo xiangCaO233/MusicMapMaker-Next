@@ -430,26 +430,30 @@ std::optional<ChartSettingsSnapshot> captureChartSettings(
     if ( !context.currentBeatmap ) return std::nullopt;
 
     ChartSettingsSnapshot result;
-    result.m_source = "editor";
-    result.m_base   = context.currentBeatmap->m_baseMapMetadata;
-    result.m_extra  = context.currentBeatmap->m_metadata;
+    // 采样 ID 与同一打开代次的修订一并返回，无须另查物件页拼接编辑基线。
+    result.m_source     = "editor";
+    result.m_chartId    = entry->cameraId;
+    result.m_generation = std::to_string(generationFor(context.currentBeatmap));
+    result.m_revision   = context.actionStack.captureSaveRevision();
+    result.m_base       = context.currentBeatmap->m_baseMapMetadata;
+    result.m_extra      = context.currentBeatmap->m_metadata;
     // 使用会话的当前轨道配置和 ECS 引用，保留偏移与锚点的独立语义。
     result.m_base.track_count     = context.trackCount;
     result.m_base.bgm_track_count = context.bgmTrackCount;
-    // 已移除采样不会留在 ECS 视图；尚未绑定资源的草稿也没有可跟随的音轨。
+    // 静音草稿仍有位置和稳定身份，允许调用方在后续编辑中为它补上资源。
     // 提前预留上界，避免复制过程中反复扩容延长锁的持有时间。
     // 读取与 BGM 音频管理器使用相同的自动采样表，玩家命中采样仍在独立的物件表。
     const auto view = context.sampleRegistry.view<const SampleComponent>();
     result.m_audio.reserve(view.size());
     for ( const auto entity : view ) {
         const auto& sample = view.get<const SampleComponent>(entity);
-        if ( sample.m_audioResourceId.empty() ) continue;
-        // 只复制主音轨关系查询所需字段，不保留可写的采样对象或外部格式属性。
+        // 音频引用留给锁外解析，采样 ID 来自原事件而非轨道或时间组合。
         result.m_audio.push_back({ sample.m_audioResourceId,
                                    sample.m_timestamp,
                                    sample.m_offsetMs,
                                    sample.m_track,
-                                   sample.m_volume });
+                                   sample.m_volume,
+                                   sample.m_collaborationId });
     }
     // 在相同会话观察中复制节拍和起播位置，避免前后两次编辑破坏音源对齐。
     // 当前 ECS 可含未保存的红线和曲线，故不可回退到模型的旧存档。

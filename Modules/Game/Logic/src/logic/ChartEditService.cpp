@@ -7,14 +7,17 @@
 #include "logic/ChartReadService.h"
 #include "logic/EditorEngine.h"
 #include "logic/ProjectController.h"
+#include "logic/ProjectResourceService.h"
 #include "logic/ProjectUiState.h"
 #include "logic/ecs/components/InteractionComponent.h"
 #include "logic/ecs/components/NoteColorUtils.h"
 #include "logic/ecs/components/NoteComponent.h"
+#include "logic/ecs/components/SampleComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/session/EditorAction.h"
 #include "logic/session/NoteAction.h"
 #include "logic/session/NoteIdentity.h"
+#include "logic/session/SampleAction.h"
 #include "logic/session/TimelineAction.h"
 #include "logic/session/TimelinePlacement.h"
 #include "logic/session/context/SessionContext.h"
@@ -44,6 +47,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -166,6 +170,19 @@ struct PropertyChange {
     Editor::ChartObjectProperties m_after;
 };
 
+/// @brief 自动采样的可选字段补丁，位置沿用操作的起点及轨道字段。
+/// @details 资源使用项目登记 ID。省略的字段从同批捕获的旧事件继承。
+/// 偏移保持整数毫秒，不能在解析坐标前混入谱面锚点。
+/// 此值只存在于预览请求期间，发布计划前会把资源标识和具体数值复制到最终组件。
+struct SampleEdit {
+    /// @brief 借用请求的已登记资源 ID，空表示未指定。
+    std::string_view m_resource;
+    /// @brief 相对锚点的有符号毫秒，零也是显式设置。
+    std::optional<std::int64_t> m_offsetMs;
+    /// @brief 实例音量倍率，独立于工程资源本身的增益。
+    std::optional<float> m_volume;
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -195,6 +212,8 @@ struct Operation {
     std::optional<TimingEffect> m_timingEffect;
     /// @brief 创建必填，更新省略时沿用原值。
     std::optional<double> m_timingValue;
+    /// @brief 有值表示自动采样增删改，删除不含任何后态字段。
+    std::optional<SampleEdit> m_sample;
     /// @brief 批量变换已展开为按源物件寻址的操作。
     std::optional<Transform> m_transform;
     /// @brief 同一根的各项目标汇入一个动作，避免更新子段时相互覆盖。
@@ -217,6 +236,17 @@ struct TimingChange {
     std::optional<TimelineComponent> m_before{};
     /// @brief 删除没有后态，更新只覆盖本次指定的字段。
     std::optional<TimelineComponent> m_after{};
+};
+
+/// @brief 冻结自动采样值，交给独立的采样注册表与 BatchSampleAction。
+/// @details 保留来源格式属性和稳定 ID，撤销更新或删除时可完整恢复。
+/// 与其它领域共用队列和修订，实体槽仍只在所属注册表有效。
+/// 前态保存原始资源引用。回执的规范 ID 不会覆盖尚未修改的旧引用。
+struct SampleChange {
+    /// @brief 新建仅有后态；原实体会在提交时用此值复核。
+    std::optional<SampleComponent> m_before;
+    /// @brief 删除仅有前态；创建与更新均使用同一个已冻结的后态。
+    std::optional<SampleComponent> m_after;
 };
 
 /// @brief 对某个实体的冻结差异，原始实体句柄仅保留在会话内部。
@@ -244,6 +274,8 @@ struct Change {
     bool m_translatePolyline{};
     /// @brief 时间线走独立注册表，不能与音符几何同时存在。
     std::optional<TimingChange> m_timing{};
+    /// @brief BGM 采样修改使用独立身份域，不能索引音符或时间线注册表。
+    std::optional<SampleChange> m_sample{};
     /// @brief 同一根及其子段的属性差异；属性批次不变更路径。
     std::vector<PropertyChange> m_properties;
     /// @brief 源操作下标；组内每个成员各返回一条差异。
@@ -277,12 +309,18 @@ struct EditPlan {
     std::uint64_t m_revision{};
     /// @brief 轨道布局改变使预览失效。
     int m_trackCount{};
+    /// @brief 采样操作才捕获 BGM 布局，轨道变更后旧计划失效。
+    /// @note 空表示批次不涉及采样，零表示没有持久化 BGM 轨。
+    std::optional<int> m_bgmTrackCount;
     /// @brief 计划发布后只读；顺序与请求相同。
     std::vector<Change> m_changes;
     /// @brief 本次显式请求绑定的音效 ID，逻辑线程提交前再次核验。
     /// @note 不包含继承的旧绑定，属性编辑不会阻止修复有缺失资源的旧谱面。
     /// 在计划发布前收集并去重，之后无需从属性回执反推需校验的资源。
     std::unordered_set<std::string> m_requiredEffects;
+    /// @brief 自动采样的新引用可选择 Main 或 Effect，和玩家采样的约束分开。
+    /// @note 只收集显式提供的 ID，修复或删除旧事件无需原资源仍在工程中。
+    std::unordered_set<std::string> m_requiredBgmAudio;
     /// @warning 外部提交者发布 Pending，逻辑线程或最终析构者发布终态；
     /// acquire/release 保护下面的回执字段，常规渲染和更新不访问。
     std::atomic<EditState> m_state{ EditState::Prepared };
@@ -565,25 +603,36 @@ const char* parseProperties(const Json& value, std::size_t index,
     return nullptr;
 }
 
-/// @brief 确认新绑定仍然指向当前工程登记的音效。
+/// @brief 确认新绑定仍然指向当前工程允许的音频资源。
 /// @param plan 含去重后的新绑定身份，继承的旧值不参与核验。
-/// @return 无新绑定，或所有新绑定均在当前工程登记为音效时为真。
-/// @warning 只在显式预览和命令提交各读取一次已发布的不可变工程快照。
-/// @details 沿用画笔规则排除主音轨，且不会在会话锁内读取音频文件。
+/// @param project 同一次检验所用的不可变工程快照，可为空。
+/// @return 全部新引用有效时为空；否则返回对应领域的错误。
+/// @warning 只在显式预览和命令提交时调用，不读取音频文件。
+/// @details BGM 自动播放允许主音轨和音效；玩家物件仍只允许音效。
 /// 工程资源表可在谱面历史之外改变，不能用谱面修订替代此次检查。
-/// 快照读取短时保留共享所有权，不等待工程写入或目录扫描。
-bool validPropertyResources(const EditPlan& plan)
+/// 写入 ID 必须精确匹配工程登记，旧格式的路径解析只用于生成读模型。
+/// 同一资源只需复核一次，即使两个或更多采样使用它同时起播。
+/// 绑定前态故意不参与此门禁，用户可以清理声源已移除的旧谱面。
+const char* editResourceError(const EditPlan&       plan,
+                              const ProjectUiState* project)
 {
-    if ( plan.m_requiredEffects.empty() ) return true;
-    const auto project = ProjectController::instance().uiSnapshot();
-    if ( !project || !project->m_details ) return false;
-    const auto& resources = project->m_details->m_audioResources;
-    return std::ranges::all_of(plan.m_requiredEffects, [&](const auto& id) {
-        const auto resource =
-            std::ranges::find(resources, id, &AudioResource::m_id);
-        return resource != resources.end() &&
-               resource->m_type == AudioTrackType::Effect;
-    });
+    const auto valid = [&](const auto& ids, bool allowMain) {
+        // 空集合无需项目资源，普通音符或删除旧采样不因此失效。
+        return std::ranges::all_of(ids, [&](const auto& id) {
+            if ( !project || !project->m_details ) return false;
+            const auto& resources = project->m_details->m_audioResources;
+            const auto  resource =
+                std::ranges::find(resources, id, &AudioResource::m_id);
+            return resource != resources.end() &&
+                   (resource->m_type == AudioTrackType::Effect ||
+                    (allowMain && resource->m_type == AudioTrackType::Main));
+        });
+    };
+    if ( !valid(plan.m_requiredEffects, false) )
+        return "sampleBinding must refer to a registered project effect.";
+    if ( !valid(plan.m_requiredBgmAudio, true) )
+        return "resourceId must refer to a registered Main or Effect resource.";
+    return nullptr;
 }
 
 /// @brief 与 Note 创建保持一致，坐标必须非负且可换成毫秒。
@@ -774,6 +823,67 @@ std::expected<Operation, const char*> parseTimingFields(
     return op;
 }
 
+/// @brief 解析自动采样补丁，关闭对播放器状态和工程资源的读取。
+/// @param value 已识别为 sample.create 或 sample.update 的操作。
+/// @param op 带同一批次通用字段的解析结果。
+/// @param create 新建必须给出锚点、BGM 轨和资源 ID。
+/// @param identityFields 已校验的通用字段数量。
+/// @return 完整补丁或形状错误；任何不认识的字段都不会被默默忽略。
+/// @note 此处只验证能否表示输入；BGM 轨数、拍位及资源类别由预览后续确定。
+/// @warning 外部协议线程不持会话锁，不触发音频读取或设备初始化。
+std::expected<Operation, const char*> parseSampleFields(
+    const Json& value, Operation op, bool create, std::size_t identityFields)
+{
+    // 位置用秒或拍位，但不接受带偏移的起播时间，防止偏移被重复叠加。
+    const auto start = parsePosition(value, "timeSeconds", "position");
+    if ( !start ) return std::unexpected(start.error());
+    op.m_start        = *start;
+    op.m_lane         = readLane(value, "bgmTrack");
+    auto& sample      = *op.m_sample;
+    sample.m_resource = text(value, "resourceId");
+    if ( value.contains("bgmTrack") && !op.m_lane )
+        return std::unexpected("bgmTrack must be a non-negative integer.");
+    // 显式空资源不能变成隐式继承，否则换绑请求会被误判为成功。
+    if ( value.contains("resourceId") && sample.m_resource.empty() )
+        return std::unexpected("resourceId must be a non-empty string.");
+    if ( create && (!op.m_start || !op.m_lane || sample.m_resource.empty()) )
+        return std::unexpected(
+            "Create requires a position, bgmTrack and resourceId.");
+
+    if ( const auto offset = value.find("offsetMs"); offset != value.end() ) {
+        // 正整数可能在 JSON 内部使用无符号表示，在转换前单独检查上界。
+        // 不借助 double 读取，避免接近 64 位边界的整数偏移被舍入或回绕。
+        if ( !offset->is_number_integer() ||
+             (offset->is_number_unsigned() &&
+              offset->get<std::uint64_t>() >
+                  std::numeric_limits<std::int64_t>::max()) )
+            return std::unexpected("offsetMs must be a signed 64-bit integer.");
+        sample.m_offsetMs = offset->get<std::int64_t>();
+    }
+    if ( const auto gain = value.find("volume"); gain != value.end() ) {
+        // 资源自身的混音增益独立于此处的事件实例倍率。
+        if ( !gain->is_number() )
+            return std::unexpected("volume must be a number.");
+        const auto volume = gain->get<double>();
+        // 校验目标存储精度的范围后再窄化，零倍率合法且不解除绑定。
+        if ( !std::isfinite(volume) || volume < 0.0 ||
+             volume > std::numeric_limits<float>::max() )
+            return std::unexpected("Sample volume is outside range.");
+        sample.m_volume = static_cast<float>(volume);
+    }
+    // 起点两种写法互斥，计数前都已收敛成一个位置值。
+    // 这样未知字段既不能被忽略，也不能补齐更新所需的有效字段。
+    const auto fields = identityFields + op.m_start.has_value() +
+                        op.m_lane.has_value() + !sample.m_resource.empty() +
+                        sample.m_offsetMs.has_value() +
+                        sample.m_volume.has_value();
+    if ( value.size() != fields )
+        return std::unexpected("Unexpected field for an automatic sample.");
+    if ( fields == identityFields )
+        return std::unexpected("Update requires at least one sample field.");
+    return op;
+}
+
 /// @brief 校验单个操作的严格形状，拒绝不支持的字段及错误种类。
 /// @param value 操作列表中的单个 JSON 项。
 /// @return 已规范化的动作类别及可选几何，错误保留为本次预览的诊断。
@@ -793,9 +903,10 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
     // 用类型前缀选用领域数据而非根据字段反推类型；
     // 这样只更改起点等共用字段时仍能在提交前核对目标对象类型。
     const auto kind = op.m_name.substr(0, delimiter);
-    // 两类操作共享批次和动作后缀，但不能凭字段把时间线实体定位成玩家物件。
+    // 三类操作共享批次和动作后缀；通过前缀选择自己的身份域。
     op.m_timingEffect = editTimingEffect(kind);
-    if ( !op.m_timingEffect ) {
+    if ( kind == "sample" ) op.m_sample.emplace();
+    if ( !op.m_timingEffect && !op.m_sample ) {
         if ( kind == "note" )
             op.m_type = NoteType::NOTE;
         else if ( kind == "hold" )
@@ -805,11 +916,14 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
         else if ( kind == "polyline" )
             op.m_type = NoteType::POLYLINE;
         else
-            return std::unexpected("Unknown note or timing effect type.");
+            return std::unexpected(
+                "Unknown note, timing effect or sample type.");
     }
     // 现有时间线 ID 与音符 ID 各自属于自己的注册表。
     // 时间线键包含所属打开代次，单独的实体号不能从其他会话移用。
-    const auto* idField = op.m_timingEffect ? "timingId" : "objectId";
+    const auto* idField = op.m_timingEffect ? "timingId"
+                          : op.m_sample     ? "sampleId"
+                                            : "objectId";
     op.m_objectId       = text(value, idField);
     // 使用完整后缀区分动作，保证新增类似类型时不会意外把前缀当作创建。
     const auto verb   = op.m_name.substr(delimiter + 1);
@@ -821,6 +935,7 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
     if ( create ? value.contains(idField) : op.m_objectId.empty() )
         return std::unexpected(
             op.m_timingEffect ? "Only update or delete requires a timingId."
+            : op.m_sample     ? "Only update or delete requires a sampleId."
                               : "Only update or delete requires an objectId.");
     if ( value.contains("ref") && (op.m_ref.empty() || op.m_ref.size() > 128) )
         return std::unexpected(
@@ -836,6 +951,8 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
     // 从这里开始两类输入各自验证，物件的轨道和尾点不会进入时间线解析。
     if ( op.m_timingEffect )
         return parseTimingFields(value, std::move(op), create, identityFields);
+    if ( op.m_sample )
+        return parseSampleFields(value, std::move(op), create, identityFields);
 
     // 这里只检查数字能否无损进入轨号类型，实际轨道数量由目标谱面确认。
     // 对没有提供轨号的更新，在锁内捕获旧值后再进行布局校验。
@@ -1095,6 +1212,69 @@ const char* captureProperties(const Operation& op, const NoteComponent& note,
     return nullptr;
 }
 
+/// @brief 预览临时使用的工程资源和谱面路径，用于锁外解析旧采样引用。
+/// @details 只持有不可变快照，已登记计划不继续持有工程或本机谱面路径。
+/// 同一份快照验证新资源的类别，并解析继承自旧谱面的引用。
+struct SamplePreviewContext {
+    /// @brief 用于将资源引用解析为可公开的项目登记 ID。
+    std::shared_ptr<const ProjectUiState> m_project;
+    /// @brief 为旧格式谱面相对引用提供解析基准。
+    std::filesystem::path m_chartPath;
+};
+
+/// @brief 用稳定事件 ID 查找本批触及的 BGM 采样，并冻结完整组件。
+/// @param plan 按原始顺序保存采样变更及其绑定的轨道布局。
+/// @param ctx 目标会话；调用方已获得会话锁并核对修订。
+/// @param preview 局部上下文，记录旧音频引用的解析基准。
+/// @return 找不到、重复或播放中时返回诊断；纯新建无需扫描注册表。
+/// @warning 只在显式编辑预览执行一次，不同步播放器或读文件。
+/// @note 同刻、同轨、同资源的重合事件合法，不能据此合并历史条目。
+/// 不读取或复制 UI
+/// 选区。删除的选中状态在应用时记录，避免清理选区后撤销复活旧选择。
+const char* captureSampleBaseline(EditPlan& plan, const SessionContext& ctx,
+                                  SamplePreviewContext& preview)
+{
+    std::unordered_map<std::string_view, Change*> targets;
+    for ( auto& change : plan.m_changes ) {
+        if ( !change.m_sample ) continue;
+        // 即使整批只是创建，也要冻结当前轨道布局并执行暂停门禁。
+        plan.m_bgmTrackCount = ctx.bgmTrackCount;
+        // sampleId 与 note 的 objectId 可具有相同文本，查找只针对采样表。
+        if ( !change.m_objectId.empty() &&
+             !targets.try_emplace(change.m_objectId, &change).second )
+            return "Each sampleId may be modified only once.";
+    }
+    if ( !plan.m_bgmTrackCount ) return nullptr;
+    // 即使纯删除也需要刷新播放时间线，因此暂停门禁适用于整个采样批次。
+    if ( ctx.isPlaying )
+        return "Pause playback before editing automatic samples.";
+    if ( ctx.trackCount <= 0 || ctx.bgmTrackCount < 0 )
+        return "The BGM track layout is invalid.";
+    // 旧谱面的路径仅提供锁外解析基准，计划回包不会公开这个值。
+    preview.m_chartPath = ctx.currentBeatmap->m_baseMapMetadata.map_path;
+    if ( targets.empty() ) return nullptr;
+
+    // 只在涉及已有目标时扫描一次；提交使用捕获的带版本句柄定点复核。
+    const auto view = ctx.sampleRegistry.view<const SampleComponent>();
+    for ( const auto entity : view ) {
+        const auto& sample = view.get<const SampleComponent>(entity);
+        const auto  found  = targets.find(sample.m_collaborationId);
+        if ( found == targets.end() ) continue;
+        auto& change = *found->second;
+        // 有缺失资源或越过旧 BGM 轨数的事件仍能修复，但玩家区不属于此操作域。
+        if ( change.m_sample->m_before ||
+             sample.m_track < static_cast<std::uint32_t>(ctx.trackCount) )
+            return "Sample identity is ambiguous or outside BGM tracks.";
+        change.m_entity           = entity;
+        change.m_sample->m_before = sample;
+    }
+    // 不能从音符索引、同一时间的事件或旧文件中的相似路径替代缺失目标。
+    for ( const auto& [id, change] : targets )
+        if ( !change->m_sample->m_before )
+            return "An editable sample is missing from the chart.";
+    return nullptr;
+}
+
 /// @brief 在会话锁内仅捕获指定对象及需要的红线，整批共享同一基线。
 /// @warning 只在显式预览扫描现存对象，命令提交时直接复核已定位的实体。
 /// @param plan 含请求的 chartId、generation 和 revision；输出模型身份及前态。
@@ -1104,6 +1284,7 @@ const char* captureProperties(const Operation& op, const NoteComponent& note,
 /// @param tempo 承载在会话锁外使用的红线值列表。
 /// @param fallbackBpm 无红线时取同一模型的首选 BPM。
 /// @param timingBaseline 输出未被替换的范围及拍轴所需红线，均用于锁外计算。
+/// @param samplePreview 保存采样引用解析所需的工程快照和谱面路径。
 /// @return 空值表示已捕获完整基线，否则返回拒绝原因。
 /// @details 对象查找只走一次注册表，多个 update/delete 不重复扫描同一谱面。
 /// @note 用尝试锁处理编辑繁忙；调用方仍可在同一修订上重试。
@@ -1112,7 +1293,7 @@ const char* captureBaseline(
     const std::unordered_multimap<std::string_view, std::size_t>& targets,
     const std::vector<Operation>& operations, bool needsTempo,
     std::vector<Editor::ChartTimingPoint>& tempo, double& fallbackBpm,
-    TimingBaseline& timingBaseline)
+    TimingBaseline& timingBaseline, SamplePreviewContext& samplePreview)
 {
     const auto&            engine = EditorEngine::instance();
     const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
@@ -1131,9 +1312,6 @@ const char* captureBaseline(
         return "Chart revision changed. Read the chart and preview again.";
     if ( hasActiveGesture(ctx) )
         return "Finish the current gesture or editing lesson.";
-    // 找到可编辑会话和相同修订后再确认音效，失败不会生成可提交计划。
-    if ( !validPropertyResources(plan) )
-        return "sampleBinding must refer to a registered project effect.";
     // 逻辑载荷使用模型控制块识别重载，不用文件路径或可能被复用的裸指针。
     // 保存本次轨道数量，之后即使所有操作仍在范围内也须复核布局一致。
     plan.m_source     = ctx.currentBeatmap;
@@ -1143,8 +1321,17 @@ const char* captureBaseline(
         ctx.currentBeatmap->m_baseMapMetadata.preference_bpm);
     // 没有任何拍位输入时，不计算修改前的完整 BPM 分段。
     if ( needsTempo ) tempo = captureChartTempoPoints(ctx);
+    // 三种领域从同一个修订捕获；例如同批红线变动迟于采样拍位解析生效。
     if ( const auto* reason =
              captureTimingBaseline(plan, ctx.timelineRegistry, timingBaseline) )
+        return reason;
+    if ( const auto* reason = captureSampleBaseline(plan, ctx, samplePreview) )
+        return reason;
+    // 只借用已发布的资源快照，引用归一化和回执编码在会话锁释放后执行。
+    if ( plan.m_bgmTrackCount || !plan.m_requiredEffects.empty() )
+        samplePreview.m_project = ProjectController::instance().uiSnapshot();
+    if ( const auto* reason =
+             editResourceError(plan, samplePreview.m_project.get()) )
         return reason;
     // 纯创建不查实体，不需要为大型谱面的无关音符付出扫描成本。
     if ( targets.empty() ) return nullptr;
@@ -1376,6 +1563,61 @@ std::optional<double> resolveEditPosition(
     if ( const auto* seconds = std::get_if<double>(&position) ) return *seconds;
     return resolveChartBeatTime(
         rows, fallbackBpm, std::get<Editor::ChartBeatPosition>(position));
+}
+
+/// @brief 比较同一采样的持久化值及身份，用于预览去重和提交复核。
+/// @param lhs 当前值或者预览冻结的前态。
+/// @param rhs 用于复核的前态或预览生成的后态。
+/// @details 偏移和锚点需独立比较。实际起播时间相同也可能是两个不同的编辑结果。
+/// 一并检查未公开的来源字段，避免用等待队列中的旧快照覆盖已写入的元数据。
+bool matchesSample(const SampleComponent& lhs, const SampleComponent& rhs)
+{
+    return lhs.m_collaborationId == rhs.m_collaborationId &&
+           lhs.m_timestamp == rhs.m_timestamp && lhs.m_track == rhs.m_track &&
+           lhs.m_offsetMs == rhs.m_offsetMs && lhs.m_volume == rhs.m_volume &&
+           lhs.m_audioResourceId == rhs.m_audioResourceId &&
+           lhs.m_metadata.sample_properties == rhs.m_metadata.sample_properties;
+}
+
+/// @brief 生成完整采样后态，保留更新未指定的字段及来源元数据。
+/// @param op 已校验形状的创建或更新动作。
+/// @param change 同一修订捕获的原采样值；新建没有前态。
+/// @param plan 包含转换相对 BGM 轨的玩家轨宽度和可写 BGM 范围。
+/// @param rows 冻结的修改前红线，用于解释拍位。
+/// @param fallbackBpm 缺少红线时使用的谱面首选 BPM。
+/// @return 可直接构造历史动作的采样，或拒绝整批的合法性错误。
+/// @pre 新建已提供轨道，更新的旧轨已验证位于玩家轨右侧。
+/// @note 新建由组件提供零偏移与单位音量，更新则保留各个省略字段的实际值。
+std::expected<SampleComponent, const char*> makeSampleAfter(
+    const Operation& op, const SampleChange& change, const EditPlan& plan,
+    const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm)
+{
+    auto       after        = change.m_before.value_or(SampleComponent{});
+    const auto playerTracks = static_cast<std::uint32_t>(plan.m_trackCount);
+    // 只允许现有轨或紧邻的一个新轨。即使批内先后写入新轨，所有操作
+    // 仍按同一布局解释，避免依靠列表顺序扩展出大量空轨。
+    const auto track = op.m_lane ? static_cast<std::uint32_t>(*op.m_lane)
+                                 : after.m_track - playerTracks;
+    if ( track > static_cast<std::uint32_t>(*plan.m_bgmTrackCount) ||
+         track >= static_cast<std::uint32_t>(std::numeric_limits<int>::max()) )
+        return std::unexpected(
+            "bgmTrack must be an existing or the next BGM track.");
+    // BGM 相对轨不计草稿轨，两个有符号布局字段相加仍可放入绝对轨号。
+    after.m_track = playerTracks + track;
+    if ( op.m_start ) {
+        const auto time = resolveEditPosition(*op.m_start, rows, fallbackBpm);
+        if ( !time || !validSeconds(*time) )
+            return std::unexpected("Invalid automatic sample position.");
+        // 保存真实锚点，不截断负偏移；播放侧负责处理音频原点前的片段。
+        // 如果只修改偏移，原锚点仍保留，包括源存档中的亚毫秒精度。
+        after.m_timestamp = *time;
+    }
+    const auto& edit = *op.m_sample;
+    // 显式新 ID 已校验，继承旧引用则不会把文件别名改写为另一个值。
+    if ( !edit.m_resource.empty() ) after.m_audioResourceId = edit.m_resource;
+    if ( edit.m_offsetMs ) after.m_offsetMs = *edit.m_offsetMs;
+    if ( edit.m_volume ) after.m_volume = *edit.m_volume;
+    return after;
 }
 
 /// @brief 仅应用可以通过协议修改的起点及参数，保留已有组件的曲线和元数据。
@@ -1768,6 +2010,61 @@ Json propertiesJson(const Change& change, bool before)
     return rows;
 }
 
+/// @brief 将采样前后态的引用一次性解析为公开资源 ID。
+/// @param plan 已冻结的采样创建、修改和删除。
+/// @param preview 同代工程资源快照以及旧相对引用的解析基准。
+/// @return 原引用到登记 ID 的映射，丢失或无绑定的引用不进入映射。
+/// @details 与 chart_settings 使用相同解析器，避免回包泄露未登记的旧绝对路径。
+/// @warning 在释放会话锁后构建解析索引；视图由本次不可变工程快照和计划持有。
+std::unordered_map<std::string_view, std::string_view> samplePreviewIds(
+    const EditPlan& plan, const SamplePreviewContext& preview)
+{
+    std::unordered_map<std::string_view, std::string_view> ids;
+    if ( !plan.m_bgmTrackCount || !preview.m_project ||
+         !preview.m_project->m_details )
+        return ids;
+    // 两侧最多各一条引用。只借用冻结组件字符串，项目解析器统一负责路径兼容。
+    std::vector<std::string_view> references;
+    for ( const auto& change : plan.m_changes ) {
+        if ( !change.m_sample ) continue;
+        // 各端参考同一项目目录。即使一侧引用失效，另一侧也可显示其真实资源。
+        if ( change.m_sample->m_before )
+            references.push_back(change.m_sample->m_before->m_audioResourceId);
+        if ( change.m_sample->m_after )
+            references.push_back(change.m_sample->m_after->m_audioResourceId);
+    }
+    const auto resolved =
+        ProjectResourceService::resolveAudioResourceReferences(
+            *preview.m_project->m_details, preview.m_chartPath, references);
+    // 解析结果与输入逐项对应，返回的 ID 视图只在本次响应编码期间借用。
+    for ( std::size_t i = 0; i < resolved.size(); ++i )
+        if ( resolved[i] ) ids.emplace(references[i], resolved[i]->m_id);
+    return ids;
+}
+
+/// @brief 编码单个采样的冻结值，对齐设置查询的相对轨道和增益。
+/// @param sample 一侧完整值，新建前或删除后为空。
+/// @param playerTracks 本批的玩家轨数，计算 BGM 相对轨时只减一次。
+/// @param ids 旧引用与新引用共用的登记资源映射。
+/// @note 无绑定或无法解析时 resourceId 为空；没有事件才返回整个 null。
+/// 位置与起播时间均使用秒，偏移在编辑和回显中始终使用毫秒。
+Json sampleJson(
+    const std::optional<SampleComponent>& sample, int playerTracks,
+    const std::unordered_map<std::string_view, std::string_view>& ids)
+{
+    if ( !sample ) return nullptr;
+    // 未登记的原引用可能是旧的绝对路径，不作为替代值回显。
+    // 客户端仍可根据同一事件 ID 进行换绑或删除。
+    const auto id = ids.find(sample->m_audioResourceId);
+    return { { "bgmTrack",
+               sample->m_track - static_cast<std::uint32_t>(playerTracks) },
+             { "timeSeconds", sample->m_timestamp },
+             { "effectiveStartSeconds", sample->effectiveTime() },
+             { "offsetMs", sample->m_offsetMs },
+             { "resourceId", id == ids.end() ? Json{} : Json(id->second) },
+             { "volume", sample->m_volume } };
+}
+
 /// @brief 登记完成的预览，在容量内保留排队任务和可重连的近期结果。
 /// @param plan 所有领域检查均完成的计划；函数设置它的公开 ID。
 /// @return 目录有容量时发布计划；全部为 Pending 时显式拒绝本次预览。
@@ -1879,12 +2176,13 @@ Json previewChartEdit(const Json& args)
     std::unordered_set<std::string_view>                   writes;
     bool                                                   needsTempo = false;
     // 第二轮冻结来源引用和写入规则，决定哪些操作需要读取基线红线。
+    // 采样使用同一份节拍基线，但身份独立于时间线和玩家物件。
     for ( const auto& operation : parsed ) {
         const auto* op = &operation;
         const bool  copying =
             op->m_transform && op->m_transform->m_kind == TransformKind::Copy;
         // 复制始终从基线读取，即使待提交的另一个动作随后移动或删除该源。
-        if ( !op->m_timingEffect && !op->m_objectId.empty() ) {
+        if ( !op->m_timingEffect && !op->m_sample && !op->m_objectId.empty() ) {
             if ( !copying && !writes.insert(op->m_objectId).second )
                 return { { "error",
                            "Each objectId may be modified only once." },
@@ -1919,17 +2217,25 @@ Json previewChartEdit(const Json& args)
                     .m_copy         = copying });
         if ( op->m_timingEffect )
             change.m_timing.emplace(TimingChange{ *op->m_timingEffect });
+        if ( op->m_sample ) {
+            change.m_sample.emplace();
+            // 只校验新写入的资源，删除和局部编辑允许处理缺失资源的旧事件。
+            if ( !op->m_sample->m_resource.empty() )
+                plan->m_requiredBgmAudio.emplace(op->m_sample->m_resource);
+        }
     }
     std::vector<Editor::ChartTimingPoint> tempo;
     double                                fallbackBpm{};
     TimingBaseline                        timingBaseline;
+    SamplePreviewContext                  samplePreview;
     if ( const auto* reason = captureBaseline(*plan,
                                               targets,
                                               parsed,
                                               needsTempo,
                                               tempo,
                                               fallbackBpm,
-                                              timingBaseline) )
+                                              timingBaseline,
+                                              samplePreview) )
         return fail(reason);
     // 共用只读查询的分段规则；两端经过相同的拍号变化与曲线处理。
     // 大量依赖同一模板红线的操作共享一次排序及投影。
@@ -1940,9 +2246,31 @@ Json previewChartEdit(const Json& args)
     // 只校验受本批影响的范围。既有旧谱面的未触及冲突不会被顺带改写。
     auto&       placements   = timingBaseline.m_placements;
     std::size_t segmentCount = 0;
+    // 布局预算按最终占用上界计算，多个事件可以同时落在同一条新轨。
+    int bgmTracksAfter = plan->m_bgmTrackCount.value_or(0);
     for ( std::size_t index = 0; index < parsed.size(); ++index ) {
         const auto& op     = parsed[index];
         auto&       change = plan->m_changes[index];
+        if ( auto& sample = change.m_sample ) {
+            // 删除已经有可恢复的前态，不需要验证音量、偏移或旧音效是否还可播。
+            if ( op.m_delete ) continue;
+            auto after = makeSampleAfter(op, *sample, *plan, rows, fallbackBpm);
+            if ( !after )
+                return { { "error", after.error() },
+                         { "index", op.m_requestIndex } };
+            // 局部重复写入可与有效操作混在一批，回执标记但不会制造历史。
+            change.m_unchanged =
+                sample->m_before && matchesSample(*sample->m_before, *after);
+            if ( !change.m_unchanged ) {
+                const auto required =
+                    after->m_track -
+                    static_cast<std::uint32_t>(plan->m_trackCount) + 1U;
+                bgmTracksAfter =
+                    std::max(bgmTracksAfter, static_cast<int>(required));
+            }
+            sample->m_after = std::move(*after);
+            continue;
+        }
         if ( auto& timing = change.m_timing ) {
             if ( !op.m_delete ) {
                 timing->m_after =
@@ -2028,7 +2356,9 @@ Json previewChartEdit(const Json& args)
     // 拍轴绑定可能更新派生段长，此时才编码真正进入提交动作的前后状态。
     // 值的单位由时间线协议确定，音符仍以原有前后态形状回显几何。
     // 生成差异不推进修订，也不预留实体槽位。
-    auto diff = Json::array();
+    // 只转换预览回包中的资源身份；应用和撤销使用未改写的完整组件值。
+    const auto sampleIds = samplePreviewIds(*plan, samplePreview);
+    auto       diff      = Json::array();
     for ( std::size_t index = 0; index < plan->m_changes.size(); ++index ) {
         const auto& change = plan->m_changes[index];
         const auto& timing = change.m_timing;
@@ -2042,6 +2372,11 @@ Json previewChartEdit(const Json& args)
         } else if ( timing ) {
             row["before"] = timingJson(timing->m_before);
             row["after"]  = timingJson(timing->m_after);
+        } else if ( const auto& sample = change.m_sample ) {
+            row["before"] =
+                sampleJson(sample->m_before, plan->m_trackCount, sampleIds);
+            row["after"] =
+                sampleJson(sample->m_after, plan->m_trackCount, sampleIds);
         } else {
             row["before"] =
                 change.m_copy ? Json{} : geometryJson(change.m_before);
@@ -2050,6 +2385,7 @@ Json previewChartEdit(const Json& args)
         // 已有身份可在预览回显。复制来源具备独立键，避免与尚未创建的目标混淆。
         const auto* idField = "objectId";
         if ( timing ) idField = "timingId";
+        if ( change.m_sample ) idField = "sampleId";
         if ( change.m_copy ) idField = "sourceObjectId";
         if ( !change.m_objectId.empty() ) row[idField] = change.m_objectId;
         // 已对齐的成员仍映射到原请求组，用于解释为何没有实际动作。
@@ -2062,10 +2398,16 @@ Json previewChartEdit(const Json& args)
     }
     // 前面任何一项失败都没有可执行 ID，也不会占用有界计划目录。
     if ( !rememberPlan(plan) ) return fail("Edit queue is full.");
-    return { { "state", "prepared" },
-             { "planId", plan->m_id },
-             { "baseRevision", plan->m_revision },
-             { "changes", std::move(diff) } };
+    Json result{ { "state", "prepared" },
+                 { "planId", plan->m_id },
+                 { "baseRevision", plan->m_revision },
+                 { "changes", std::move(diff) } };
+    // 新轨由采样动作加入同一条历史，预览同时公开这项布局变化。
+    // 轨数是整批聚合值，不能从任意一条采样的前后态推断它是否会变化。
+    if ( plan->m_bgmTrackCount && bgmTracksAfter != *plan->m_bgmTrackCount )
+        result["bgmLaneCount"] = { { "before", *plan->m_bgmTrackCount },
+                                   { "after", bgmTracksAfter } };
+    return result;
 }
 
 /// @brief 原子取得一次排队权；已排队或完成的计划重试返回同一编号。
@@ -2167,12 +2509,16 @@ Json readChartEditResult(const Json& args)
         for ( std::size_t index = 0; index < plan->m_changes.size(); ++index ) {
             const auto& change = plan->m_changes[index];
             // 删除和更新使用原身份；新建使用逻辑线程生成的真实 ID。
-            // 条目索引照原请求回显，可以混查两种注册表而无需排序。
+            // 条目索引照原请求回显，可以混查三个领域而无需按实体排序。
             const bool hadTarget =
                 change.m_timing ? change.m_timing->m_before.has_value()
-                                : change.m_before.has_value() && !change.m_copy;
+                : change.m_sample
+                    ? change.m_sample->m_before.has_value()
+                    : change.m_before.has_value() && !change.m_copy;
             Json row{ { "index", change.m_requestIndex },
-                      { change.m_timing ? "timingId" : "objectId",
+                      { change.m_timing   ? "timingId"
+                        : change.m_sample ? "sampleId"
+                                          : "objectId",
                         hadTarget ? change.m_objectId
                                   : plan->m_newIds[index] } };
             // 复制回执同时返回来源和新根 ID，查询时不会把源当成新建的副本。
@@ -2387,7 +2733,8 @@ BeatmapMutationFlags appendPropertyEntries(
 /// @param cmd 独立拥有排队状态和冻结后的变更计划。
 /// @param collaborating 当前会话已经切入联机，须在逻辑消费点重新复核。
 /// @details 先检查模型、修订、轨道数和每一项目标，再构造前后快照。
-/// 所有合法条目交给同一个历史动作，观察者同次接收音符与时间线变更。
+/// 所有合法条目交给同一个历史动作，观察者同次接收实际变更类别。
+/// 采样额外复核暂停状态与 BGM 布局，因为它们都可能在预览后变化。
 /// @warning 仅处理显式出队命令；只访问本批实体，不等网络、文件或目录锁。
 void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
                     bool collaborating)
@@ -2416,16 +2763,49 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         return;
     }
     auto& reg = ctx.noteRegistry;
+    // 音频时间线只允许在暂停状态修改。布局变更使相对轨道的旧预览失效。
+    if ( plan.m_bgmTrackCount ) {
+        // 既有音符与时间线计划不携带此基线，其播放状态规则继续由原入口决定。
+        if ( ctx.isPlaying ) {
+            plan.finish(EditState::Failed,
+                        "Pause playback before editing automatic samples.");
+            return;
+        }
+        if ( ctx.bgmTrackCount != *plan.m_bgmTrackCount ) {
+            plan.finish(EditState::Conflict,
+                        "BGM tracks changed after preview; preview again.");
+            return;
+        }
+    }
     // 资源表可能独立于谱面历史修订变化，必须在任何写入前再次读取。
     // 即使合法批注排在失效绑定前面，也不提交其中一部分或新建撤销项。
-    if ( !validPropertyResources(plan) ) {
-        plan.finish(EditState::Conflict,
-                    "A project effect changed after preview; preview again.");
-        return;
+    if ( !plan.m_requiredEffects.empty() || !plan.m_requiredBgmAudio.empty() ) {
+        // 逻辑线程读取当前发布槽，不能复用预览时为编码保留的旧工程快照。
+        const auto project = ProjectController::instance().uiSnapshot();
+        if ( const auto* reason = editResourceError(plan, project.get()) ) {
+            plan.finish(EditState::Conflict, reason);
+            return;
+        }
     }
     // 此轮只读，不允许边检查边分配实体。越靠后的无效项也能阻止整批应用。
     // 由冻结句柄直接访问组件，提交阶段不会为验证计划重新遍历整个谱面。
     for ( const auto& change : plan.m_changes ) {
+        if ( const auto& sample = change.m_sample ) {
+            if ( sample->m_before ) {
+                // 使用预览定位的带版本句柄，重合事件无须再次从时间或资源反查。
+                // 比较完整前态，防止重新分配的句柄或静音资源修复绕过修订判断。
+                const auto* current =
+                    ctx.sampleRegistry.try_get<const SampleComponent>(
+                        change.m_entity);
+                if ( !current || !matchesSample(*current, *sample->m_before) ) {
+                    plan.finish(EditState::Conflict,
+                                "An automatic sample changed after preview; "
+                                "preview again.");
+                    return;
+                }
+            }
+            continue;
+        }
         if ( const auto& timing = change.m_timing ) {
             // 不能用音符注册表复核时间点：两个注册表的实体数值可以重合。
             // 匹配检查覆盖时间、参数、曲线及来源字段，防止应用过时快照。
@@ -2493,18 +2873,44 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     // 更新从当前完整组件复制，只修改几何；删除记录选中状态供撤销准确恢复。
     // 动作接受父和子混合的条目序列；根对象占用的下标不同于回执中的操作下标。
     // 创建映射单独使用操作下标，避免折线插入子项后使回执的 ID 顺序偏移。
-    // 各子动作自有条目，应用前冻结完两种域的目标才分配实体。
+    // 各子动作自有条目，所有领域的目标通过复核后才分配各自的实体。
     std::vector<BatchNoteAction::Entry> entries;
     entries.reserve(plan.m_changes.size());
     auto noteFlags = BeatmapMutationFlags::None;
     // 分别沿用编辑器原有批量动作的快照与注册表信号，由同一个栈条目拥有。
-    std::vector<BatchTimelineAction::Entry>           timingEntries;
+    std::vector<BatchTimelineAction::Entry> timingEntries;
+    std::vector<BatchSampleAction::Entry>   sampleEntries;
+    // 为各注册表单独收集条目，允许相同实体槽序号在不同领域中同时存在。
     std::vector<std::pair<std::size_t, entt::entity>> created;
     // 预留全操作下标空间，实际 ID 在身份由动作生成之后写入相同下标。
     // 逻辑线程填充时尚未发布终态，读端只能看到 Pending。
     plan.m_newIds.resize(plan.m_changes.size());
     for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
         const auto& change = plan.m_changes[index];
+        // 无效果的采样和物件仍回显身份，既不触发重建，也不进入撤销记录。
+        if ( change.m_unchanged ) continue;
+        if ( const auto& sample = change.m_sample ) {
+            auto& entry = sampleEntries.emplace_back(
+                BatchSampleAction::Entry{ .entity = change.m_entity,
+                                          .before = sample->m_before,
+                                          .after  = sample->m_after });
+            if ( !entry.before ) {
+                // 只有整批验证完才分配实体和稳定事件 ID。历史重做沿用同一个
+                // ID。
+                entry.entity = ctx.sampleRegistry.create();
+                // BatchSampleAction 接收已准备好身份的后态，重做无需重复生成。
+                ensureSampleCollaborationIdentity(*entry.after);
+                plan.m_newIds[index] = entry.after->m_collaborationId;
+            } else if ( !entry.after ) {
+                // 更新保留当前选择；删除要捕获选中值供撤销时重建辅助组件。
+                const auto* interaction =
+                    ctx.sampleRegistry.try_get<const InteractionComponent>(
+                        entry.entity);
+                if ( interaction )
+                    entry.beforeSelected = interaction->isSelected;
+            }
+            continue;
+        }
         if ( const auto& timing = change.m_timing ) {
             auto entity = change.m_entity;
             if ( !timing->m_before ) {
@@ -2519,8 +2925,6 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
                 { entity, timing->m_before, timing->m_after });
             continue;
         }
-        // 预览仍列出未变化的成员；它们不需要重建索引，也不进入撤销栈。
-        if ( change.m_unchanged ) continue;
         BatchNoteAction::Entry entry{ .entity = change.m_entity };
         if ( !change.m_properties.empty() ) {
             // 一次生成父子快照，没有新的实体或选择状态需要处理。
@@ -2567,8 +2971,7 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     // 全部未改变的父级在预览排除；部分无变化的父仍保留可查询的回执。
     // 无需归并多条独立历史，下一次 Undo 直接取到整个批次。
     const bool changesTimeline = !timingEntries.empty();
-    // 纯音符或纯时间线沿用同一个批量动作；跨域使用复合动作，
-    // 让观察者在一次修订收到实际涉及的物件、批注及时间线变化类别。
+    // 单领域沿用原生批量动作，跨域使用复合动作统一交付变更类别。
     // 属性批次沿用正式物件标脏流程，下一次逻辑同步会更新保存数据和打击音缓存。
     // 合并的标志也交给撤销和重做复用，恢复以前的绑定后播放侧收到同类更新。
     std::vector<std::unique_ptr<IEditorAction>> actions;
@@ -2578,7 +2981,11 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     if ( changesTimeline )
         actions.push_back(std::make_unique<BatchTimelineAction>(
             std::move(timingEntries), "MCP Chart Edit"));
-    // 两种领域动作都延迟到本条历史执行，跨域批次的同步与通知只发生一次。
+    if ( !sampleEntries.empty() )
+        actions.push_back(std::make_unique<BatchSampleAction>(
+            std::move(sampleEntries), "MCP Chart Edit"));
+    // 各子动作延迟到本条历史执行，音频同步和布局扩展都包含在同一修订。
+    // 子动作只负责写入和标脏，外层命令统一同步时间线，观察者不会收到中间结果。
     auto action = actions.size() == 1
                       ? std::move(actions.front())
                       : std::make_unique<CompositeEditorAction>(
@@ -2588,7 +2995,9 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         // 时间线注册表信号标脏滚动缓存；拍网格的红线指针由会话重新抓取。
         ctx.isBpmEventsDirty = true;
     }
-    // 音符动作已为新对象分配逻辑 ID，时间线 ID 来自本次预留的实体版本。
+    // 采样排序由 BatchSampleAction 标记失效，播放与存档通过现有采样同步读取。
+    // 这里不重复建立音频时间线，也不把采样锚点和整数偏移写回成一个字段。
+    // 音符动作分配新 ID，采样和时间线的回执身份已在动作构造时确定。
     // 它们写入同一个按原始操作排列的回执，不需要遍历注册表恢复顺序。
     for ( const auto& [index, entity] : created )
         plan.m_newIds[index] =

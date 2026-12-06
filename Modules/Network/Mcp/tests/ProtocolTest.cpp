@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 32 ||
+         variants.size() != 35 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -371,6 +371,26 @@ int verifyChartEditTools()
          binding[0]["required"] != Json::array({ "resourceId" }) ||
          binding[0]["properties"]["volume"]["minimum"] != 0 ||
          binding[1]["type"] != "null" )
+        return 54;
+    // 自动采样由自己的身份域寻址。创建需要锚点和资源；删除只根据身份完成。
+    // 单独核对更新的任选字段，允许仅替换资源或把有符号偏移清零。
+    // 追加变体不得挤掉既有能力，采样身份也不复用玩家物件的字段名。
+    // 轨道上限随谱面变化，发现只声明零基下界，预览核对实际布局。
+    // 创建和局部更新分别核对，避免默认值意外覆盖省略的字段。
+    // 删除形状不允许传入资源等条件，重合事件仍按身份逐条寻址。
+    const auto& sampleCreate = variants[32];
+    const auto& sampleUpdate = variants[33];
+    const auto& sampleDelete = variants[34];
+    if ( sampleCreate["properties"]["op"]["const"] != "sample.create" ||
+         sampleCreate["required"] !=
+             Json::array({ "op", "bgmTrack", "resourceId" }) ||
+         sampleCreate["properties"]["offsetMs"]["type"] != "integer" ||
+         sampleCreate["properties"]["bgmTrack"]["minimum"] != 0 ||
+         sampleUpdate["properties"]["op"]["const"] != "sample.update" ||
+         sampleUpdate["allOf"][1]["anyOf"].size() != 6 ||
+         sampleDelete["properties"]["op"]["const"] != "sample.delete" ||
+         sampleDelete["required"] != Json::array({ "op", "sampleId" }) ||
+         sampleDelete["properties"].contains("resourceId") )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

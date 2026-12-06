@@ -445,9 +445,8 @@ static std::optional<ChartSettingsSnapshot> readSelectedSettings(
             // 文件的采样锚点为毫秒，换算后与实时读取入口对齐。
             snapshot.m_audio.reserve(map.m_audioSamples.size());
             for ( const auto& sample : map.m_audioSamples ) {
-                // 未绑定的自动采样和实时入口一样不会构成主音轨关联。
-                // 保留绝对逻辑轨道索引，BGM 区内索引在统一投影时计算。
-                if ( sample.m_audioResourceId.empty() ) continue;
+                // 保留未绑定事件的锚点和绝对轨道，以便只读查询和实时列表一致。
+                // 关闭谱面不提供可提交身份；资源解析仍由统一项目投影完成。
                 snapshot.m_audio.push_back({ sample.m_audioResourceId,
                                              sample.m_timestamp / 1000.0,
                                              sample.m_offsetMs,

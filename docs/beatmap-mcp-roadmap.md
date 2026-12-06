@@ -57,7 +57,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | --- | --- | --- |
 | `edit_preview` | `chartId`、`generation`、`baseRevision`（读取时的 `revision`）、`operations`（1–128 项） | `planId` 和按请求顺序排列的 `changes`，每项有 `before`、`after`，新建没有前值，删除没有后值。预览不会分配物件或写入历史。 |
 | `edit_commit` | `planId` | `accepted` 和 `operationId`。同一计划同时或重复提交只执行一次，操作编号保持不变。 |
-| `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId` 或 `timingId`；错误和冲突说明原因。 |
+| `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId`、`timingId` 或 `sampleId`；错误和冲突说明原因。 |
 
 四类物件各支持 `.create`、`.update`、`.delete`，例如 `flick.update`。新建需要零起点的 `lane` 及起点。更新、删除使用 `objectId`，同一根物件在一批里最多接收一次原地变更。所有操作可选 `ref` 供回显。几何更新沿用已有根物件的注释、采样和配色。
 
@@ -138,6 +138,25 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 }
 ```
 
+#### BGM 自动采样物件
+
+用 `project_charts` 的 `projectKey` 调用 `chart_settings`。`audioSamples` 按锚点列出 BGM 轨上的自动播放事件，包括 Main、Effect 和未解析资源的旧事件。打开谱面时同时返回 `chartId`、`generation`、`revision`，以及每个事件的 `sampleId`。关闭谱面的列表仍可读取。资源无法解析时 `resourceId` 为 `null`。
+
+- `sample.create` 需要 `timeSeconds` 或 `position`、零基 `bgmTrack`，以及 `project_resources` 中登记的 Main 或 Effect `resourceId`。默认 `offsetMs` 为 0、`volume` 为 1。
+- `sample.update` 需要 `sampleId` 和至少一个可改字段。可单独修改锚点、轨道、资源、有符号整数毫秒偏移或非负音量倍率。省略字段会保留原值。实际播放时间为锚点加偏移，允许先于谱面零点。
+- `sample.delete` 只需 `sampleId`。同一时刻、同一轨道上的事件依然拥有独立身份。每个事件在批次中最多接收一次原地变更。
+- 可使用现有 BGM 轨或批次预览时的第一条新轨。新增轨道时，预览在 `bgmLaneCount` 返回前后轨数，整批撤销会恢复原轨数。删除采样保留轨道布局。
+
+暂停播放后可将这些操作与玩家物件及时间线操作混在同一批。预览分别显示锚点与实际起播时间，提交和整批撤销沿用 `edit_commit` 与编辑器历史。
+
+```json
+[
+  {"op": "sample.create", "bgmTrack": 0, "timeSeconds": 12.5, "resourceId": "<effect>", "offsetMs": -15, "volume": 0.75},
+  {"op": "sample.update", "sampleId": "<existing>", "position": {"measure": 8, "beat": 2}, "offsetMs": 0},
+  {"op": "sample.delete", "sampleId": "<obsolete>"}
+]
+```
+
 #### 时间线事件
 
 `bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和参数。更新按 `timingId` 指定事件，可改位置、参数或同时改两者。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。
@@ -178,7 +197,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `project_resources` | 空对象 | `projectTitle`、`files` 和 `audioResources`。文件清单包含可访问的项目普通文件，跳过符号链接、根目录下的 `.mmm` 和 `.git`。登记音频包括 `resourceKey`、`resourceId`、`relativePath`、`type`（`main` 或 `effect`）和资源配置。 |
-| `chart_settings` | `projectKey` | `metadata`（所有通用设置）、`formatMetadata`（`osu`、`malody`、`rm`、`bms` 的原格式字段）、`configuredMainAudio` 和 `mainAudioTracks`。 |
+| `chart_settings` | `projectKey` | `metadata`（通用设置）、`formatMetadata`（原格式字段）、`configuredMainAudio`、`mainAudioTracks` 和 `audioSamples`（BGM 自动采样）。打开谱面同时返回编辑身份及修订。 |
 | `audio_list_stems` | `resourceKey` | 已选分离结果的 `modelKey`、`modelName`、`durationSeconds`、`separated` 和 `stems`。每条声部有精确 `id`、起止秒数和调音台的推子、静音、独听状态。若没有可用分离结果，`separated` 为 false，列表为空。切回原声试听后，已选分离结果仍可查询。 |
 | `audio_slice` | `resourceKey`、`startSeconds`、`endSeconds`，可选 `stemIds` | 一个标准 MCP 音频内容块（Base64 PCM16 WAV，`audio/wav`）。`structuredContent` 含实际起止秒数、源类型、模型键、声部 ID、采样率、声道数和帧数。 |
 

@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -169,6 +170,11 @@ public:
     /// 需要改动的字段。使用同一个 edit_commit 回执，属性不需要独立的写入权限。
     /// 发现阶段不能检查某段是否属于指定根，也无法读取项目登记表；
     /// 这些动态条件在领域预览检查，提交前还会核对谱面修订与绑定资源。
+    /// @details 自动采样有独立的 ID 和 BGM 轨道字段。用 chart_settings
+    /// 读取事件身份及同批修订，用 project_resources 获取要设置的新声源。
+    /// 同一时刻、同轨可有多个合法事件，协议不以位置推断修改对象。
+    /// 实际起播时间是预览派生值，输入只接受谱面锚点和独立的毫秒偏移。
+    /// 资源类别、BGM 布局和暂停状态留给实时域校验。
     Json parameters() const override
     {
         const Json key{ { "type", "string" }, { "minLength", 1 } };
@@ -410,6 +416,77 @@ public:
                       { "maxItems", 128 },
                       { "items", edit } } } } },
               { "additionalProperties", false } });
+        // 自动播放的采样实体独立于玩家键音，位置使用这条 BGM 轨自己的零基索引。
+        // 创建必须提供轨道、谱面锚点及项目登记资源；更新只提交需要修改的字段。
+        // 删除形状不接收事件属性，防止客户端尝试按播放时刻删除多条重合采样。
+        // 偏移下界允许事件在谱面原点前起播，映射原生有符号毫秒范围。
+        // 只在新建时默认零偏移，更新注入零会修改实际起播时间。
+        const Json offset{
+            { "type", "integer" },
+            { "minimum", std::numeric_limits<std::int64_t>::min() },
+            { "maximum", std::numeric_limits<std::int64_t>::max() },
+            { "default", 0 }
+        };
+        // 部分字段和正式音符共用坐标校验，采样偏移保持独立的毫秒单位。
+        // 上限依赖谱面轨道布局，发现阶段只公布非负轨号，预览再核对是否可达。
+        // 客户端可以沿用 audioSamples 里的 bgmTrack；absolute track
+        // 不属于协议。
+        // 通过同一编辑工具队列，可在一个请求里提交采样、音符和时间线操作。
+        // 空更新在形状校验拒绝，值与旧状态相同的更新由预览识别。
+        for ( const auto* name :
+              { "sample.create", "sample.update", "sample.delete" } ) {
+            const std::string_view operation(name);
+            const bool             create = operation.ends_with(".create");
+            const bool             erase  = operation.ends_with(".delete");
+            Json properties{ { "op", { { "const", name } } }, { "ref", key } };
+            auto required = Json::array({ "op" });
+            if ( !create ) {
+                properties["sampleId"] = key;
+                required.push_back("sampleId");
+            }
+            auto rules = Json::array();
+            if ( !erase ) {
+                properties["timeSeconds"] = seconds;
+                properties["position"]    = position;
+                properties["bgmTrack"]    = lane;
+                properties["resourceId"]  = key;
+                properties["offsetMs"]    = offset;
+                properties["volume"]      = volume;
+                // 起点沿用物件坐标规则，秒和拍位不能同时出现在一个事件补丁。
+                // BGM 相对轨道与绝对索引的换算只在目标会话使用真实玩家轨宽度。
+                rules.push_back(
+                    endpointRule("timeSeconds", "position", create));
+                if ( create ) {
+                    // 新事件都要绑定可自动播放的资源；乐曲提示不能作为隐式默认值。
+                    required.push_back("bgmTrack");
+                    required.push_back("resourceId");
+                } else {
+                    // 必须有一项实际补丁键。默认值仅用于新建，省略更新字段表示继承。
+                    // 去除默认值后，按 schema
+                    // 提交的客户端也能进行真正的局部修改。
+                    properties["offsetMs"].erase("default");
+                    properties["volume"].erase("default");
+                    auto updates = Json::array();
+                    // 任选字段使用 anyOf，不限制同一个补丁只修改一个属性。
+                    // 资源切换、移动与音量调整可以在一次事件更新中一起完成。
+                    for ( const auto* field : { "timeSeconds",
+                                                "position",
+                                                "bgmTrack",
+                                                "resourceId",
+                                                "offsetMs",
+                                                "volume" } )
+                        updates.push_back(
+                            { { "required", Json::array({ field }) } });
+                    rules.push_back({ { "anyOf", std::move(updates) } });
+                }
+            }
+            Json schema{ { "type", "object" },
+                         { "properties", std::move(properties) },
+                         { "required", std::move(required) },
+                         { "additionalProperties", false } };
+            if ( !rules.empty() ) schema["allOf"] = std::move(rules);
+            variants.push_back(std::move(schema));
+        }
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -574,7 +651,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
             "Preview one mixed batch of note edits, object transforms, "
-            "annotation and sample binding edits, and timing edits. "
+            "annotation, sample binding, automatic BGM sample and timing "
+            "edits. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",
             EditToolKind::Preview,
