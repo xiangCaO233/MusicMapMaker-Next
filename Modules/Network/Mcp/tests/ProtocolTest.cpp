@@ -313,7 +313,7 @@ int verifyChartEditTools()
          !updateSegments[1]["properties"].contains("segmentId") )
         return 54;
     // 时间线和音符仍属于同一个 operations 数组。BPM 命名沿用查询字段，
-    // 其余事件使用 value，并且不能借用对象轨道或任意曲线字段。
+    // 其余事件使用 value，曲线只在支持连续段落的效果上开放。
     // 遍历每个效果的三个变体，能发现增加类型时漏掉更新或删除的回归。
     // 轨道只属于音符，效果参数也不能借用音符的身份字段。
     for ( int i = 12; i < 27; i += 3 ) {
@@ -332,6 +332,33 @@ int verifyChartEditTools()
     if ( variants[12]["properties"]["timeSeconds"].contains("minimum") ||
          variants[12]["properties"]["bpm"]["minimum"] != 0.1 ||
          variants[24]["properties"]["value"]["exclusiveMinimum"] != 0 )
+        return 54;
+    // 红线允许秒域曲线。拍域字段只适用于其它支持曲线的效果。
+    // 同一操作名保留原有发现位置；支持曲线的变体增加字段，点编辑入口无需更换。
+    // BPM 的插值终值由原值描述复用，不能用效果倍率的任意实数替代。
+    // 创建需要段长，修改可只提交局部字段，清除使用 null。
+    const auto& bpmCurve = variants[12]["properties"]["interpolation"];
+    if ( bpmCurve["required"] != Json::array({ "duration" }) ||
+         bpmCurve["properties"]["variable"]["const"] != "time" ||
+         bpmCurve["properties"].contains("beat_step") ||
+         bpmCurve["properties"].contains("beat_duration") ||
+         variants[14]["properties"].contains("interpolation") )
+        return 54;
+    for ( const int index : { 15, 18, 21 } ) {
+        const auto& curve = variants[index]["properties"]["interpolation"];
+        const auto& patch =
+            variants[index + 1]["properties"]["interpolation"]["oneOf"];
+        // 查询返回的 beat_duration 无法回写；分拍分子和分母必须为正。
+        // 分拍实际需要符合最终红线的预算，在协议单测中只确认成对整数形状。
+        // 局部更新与新建是不同分支，防止修改密度时也被强制填写段长。
+        if ( curve["properties"]["beat_step"]["items"]["minimum"] != 1 ||
+             patch[0]["properties"].contains("beat_duration") ||
+             patch[0].contains("required") || patch[1]["type"] != "null" )
+            return 54;
+    }
+    // 保留 STOP 离散等待的契约，不能以空曲线制造一项虚假的清除请求。
+    if ( variants[24]["properties"].contains("interpolation") ||
+         variants[25]["properties"].contains("interpolation") )
         return 54;
     // 变换以正式根 ID 形成集合，一次操作可关联多条预览和回执记录。
     // 移动和复制使用有符号偏移。量化的网格由请求给出，镜像没有额外参数。

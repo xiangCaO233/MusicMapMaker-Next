@@ -205,11 +205,11 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 #### 时间线事件
 
-`bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和参数。更新按 `timingId` 指定事件，可改位置、参数或同时改两者。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。
+`bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和起始参数，自定义插值可从公式推导起值。更新按 `timingId` 指定事件，可修改位置、参数或插值。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。
 
 - 位置使用 `timeSeconds` 或 `position`。绝对时间可位于音频原点之前。同一批次的拍位都按预览时的红线换算，批次里的 BPM 改动应用后才影响下一次查询和预览。
 - BPM 的字段是 `bpm`，范围 0.1–10000。其余类型使用 `value`。SCROLL 和 HS 以倍率计，JUMP 以有符号的等效毫秒计，STOP 以正的冻结秒数计。
-- 更新已有时间点时保留源格式元数据和曲线定义。此接口可移动、调整起值或删除已有曲线，曲线的定义字段由编辑器原有入口维护。被修改的拍域曲线按整批修改后的 BPM 重算采样拍轴。同类曲线的内部不能包含其它同类点，也不能与其它同类曲线重叠。校验使用整批修改后的范围，允许移走或删除旧曲线的同时在原范围添加事件。
+- 更新已有时间点时保留源格式元数据。省略 `interpolation` 保留曲线。曲线内部不能包含其它同类点，也不能与其它同类曲线重叠。校验使用整批修改后的范围，允许清除、移动或删除旧曲线的同时在原范围添加事件。
 - 预览会列出每项的实际前后值。整批原子提交后只推进一次修订，撤销和重做也各只操作一次历史。
 
 ```json
@@ -224,6 +224,26 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
   ]
 }
 ```
+
+#### 时间线插值曲线
+
+`bpm`、`scroll`、`jump` 和 `hs` 的 `create`、`update` 可携带 `interpolation`。新建时间点或给普通点加曲线时传 `duration` 和 `end_value`（自定义函数可推导终值）。更新已有曲线可只传要改的键。传 `"interpolation": null` 清除曲线，原时间点、起值和 `timingId` 仍保留。STOP 是独立等待事件。
+
+- `duration` 统一使用秒，至少 0.001。默认线性曲线（`curve: 0`），可用 `chart_timeline` 输出的原生数字枚举指定形状，贝塞尔使用 `curve: 6` 和 `control: [x1,y1,x2,y2]`。
+- `variable` 为 `time` 或 `beat`。新曲线默认为秒域，使用 `samples_per_second`（默认 16）。拍域用 `beat_step: [分子,分母]`（默认 `[1,2]`），`beat_duration` 和拍域的 `samples_per_second` 由最终红线派生。BPM 曲线使用秒域。
+- `function` 指定编辑器支持的数学表达式，自动选择自定义曲线。表达式中的 `t` 从段首开始，单位由 `variable` 决定。函数计算起终值，显式提供的 `bpm`、`value` 或 `end_value` 须与函数端值一致。
+- 新的拍位输入按编辑前节拍定位。拍域曲线按同批最终 BPM 积分；预览的 `reboundCurves` 列出因 BPM 改动而产生的已有曲线派生变更。若新 BPM 让已有曲线超出采样预算或函数定义域，预览返回其 `timingId`，同批可修改或清除该曲线。
+
+```json
+[
+  {"op":"bpm.create","timeSeconds":8,"bpm":120,"interpolation":{"duration":4,"end_value":240}},
+  {"op":"scroll.create","timeSeconds":10,"interpolation":{"duration":2,"variable":"beat","beat_step":[1,2],"function":"1+t/8"}},
+  {"op":"jump.update","timingId":"<已有 JUMP 点>","interpolation":{"samples_per_second":24}},
+  {"op":"hs.update","timingId":"<已有 HS 点>","interpolation":null}
+]
+```
+
+原生 `.mmm` 文件保存完整曲线定义。外部格式沿用既有导出采样规则。
 
 ### 后台新建谱面
 

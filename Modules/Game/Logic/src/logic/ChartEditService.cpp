@@ -39,6 +39,8 @@
 #include "mmm/sample/AudioSample.h"
 #include "mmm/timing/BpmNormalization.h"
 #include "mmm/timing/Timing.h"
+#include "mmm/timing/TimingFunction.h"
+#include "mmm/timing/TimingInterpolation.h"
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
 
 #include <entt/entity/entity.hpp>
@@ -247,6 +249,35 @@ struct SettingsEdit {
     std::vector<FormatSourceInput> m_format;
 };
 
+/// @brief 从请求读取的可选曲线字段，不含派生拍长或积分映射。
+/// @note 秒域字段与拍域字段的互斥依赖合并后的轴；解析时不能把缺省轴理解成秒。
+/// 字段用 optional 区分省略和显式零值，避免更新时抹掉已有的终值或控制点。
+/// @details 省略整个补丁保留曲线，null 用 clear
+/// 表示；对象只覆盖明确给出的属性。
+/// 自定义表达式在真实段长已确定后编译，当前只借用请求文本。
+struct InterpolationEdit {
+    /// @brief 清空所属时间点的曲线，保留该点和它的起值。
+    /// @note 是否还修改起值由时间点补丁决定，曲线清除本身不修改其他字段。
+    bool m_clear{};
+    /// @brief 段长始终以秒输入，即便函数自变量按拍计算。
+    std::optional<double> m_duration;
+    /// @brief 预设曲线的终值，或对自定义函数终值的显式校验值。
+    std::optional<double> m_endValue;
+    /// @brief 秒域的输出密度，拍域密度由分拍和最终 BPM 派生。
+    std::optional<double> m_samples;
+    /// @brief 使用原生保存的曲线枚举。
+    std::optional<TimingCurve> m_curve;
+    /// @brief 四个贝塞尔控制坐标按原生顺序排列。
+    /// @note 控制点的单位区间约束独立于时长和效果参数。
+    std::optional<std::array<double, 4>> m_control;
+    /// @brief 缺省沿用现有自变量，新曲线默认为秒。
+    std::optional<TimingVariable> m_variable;
+    /// @brief 有界的正有理分拍，拍域专用。
+    std::optional<std::array<int, 2>> m_step;
+    /// @brief 显式提供时采用自定义曲线，仍须在对应定义域内通过编译。
+    std::string_view m_function;
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -276,8 +307,10 @@ struct Operation {
     std::optional<std::vector<SegmentInput>> m_segments;
     /// @brief 非空表示时间线操作；参数由该效果类型解释。
     std::optional<TimingEffect> m_timingEffect;
-    /// @brief 创建必填，更新省略时沿用原值。
+    /// @brief 普通点创建必填；自定义曲线可从 f(0) 推导。
     std::optional<double> m_timingValue;
+    /// @brief 局部改动或清除插值，不覆盖所属事件的格式元数据。
+    std::optional<InterpolationEdit> m_interpolation;
     /// @brief 有值表示自动采样增删改，删除不含任何后态字段。
     std::optional<SampleEdit> m_sample;
     /// @brief 非空表示谱面级补丁，无物件 ID 可寻址。
@@ -501,6 +534,12 @@ struct EditPlan {
     std::optional<int> m_bgmTrackCount;
     /// @brief 有草稿物件操作时捕获并校验侧车组，含纯创建请求。
     std::optional<DraftBaseline> m_draft;
+    /// @brief 同批改红线后实际发生派生变化的既有拍域曲线。
+    /// @details 旧谱面可能没有主动选择的曲线条目，其状态仍依赖被编辑的 BPM。
+    /// 批次完成前不发布准备好的拍轴，依赖项在预览只以原时间点 ID 展示。
+    /// 与显式请求共用 BatchTimelineAction，以免撤销红线时仍显示后态函数。
+    /// @note 不占请求的操作下标，并在成功前随批次一次性复核。
+    std::vector<BatchTimelineAction::Entry> m_reboundCurves;
     /// @brief 仅有批注操作时捕获原条数，用于复核同批增删后的总容量。
     /// @note 没有批注操作时保持空 optional，不会在提交时触碰批注列表。
     /// 值为零则说明首次写入依赖空表基线。
@@ -992,12 +1031,118 @@ bool validTimingValue(TimingEffect effect, double value)
     return true;
 }
 
+/// @brief 校验曲线补丁的字段形状；最终范围、拍轴和函数在预览后段求值。
+/// @details 只读取公开的原生字段。解析不持锁，也不能从当前画布获取默认轴。
+/// 缺省定义可以用于新建，已有定义则在之后按字段合并。
+/// @warning 数学表达式只做文本形状检查，不能在捕获之前按猜测的拍长编译。
+/// @param value 明确提供的 interpolation 对象或清除标记。
+/// @param effect 起终值和可用轴受所属效果的既有领域规则限制。
+/// @param create 新建时不接受清除，也不能借用旧曲线的几何。
+/// @return 只含显式提供字段的补丁；不接受可从时间线推导的 beat_duration。
+std::expected<InterpolationEdit, const char*> parseInterpolationEdit(
+    const Json& value, TimingEffect effect, bool create)
+{
+    // STOP 是冻结脉冲。给它加插值会将单次等待转换成一串等待事件。
+    if ( effect == TimingEffect::STOP )
+        return std::unexpected("STOP does not support interpolation.");
+    if ( value.is_null() && !create )
+        return InterpolationEdit{ .m_clear = true };
+    if ( !value.is_object() || value.empty() )
+        return std::unexpected(
+            "Provide a non-empty interpolation object or null on update.");
+
+    InterpolationEdit edit;
+    // 计数验证所有键均已被识别，避免写入或静默忽略派生/内部字段。
+    std::size_t fields = 0;
+    for ( const auto& [key, member] :
+          { std::pair{ "duration", &InterpolationEdit::m_duration },
+            std::pair{ "end_value", &InterpolationEdit::m_endValue },
+            std::pair{ "samples_per_second",
+                       &InterpolationEdit::m_samples } } ) {
+        const auto property = value.find(key);
+        if ( property == value.end() ) continue;
+        if ( !property->is_number() || !std::isfinite(property->get<double>()) )
+            return std::unexpected(
+                "Interpolation duration, value and sample density must be "
+                "finite numbers.");
+        edit.*member = property->get<double>();
+        ++fields;
+    }
+    // 在进入拍轴和函数编译之前剔除不可用时长或不在领域内的显式终值。
+    if ( (edit.m_duration && *edit.m_duration < .001) ||
+         (edit.m_samples && *edit.m_samples <= 0) ||
+         (edit.m_endValue && !validTimingValue(effect, *edit.m_endValue)) )
+        return std::unexpected(
+            "Invalid interpolation duration, end value or sample density.");
+    if ( const auto curve = value.find("curve"); curve != value.end() ) {
+        // 先用宽表示验证无符号 JSON 整数，不能窄化为另一个合法枚举。
+        if ( !curve->is_number_integer() || curve->get<double>() < 0 ||
+             curve->get<double>() > static_cast<int>(TimingCurve::Custom) )
+            return std::unexpected("Unknown interpolation curve.");
+        edit.m_curve = static_cast<TimingCurve>(curve->get<int>());
+        ++fields;
+    }
+    if ( const auto control = value.find("control"); control != value.end() ) {
+        if ( !control->is_array() || control->size() != 4 )
+            return std::unexpected("control requires four coordinates.");
+        auto& points = edit.m_control.emplace();
+        // 控制点以 x1,y1,x2,y2 保存；横坐标顺序约束确保时间参数有唯一反解。
+        for ( std::size_t index = 0; index < points.size(); ++index ) {
+            const auto& item = (*control)[index];
+            if ( !item.is_number() || !std::isfinite(item.get<double>()) ||
+                 item.get<double>() < 0 || item.get<double>() > 1 )
+                return std::unexpected(
+                    "Control coordinates must be in [0, 1].");
+            points[index] = item.get<double>();
+        }
+        if ( points[0] > points[2] )
+            return std::unexpected("Control point times must be ordered.");
+        ++fields;
+    }
+    if ( value.contains("variable") ) {
+        const auto variable = text(value, "variable");
+        if ( variable != "time" && variable != "beat" )
+            return std::unexpected(
+                "Interpolation variable must be time or beat.");
+        edit.m_variable =
+            variable == "beat" ? TimingVariable::Beat : TimingVariable::Time;
+        ++fields;
+    }
+    if ( const auto step = value.find("beat_step"); step != value.end() ) {
+        // 分拍数量是分数，不通过取整或约分接受超出原生范围的成分。
+        if ( !step->is_array() || step->size() != 2 ||
+             !std::ranges::all_of(*step, [](const Json& part) {
+                 return part.is_number_integer() && part.get<double>() >= 1 &&
+                        part.get<double>() <= 65536;
+             }) )
+            return std::unexpected(
+                "beat_step requires two integers from 1 to 65536.");
+        edit.m_step =
+            std::array{ (*step)[0].get<int>(), (*step)[1].get<int>() };
+        ++fields;
+    }
+    if ( value.contains("function") ) {
+        edit.m_function = text(value, "function");
+        if ( edit.m_function.empty() ||
+             (edit.m_curve && *edit.m_curve != TimingCurve::Custom) )
+            return std::unexpected(
+                "function requires a non-empty custom expression.");
+        edit.m_curve = TimingCurve::Custom;
+        // 新公式可直接选中自定义曲线；调用方指定了其它曲线时不吞掉公式。
+        ++fields;
+    }
+    // 拍长是最终红线积分的派生量，即使读取接口返回它也不能作为编辑字段。
+    if ( fields != value.size() )
+        return std::unexpected("Unknown or derived interpolation field.");
+    return edit;
+}
+
 /// @brief 解析时间线的专有字段，动作、身份和关联值已通过公共校验。
 /// @details 拍位稍后按基线红线解释。更新未提供时间或值时沿用原字段。
-/// 已有曲线和格式属性由捕获的组件保留，输入仅接受普通事件字段。
+/// 曲线省略时沿用原值。局部补丁和清除均不会改写其它格式属性。
 /// @param value 已确定为对象的当前操作。
 /// @param op 已解析动作、类型及关联值的工作副本。
-/// @param create 没有可继承旧值时，位置和参数为必填。
+/// @param create 新点必须给出位置和参数，自定义函数可提供起值。
 /// @param identityFields 公共字段数量，用于拒绝时间线以外的输入。
 /// @return 可冻结的操作值，或用于指出首个无效操作的错误文字。
 std::expected<Operation, const char*> parseTimingFields(
@@ -1017,14 +1162,27 @@ std::expected<Operation, const char*> parseTimingFields(
                 "Invalid value for the requested timing effect.");
         op.m_timingValue = parameter->get<double>();
     }
-    // 未知字段或空更新都不能形成计划，派生拍号不能作为可写元数据送回。
-    if ( value.size() != identityFields + op.m_start.has_value() +
-                             op.m_timingValue.has_value() ||
-         (!op.m_start && !op.m_timingValue) ||
-         (create && (!op.m_start || !op.m_timingValue)) )
+    // 不能把 null 与字段缺省合并：前者撤去段占用，后者保留原有插值。
+    // 因此只有确实出现该键时才进入曲线补丁解析器。
+    if ( const auto curve = value.find("interpolation");
+         curve != value.end() ) {
+        auto parsed = parseInterpolationEdit(*curve, effect, create);
+        if ( !parsed ) return std::unexpected(parsed.error());
+        op.m_interpolation = std::move(*parsed);
+    }
+    // 未知字段或空更新不能形成计划。自定义函数可以直接提供新点的起值。
+    const auto fieldCount = op.m_start.has_value() +
+                            op.m_timingValue.has_value() +
+                            op.m_interpolation.has_value();
+    // 只允许显式给出的函数提供新点起值；普通预设没有可用于推导的 f(0)。
+    const bool definesStart =
+        op.m_timingValue ||
+        (op.m_interpolation && !op.m_interpolation->m_function.empty());
+    if ( value.size() != identityFields + fieldCount || fieldCount == 0 ||
+         (create && (!op.m_start || !definesStart)) )
         return std::unexpected(
-            "Create requires a timing position and value; update requires at "
-            "least one.");
+            "Create requires a position and a value or custom function; update "
+            "requires an editable field.");
     return op;
 }
 
@@ -1484,12 +1642,18 @@ std::optional<entt::entity> timingEntity(std::string_view id,
 /// @brief 仅供本次预览使用的时间线基线，已排除待替换事件。
 struct TimingBaseline {
     /// @brief 未被本批改变的范围，用于校验最终时间线。
+    /// @note 这些是秒域范围。绑定拍轴只改变派生密度，不会改变占用时间区间。
     std::vector<TimelinePlacement> m_placements;
-    /// @brief 目标含拍域曲线时才复制未变更的红线，供构建拍轴。
+    /// @brief 可能涉及拍域时才复制未变更的红线，供构建拍轴。
     std::vector<Timing> m_redLines;
+    /// @brief
+    /// 原红线将变化时捕获依赖曲线，防止组合出不可播放或不可保存的时间线。
+    /// @note 前态包含实体版本，后态在锁外准备；派生差异仍归入同一个历史动作。
+    std::vector<BatchTimelineAction::Entry> m_dependents;
 };
 
 /// @brief 查明是否需要按红线重新绑定指定效果的曲线自变量。
+/// @details 判定只读取轴类型；旧曲线的派生字段存在也不能跳过绑定。
 /// @param point 捕获的现有或已准备的时间线组件。
 /// @note 普通点和秒域曲线不复制拍轴源时间线。
 bool hasBeatCurve(const TimelineComponent& point)
@@ -1513,21 +1677,31 @@ Timing redLine(const TimelineComponent& point)
 
 /// @brief 捕获待修改事件和未动范围，用于锁外校验预计的最终时间线。
 /// @param plan 按请求顺序存储操作及最终复核用的实体身份。
+/// @param operations 与变更同序，供识别新建或由秒改为拍的曲线。
 /// @param registry 同一会话的时间线；只在尝试锁内借用。
 /// @param baseline 接收不变点的轻量区间及可能需要的原红线。
 /// @return 空值表示捕获完成；错误描述无效或重复的时间点身份。
 /// @details 更新和删除记录完整组件，但旧范围从新状态的冲突检查中排除。
 /// @warning 仅显式预览使用。至多扫描一次时间线范围，跳过纯音符批次。
-const char* captureTimingBaseline(EditPlan&             plan,
-                                  const entt::registry& registry,
-                                  TimingBaseline&       baseline)
+const char* captureTimingBaseline(EditPlan&                     plan,
+                                  const std::vector<Operation>& operations,
+                                  const entt::registry&         registry,
+                                  TimingBaseline&               baseline)
 {
     bool                             hasTiming     = false;
     bool                             needsBeatAxis = false;
+    bool                             editsRedLine  = false;
     std::unordered_set<entt::entity> replaced;
-    for ( auto& change : plan.m_changes ) {
+    for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
+        auto& change = plan.m_changes[index];
         if ( !change.m_timing ) continue;
         hasTiming = true;
+        editsRedLine |= change.m_timing->m_effect == TimingEffect::BPM;
+        // 红线删除也会改变后续 BPM，因此必须在看到删除项时捕获依赖项。
+        const auto& curve = operations[index].m_interpolation;
+        // 新建拍域曲线没有旧组件，仍需要同一基线的未改红线。
+        // 局部补丁未指定轴时在捕获前态后补查，普通点及秒域仍走原来的轻量检查。
+        needsBeatAxis |= curve && curve->m_variable == TimingVariable::Beat;
         if ( change.m_objectId.empty() ) continue;
         const auto  entity = timingEntity(change.m_objectId, plan.m_generation);
         const auto* point =
@@ -1553,10 +1727,15 @@ const char* captureTimingBaseline(EditPlan&             plan,
         // 剔除更新、删除的旧范围，即使该操作出现在请求末尾，也可腾出区间。
         if ( replaced.contains(entity) ) continue;
         const auto& point = view.get<const TimelineComponent>(entity);
-        // 普通范围查询只拷贝数值。只有编辑拍域曲线才需最终拍轴使用的红线。
+        // 普通范围查询只拷贝数值；改红线则同时留存未显式操作的拍域依赖项。
+        // 显式操作的曲线已从旧范围剔除，并在锁外按照其终态准备一次。
+        // 旧拍域只在红线有操作时保留整组件，以免普通秒域编辑复制无关函数。
         baseline.m_placements.push_back(timelinePlacement(point));
-        if ( needsBeatAxis && point.m_effect == TimingEffect::BPM )
+        if ( (needsBeatAxis || editsRedLine) &&
+             point.m_effect == TimingEffect::BPM )
             baseline.m_redLines.push_back(redLine(point));
+        if ( editsRedLine && hasBeatCurve(point) )
+            baseline.m_dependents.push_back({ entity, point, std::nullopt });
     }
     return nullptr;
 }
@@ -2111,8 +2290,8 @@ const char* captureBaseline(
     // 没有任何拍位输入时，不计算修改前的完整 BPM 分段。
     if ( needsTempo ) tempo = captureChartTempoPoints(ctx);
     // 三种领域从同一个修订捕获；例如同批红线变动迟于采样拍位解析生效。
-    if ( const auto* reason =
-             captureTimingBaseline(plan, ctx.timelineRegistry, timingBaseline) )
+    if ( const auto* reason = captureTimingBaseline(
+             plan, operations, ctx.timelineRegistry, timingBaseline) )
         return reason;
     if ( const auto* reason = captureSampleBaseline(plan, ctx, samplePreview) )
         return reason;
@@ -2439,80 +2618,253 @@ std::expected<SampleComponent, const char*> makeSampleAfter(
     return after;
 }
 
-/// @brief 仅应用可以通过协议修改的起点及参数，保留已有组件的曲线和元数据。
-/// @details 同一批次创建或更改的红线都不会改变其它操作的坐标解析基线。
-/// @param op 已解析的时间线创建或更新。
-/// @param change 一同捕获的效果类型和可能存在的前态。
-/// @param rows 修改前的 BPM 轨迹。
-/// @param fallbackBpm 向编辑器既有规则提供无红线时的节奏。
-/// @return 完整后态；位置不可用、参数非法或没有变化时为空。
-std::optional<TimelineComponent> makeTimingAfter(
+/// @brief 将曲线补丁合并到旧定义，保留事件其余数据。
+/// @pre 已解析所有给定字段的类型，旧组件（如有）与所属时间点来自同一基线。
+/// @note 时长改变不会以新公式的域覆盖旧值，旧缓存仍属于可撤销的前态。
+/// @details 新段使用域模型默认曲线和采样粒度。切换自变量时不能将派生的
+/// 秒采样密度当作新输入，也不能在秒域保留显式分拍。
+/// @param point 已设置所属效果与新起点的候选时间点。
+/// @param edit 提交的曲线补丁，清除时只移除 interpolation。
+/// @return 输入能够结合现有定义时为空；数学函数另在真实定义域编译。
+const char* applyInterpolationEdit(TimelineComponent&       point,
+                                   const InterpolationEdit& edit)
+{
+    if ( edit.m_clear ) {
+        // 不重建 ECS 时间点，便于同批新增其它事件后仍能用原身份查找或撤销。
+        point.m_interpolation.reset();
+        return nullptr;
+    }
+    const bool newCurve = !point.m_interpolation;
+    // 附着到普通点也算新段，需要定义时长；改单个字段只针对已存在的段。
+    if ( newCurve && !edit.m_duration )
+        return "A new interpolation requires duration.";
+    auto& curve =
+        newCurve ? point.m_interpolation.emplace() : *point.m_interpolation;
+    const auto previousVariable = curve.m_variable;
+    // 轴可在任一个局部补丁里变化，密度约束必须按这个合并结果验证。
+    if ( edit.m_variable ) curve.m_variable = *edit.m_variable;
+    const bool beat = curve.m_variable == TimingVariable::Beat;
+    // 红线曲线定义的是节拍映射本身。以它自己的拍位为参数会产生循环依赖。
+    if ( beat && point.m_effect == TimingEffect::BPM )
+        return "BPM interpolation only supports the time axis.";
+    if ( (beat && edit.m_samples) || (!beat && edit.m_step) )
+        return "Use beat_step for beat interpolation or samples_per_second for "
+               "time interpolation.";
+    // 由拍回到秒时使用普通秒域默认值，除非本批显式提供了新的密度。
+    if ( !beat && previousVariable == TimingVariable::Beat ) {
+        const TimingInterpolation defaults;
+        curve.m_samplesPerSecond = defaults.m_samplesPerSecond;
+        // 秒域不持有未使用的拍轴和分拍；日后再切到拍域使用明确的输入或默认值。
+        curve.m_beatNumerator   = defaults.m_beatNumerator;
+        curve.m_beatDenominator = defaults.m_beatDenominator;
+        curve.m_beatDuration    = defaults.m_beatDuration;
+        curve.m_beatAxis.reset();
+    }
+    if ( edit.m_duration ) curve.m_duration = *edit.m_duration;
+    if ( edit.m_endValue ) curve.m_endValue = *edit.m_endValue;
+    if ( edit.m_samples ) curve.m_samplesPerSecond = *edit.m_samples;
+    if ( edit.m_curve ) curve.m_curve = *edit.m_curve;
+    if ( edit.m_step ) {
+        // 存储原分数，拍域绑定器以此计算全段采样数和展示用平均密度。
+        curve.m_beatNumerator   = (*edit.m_step)[0];
+        curve.m_beatDenominator = (*edit.m_step)[1];
+    }
+    if ( edit.m_control ) {
+        // 只有明确指定控制点才覆盖，切换预设也保留已输入的控制形状。
+        std::tie(curve.m_controlX1,
+                 curve.m_controlY1,
+                 curve.m_controlX2,
+                 curve.m_controlY2) = std::tie((*edit.m_control)[0],
+                                               (*edit.m_control)[1],
+                                               (*edit.m_control)[2],
+                                               (*edit.m_control)[3]);
+    }
+    // 自定义函数另从冻结旧值或请求取源式。拍轴绑定不能先拿旧式验新范围，
+    // 否则同批替换为合法公式之前，旧公式可能已在延长后的定义域失效。
+    curve.m_function.reset();
+    if ( newCurve && curve.m_curve != TimingCurve::Custom && !edit.m_endValue )
+        return "A new preset interpolation requires end_value.";
+    return nullptr;
+}
+
+/// @brief 在已确定的秒域或拍域上准备自定义函数并校验所属效果。
+/// @warning 显式预览在会话锁外调用。有界数学编译会构造积分缓存。
+/// @pre 拍曲线已用最终 BPM 算出真实定义域；秒曲线使用实际时长。
+/// @details 无曲线补丁时按原行为校验显式起值。修改曲线时端值由公式推导，
+/// 用户显式提供的起终值是断言，仍须通过原生允许的数值误差检查。
+/// @param point 应用了坐标、曲线字段和必要拍轴的候选组件。
+/// @param op 只借用本次请求的显式字段。
+/// @param before 冻结的旧组件，用于继承源式或字节码。
+/// @return 成功为空，否则是公式或段定义错误。
+std::string validateTimingCurve(TimelineComponent& point, const Operation& op,
+                                const std::optional<TimelineComponent>& before)
+{
+    if ( !point.m_interpolation ) return {};
+    auto& curve = *point.m_interpolation;
+    if ( op.m_interpolation && curve.m_curve == TimingCurve::Custom ) {
+        // 采用调用方给出的函数式，省略时仅从现有自定义函数继承。
+        // 源文本来自请求或持有原组件的计划，不借用后面会被替换的函数缓存。
+        auto                  expression = op.m_interpolation->m_function;
+        const TimingFunction* old =
+            before && before->m_interpolation
+                ? before->m_interpolation->m_function.get()
+                : nullptr;
+        if ( expression.empty() && old )
+            expression = timingFunctionExpression(*old);
+        if ( expression.empty() )
+            return "Custom interpolation requires function.";
+        const double domain = timingInterpolationVariableDuration(curve);
+        // 函数中 t 的单位就是这个域，不能用某个固定 Hz 推导替代。
+        // 单改密度或控制参数时复用已验证的不可变函数，避免无谓重新积分。
+        if ( old && timingFunctionDuration(*old) == domain &&
+             timingFunctionExpression(*old) == expression ) {
+            curve.m_function = before->m_interpolation->m_function;
+            point.m_value    = evaluateTimingFunction(*old, 0);
+            curve.m_endValue = evaluateTimingFunction(*old, domain);
+        } else {
+            std::string error;
+            if ( !setTimingInterpolationFunction(
+                     curve, expression, point.m_value, error) )
+                return "Invalid timing function: " + error;
+        }
+        // 有显式起值时把它交给原生比较器。保留匹配的原文本精度，
+        // 不悄悄把冲突输入改写成编译器计算的端值。
+        if ( op.m_timingValue ) point.m_value = *op.m_timingValue;
+        // 对终值也使用相同的原生容差。旧终值不应约束新的时长或函数定义域。
+        if ( op.m_interpolation->m_endValue )
+            curve.m_endValue = *op.m_interpolation->m_endValue;
+    }
+    // 校验原生采样预算、完整函数域及端值约束，不依靠曲线离散抽样判断。
+    if ( !validTimingValue(point.m_effect, point.m_value) ||
+         !isValidTimingInterpolation(curve, point.m_effect, point.m_value) )
+        return "Invalid interpolation range, sampling budget or function "
+               "endpoints.";
+    return {};
+}
+
+/// @brief 解析候选时间点范围，秒域曲线立即准备，拍域等待本批最终红线。
+/// @details BPM 本身只支持秒域，所以构建其完整定义不需要任何回填顺序。
+/// 此阶段还不判断无变化：派生拍长变化只能在整批红线准备好后比较。
+/// @param op 已过形状检查的时间点创建或更新。
+/// @param change 保存既有时间点前态和所属效果。
+/// @param rows 编辑前的节拍投影，说明调用方提供的起始拍位。
+/// @param fallbackBpm 首选节奏，供无红线谱面定位。
+/// @return 可参与重叠验证的候选组件，或无效字段的具体原因。
+std::expected<TimelineComponent, std::string> makeTimingAfter(
     const Operation& op, const TimingChange& change,
     const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm)
 {
-    // 更新从原生组件复制，来源格式字段、曲线类型及单位随值保留。
+    // 更新从原生组件复制，来源格式字段及未被触及的曲线定义按值保留。
     auto after     = change.m_before.value_or(TimelineComponent{});
     after.m_effect = change.m_effect;
     if ( op.m_timingValue ) after.m_value = *op.m_timingValue;
-    // 时间和参数各自独立，单改起值不会移动点或缩短曲线。
     if ( op.m_start ) {
         const auto time = resolveEditPosition(*op.m_start, rows, fallbackBpm);
-        if ( !time ) return std::nullopt;
+        if ( !time ) return std::unexpected("Invalid timing position.");
         after.m_timestamp = *time;
     }
-    // 先验证单个事件及其曲线终点，再与批次最终状态做区间检查。
+    if ( op.m_interpolation )
+        if ( const auto* reason =
+                 applyInterpolationEdit(after, *op.m_interpolation) )
+            return std::unexpected(reason);
+    // 先判断实际秒域范围再编译函数，极端浮点时间不能把段首和段尾合并。
     const auto placement = timelinePlacement(after);
+    // 普通负时间点可用于音频原点之前的红线。曲线的起止必须在可积分区间，
+    // 不能因移动到负时间而静默退化成一个普通点。
     if ( !validTimingSeconds(placement.m_start) ||
          !validTimingSeconds(placement.m_end) ||
-         !validTimingValue(after.m_effect, after.m_value) ||
          (after.m_interpolation &&
-          (placement.m_start < 0 ||
-           !isValidTimingInterpolation(
-               *after.m_interpolation, after.m_effect, after.m_value))) )
-        return std::nullopt;
-    // 所提供的字段可能恰好等于原值，空操作不应制造新的撤销记录。
-    if ( change.m_before && change.m_before->m_timestamp == after.m_timestamp &&
-         change.m_before->m_value == after.m_value )
-        return std::nullopt;
+          (placement.m_start < 0 || placement.m_end <= placement.m_start)) )
+        return std::unexpected("Invalid timing or interpolation time range.");
+    // 没有曲线的时间点继续应用普通值规则。清除旧段也不得留下非法起值。
+    if ( !after.m_interpolation &&
+         !validTimingValue(after.m_effect, after.m_value) )
+        return std::unexpected(
+            "Invalid value for the requested timing effect.");
+    // 秒域包括 BPM 上的自定义函数，必须先准备有效红线，供后续的拍轴建立。
+    if ( !hasBeatCurve(after) )
+        if ( auto error = validateTimingCurve(after, op, change.m_before);
+             !error.empty() )
+            return std::unexpected(std::move(error));
     return after;
 }
 
-/// @brief 使用修改后的红线为本批变更的拍域曲线准备后态。
-/// @param plan 所有点已经换算到绝对秒，保留原请求下标。
-/// @param redLines 未被更新或删除的旧红线，追加本批中新建或修改的红线。
-/// @param fallbackBpm 没有红线时沿用谱面首选节奏。
-/// @return 失败曲线的操作下标；成功时每条被编辑的曲线已可直接写入历史。
-/// @note 输入拍位仍由修改前红线解释。这里重算的是效果曲线从新起点展开时
-/// 的拍域、采样密度和必要的自定义函数，事件本身保持已冻结的绝对秒数。
-std::optional<std::size_t> prepareTimingBeatCurves(
-    EditPlan& plan, std::vector<Timing>& redLines, double fallbackBpm)
+/// @brief 使用整批最终红线准备写入的拍域曲线，包括未显式修改的依赖项。
+/// @warning 显式预览才按曲线绑定；先用轻量范围拒绝重叠，再进行较贵的轴积分。
+/// @details 创建、修改和删除红线都作用在同一最终集合上，不依赖请求顺序。
+/// 已经存在的拍域曲线在新轴不可用时必须阻止整个批次，否则原生保存可能失败。
+/// @param plan 保存已按绝对秒求值的事件；曲线缓存由计划拥有。
+/// @param operations 与变化同序的输入，用于自定义函数及显式端值。
+/// @param baseline 只含不变的原红线与待复核的既有拍域依赖。
+/// @param fallbackBpm 无红线时的谱面首选节奏。
+/// @return 为空表示所有拍域均可提交，否则是保留请求下标或相关 timingId 的诊断。
+/// @note 输入拍位仍由编辑前红线解释，只在这里根据后态决定段内拍数和分拍密度。
+/// 发生重绑的依赖项仍按原实体复核，不允许此阶段分配新时间点身份。
+std::optional<Json> prepareTimingBeatCurves(
+    EditPlan& plan, const std::vector<Operation>& operations,
+    TimingBaseline& baseline, double fallbackBpm)
 {
-    // 没有改变拍域曲线时不构建拍轴；正常 BPM 写入仍由既有播放缓存消费。
-    if ( !std::ranges::any_of(plan.m_changes, [](const Change& change) {
+    // 不变的 BPM 已在锁内冻结。被替换红线只从本批完整的后态追加。
+    // 本轮只需要 redline 的起值、位置和时长，格式元数据不影响拍积分。
+    // 改动属于普通点、秒域曲线、拍域曲线中的哪一类，以合并后的组件判定。
+    if ( baseline.m_dependents.empty() &&
+         !std::ranges::any_of(plan.m_changes, [](const Change& change) {
              return change.m_timing && change.m_timing->m_after &&
                     hasBeatCurve(*change.m_timing->m_after);
          }) )
         return std::nullopt;
-    for ( const auto& change : plan.m_changes ) {
-        // 变更红线的旧值已排除，只向效果曲线提供将实际应用的红线。
+    for ( const auto& change : plan.m_changes )
         if ( change.m_timing && change.m_timing->m_after &&
              change.m_timing->m_effect == TimingEffect::BPM )
-            redLines.push_back(redLine(*change.m_timing->m_after));
-    }
+            baseline.m_redLines.push_back(redLine(*change.m_timing->m_after));
     for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
         auto& change = plan.m_changes[index];
         if ( !change.m_timing || !change.m_timing->m_after ) continue;
         auto& point = *change.m_timing->m_after;
         if ( !hasBeatCurve(point) ) continue;
-        // 领域绑定器会检查采样预算和自定义函数定义域。失败时拒绝整个计划，
-        // 以免在播放缓存重建时才因无效后态而丢弃本次修改。
+        // 绑定会先校验整段拍数和分拍预算。显式新公式只有在最终定义域确定后才编译，
+        // 避免将预览基线的计算结果混进本次提交。
         if ( !bindTimingInterpolationBeatAxis(*point.m_interpolation,
                                               point.m_timestamp,
-                                              redLines,
+                                              baseline.m_redLines,
+                                              fallbackBpm) )
+            return Json{
+                { "error",
+                  "Cannot bind interpolation to the resulting BPM timeline." },
+                { "index", change.m_requestIndex }
+            };
+        if ( auto error = validateTimingCurve(
+                 point, operations[index], change.m_timing->m_before);
+             !error.empty() )
+            return Json{ { "error", std::move(error) },
+                         { "index", change.m_requestIndex } };
+    }
+    // 仅校验受 BPM 编辑影响的旧拍域。若新 BPM 使旧公式超出定义域或分拍超预算，
+    // 预览直接指出依赖曲线，允许使用同一批调整或清除它。
+    for ( auto& entry : baseline.m_dependents ) {
+        // 依赖项只受到轴变化，源函数、曲线形状和起始位置均维持旧状态。
+        // 以副本绑定，即使后续另一条曲线失败，已准备的前几个项也没有写入会话。
+        auto point = *entry.before;
+        if ( !bindTimingInterpolationBeatAxis(*point.m_interpolation,
+                                              point.m_timestamp,
+                                              baseline.m_redLines,
                                               fallbackBpm) ||
              !isValidTimingInterpolation(
                  *point.m_interpolation, point.m_effect, point.m_value) )
-            return index;
+            return Json{ { "error",
+                           "The resulting BPM timeline invalidates an existing "
+                           "beat interpolation." },
+                         { "timingId",
+                           Editor::chartTimingId(
+                               plan.m_generation,
+                               entt::to_integral(entry.entity)) } };
+        // 派生字段无变化时不产生日志或历史项；播放缓存会沿用脏标记重新构建积分映射。
+        // 比较独立的序列化语义，不用新建立的积分缓存地址判断是否发生编辑。
+        // 有变化时保留完整旧组件，回退时不能按已经修改的 BPM 反推旧拍长。
+        if ( point.m_interpolation != entry.before->m_interpolation ) {
+            entry.after = std::move(point);
+            plan.m_reboundCurves.push_back(std::move(entry));
+        }
     }
     return std::nullopt;
 }
@@ -3509,14 +3861,11 @@ Json previewChartEdit(const Json& args)
         }
         if ( auto& timing = change.m_timing ) {
             if ( !op.m_delete ) {
-                timing->m_after =
-                    makeTimingAfter(op, *timing, rows, fallbackBpm);
-                if ( !timing->m_after )
-                    return {
-                        { "error",
-                          "Invalid or unchanged timing geometry or value." },
-                        { "index", op.m_requestIndex }
-                    };
+                auto after = makeTimingAfter(op, *timing, rows, fallbackBpm);
+                if ( !after )
+                    return { { "error", std::move(after.error()) },
+                             { "index", op.m_requestIndex } };
+                timing->m_after      = std::move(*after);
                 const auto placement = timelinePlacement(*timing->m_after);
                 // placements 仅含不变的旧点和先前操作的新点。所有被移动或删除的
                 // 旧区间都已排除，允许一次迁移相邻事件，也不会由 JSON
@@ -3593,14 +3942,20 @@ Json previewChartEdit(const Json& args)
     // 复制始终产生新对象，只有每项都是原地无变化时才拒绝整个计划。
     if ( std::ranges::all_of(plan->m_changes, &Change::m_unchanged) )
         return fail("No objects would change.");
-    // 所有后态确定后才绑定最终拍轴，旧状态保持原来的采样定义以供撤销。
-    if ( const auto bad = prepareTimingBeatCurves(
-             *plan, timingBaseline.m_redLines, fallbackBpm) )
-        return {
-            { "error",
-              "Cannot rebind a timing curve to the resulting BPM timeline." },
-            { "index", plan->m_changes[*bad].m_requestIndex }
-        };
+    // 拍域派生值必须在最终红线就绪后检查；早做相等比较会误判轴迁移为无变化。
+    if ( auto error = prepareTimingBeatCurves(
+             *plan, parsed, timingBaseline, fallbackBpm) )
+        return std::move(*error);
+    // 先求得最终派生值，再复用提交比较器检测内容完全相同的显式修改。
+    // 比较不依赖函数缓存地址，重编译相同源式也不会产生一条空撤销。
+    for ( const auto& change : plan->m_changes ) {
+        if ( change.m_timing && change.m_timing->m_before &&
+             change.m_timing->m_after &&
+             matchesTiming(*change.m_timing->m_after,
+                           *change.m_timing->m_before) )
+            return { { "error", "Unchanged timing update." },
+                     { "index", change.m_requestIndex } };
+    }
 
     // 红线、几何和采样已全部求值，可以确定本批最后实际占用的列。
     auto layout = completeSettingsPreview(*plan);
@@ -3679,6 +4034,17 @@ Json previewChartEdit(const Json& args)
             { "baseRevision", plan->m_revision },
             { "changes", std::move(diff) }
         };
+    auto rebound = Json::array();
+    // 这些条目没有请求下标，若作为通常的修改条目回显会干扰客户端关联 ref。
+    // 预览独立公开，已有 timingId 不被重新分配。
+    // before/after 使用时间线查询的结构，可以直接看到派生拍长与终值的差异。
+    for ( const auto& entry : plan->m_reboundCurves )
+        rebound.push_back(
+            { { "timingId",
+                Editor::chartTimingId(plan->m_generation,
+                                      entt::to_integral(entry.entity)) },
+              { "before", timingJson(entry.before) },
+              { "after", timingJson(entry.after) } });
     // 只有可提交计划入有界目录；影响列表已转交给预览响应。
     // 执行只需要安全结论、复核基线和绝对轨迁移表，不需要再次编码阻断诊断。
     if ( plan->m_settings ) plan->m_settings->m_impacts.clear();
@@ -3687,6 +4053,7 @@ Json previewChartEdit(const Json& args)
                  { "planId", plan->m_id },
                  { "baseRevision", plan->m_revision },
                  { "changes", std::move(diff) } };
+    if ( !rebound.empty() ) result["reboundCurves"] = std::move(rebound);
     // 新轨由采样动作加入同一条历史，预览同时公开这项布局变化。
     // 轨数是整批聚合值，不能从任意一条采样的前后态推断它是否会变化。
     if ( plan->m_bgmTrackCount && bgmTracksAfter != *plan->m_bgmTrackCount &&
@@ -4380,6 +4747,18 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         }
     }
 
+    // 依赖曲线虽没有独立请求下标，与显式时间线改动共享原子复核和历史。
+    // 复核失败时任何其他领域的条目都尚未执行，也没有预留新实体。
+    for ( const auto& entry : plan.m_reboundCurves ) {
+        const auto* point =
+            ctx.timelineRegistry.try_get<const TimelineComponent>(entry.entity);
+        if ( !point || !matchesTiming(*point, *entry.before) ) {
+            plan.finish(EditState::Conflict,
+                        "A dependent timing curve changed after preview.");
+            return;
+        }
+    }
+
     // 全部验证后才建立动作快照，新建实体先分配空句柄以便从动作后读取真实 ID。
     // 更新从当前完整组件复制，只修改几何；删除记录选中状态供撤销准确恢复。
     // 动作接受父和子混合的条目序列；根对象占用的下标不同于回执中的操作下标。
@@ -4389,8 +4768,10 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     entries.reserve(plan.m_changes.size());
     auto noteFlags = BeatmapMutationFlags::None;
     // 分别沿用编辑器原有批量动作的快照与注册表信号，由同一个栈条目拥有。
-    std::vector<BatchTimelineAction::Entry> timingEntries;
-    std::vector<BatchSampleAction::Entry>   sampleEntries;
+    // 包含由 BPM 驱动的派生更新，撤销整批时同样复原其准备好的拍域。
+    // 同一个时间线动作最终才同步到谱面和渲染缓存，两种条目不会被分次发布。
+    auto                                  timingEntries = plan.m_reboundCurves;
+    std::vector<BatchSampleAction::Entry> sampleEntries;
     // 为各注册表单独收集条目，允许相同实体槽序号在不同领域中同时存在。
     std::vector<std::pair<std::size_t, entt::entity>> created;
     // 预留全操作下标空间，实际 ID 在身份由动作生成之后写入相同下标。

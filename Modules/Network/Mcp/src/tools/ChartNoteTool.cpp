@@ -4,6 +4,7 @@
 #include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/note/Note.h"
 #include "mmm/timing/BpmNormalization.h"
+#include "mmm/timing/TimingInterpolation.h"
 
 #include <nlohmann/json.hpp>
 
@@ -258,6 +259,13 @@ public:
                     properties[value] = bpm    ? bpmValue
                                         : stop ? stopValue
                                                : number;
+                    // STOP 是离散等待；其变体完全不提供插值字段。
+                    // 可插值的效果仍使用原有起值键；不把分拍或端点挪到顶层。
+                    // 删除变体不进入几何分支，只需时间点 ID；清除曲线则是更新。
+                    // 红线端值使用和起值相同的规范化区间。
+                    if ( !stop )
+                        properties["interpolation"] =
+                            interpolationSchema(properties[value], bpm, create);
                 } else {
                     properties["lane"] = track;
                 }
@@ -282,7 +290,26 @@ public:
                 if ( create ) {
                     // create 时没有可继承的旧值。update
                     // 仍可省略终端以移动已有几何。
-                    required.push_back(timing ? value : "lane");
+                    if ( timing && !stop ) {
+                        // 自定义曲线可以推导 f(0)，普通过程仍必须显式提供起值。
+                        // 这里使用 anyOf，以便兼容显式起值和公式并存的请求；
+                        // 域层负责确认两者给出的 f(0) 一致。
+                        rules.push_back(
+                            { { "anyOf",
+                                Json::array(
+                                    { { { "required",
+                                          Json::array({ value }) } },
+                                      { { "required",
+                                          Json::array({ "interpolation" }) },
+                                        { "properties",
+                                          { { "interpolation",
+                                              { { "required",
+                                                  Json::array(
+                                                      { "functio"
+                                                        "n" }) } } } } } } }) } });
+                    } else {
+                        required.push_back(timing ? value : "lane");
+                    }
                     if ( flick ) required.push_back("endLane");
                     if ( polyline ) required.push_back("segments");
                 } else {
@@ -745,6 +772,76 @@ private:
                    { { "required", Json::array({ seconds, beat }) } } } };
     }
 
+    /// @brief 声明时间线插值补丁的工具参数形状。
+    /// @details 新建时间点和给既有点附加曲线共用字段名称；状态依赖的必填项
+    /// 由当前曲线是否存在决定，不能强制所有 update 重复传整个曲线。
+    /// 数字枚举和默认值与查出的原生结构对应，便于客户端局部回写。
+    /// 发现不暴露数学缓存或已派生的拍长，避免旧返回值覆盖同批红线的结果。
+    /// @param endValue 所属效果的数值 schema，BPM 终值仍在红线范围内。
+    /// @param bpm 红线只允许秒域，不依赖自己的拍位。
+    /// @param create 新曲线须声明长度和终值或函数；更新允许部分字段或 null。
+    /// @return 仅含实际可编辑字段的 schema，派生拍长始终由后态红线积分。
+    /// @note 更新是否给普通点附着新曲线取决于现有状态，由预览复核。
+    static Json interpolationSchema(const Json& endValue, bool bpm, bool create)
+    {
+        const Json unit{ { "type", "number" },
+                         { "minimum", 0 },
+                         { "maximum", 1 } };
+        // 数值曲线编号和数组顺序与 chart_timeline 及原生存储一致。
+        // 秒域的采样参数是导出频度而非动画速度；拍域采用有理分拍，两者不能混用。
+        // 是否符合总采样预算要结合段长与 BPM，对只改一个字段的请求也一样。
+        // 贝塞尔控制的数值界限可以在发现阶段公布，横坐标顺序由域层验证。
+        // 自定义函数是解释 t 的数学表达式，文本域不能代替模型编译与端值校验。
+        Json fields{
+            { "duration", { { "type", "number" }, { "minimum", .001 } } },
+            { "end_value", endValue },
+            { "samples_per_second",
+              { { "type", "number" }, { "exclusiveMinimum", 0 } } },
+            { "curve",
+              { { "type", "integer" },
+                { "minimum", 0 },
+                { "maximum", static_cast<int>(TimingCurve::Custom) } } },
+            { "control",
+              { { "type", "array" },
+                { "minItems", 4 },
+                { "maxItems", 4 },
+                { "items", unit } } },
+            { "function", { { "type", "string" }, { "minLength", 1 } } },
+            { "variable",
+              bpm ? Json{ { "const", "time" } }
+                  : Json{ { "enum", Json::array({ "time", "beat" }) } } }
+        };
+        if ( !bpm ) {
+            // 分拍由成对的正整数表达。每秒密度和分拍是否适用于最终轴由域层检查。
+            fields["beat_step"] = { { "type", "array" },
+                                    { "minItems", 2 },
+                                    { "maxItems", 2 },
+                                    { "items",
+                                      { { "type", "integer" },
+                                        { "minimum", 1 },
+                                        { "maximum", 65536 } } } };
+        }
+        Json patch{ { "type", "object" },
+                    { "minProperties", 1 },
+                    { "properties", std::move(fields) },
+                    { "additionalProperties", false } };
+        // null 只用于更新：释放区间但保留拥有曲线的原时间点及其身份。
+        // 普通更新可在同一个操作里移动时间点、修改起值或设置曲线，
+        // null 分支只清除插值自身，动作字段仍由外层各效果的变体约束。
+        if ( !create )
+            return { { "oneOf",
+                       Json::array({ std::move(patch),
+                                     Json{ { "type", "null" } } }) } };
+        // 新建明确指定段长；公式可为终值提供来源，使它无需重复声明。
+        // 只清除曲线时禁止新建变体的 null，以免产生一个没有曲线的意外事件。
+        // 普通预设没有公式推导，应使用与所属效果单位一致的显式终值。
+        patch["required"] = Json::array({ "duration" });
+        patch["anyOf"] =
+            Json::array({ { { "required", Json::array({ "end_value" }) } },
+                          { { "required", Json::array({ "function" }) } } });
+        return patch;
+    }
+
     /// @brief 声明折线路径的两种端点及允许保留的已有段身份。
     /// @param create 新建根物件时没有可用的旧段 ID。
     /// @param lane 玩家轨索引的 schema，实际谱面的上限由领域服务确定。
@@ -851,10 +948,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
             "edit_preview",
             "Preview one mixed batch of player and draft note edits, object "
             "transforms, chart annotations, object properties, automatic BGM "
-            "samples, "
-            "timing and chart settings. Preview reports objects affected by "
-            "track "
-            "reductions. "
+            "samples, timing points and interpolation, and chart settings. "
+            "Preview reports objects affected by track reductions. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",
             EditToolKind::Preview,
