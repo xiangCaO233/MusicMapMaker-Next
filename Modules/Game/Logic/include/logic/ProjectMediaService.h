@@ -42,6 +42,8 @@ struct ChartSettingsSnapshot {
     std::string m_generation;
     /// @brief 关闭谱面只读文件，不提供可提交的基线修订。
     std::optional<std::uint64_t> m_revision;
+    /// @brief 实时会话的项目草稿轨数，不从原生谱面文件推断。
+    std::optional<int> m_draftLaneCount;
     /// @brief 通用设置。
     BaseMapMeta m_base;
     /// @brief 来源专有字段。

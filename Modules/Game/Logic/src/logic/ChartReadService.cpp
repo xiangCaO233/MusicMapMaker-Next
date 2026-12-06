@@ -435,8 +435,10 @@ std::optional<ChartSettingsSnapshot> captureChartSettings(
     result.m_chartId    = entry->cameraId;
     result.m_generation = std::to_string(generationFor(context.currentBeatmap));
     result.m_revision   = context.actionStack.captureSaveRevision();
-    result.m_base       = context.currentBeatmap->m_baseMapMetadata;
-    result.m_extra      = context.currentBeatmap->m_metadata;
+    // 草稿来自项目侧车。读取与其它轨数使用同一次会话快照，避免把玩家键数当作草稿宽度。
+    result.m_draftLaneCount = context.draftTrackCount;
+    result.m_base           = context.currentBeatmap->m_baseMapMetadata;
+    result.m_extra          = context.currentBeatmap->m_metadata;
     // 使用会话的当前轨道配置和 ECS 引用，保留偏移与锚点的独立语义。
     result.m_base.track_count     = context.trackCount;
     result.m_base.bgm_track_count = context.bgmTrackCount;

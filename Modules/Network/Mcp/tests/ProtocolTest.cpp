@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 35 ||
+         variants.size() != 36 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -391,6 +391,20 @@ int verifyChartEditTools()
          sampleDelete["properties"]["op"]["const"] != "sample.delete" ||
          sampleDelete["required"] != Json::array({ "op", "sampleId" }) ||
          sampleDelete["properties"].contains("resourceId") )
+        return 54;
+    // 谱面设置通过外层基线定位，操作内不接受物件标识或另一个谱面 ID。
+    // 三个域的零值规则不同，BGM 可清空而草稿至少保留一轨。
+    // 写入必须带至少一个明确字段，也能在同一补丁里填齐所有设置。
+    // 保持既有操作在发现列表的次序，设置变体只追加到枚举尾部。
+    const auto& chartUpdate = variants[35];
+    const auto& fields      = chartUpdate["properties"];
+    if ( fields["op"]["const"] != "chart.update" ||
+         fields["difficulty"]["type"] != "string" ||
+         fields["playerLaneCount"]["maximum"] != 32 ||
+         fields["bgmLaneCount"]["minimum"] != 0 ||
+         fields["draftLaneCount"]["minimum"] != 1 ||
+         chartUpdate["required"] != Json::array({ "op" }) ||
+         chartUpdate["anyOf"].size() != 6 || fields.contains("chartId") )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

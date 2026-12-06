@@ -26,6 +26,7 @@
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ChartRead.h"
 #include "mmm/editor/ChartTimeline.h"
+#include "mmm/metadata/BaseMapMeta.h"
 #include "mmm/note/Note.h"
 #include "mmm/project/AudioResource.h"
 #include "mmm/project/AudioTrackType.h"
@@ -183,6 +184,19 @@ struct SampleEdit {
     std::optional<float> m_volume;
 };
 
+/// @brief chart.update 可填写的文本和三个独立轨道域。
+/// @details 文本暂借请求，冻结后使用拥有所有权的值。数量不相加成为一个总轨数。
+/// 各字段独立区分缺省与显式零值，尤其是未填写 BGM 数量和清空 BGM 区。
+/// 这里只借用 JSON 文本，不能让运行线程从原请求回填元数据。
+struct SettingsEdit {
+    std::optional<std::string_view> m_title;       ///< 谱面歌曲标题。
+    std::optional<std::string_view> m_author;      ///< 谱面作者。
+    std::optional<std::string_view> m_difficulty;  ///< 原生 version 难度标签。
+    std::optional<int>              m_player;      ///< 玩家轨道数。
+    std::optional<int>              m_bgm;         ///< BGM 轨道数，可为零。
+    std::optional<int>              m_draft;       ///< 持久草稿轨道数。
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -214,6 +228,8 @@ struct Operation {
     std::optional<double> m_timingValue;
     /// @brief 有值表示自动采样增删改，删除不含任何后态字段。
     std::optional<SampleEdit> m_sample;
+    /// @brief 非空表示谱面级补丁，无物件 ID 可寻址。
+    std::optional<SettingsEdit> m_settings;
     /// @brief 批量变换已展开为按源物件寻址的操作。
     std::optional<Transform> m_transform;
     /// @brief 同一根的各项目标汇入一个动作，避免更新子段时相互覆盖。
@@ -247,6 +263,54 @@ struct SampleChange {
     std::optional<SampleComponent> m_before;
     /// @brief 删除仅有前态；创建与更新均使用同一个已冻结的后态。
     std::optional<SampleComponent> m_after;
+};
+
+/// @brief 和谱面设置查询相同的一组可撤销值。
+/// @details 标题 Unicode 值若原来只是标题镜像，可随标题同步；单独的译名保留。
+/// 不复制路径、主音频绑定、引用或整个 BaseMapMeta，避免历史覆盖无关设置。
+/// 文本和数量都是会话真实值；磁盘元数据中的轨数可能尚未同步。
+/// 批注、项目资源指针和显示名称不属于这一组字段，保存器处理它们的既有生命周期。
+struct SettingsValues {
+    std::string m_title;         ///< 标准歌曲标题。
+    std::string m_titleUnicode;  ///< 现有 Unicode 标题。
+    std::string m_author;        ///< 作者。
+    std::string m_difficulty;    ///< 难度标签。
+    int         m_player{};      ///< 玩家轨道数。
+    int         m_bgm{};         ///< BGM 轨道数。
+    int         m_draft{};       ///< 项目草稿轨道数。
+    /// @brief 用真实字段值比对修订外变化。
+    bool operator==(const SettingsValues&) const = default;
+};
+
+/// @brief 区别三个互不重叠的轨道域及其公开坐标。
+enum class LaneArea { Player, Bgm, Draft };
+
+/// @brief 一个根物件对缩轨的影响，不重复报告折线投影。
+/// @details 只收集违反目标域的轨号，足以诊断横段末端和被删除的草稿左侧边界。
+/// BGM 轨使用区内索引；草稿沿用持久化转换后的实际负轨。
+struct LaneImpact {
+    LaneArea         m_area;    ///< 用于区分正式物件、自动采样、草稿的域。
+    std::string      m_id;      ///< 稳定 ID，草稿只用于诊断。
+    std::string_view m_type;    ///< 物件类型，不借用会话字符串。
+    double           m_time{};  ///< 锚点源秒，用来定位重合物件。
+    std::vector<std::int64_t> m_lanes;  ///< 移除区中的实际轨道。
+};
+
+/// @brief 冻结谱面级参数及其对 ECS 对象的影响。
+/// @details 采样迁移表只记录玩家宽度变化时受影响的绝对轨号；
+/// 唯一可写的草稿内容仍由项目服务维护，独立版本必须在提交时复核。
+/// 原占用的轨道信息只活到预览回包，执行只借助修订和已冻结的迁移表。
+/// 迁移表按实体保存绝对前后轨号，不能按时间或音频资源反查重合采样。
+struct SettingsChange {
+    SettingsValues m_before;           ///< 同一会话修订的完整旧值。
+    SettingsValues m_after;            ///< 用户指定字段覆盖后的最终值。
+    std::uint64_t  m_draftRevision{};  ///< 共享草稿组在捕获时的版本。
+    bool           m_bgmExplicit{};    ///< 本批显式指定的最终 BGM
+                                       ///< 宽度优先于放置时的自动扩轨。
+    /// @brief 缩轨时收集原本占用将消失轨道的物件，后续按批次结果解释。
+    std::vector<LaneImpact> m_impacts;
+    /// @brief 被同批显式编辑的自动采样由自己的动作处理，不重复迁移。
+    std::vector<TrackCountAction::SampleTrackChange> m_sampleTracks;
 };
 
 /// @brief 对某个实体的冻结差异，原始实体句柄仅保留在会话内部。
@@ -314,6 +378,13 @@ struct EditPlan {
     std::optional<int> m_bgmTrackCount;
     /// @brief 计划发布后只读；顺序与请求相同。
     std::vector<Change> m_changes;
+    /// @brief 每批至多一个谱面级补丁；索引用于回执，其他领域仍共用同一历史。
+    /// @note 此处索引分辨布局元数据和其它无既有对象的新建操作。
+    /// 创建物件时会生成 ID；设置补丁无需分配 ECS 实体。
+    std::optional<std::size_t> m_settingsIndex;
+    /// @brief settingsIndex 存在时由预览冻结的布局与元数据。
+    /// @note 计划发布后仍保持原样，逻辑动作会取得自己的前后态副本。
+    std::optional<SettingsChange> m_settings;
     /// @brief 本次显式请求绑定的音效 ID，逻辑线程提交前再次核验。
     /// @note 不包含继承的旧绑定，属性编辑不会阻止修复有缺失资源的旧谱面。
     /// 在计划发布前收集并去重，之后无需从属性回执反推需校验的资源。
@@ -884,6 +955,66 @@ std::expected<Operation, const char*> parseSampleFields(
     return op;
 }
 
+/// @brief 只解析可编辑的通用文本和三种轨数，不接收路径或格式专用键。
+/// @param value 已确认是 chart.update 的 JSON 对象。
+/// @param op 已检查关联字段的批次操作。
+/// @return 一份局部补丁，空补丁和任何无效字段都会在读取会话前拒绝。
+/// @details 文本允许清空，空字符串仍是显式补丁值。
+/// 玩家宽度采用新建谱面的范围，其它轨道数沿用相同的有符号存储边界。
+/// @note 对 BGM 轨允许零；草稿的零值属于旧项目的未声明语义。
+/// @warning 只解析请求，所有动态轨道占用在读取会话后才能检查。
+std::expected<Operation, const char*> parseSettingsFields(const Json& value,
+                                                          Operation   op)
+{
+    auto& edit = op.m_settings.emplace();
+    // op 和 ref 只标识请求及关联回执，不算可编辑字段。
+    const std::size_t identityFields = 1 + !op.m_ref.empty();
+    std::size_t       fieldCount     = identityFields;
+    // 和新建谱面的文本约束一致，避免控制字符在行式外部格式中改变字段含义。
+    // 作者和难度编辑不会触发路径重命名，只有列出的字段可进入补丁。
+    for ( const auto& [name, member] :
+          { std::pair{ "title", &SettingsEdit::m_title },
+            std::pair{ "author", &SettingsEdit::m_author },
+            std::pair{ "difficulty", &SettingsEdit::m_difficulty } } ) {
+        const auto input = value.find(name);
+        if ( input == value.end() ) continue;
+        if ( !input->is_string() )
+            return std::unexpected(
+                "Chart title, author and difficulty must be strings.");
+        // 发现阶段的 maxLength 以字符计数，领域层限制实际 UTF-8 字节数。
+        const auto& content = input->get_ref<const std::string&>();
+        if ( content.size() > 8192 ||
+             std::ranges::any_of(content, [](unsigned char ch) {
+                 return ch < 32 || ch == 127;
+             }) )
+            return std::unexpected(
+                "Chart text must be at most 8192 UTF-8 bytes without control "
+                "characters.");
+        // 在可为空的文本上一律保存 optional 的存在性，避免误当成省略字段。
+        edit.*member = content;
+        ++fieldCount;
+    }
+    for ( const auto& [name, member] :
+          { std::pair{ "playerLaneCount", &SettingsEdit::m_player },
+            std::pair{ "bgmLaneCount", &SettingsEdit::m_bgm },
+            std::pair{ "draftLaneCount", &SettingsEdit::m_draft } } ) {
+        if ( !value.contains(name) ) continue;
+        // 沿用零基轨号读取的安全整数转换，再按数量域判断零轨是否可用。
+        const auto count = readLane(value, name);
+        if ( !count || (member != &SettingsEdit::m_bgm && *count == 0) ||
+             (member == &SettingsEdit::m_player && *count > 32) )
+            return std::unexpected(
+                "Invalid playerLaneCount, bgmLaneCount or draftLaneCount.");
+        edit.*member = count;
+        ++fieldCount;
+    }
+    // 任何未知字段都会拒绝整份补丁，不能因还有一个有效字段而部分成功。
+    if ( value.size() != fieldCount || fieldCount == identityFields )
+        return std::unexpected(
+            "Provide only supported chart settings and at least one field.");
+    return op;
+}
+
 /// @brief 校验单个操作的严格形状，拒绝不支持的字段及错误种类。
 /// @param value 操作列表中的单个 JSON 项。
 /// @return 已规范化的动作类别及可选几何，错误保留为本次预览的诊断。
@@ -894,8 +1025,14 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
     if ( !value.is_object() )
         return std::unexpected("An operation must be an object.");
     Operation op;
-    op.m_name            = text(value, "op");
-    op.m_ref             = text(value, "ref");
+    op.m_name = text(value, "op");
+    op.m_ref  = text(value, "ref");
+    if ( value.contains("ref") && (op.m_ref.empty() || op.m_ref.size() > 128) )
+        return std::unexpected(
+            "ref must be a non-empty string of at most 128 bytes.");
+    // 谱面已由外层 chartId 和代次确定，不能把设置补丁当作新建一个音符。
+    if ( op.m_name == "chart.update" )
+        return parseSettingsFields(value, std::move(op));
     const auto delimiter = op.m_name.find('.');
     if ( delimiter == std::string_view::npos )
         return std::unexpected(
@@ -937,9 +1074,6 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
             op.m_timingEffect ? "Only update or delete requires a timingId."
             : op.m_sample     ? "Only update or delete requires a sampleId."
                               : "Only update or delete requires an objectId.");
-    if ( value.contains("ref") && (op.m_ref.empty() || op.m_ref.size() > 128) )
-        return std::unexpected(
-            "ref must be a non-empty string of at most 128 bytes.");
     const std::size_t identityFields = 1 + !op.m_ref.empty() + !create;
     // 删除仅记录原对象身份；额外的几何参数即使合法也容易误导调用者。
     // 预览稍后从实体捕获可恢复的前态，不接受客户端自行提供替代值。
@@ -1275,6 +1409,141 @@ const char* captureSampleBaseline(EditPlan& plan, const SessionContext& ctx,
     return nullptr;
 }
 
+/// @brief 读取可能被谱面级补丁修改的实际值，不从持久化文件猜测当前宽度。
+/// @pre 会话存在当前谱面，访问由调用方在编辑器线程或锁内串行化。
+/// @param ctx 目标谱面的实时会话。
+/// @return 足以比较计划基线、显示前后状态的拥有值快照。
+/// @note 项目草稿数与原生谱面分开持久化，此处从同一临界区取两者。
+SettingsValues chartSettingsValues(const SessionContext& ctx)
+{
+    const auto& base = ctx.currentBeatmap->m_baseMapMetadata;
+    return { base.title,         base.title_unicode, base.author,
+             base.version,       ctx.trackCount,     ctx.bgmTrackCount,
+             ctx.draftTrackCount };
+}
+
+/// @brief 添加落在新布局外的起轨和 Flick 尾轨。
+/// @details 用宽整数计算尾点，损坏存档的旧轨差也不产生有符号溢出。
+/// @param lanes 收集同一根在指定区间外的起轨或尾轨。
+/// @param type 决定是否有横向终点，Hold 的时长不改变轨道。
+/// @param lane 节点原轨，草稿字段保留负数。
+/// @param delta Flick 的相对尾轨。
+/// @param first 保留区的起轨，包含此边界。
+/// @param last 保留区右端，不包含此边界。
+void appendOutsideLanes(std::vector<std::int64_t>& lanes, NoteType type,
+                        int lane, int delta, int first, int last)
+{
+    if ( lane < first || lane >= last ) lanes.push_back(lane);
+    if ( type != NoteType::FLICK ) return;
+    const auto end = static_cast<std::int64_t>(lane) + delta;
+    if ( end < first || end >= last ) lanes.push_back(end);
+}
+
+/// @brief 冻结元数据、缩轨触及的根物件和相对 BGM 轨的迁移前态。
+/// @note 仅在改键时保存未受编辑的 BGM
+/// 事件轨道，因为改变玩家区会重编码其绝对轨。
+/// 改动草稿数量则只改变左边界，保留区中的负轨编号无需重新映射。
+/// @param change 写入计划中的单个谱面级补丁。
+/// @param edit 已通过形状校验的选填字段。
+/// @param ctx 所属可写会话，调用者持有相同基线的会话锁。
+/// @warning 只有显式轨道变化才扫描对应注册表；不在锁内构造 JSON 或读文件。
+/// @pre 计划关联的谱面代次及历史修订已经核对，轨数来自有效加载的会话。
+/// @details 轨道边界直接由补丁的最终参数决定，不依赖请求中其它操作先后顺序。
+/// 该阶段只收集旧占用和旧绝对音轨，拟删除、移动、复制在后态生成后才判定。
+/// 扩展玩家数只需迁移自动采样，原音符和草稿在各自内在编号下不动。
+void captureSettings(SettingsChange& change, const SettingsEdit& edit,
+                     const SessionContext& ctx)
+{
+    auto& before = change.m_before;
+    auto& after  = change.m_after;
+    before       = chartSettingsValues(ctx);
+    after        = before;
+    // 草稿组可被同谱面其它画布同步，版本不总是伴随本会话历史推进。
+    change.m_draftRevision = ctx.m_draftLaneGroupRevision;
+    if ( edit.m_title ) {
+        // 只同步原本相等的标题字段，保留已有独立的 Unicode 译名。
+        if ( before.m_titleUnicode == before.m_title )
+            after.m_titleUnicode = *edit.m_title;
+        after.m_title = *edit.m_title;
+    }
+    if ( edit.m_author ) after.m_author = *edit.m_author;
+    if ( edit.m_difficulty ) after.m_difficulty = *edit.m_difficulty;
+    // 轨道域分别继承省略值。玩家宽度变动不把草稿或 BGM 数量一起重设。
+    after.m_player          = edit.m_player.value_or(before.m_player);
+    after.m_bgm             = edit.m_bgm.value_or(before.m_bgm);
+    change.m_bgmExplicit    = edit.m_bgm.has_value();
+    after.m_draft           = edit.m_draft.value_or(before.m_draft);
+    const bool shrinkPlayer = after.m_player < before.m_player;
+    const bool shrinkDraft  = after.m_draft < before.m_draft;
+    // 扩轨保留物件位置，因此只扫描确实失去轨道的玩家或草稿区域。
+    if ( shrinkPlayer || shrinkDraft ) {
+        const auto view = ctx.noteRegistry.view<const NoteComponent>();
+        for ( const auto entity : view ) {
+            const auto& note = view.get<const NoteComponent>(entity);
+            // 根持有完整折线。跳过投影实体以免同一个末端被报告两次。
+            if ( note.m_isSubNote ||
+                 !(note.m_isDraft ? shrinkDraft : shrinkPlayer) )
+                continue;
+            // 玩家继续从零开始，草稿保留靠右的负轨编号，缩掉的是左侧列。
+            const int first = note.m_isDraft ? -after.m_draft : 0;
+            const int last  = note.m_isDraft ? 0 : after.m_player;
+            std::vector<std::int64_t> lanes;
+            // 根本身也可为独立 Flick，需要检查它的两端而不只看起轨。
+            appendOutsideLanes(lanes,
+                               note.m_type,
+                               note.m_trackIndex,
+                               note.m_dtrack,
+                               first,
+                               last);
+            // 折线的每段都可能越出边界，即使根起点仍在保留区。
+            for ( const auto& part : note.m_subNotes )
+                appendOutsideLanes(lanes,
+                                   part.type,
+                                   part.trackIndex,
+                                   part.dtrack,
+                                   first,
+                                   last);
+            // 旧路径可多次接触同一条越界列，回包在锁外统一去重。
+            if ( !lanes.empty() )
+                change.m_impacts.push_back(
+                    { note.m_isDraft ? LaneArea::Draft : LaneArea::Player,
+                      note.m_collaborationId,
+                      chartObjectTypeName(note.m_type),
+                      note.m_timestamp,
+                      std::move(lanes) });
+        }
+    }
+
+    // 玩家边界变化改写采样的绝对轨，单独调整 BGM 宽度只需检查占用。
+    const bool migrate   = after.m_player != before.m_player;
+    const bool shrinkBgm = after.m_bgm < before.m_bgm;
+    // 单独扩展 BGM 区不会改变旧采样的绝对编号。
+    if ( !migrate && !shrinkBgm ) return;
+    const auto samples = ctx.sampleRegistry.view<const SampleComponent>();
+    // 需要迁移时先收集完整基线；等同批拟修改项求值后才剔除已覆盖的句柄。
+    if ( migrate ) change.m_sampleTracks.reserve(samples.size());
+    for ( const auto entity : samples ) {
+        const auto& sample = samples.get<const SampleComponent>(entity);
+        // 先保留绝对轨的原值，稍后将同批显式变更的采样从迁移表排除。
+        if ( migrate )
+            change.m_sampleTracks.push_back(
+                { entity, sample.m_track, sample.m_track });
+        // BGM 诊断始终以区内轨号报告，与改键后的绝对轨编码无关。
+        const auto player = static_cast<std::uint32_t>(before.m_player);
+        // 兼容旧格式落入玩家区的采样。仅在改键时沿用迁移入口的首条 BGM 轨回退。
+        if ( shrinkBgm && (sample.m_track >= player || migrate) ) {
+            const auto lane =
+                sample.m_track >= player ? sample.m_track - player : 0U;
+            if ( lane >= static_cast<std::uint32_t>(after.m_bgm) )
+                change.m_impacts.push_back({ LaneArea::Bgm,
+                                             sample.m_collaborationId,
+                                             "sample",
+                                             sample.m_timestamp,
+                                             { lane } });
+        }
+    }
+}
+
 /// @brief 在会话锁内仅捕获指定对象及需要的红线，整批共享同一基线。
 /// @warning 只在显式预览扫描现存对象，命令提交时直接复核已定位的实体。
 /// @param plan 含请求的 chartId、generation 和 revision；输出模型身份及前态。
@@ -1301,7 +1570,7 @@ const char* captureBaseline(
     const auto* target =
         openChartNoteTarget(engine, plan.m_chartId, plan.m_generation);
     if ( !target ) return "The requested chart generation is not open.";
-    // 同一把会话锁保护目标身份、当前修订和两个注册表的前态。
+    // 同一把会话锁保护目标身份、当前修订、三个注册表和项目草稿基线。
     const auto& ctx = target->getContext();
     // 所有计划仅作用于可写本地谱面，联机权威结果尚未提供批次回执。
     if ( engine.isTemporaryProjectOpen() ||
@@ -1316,6 +1585,18 @@ const char* captureBaseline(
     // 保存本次轨道数量，之后即使所有操作仍在范围内也须复核布局一致。
     plan.m_source     = ctx.currentBeatmap;
     plan.m_trackCount = ctx.trackCount;
+    if ( plan.m_settingsIndex ) {
+        // 实际宽度变化需要刷新布局与音频投影，播放中的纯文本修改不受这道门禁。
+        auto& settings = plan.m_settings.emplace();
+        captureSettings(
+            settings, *operations[*plan.m_settingsIndex].m_settings, ctx);
+        const auto& before = settings.m_before;
+        const auto& after  = settings.m_after;
+        if ( ctx.isPlaying &&
+             (before.m_player != after.m_player ||
+              before.m_bgm != after.m_bgm || before.m_draft != after.m_draft) )
+            return "Pause playback before editing chart track counts.";
+    }
     // 拍位坐标依赖编辑之前的红线。效果范围和拍域曲线使用最终时间线。
     fallbackBpm = Editor::chartBeatFallbackBpm(
         ctx.currentBeatmap->m_baseMapMetadata.preference_bpm);
@@ -1598,7 +1879,14 @@ std::expected<SampleComponent, const char*> makeSampleAfter(
     // 仍按同一布局解释，避免依靠列表顺序扩展出大量空轨。
     const auto track = op.m_lane ? static_cast<std::uint32_t>(*op.m_lane)
                                  : after.m_track - playerTracks;
-    if ( track > static_cast<std::uint32_t>(*plan.m_bgmTrackCount) ||
+    // 同批可显式扩展 BGM
+    // 区。缩轨时先允许解析旧轨，随后对最终布局统一出具影响清单。
+    // 保留旧轨用于解析移动和修复；最终设置的宽度在完整预览中成为硬边界。
+    // 没有显式给出总数时，仍沿用单次采样批次允许写入首条新轨的规则。
+    int lastTrack = *plan.m_bgmTrackCount;
+    if ( plan.m_settings && plan.m_settings->m_bgmExplicit )
+        lastTrack = std::max(lastTrack, plan.m_settings->m_after.m_bgm - 1);
+    if ( track > static_cast<std::uint32_t>(lastTrack) ||
          track >= static_cast<std::uint32_t>(std::numeric_limits<int>::max()) )
         return std::unexpected(
             "bgmTrack must be an existing or the next BGM track.");
@@ -2065,6 +2353,216 @@ Json sampleJson(
              { "volume", sample->m_volume } };
 }
 
+/// @brief 可公开的谱面设置快照，保持与 chart_settings 的字段单位一致。
+/// @param state 本批冻结的前态或最终后态。
+/// @return 仅包含本操作管理的可公开设置；难度映射到原生版本名。
+/// @note 不传入模型引用，编码可以在释放会话锁后执行。
+Json settingsJson(const SettingsValues& state)
+{
+    return { { "title", state.m_title },
+             { "titleUnicode", state.m_titleUnicode },
+             { "author", state.m_author },
+             { "difficulty", state.m_difficulty },
+             { "playerLaneCount", state.m_player },
+             { "bgmLaneCount", state.m_bgm },
+             { "draftLaneCount", state.m_draft } };
+}
+
+/// @brief 针对拟提交的根几何列出玩家区最终无法容纳的轨道。
+/// @details 与读取原物件的规则一致，Flick 终点和折线内嵌段均参与判断。
+/// @param change 已经解析拍位、轨号和段结构的拟提交操作。
+/// @param count 同批最终的玩家轨宽度，与解析时可能使用的较宽布局区分。
+/// @return 不在保留区的列；删除与未提交几何的属性动作没有后态。
+std::vector<std::int64_t> outsidePlayerGeometry(const Change& change, int count)
+{
+    std::vector<std::int64_t> lanes;
+    if ( !change.m_after ) return lanes;
+    const auto& root = *change.m_after;
+    appendOutsideLanes(
+        lanes, change.m_type, root.m_lane, root.m_trackDelta, 0, count);
+    for ( const auto& part : root.m_segments )
+        appendOutsideLanes(
+            lanes, part.m_type, part.m_lane, part.m_trackDelta, 0, count);
+    return lanes;
+}
+
+/// @brief 轨道预览只在本次响应中使用，不必在动作目录保留 JSON 副本。
+/// @details 阻断状态适用于整批。即使其它操作均合法，也不会给出可提交的 ID。
+/// 通过或阻断使用同一批次差异形状，客户端可调整原操作后用同一修订重新预览。
+struct LayoutPreview {
+    Json m_impacts = Json::array();  ///< 按对象报告的轨道受影响清单。
+    bool m_blocked{};                ///< 尚有对象无法放进最终布局。
+};
+
+/// @brief 把轨道占用诊断编码成一条根物件记录。
+/// @details 草稿没有可提交 ID。若新建物件尚无身份，使用原操作下标定位。
+/// @param preview 聚合整个设置批次的诊断和阻断状态。
+/// @param impact 捕获自原谱面或从目标几何推导的占用。
+/// @param disposition 区别需要处理、已移走或已删除。
+/// @param operation 若与同批某项存在关联，记录该项外层请求下标。
+void reportLaneImpact(LayoutPreview& preview, const LaneImpact& impact,
+                      std::string_view disposition,
+                      const Change*    operation = nullptr)
+{
+    const bool bgm   = impact.m_area == LaneArea::Bgm;
+    const bool draft = impact.m_area == LaneArea::Draft;
+    // 轨道以整数比较；展示不受对象原时间精度或吸附配置变化影响。
+    // 一次折线跨轨可以让同一移除列同时成为前段终点和后段起点。
+    auto lanes = impact.m_lanes;
+    std::ranges::sort(lanes);
+    lanes.erase(std::unique(lanes.begin(), lanes.end()), lanes.end());
+    Json row{ { "area",
+                bgm     ? "bgm"
+                : draft ? "draft"
+                        : "player" },
+              { "type", impact.m_type },
+              { "timeSeconds", impact.m_time },
+              { "lanes", std::move(lanes) },
+              { "disposition", disposition } };
+    if ( !impact.m_id.empty() )
+        // 草稿只暴露可定位的诊断键，不能作为正式玩家物件的写入 ID。
+        row[bgm ? "sampleId" : draft ? "draftId" : "objectId"] = impact.m_id;
+    // 单个阻断项也可用 index 回到原请求的修复操作或新增操作。
+    if ( operation ) row["index"] = operation->m_requestIndex;
+    preview.m_impacts.push_back(std::move(row));
+    preview.m_blocked |= disposition == "blocked";
+}
+
+/// @brief 在所有物件后态确定之后完成缩轨决策与 BGM 迁移。
+/// @details 老布局的占用可以由同批显式移走或删除。未处理的占用使整批无法提交。
+/// 原本未占用待删除轨的物件也不能在同一批移到该区域，新物件同样检查最终轨道。
+/// 对玩家宽度变化，保持每个存活采样的 BGM 相对轨，独立于播放时间和资源。
+/// @warning 在会话锁外加工冻结的值；不接触注册表或修改选区。
+/// @param plan 物件、采样、时间线和设置已经全部生成后态的计划。
+/// @return 按轨道域分组的占用诊断，或遇到绝对轨转换失败的错误。
+/// @pre 读取阶段已经保存原轨和设置基线。样本后态仍用旧玩家宽度编码。
+/// @post 成功时迁移表只包含未被其它动作写入的样本句柄。
+/// @note 草稿占用仍由编辑器手动处理，不能混用玩家物件的编辑 ID。
+std::expected<LayoutPreview, const char*> completeSettingsPreview(
+    EditPlan& plan)
+{
+    LayoutPreview preview;
+    if ( !plan.m_settings ) return preview;
+    auto&       settings = *plan.m_settings;
+    const auto& before   = settings.m_before;
+    const auto& after    = settings.m_after;
+    // 同批至多一个原地写入；复制的来源和只改批注的操作都不能解决占用。
+    std::unordered_map<std::string_view, const Change*> notes;
+    std::unordered_map<std::string_view, const Change*> samples;
+    std::unordered_set<entt::entity>                    editedSamples;
+    // 将真正执行的原地变更按领域关联，以便旧占用先于拟新增项被解释。
+    for ( const auto& change : plan.m_changes ) {
+        if ( change.m_unchanged ) continue;
+        if ( change.m_sample && change.m_sample->m_before ) {
+            samples.emplace(change.m_objectId, &change);
+            // 更新和删除都拥有完整历史前态，不能再由 TrackCountAction 改写。
+            editedSamples.insert(change.m_entity);
+        } else if ( change.m_before && !change.m_copy &&
+                    change.m_properties.empty() ) {
+            notes.emplace(change.m_objectId, &change);
+        }
+    }
+    // 端点检查不依赖真正的绝对迁移，避免在预览时提前改变应用后的编码。
+    const auto bgmLane = [&](const SampleComponent& sample) {
+        // 新采样及其编辑后态仍用旧宽度编码，直到建立历史条目才转换。
+        return sample.m_track - static_cast<std::uint32_t>(before.m_player);
+    };
+    // ECS 枚举顺序不可公开为排序依据。按区域、时间、身份固定诊断顺序。
+    std::ranges::sort(settings.m_impacts,
+                      [](const LaneImpact& a, const LaneImpact& b) {
+                          return std::tie(a.m_area, a.m_time, a.m_id) <
+                                 std::tie(b.m_area, b.m_time, b.m_id);
+                      });
+    // 当前状态已经有记录的对象不会在检查最终后态时重复列出。
+    std::unordered_set<const Change*> covered;
+    for ( const auto& impact : settings.m_impacts ) {
+        const Change* repair = nullptr;
+        // 就算两个不同区域的旧谱面碰巧保存相同字符串 ID，也不能相互解除占用。
+        if ( impact.m_area != LaneArea::Draft ) {
+            const auto& byId = impact.m_area == LaneArea::Bgm ? samples : notes;
+            const auto  found = byId.find(impact.m_id);
+            if ( found != byId.end() ) repair = found->second;
+        }
+        // 未提供替代操作时只报告阻断，不能为了缩轨自动删除或钳制物件。
+        std::string_view disposition = "blocked";
+        if ( repair ) {
+            covered.insert(repair);
+            // 已有关联操作时区分显式删除与保留对象的位移，撤销将恢复两者。
+            // 只要有后态，就以保留区验证它。改单独音量或批注不能消除占用。
+            if ( repair->m_sample ) {
+                const auto& final = repair->m_sample->m_after;
+                if ( !final )
+                    disposition = "deleted";
+                else if ( bgmLane(*final) <
+                          static_cast<std::uint32_t>(after.m_bgm) )
+                    disposition = "moved";
+            } else if ( !repair->m_after ) {
+                disposition = "deleted";
+            } else if ( outsidePlayerGeometry(*repair, after.m_player)
+                            .empty() ) {
+                disposition = "moved";
+            }
+        }
+        // 诊断里的轨是移除前的列；具体移到哪一列由对应物件操作的 after 展示。
+        reportLaneImpact(preview, impact, disposition, repair);
+    }
+    for ( const auto& change : plan.m_changes ) {
+        if ( covered.contains(&change) || change.m_unchanged ) continue;
+        // 覆盖原本不受影响却被同批移入待删除区的操作，包含新建和复制。
+        if ( after.m_player < before.m_player && change.m_after ) {
+            // 几何解析仍可使用较宽的旧布局，在此才应用缩轨后的最终范围。
+            auto lanes = outsidePlayerGeometry(change, after.m_player);
+            if ( !lanes.empty() )
+                reportLaneImpact(
+                    preview,
+                    { LaneArea::Player,
+                      change.m_copy ? std::string{} : change.m_objectId,
+                      chartObjectTypeName(change.m_type),
+                      change.m_after->m_time,
+                      std::move(lanes) },
+                    "blocked",
+                    &change);
+        }
+        // 显式设置 BGM 总数时，对同批全部采样采用该上界，禁用隐式扩轨。
+        if ( settings.m_bgmExplicit && change.m_sample &&
+             change.m_sample->m_after ) {
+            // BGM 也使用最终边界，即使请求先放置再设置轨数，结果保持一致。
+            const auto& final = *change.m_sample->m_after;
+            const auto  lane  = bgmLane(final);
+            if ( lane >= static_cast<std::uint32_t>(after.m_bgm) )
+                reportLaneImpact(preview,
+                                 { LaneArea::Bgm,
+                                   change.m_objectId,
+                                   "sample",
+                                   final.m_timestamp,
+                                   { lane } },
+                                 "blocked",
+                                 &change);
+        }
+    }
+    // 显式采样动作负责处理自身前后态，原地迁移表只包含未被其它动作写入的句柄。
+    // 没发生实质变化的采样不会进入样本动作，因此仍须保留在迁移清单中。
+    // 借用句柄只在同一会话和修订有效，事务执行前还会复核真实绝对轨。
+    std::erase_if(settings.m_sampleTracks, [&](const auto& track) {
+        return editedSamples.contains(track.entity);
+    });
+    // 迁移结果基于捕获时的相对轨，历史往返不能从上一次迁移结果再次叠加。
+    for ( auto& track : settings.m_sampleTracks ) {
+        const auto oldCount = static_cast<std::uint32_t>(before.m_player);
+        const auto lane =
+            track.beforeTrack >= oldCount ? track.beforeTrack - oldCount : 0U;
+        // 旧格式轨号可接近 uint32 上限，先用宽整数验证增长再写入动作快照。
+        const auto newTrack = static_cast<std::uint64_t>(after.m_player) + lane;
+        // 任何不可表示的旧采样都使整个设置补丁失效，不能只提交文本部分。
+        if ( newTrack > std::numeric_limits<std::uint32_t>::max() )
+            return std::unexpected(
+                "New player track count would overflow an existing sample "
+                "track.");
+        track.afterTrack = static_cast<std::uint32_t>(newTrack);
+    }
+    return preview;
+}
+
 /// @brief 登记完成的预览，在容量内保留排队任务和可重连的近期结果。
 /// @param plan 所有领域检查均完成的计划；函数设置它的公开 ID。
 /// @return 目录有容量时发布计划；全部为 Pending 时显式拒绝本次预览。
@@ -2215,6 +2713,14 @@ Json previewChartEdit(const Json& args)
                     .m_type         = op->m_type,
                     .m_requestIndex = op->m_requestIndex,
                     .m_copy         = copying });
+        // 每批只有一个最终布局，避免两个设置操作对空轨和迁移顺序给出相反定义。
+        if ( op->m_settings ) {
+            if ( plan->m_settingsIndex )
+                return { { "error",
+                           "Only one chart.update is allowed in a batch." },
+                         { "index", op->m_requestIndex } };
+            plan->m_settingsIndex = plan->m_changes.size() - 1;
+        }
         if ( op->m_timingEffect )
             change.m_timing.emplace(TimingChange{ *op->m_timingEffect });
         if ( op->m_sample ) {
@@ -2248,9 +2754,23 @@ Json previewChartEdit(const Json& args)
     std::size_t segmentCount = 0;
     // 布局预算按最终占用上界计算，多个事件可以同时落在同一条新轨。
     int bgmTracksAfter = plan->m_bgmTrackCount.value_or(0);
+    // 扩轨可用于同批新对象；缩轨先解析旧布局里的操作，再验证最终占用。
+    // 允许在原布局中定位随后要修复的对象，还允许向扩展后的合法新轨放置。
+    const int planningPlayerTracks =
+        plan->m_settings
+            ? std::max(plan->m_trackCount, plan->m_settings->m_after.m_player)
+            : plan->m_trackCount;
     for ( std::size_t index = 0; index < parsed.size(); ++index ) {
         const auto& op     = parsed[index];
         auto&       change = plan->m_changes[index];
+        // 设置前后态已在会话锁内冻结，没有待解析的几何或播放资源引用。
+        if ( op.m_settings ) {
+            // 仍保留无变化行以关联
+            // ref，整个批次都没有实质变化时继续拒绝空历史。
+            change.m_unchanged =
+                plan->m_settings->m_before == plan->m_settings->m_after;
+            continue;
+        }
         if ( auto& sample = change.m_sample ) {
             // 删除已经有可恢复的前态，不需要验证音量、偏移或旧音效是否还可播。
             if ( op.m_delete ) continue;
@@ -2299,8 +2819,11 @@ Json previewChartEdit(const Json& args)
         if ( op.m_transform ) {
             // 组内每个成员独立校验，但失败从未进入可提交计划。
             // 复制和移动的共同偏移都应用在这一个冻结基线上。
-            change.m_after = transformGeometry(
-                change, *op.m_transform, plan->m_trackCount, rows, fallbackBpm);
+            change.m_after = transformGeometry(change,
+                                               *op.m_transform,
+                                               planningPlayerTracks,
+                                               rows,
+                                               fallbackBpm);
             if ( !change.m_after )
                 return { { "error",
                            "Object transform is outside the chart or collapses "
@@ -2319,7 +2842,7 @@ Json previewChartEdit(const Json& args)
                                          op.m_type == NoteType::POLYLINE &&
                                          !op.m_segments;
             change.m_after             = makeAfter(
-                op, change.m_before, plan->m_trackCount, rows, fallbackBpm);
+                op, change.m_before, planningPlayerTracks, rows, fallbackBpm);
             if ( !change.m_after || change.m_after == change.m_before )
                 return { { "error",
                            "Invalid or unchanged geometry for the selected "
@@ -2353,6 +2876,10 @@ Json previewChartEdit(const Json& args)
             { "index", plan->m_changes[*bad].m_requestIndex }
         };
 
+    // 红线、几何和采样已全部求值，可以确定本批最后实际占用的列。
+    auto layout = completeSettingsPreview(*plan);
+    // 算术错误和占用冲突都不会发布计划；只有占用冲突需要返回对象清单。
+    if ( !layout ) return fail(layout.error());
     // 拍轴绑定可能更新派生段长，此时才编码真正进入提交动作的前后状态。
     // 值的单位由时间线协议确定，音符仍以原有前后态形状回显几何。
     // 生成差异不推进修订，也不预留实体槽位。
@@ -2365,7 +2892,12 @@ Json previewChartEdit(const Json& args)
         // 复制的冻结前态只用于校验来源，目标实体的公开前态和普通创建一样为空。
         Json row{ { "index", change.m_requestIndex },
                   { "op", change.m_operation } };
-        if ( !change.m_properties.empty() ) {
+        // 作为同批一条差异返回，受影响清单统合三个轨道域。
+        if ( index == plan->m_settingsIndex ) {
+            row["before"]          = settingsJson(plan->m_settings->m_before);
+            row["after"]           = settingsJson(plan->m_settings->m_after);
+            row["affectedObjects"] = std::move(layout->m_impacts);
+        } else if ( !change.m_properties.empty() ) {
             // 只回显该组明确寻址的属性，几何继续供计划内部复核。
             row["before"] = propertiesJson(change, true);
             row["after"]  = propertiesJson(change, false);
@@ -2396,7 +2928,18 @@ Json previewChartEdit(const Json& args)
         if ( !change.m_ref.empty() ) row["ref"] = change.m_ref;
         diff.push_back(std::move(row));
     }
-    // 前面任何一项失败都没有可执行 ID，也不会占用有界计划目录。
+    // 仍返回完整差异供调用方修复目标，但此响应不会抢占计划目录的空间。
+    if ( layout->m_blocked )
+        return {
+            { "state", "blocked" },
+            { "error",
+              "Some objects still occupy tracks outside the final layout." },
+            { "baseRevision", plan->m_revision },
+            { "changes", std::move(diff) }
+        };
+    // 只有可提交计划入有界目录；影响列表已转交给预览响应。
+    // 执行只需要安全结论、复核基线和绝对轨迁移表，不需要再次编码阻断诊断。
+    if ( plan->m_settings ) plan->m_settings->m_impacts.clear();
     if ( !rememberPlan(plan) ) return fail("Edit queue is full.");
     Json result{ { "state", "prepared" },
                  { "planId", plan->m_id },
@@ -2404,7 +2947,9 @@ Json previewChartEdit(const Json& args)
                  { "changes", std::move(diff) } };
     // 新轨由采样动作加入同一条历史，预览同时公开这项布局变化。
     // 轨数是整批聚合值，不能从任意一条采样的前后态推断它是否会变化。
-    if ( plan->m_bgmTrackCount && bgmTracksAfter != *plan->m_bgmTrackCount )
+    if ( plan->m_bgmTrackCount && bgmTracksAfter != *plan->m_bgmTrackCount &&
+         !(plan->m_settings && plan->m_settings->m_bgmExplicit) )
+        // 显式布局的变化已在 chart.update 的前后态展示。
         result["bgmLaneCount"] = { { "before", *plan->m_bgmTrackCount },
                                    { "after", bgmTracksAfter } };
     return result;
@@ -2515,12 +3060,14 @@ Json readChartEditResult(const Json& args)
                 : change.m_sample
                     ? change.m_sample->m_before.has_value()
                     : change.m_before.has_value() && !change.m_copy;
-            Json row{ { "index", change.m_requestIndex },
-                      { change.m_timing   ? "timingId"
-                        : change.m_sample ? "sampleId"
-                                          : "objectId",
-                        hadTarget ? change.m_objectId
-                                  : plan->m_newIds[index] } };
+            Json row{ { "index", change.m_requestIndex } };
+            // 谱面设置作用于计划绑定的谱面，不分配任何物件身份。
+            // 设置回执沿用原操作下标和 ref，避免空字符串看起来像新对象 ID。
+            if ( index != plan->m_settingsIndex )
+                row[change.m_timing   ? "timingId"
+                    : change.m_sample ? "sampleId"
+                                      : "objectId"] =
+                    hadTarget ? change.m_objectId : plan->m_newIds[index];
             // 复制回执同时返回来源和新根 ID，查询时不会把源当成新建的副本。
             if ( change.m_copy ) row["sourceObjectId"] = change.m_objectId;
             if ( change.m_unchanged ) row["changed"] = false;
@@ -2728,6 +3275,107 @@ BeatmapMutationFlags appendPropertyEntries(
     return flags;
 }
 
+/// @brief 以可撤销字段补丁编辑谱面标题、作者和难度。
+/// @details 轨道变动由原有轨道动作执行。文本动作不替换路径、资源关联，
+/// 并保留其他入口后来编辑的无关数据。
+/// 选择性历史比较可保护之后从旧 UI 表单提交的同字段值。
+/// 路径等媒体字段仍由既有资源改名入口维护，本动作无路径可重映射。
+class ChartMetadataAction final : public IEditorAction
+{
+public:
+    /// @brief 绑定同一谱面预览的字段前态和后态。
+    ChartMetadataAction(SettingsValues before, SettingsValues after)
+        : m_before(std::move(before)), m_after(std::move(after))
+    {
+    }
+
+    /// @brief 把仍与基线匹配的目标字段应用为后态。
+    /// @param ctx 已到达编辑器历史栈的目标会话。
+    void execute(SessionContext& ctx) override
+    {
+        apply(ctx, m_before, m_after);
+    }
+    /// @brief 仅恢复此次动作触及且仍对应后态的字段。
+    /// @param ctx 原会话；撤销时不从其它打开谱面读取元数据。
+    void undo(SessionContext& ctx) override { apply(ctx, m_after, m_before); }
+    /// @brief 使用同一补丁重做，无需重新解析 JSON。
+    /// @param ctx 原会话，按首次执行相同的字段方向恢复。
+    void redo(SessionContext& ctx) override { execute(ctx); }
+    /// @brief 返回历史列表中的操作名称。
+    std::string getName() const override { return "MCP Chart Metadata Edit"; }
+    /// @brief 文本编辑只产生元数据变更通知，由标准历史同步路径发出。
+    BeatmapMutationFlags mutationFlags() const override
+    {
+        return BeatmapMutationFlags::Metadata;
+    }
+
+private:
+    /// @brief 对相关文本应用方向明确的局部变更。
+    /// @note 旧元数据入口可直接更新同一模型，不能无条件覆盖其后续修改。
+    /// @param ctx 历史动作所属谱面的当前会话。
+    /// @param from 本次方向期待存在的字段值。
+    /// @param to 此动作实际写入的字段值，不含无关设置。
+    /// @warning 此处不保存文件或锁工程，持久化复用会话的历史保存点。
+    static void apply(SessionContext& ctx, const SettingsValues& from,
+                      const SettingsValues& to)
+    {
+        if ( !ctx.currentBeatmap ) return;
+        auto& base = ctx.currentBeatmap->m_baseMapMetadata;
+        for ( const auto& [field, member] :
+              { std::pair{ &BaseMapMeta::title, &SettingsValues::m_title },
+                std::pair{ &BaseMapMeta::title_unicode,
+                           &SettingsValues::m_titleUnicode },
+                std::pair{ &BaseMapMeta::author, &SettingsValues::m_author },
+                std::pair{ &BaseMapMeta::version,
+                           &SettingsValues::m_difficulty } } ) {
+            // 只写入确定由本补丁产生差异的字段。
+            if ( from.*member != to.*member && base.*field == from.*member )
+                base.*field = to.*member;
+        }
+    }
+
+    SettingsValues m_before;  ///< 实际变更前的字段值。
+    SettingsValues m_after;   ///< 实际变更后的字段值。
+};
+
+/// @brief 在写入前复核设置和迁移表，补足草稿同步的独立版本检查。
+/// @warning 只在显式提交时读取冻结句柄，不在逻辑循环扫描全谱。
+/// @param settings 已经决定最终布局和迁移表的预览基线。
+/// @param ctx 当前会话上下文，普通修订与模型身份已通过检查。
+/// @return 仍可应用时为空；若草稿或采样前态不再匹配，拒绝整批。
+/// @note 草稿组是项目数据，旧会话的逻辑修订不保证其内容未发生变化。
+const char* settingsConflict(const SettingsChange& settings,
+                             const SessionContext& ctx)
+{
+    // 原模型文本可能被其它设置入口直接更新，草稿也有独立编排版本。
+    // 两者都需要检查，即使外层 revision 与获取预览时恰好相同。
+    if ( chartSettingsValues(ctx) != settings.m_before ||
+         (settings.m_before.m_draft != settings.m_after.m_draft &&
+          ctx.m_draftLaneGroupRevision != settings.m_draftRevision) )
+        return "Chart settings or draft tracks changed after preview; preview "
+               "again.";
+    // 样本实体以实际版本检查，避免迁移列表写到已销毁或复用的槽。
+    for ( const auto& move : settings.m_sampleTracks ) {
+        const auto* sample =
+            ctx.sampleRegistry.try_get<const SampleComponent>(move.entity);
+        if ( !sample || sample->m_track != move.beforeTrack )
+            return "An automatic sample track changed after preview; preview "
+                   "again.";
+    }
+    return nullptr;
+}
+
+/// @brief 只对实际改变布局的设置补丁执行播放门禁。
+/// @param settings 同一批次的前后轨道宽度。
+/// @return 三个独立布局域有实际变化时为真，纯文本编辑可以保留播放。
+bool layoutChanged(const SettingsChange& settings)
+{
+    const auto& before = settings.m_before;
+    const auto& after  = settings.m_after;
+    return std::tie(before.m_player, before.m_bgm, before.m_draft) !=
+           std::tie(after.m_player, after.m_bgm, after.m_draft);
+}
+
 /// @brief 在会话队列上复核并提交单一历史，混合批次也只推进一次修订。
 /// @param ctx 会话命令当前绑定的独占逻辑上下文。
 /// @param cmd 独立拥有排队状态和冻结后的变更计划。
@@ -2763,6 +3411,20 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         return;
     }
     auto& reg = ctx.noteRegistry;
+    // 在建立任何新实体或历史记录前完成设置复核，失效时也不能部分编辑采样。
+    const auto& settings = plan.m_settings;
+    if ( settings ) {
+        // 提交队列可能在 preview 后进入播放，必须在逻辑线程重新检查。
+        if ( ctx.isPlaying && layoutChanged(*settings) ) {
+            plan.finish(EditState::Failed,
+                        "Pause playback before editing chart track counts.");
+            return;
+        }
+        if ( const auto* reason = settingsConflict(*settings, ctx) ) {
+            plan.finish(EditState::Conflict, reason);
+            return;
+        }
+    }
     // 音频时间线只允许在暂停状态修改。布局变更使相对轨道的旧预览失效。
     if ( plan.m_bgmTrackCount ) {
         // 既有音符与时间线计划不携带此基线，其播放状态规则继续由原入口决定。
@@ -2888,12 +3550,24 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
         const auto& change = plan.m_changes[index];
         // 无效果的采样和物件仍回显身份，既不触发重建，也不进入撤销记录。
-        if ( change.m_unchanged ) continue;
+        if ( change.m_unchanged || index == plan.m_settingsIndex ) continue;
         if ( const auto& sample = change.m_sample ) {
             auto& entry = sampleEntries.emplace_back(
                 BatchSampleAction::Entry{ .entity = change.m_entity,
                                           .before = sample->m_before,
                                           .after  = sample->m_after });
+            // 样本晚于玩家轨数动作，使用新布局下的绝对轨号。
+            // 没有后态的删除条目只需要以旧绝对位置建立撤销快照。
+            if ( settings && entry.after ) {
+                // 玩家布局先应用，后态编码成新绝对轨；前态保留旧编码。
+                // 迁移表不再触及这些采样，逆序撤销可直接恢复其原组件。
+                const auto lane =
+                    entry.after->m_track -
+                    static_cast<std::uint32_t>(settings->m_before.m_player);
+                entry.after->m_track =
+                    static_cast<std::uint32_t>(settings->m_after.m_player) +
+                    lane;
+            }
             if ( !entry.before ) {
                 // 只有整批验证完才分配实体和稳定事件 ID。历史重做沿用同一个
                 // ID。
@@ -2975,6 +3649,13 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     // 属性批次沿用正式物件标脏流程，下一次逻辑同步会更新保存数据和打击音缓存。
     // 合并的标志也交给撤销和重做复用，恢复以前的绑定后播放侧收到同类更新。
     std::vector<std::unique_ptr<IEditorAction>> actions;
+    // 玩家宽度先确立，后续采样动作的相对轨与该宽度一致。
+    // 逆序撤销先回退样本动作，再用迁移表恢复其他对象及原玩家宽度。
+    if ( settings && settings->m_before.m_player != settings->m_after.m_player )
+        actions.push_back(
+            std::make_unique<TrackCountAction>(settings->m_before.m_player,
+                                               settings->m_after.m_player,
+                                               settings->m_sampleTracks));
     if ( !entries.empty() )
         actions.push_back(std::make_unique<BatchNoteAction>(
             std::move(entries), "MCP Chart Edit", noteFlags));
@@ -2984,6 +3665,33 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     if ( !sampleEntries.empty() )
         actions.push_back(std::make_unique<BatchSampleAction>(
             std::move(sampleEntries), "MCP Chart Edit"));
+    if ( settings ) {
+        const auto& before = settings->m_before;
+        const auto& after  = settings->m_after;
+        // 先让各对象动作生成最终实体状态，再提交显式宽度。
+        // 历史栈只有一个入口，撤销按相反顺序同步各区域的数据。
+        // 显式 BGM 宽度在事件放置后提交，不让 BatchSampleAction
+        // 的自动扩轨覆盖它。
+        // 批量样本动作能自动扩展 BGM
+        // 区，但撤销本复合动作必须恢复显式设置前的宽度。
+        if ( before.m_bgm != after.m_bgm )
+            actions.push_back(std::make_unique<BgmTrackCountAction>(
+                before.m_bgm, after.m_bgm));
+        // 草稿布局标志由动作设置，外层统一同步侧车，避免暴露中间宽度。
+        if ( before.m_draft != after.m_draft )
+            actions.push_back(std::make_unique<DraftTrackCountAction>(
+                before.m_draft, after.m_draft));
+        // 普通文本动作不影响轨道和播放。放在末尾后仍由复合历史一起恢复。
+        if ( std::tie(before.m_title,
+                      before.m_titleUnicode,
+                      before.m_author,
+                      before.m_difficulty) != std::tie(after.m_title,
+                                                       after.m_titleUnicode,
+                                                       after.m_author,
+                                                       after.m_difficulty) )
+            actions.push_back(
+                std::make_unique<ChartMetadataAction>(before, after));
+    }
     // 各子动作延迟到本条历史执行，音频同步和布局扩展都包含在同一修订。
     // 子动作只负责写入和标脏，外层命令统一同步时间线，观察者不会收到中间结果。
     auto action = actions.size() == 1

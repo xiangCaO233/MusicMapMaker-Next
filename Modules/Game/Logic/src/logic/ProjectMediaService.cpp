@@ -117,6 +117,7 @@ Json baseSettings(const ProjectUiState& project, const BaseMapMeta& base)
              { "backgroundOffsetX", base.bgxoffset },
              { "backgroundOffsetY", base.bgyoffset },
              { "version", base.version },
+             { "difficulty", base.version },
              { "author", base.author },
              { "preferredBpm", base.preference_bpm },
              { "playerLaneCount", base.track_count },
@@ -357,9 +358,10 @@ Editor::ProjectMediaResult readChartSettings(const Json& arguments)
                  { "audioSamples", std::move(samples) } };
     // 编辑基线必须与这份数组一起读取。磁盘查询不携带可用于提交的身份。
     if ( chart->m_revision ) {
-        result["chartId"]    = std::move(chart->m_chartId);
-        result["generation"] = std::move(chart->m_generation);
-        result["revision"]   = *chart->m_revision;
+        result["metadata"]["draftLaneCount"] = *chart->m_draftLaneCount;
+        result["chartId"]                    = std::move(chart->m_chartId);
+        result["generation"]                 = std::move(chart->m_generation);
+        result["revision"]                   = *chart->m_revision;
     }
     return { std::move(result), {} };
 }

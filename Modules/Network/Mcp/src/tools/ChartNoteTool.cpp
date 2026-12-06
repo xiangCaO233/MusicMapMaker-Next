@@ -487,6 +487,59 @@ public:
             if ( !rules.empty() ) schema["allOf"] = std::move(rules);
             variants.push_back(std::move(schema));
         }
+        // 谱面补丁与物件修改共用会话及修订。它只接收六个通用字段，
+        // 不开放媒体路径、资源关联或格式元数据覆写。
+        // 输入字段和 chart_settings 对齐；难度由原生 version 保存。
+        // 文本允许显式清空，省略时保留预览读到的原值。
+        // Schema 的 maxLength 按字符计数，实际 UTF-8
+        // 字节数及控制字符由域层检查。 玩家轨数上下限沿用新建谱面的键数约束。
+        const Json metadataText{ { "type", "string" },
+                                 { "maxLength", 8192 },
+                                 { "description",
+                                   "Single-line UTF-8, at most 8192 bytes." } };
+        const Json playerCount{ { "type", "integer" },
+                                { "minimum", 1 },
+                                { "maximum", 32 } };
+        const Json bgmCount{ { "type", "integer" },
+                             { "minimum", 0 },
+                             { "maximum",
+                               std::numeric_limits<std::int32_t>::max() } };
+        const Json draftCount{ { "type", "integer" },
+                               { "minimum", 1 },
+                               { "maximum",
+                                 std::numeric_limits<std::int32_t>::max() } };
+        // 只提交需要覆盖的字段。预览根据最终布局检查占用，不以 Schema
+        // 中轨数边界代替对根、内嵌段和自动采样的检查。
+        // 三个区域各自维护数量与坐标原点，不能以总轨数表达三者的重分配。
+        // BGM 可以为零；旧项目里草稿的零值表示未独立设置默认宽度。
+        // 同一批可以先列设置，也可先列对物件的处置，域层统一验证最终占用。
+        // anyOf 要求存在实际编辑字段，同时允许填写多个字段。
+        // 每批只接受一个设置项，避免两个不同目标布局影响轨道迁移次序。
+        // 此操作没有 objectId，因为谱面由外层 chartId 和代次寻址。
+        // 可选 ref 只关联设置回执，不参与物件匹配或布局选择。
+        // 缩轨诊断与普通预览共享差异形状，阻断批次不会分配 planId。
+        auto settingsFields = Json::array();
+        for ( const auto* field : { "title",
+                                    "author",
+                                    "difficulty",
+                                    "playerLaneCount",
+                                    "bgmLaneCount",
+                                    "draftLaneCount" } )
+            settingsFields.push_back(
+                { { "required", Json::array({ field }) } });
+        variants.push_back({ { "type", "object" },
+                             { "properties",
+                               { { "op", { { "const", "chart.update" } } },
+                                 { "ref", key },
+                                 { "title", metadataText },
+                                 { "author", metadataText },
+                                 { "difficulty", metadataText },
+                                 { "playerLaneCount", playerCount },
+                                 { "bgmLaneCount", bgmCount },
+                                 { "draftLaneCount", draftCount } } },
+                             { "required", Json::array({ "op" }) },
+                             { "anyOf", std::move(settingsFields) },
+                             { "additionalProperties", false } });
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -651,8 +704,10 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
             "Preview one mixed batch of note edits, object transforms, "
-            "annotation, sample binding, automatic BGM sample and timing "
-            "edits. "
+            "annotation, sample binding, automatic BGM sample, timing and "
+            "chart "
+            "settings edits. Preview reports objects affected by track "
+            "reductions. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",
             EditToolKind::Preview,

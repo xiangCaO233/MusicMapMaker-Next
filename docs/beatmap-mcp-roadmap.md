@@ -157,6 +157,19 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 ]
 ```
 
+#### 谱面元数据与轨道布局
+
+`chart.update` 每批可出现一次。它可修改 `title`、`author`、`difficulty`（对应原生 `version`）、`playerLaneCount`、`bgmLaneCount` 和 `draftLaneCount`。可只传要改的字段。标题只同步原先与标准标题相同的 Unicode 标题，独立译名保留。打开谱面的 `chart_settings.metadata` 返回三个轨数，其中草稿宽度来自项目设置。
+
+- 玩家轨数支持 1–32，BGM 可以缩到零轨，草稿至少保留一轨。BGM 轨号从零开始，草稿保留靠右的负轨号。改变玩家轨数保留 BGM 相对轨和草稿负轨位置。
+- 缩轨的 `affectedObjects` 列出轨道域、对象 ID、锚点、越界轨及结果。Flick 的尾轨和折线子段也会检查，折线只按根报告一次。
+- 同批可显式移动或删除受影响的玩家物件及 BGM 采样，预览显示 `moved` 或 `deleted`。如果最终仍越界，预览返回 `blocked` 和完整清单，无可提交计划。草稿占用可先在编辑器里移走。扩展后的轨道可供同批新建使用。
+- 改变轨数时须暂停播放。文本、布局与同批物件共用一次提交、撤销和重做。
+
+```json
+{"op":"chart.update","title":"曲名","author":"谱师","difficulty":"Another","playerLaneCount":4,"bgmLaneCount":2,"draftLaneCount":3}
+```
+
 #### 时间线事件
 
 `bpm`、`scroll`、`jump`、`hs`、`stop` 各支持 `.create`、`.update`、`.delete`，可以与音符混在同一批。创建时给出位置和参数。更新按 `timingId` 指定事件，可改位置、参数或同时改两者。删除只需 `timingId`。同一事件在批次中只能出现一次。`timingId` 限当前打开的谱面代次，撤销、重做或重开谱面后可重新查询。
