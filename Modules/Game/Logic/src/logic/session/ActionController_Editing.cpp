@@ -24,6 +24,8 @@
 #include "logic/ecs/components/TransformComponent.h"
 #include "logic/ecs/system/ScrollCache.h"
 #include "logic/session/ActionController.h"
+
+#include "logic/session/BeatmapAnnotationAction.h"
 #include "logic/session/NoteAction.h"
 #include "logic/session/NoteIdentity.h"
 #include "logic/session/SampleAction.h"
@@ -2420,6 +2422,17 @@ private:
     std::string m_name;
 };
 
+/// @brief 将同一条批注动作暴露给需要合成历史的调用方。
+/// @note 新增的编号和目标校验由调用方完成，工厂不会读写实时会话。
+/// 只有动作入栈时才写入批注列表，并按原有规则标记渲染缓存失效。
+std::unique_ptr<IEditorAction> makeBeatmapAnnotationAction(
+    std::optional<BeatmapAnnotation> before,
+    std::optional<BeatmapAnnotation> after, std::string name)
+{
+    return std::make_unique<BeatmapAnnotationAction>(
+        std::move(before), std::move(after), std::move(name));
+}
+
 /// @brief 批量替换 Timeline 的可撤销动作。
 /// @details
 /// before/after 列表已在创建动作前规范化。动作还保存两侧 preference_bpm，
@@ -4550,7 +4563,7 @@ void ActionController::handleCommand(const CmdUpsertBeatmapAnnotation& cmd)
         // 新增用空 before 与完整 after 表达，撤销时按 ID 删除。
     }
 
-    auto action = std::make_unique<BeatmapAnnotationAction>(
+    auto action = makeBeatmapAnnotationAction(
         std::move(before), std::move(after), "Edit Beatmap Annotation");
     m_ctx.actionStack.pushAndExecute(std::move(action), m_ctx);
     m_ctx.lastActionMessage = "已保存谱面批注";
@@ -4576,7 +4589,7 @@ void ActionController::handleCommand(const CmdRemoveBeatmapAnnotation& cmd)
         m_ctx.lastActionMessage = "要删除的批注已经不存在";
         return;
     }
-    auto action = std::make_unique<BeatmapAnnotationAction>(
+    auto action = makeBeatmapAnnotationAction(
         *found, std::nullopt, "Remove Beatmap Annotation");
     m_ctx.actionStack.pushAndExecute(std::move(action), m_ctx);
     m_ctx.lastActionMessage = "已删除谱面批注";

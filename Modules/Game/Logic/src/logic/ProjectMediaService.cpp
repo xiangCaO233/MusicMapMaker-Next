@@ -1,10 +1,12 @@
 #include "logic/ProjectMediaService.h"
 
 #include "config/Utf8Path.h"
+#include "logic/ChartContentJson.h"
 #include "logic/ProjectController.h"
 #include "logic/ProjectDirectoryScanner.h"
 #include "logic/ProjectResourceService.h"
 #include "logic/ProjectUiState.h"
+#include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/project/Project.h"
 
 /// @file ProjectMediaService.cpp
@@ -14,6 +16,7 @@
 /// 登记表提供跨格式关联和音轨类型，二者不互相推断。谱面绑定在会话锁外通过
 /// 项目的现有资源解析器完成。
 #include <algorithm>
+#include <compare>
 #include <filesystem>
 #include <map>
 #include <system_error>
@@ -133,13 +136,10 @@ Json formatSettings(const MapMetadata& extra)
 {
     auto result = Json::object();
     // 来源用固定协议名称编码，避免公开可随 C++ 声明顺序变化的枚举整数。
-    for ( const auto& [kind, fields] : extra.map_properties ) {
-        switch ( kind ) {
-        case MapMetadataType::OSU: result["osu"] = fields; break;
-        case MapMetadataType::MALODY: result["malody"] = fields; break;
-        case MapMetadataType::RM: result["rm"] = fields; break;
-        case MapMetadataType::BMS: result["bms"] = fields; break;
-        }
+    for ( const auto& [kind, name] : FORMAT_METADATA_SOURCES ) {
+        const auto fields = extra.map_properties.find(kind);
+        if ( fields != extra.map_properties.end() )
+            result[std::string(name)] = fields->second;
     }
     return result;
 }
@@ -348,11 +348,29 @@ Editor::ProjectMediaResult readChartSettings(const Json& arguments)
     // 分组使用采样引用，能表达同资源重叠播放或交替版本。
     auto samples = Json::array();
     auto tracks  = chartAudioTracks(*project, *chart, configured, samples);
+    // 保存文件按时间和 ID 排序。会话中撤销删除可能把旧值追加到末尾，
+    // 对外也使用相同顺序，使同一组批注重开前后的列表一致。
+    // 排序的是锁外快照；不改变编辑器历史所用的实时列表索引。
+    std::ranges::sort(
+        chart->m_annotations,
+        [](const BeatmapAnnotation& left, const BeatmapAnnotation& right) {
+            // 与原生保存的全序一致，旧格式的异常时间也有确定的次序。
+            if ( const auto order =
+                     std::weak_order(left.m_timestamp, right.m_timestamp);
+                 order != 0 )
+                return order < 0;
+            return left.m_id < right.m_id;
+        });
+    // 批注自身 ID 和目标 ID 是不同的域，这里输出原生拥有值。
+    auto annotations = Json::array();
+    for ( const auto& annotation : chart->m_annotations )
+        annotations.push_back(chartAnnotationJson(annotation));
     Json result{ { "schemaVersion", 1 },
                  { "projectKey", chart->m_projectKey },
                  { "source", chart->m_source },
                  { "metadata", baseSettings(*project, chart->m_base) },
                  { "formatMetadata", formatSettings(chart->m_extra) },
+                 { "annotations", std::move(annotations) },
                  { "configuredMainAudio", std::move(configured) },
                  { "mainAudioTracks", std::move(tracks) },
                  { "audioSamples", std::move(samples) } };

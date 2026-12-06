@@ -170,6 +170,24 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 {"op":"chart.update","title":"曲名","author":"谱师","difficulty":"Another","playerLaneCount":4,"bgmLaneCount":2,"draftLaneCount":3}
 ```
 
+#### 谱面级批注与扩展元数据
+
+`chart_settings` 返回谱面级 `annotations`，与 `chart_query` 中的物件批注分别管理。每条记录包含 `annotationId`、`targetKind`、`timeSeconds`、`author` 和 `content`。附着物件的批注还带 `targetId`，可以是正式根、折线子段或 BGM 采样 ID；返回的时间是原生批注的回退锚点。
+
+- `annotation.create` 传 `author`、非空 Markdown `content` 和 `target`。目标可为 `{"kind":"timestamp","timeSeconds":8.25}`，也可用 `position` 指定拍位。正式物件用 `{"kind":"player_object","objectId":"<root>"}`，可另传 `segmentId`。BGM 采样用 `{"kind":"audio_sample","sampleId":"<sample>"}`。同批移动目标时按其最终位置保存新批注锚点；同批删除该目标时拒绝计划。
+- `annotation.update` 传 `annotationId` 和新正文。删除用 `annotation.delete` 和 `annotationId`。改作者或目标可在同一批中删建。每条正文最多 8192 字节，谱面最多保存 4096 条。
+- `chart.update.formatMetadata` 对 `osu`、`malody`、`rm`、`bms` 的原生键按字段更新。字符串原样设置，空字符串也会保存，`null` 删除该键。预览只列出触及的键，省略的键保持原值。
+
+```json
+[
+  {"op":"annotation.create","author":"谱师","content":"复核这一段的节奏","target":{"kind":"timestamp","timeSeconds":8.25}},
+  {"op":"annotation.update","annotationId":"<existing>","content":"已核对采样起点"},
+  {"op":"chart.update","formatMetadata":{"osu":{"Tags":"reviewed","Source":null}}}
+]
+```
+
+谱面级批注和完整来源属性随原生 `.mmm` 保存。外部格式的保留范围取决于该格式的导出器。
+
 #### 草稿轨物件
 
 `draft.note`、`draft.hold`、`draft.flick` 和 `draft.polyline` 均支持 `.create`、`.update`、`.delete`。更新和删除使用 `chart_query` 返回的根 `draftId`，折线更新仍用 `segmentId` 保留已有子段。几何字段与同类型玩家物件一致，`lane` 和 `endLane` 使用从 `-draftLaneCount` 到 `-1` 的轨号。
@@ -225,7 +243,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `project_resources` | 空对象 | `projectTitle`、`files` 和 `audioResources`。文件清单包含可访问的项目普通文件，跳过符号链接、根目录下的 `.mmm` 和 `.git`。登记音频包括 `resourceKey`、`resourceId`、`relativePath`、`type`（`main` 或 `effect`）和资源配置。 |
-| `chart_settings` | `projectKey` | `metadata`（通用设置）、`formatMetadata`（原格式字段）、`configuredMainAudio`、`mainAudioTracks` 和 `audioSamples`（BGM 自动采样）。打开谱面同时返回编辑身份及修订。 |
+| `chart_settings` | `projectKey` | `metadata`（通用设置）、`formatMetadata`（原格式字段）、`annotations`（谱面级批注）、`configuredMainAudio`、`mainAudioTracks` 和 `audioSamples`（BGM 自动采样）。打开谱面同时返回编辑身份及修订。 |
 | `audio_list_stems` | `resourceKey` | 已选分离结果的 `modelKey`、`modelName`、`durationSeconds`、`separated` 和 `stems`。每条声部有精确 `id`、起止秒数和调音台的推子、静音、独听状态。若没有可用分离结果，`separated` 为 false，列表为空。切回原声试听后，已选分离结果仍可查询。 |
 | `audio_slice` | `resourceKey`、`startSeconds`、`endSeconds`，可选 `stemIds` | 一个标准 MCP 音频内容块（Base64 PCM16 WAV，`audio/wav`）。`structuredContent` 含实际起止秒数、源类型、模型键、声部 ID、采样率、声道数和帧数。 |
 

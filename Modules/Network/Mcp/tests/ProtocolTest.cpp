@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 48 ||
+         variants.size() != 51 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -404,7 +404,7 @@ int verifyChartEditTools()
          fields["bgmLaneCount"]["minimum"] != 0 ||
          fields["draftLaneCount"]["minimum"] != 1 ||
          chartUpdate["required"] != Json::array({ "op" }) ||
-         chartUpdate["anyOf"].size() != 6 || fields.contains("chartId") )
+         chartUpdate["anyOf"].size() != 7 || fields.contains("chartId") )
         return 54;
     // 逐项核对操作判别字段，保证四类草稿的三种动作可被客户端正确发现。
     // 以已有玩家变体推导草稿名称，同时锁定追加的顺序和前缀。
@@ -441,6 +441,42 @@ int verifyChartEditTools()
          draftPath[1]["properties"]["endLane"]["maximum"] != -1 ||
          newPath[1]["properties"].contains("segmentId") ||
          !draftPath[1]["properties"].contains("segmentId") )
+        return 54;
+    // 只允许编辑原生支持的来源域，未知来源和整体 null 替换不在发现契约内。
+    // 字段级 null 区分删除属性与写入空文本，整个来源必须是对象。
+    // 发现结果必须能直接构造 chart.update。普通 metadata 的同名文本字段
+    // 仍保留原有 schema，来源属性组不会在客户端被误展平成通用字段。
+    const auto& format = fields["formatMetadata"];
+    if ( format["additionalProperties"] != false ||
+         format["properties"].size() != 4 ||
+         format["properties"]["bms"]["additionalProperties"]["type"] !=
+             Json::array({ "string", "null" }) )
+        return 54;
+    // 创建目标能区分时间戳、正式根及嵌套段、采样；不会混用三种身份。
+    // 附加的是独立变体，保留已有设置、轨道与物件操作的原索引。
+    // 这里检查实际 tools/list 回包，避免协议层在序列化时丢弃专用字段。
+    const auto& annotation = variants[48]["properties"];
+    const auto& targets    = annotation["target"]["oneOf"];
+    if ( annotation["op"]["const"] != "annotation.create" ||
+         annotation["content"]["maxLength"] != 8192 ||
+         annotation.contains("annotationId") || targets.size() != 3 ||
+         targets[0]["properties"]["kind"]["const"] != "timestamp" ||
+         targets[1]["required"] != Json::array({ "kind", "objectId" }) ||
+         !targets[1]["properties"].contains("segmentId") ||
+         targets[2]["required"] != Json::array({ "kind", "sampleId" }) )
+        return 54;
+    // 现有批注只写正文，更新不会覆盖作者或移到另一个目标。
+    // 删除仍使用批注的稳定 ID，不需要提供回退锚点或别的完整旧值。
+    // 这两种变体共有 annotationId，正文只在更新时出现。
+    // 检查形状即可覆盖 tools/list；目标是否仍有效则属于独立工程实测。
+    if ( variants[49]["properties"]["op"]["const"] != "annotation.update" ||
+         variants[49]["required"] !=
+             Json::array({ "op", "annotationId", "content" }) ||
+         variants[49]["properties"].contains("target") ||
+         variants[49]["properties"].contains("author") ||
+         variants[50]["properties"]["op"]["const"] != "annotation.delete" ||
+         variants[50]["required"] != Json::array({ "op", "annotationId" }) ||
+         variants[50]["properties"].contains("content") )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。

@@ -1,6 +1,7 @@
 #include "ChartNoteTool.h"
 
 #include "Tool.h"
+#include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/note/Note.h"
 #include "mmm/timing/BpmNormalization.h"
 
@@ -178,6 +179,13 @@ public:
     /// @details 草稿根对象使用 chart_query 提供的 draftId，独立于 objectId。
     /// 创建由编辑器分配身份；更新路径可携带该根已有的 segmentId。
     /// 根轨、独立 Flick 尾轨和折线内横段尾轨都采用负轨坐标。
+    /// @details 谱面级批注用 chart_settings 返回的 annotationId 寻址。
+    /// 该身份独立于物件注记，更新既有值仅编辑正文。
+    /// 创建需给出 Creator 与一个目标，不能传入已有的批注身份。
+    /// 玩家子段目标还需要父物件身份，不能靠相同拍位猜测归属。
+    /// 目标同批移动时，其回退锚点用该目标的实际后态。
+    /// 通用文本与来源属性可共用 chart.update，来源值采用原生字符串。
+    /// 发现阶段不读取会话，无法判断具体身份是否有效或在同批被删除。
     /// 是否落在保留的草稿区取决于同批最终布局，不能在发现阶段给出固定左边界。
     Json parameters() const override
     {
@@ -535,13 +543,36 @@ public:
         // 此操作没有 objectId，因为谱面由外层 chartId 和代次寻址。
         // 可选 ref 只关联设置回执，不参与物件匹配或布局选择。
         // 缩轨诊断与普通预览共享差异形状，阻断批次不会分配 planId。
-        auto settingsFields = Json::array();
+        // 各来源接受同名原生键，值仅为原始字符串或删除标记。
+        // 某些原生字符串封装数字或结构体。发现接口保持其文本表示，
+        // 客户端无需解析后再写入任意 JSON 类型。
+        // null 删除一个键。给一个来源传空组或 null 不会隐式清空它。
+        // 每组 maxProperties 是本地上界，所有来源合计仍由预览校验。
+        const Json formatGroup{
+            { "type", "object" },
+            { "minProperties", 1 },
+            { "maxProperties", 128 },
+            { "propertyNames", { { "minLength", 1 } } },
+            { "additionalProperties",
+              { { "type", Json::array({ "string", "null" }) } } }
+        };
+        // 源名称与 chart_settings 的输出一致，便于客户端把差异回写给同一谱面。
+        const Json formatMetadata{ { "type", "object" },
+                                   { "minProperties", 1 },
+                                   { "properties",
+                                     { { "osu", formatGroup },
+                                       { "malody", formatGroup },
+                                       { "rm", formatGroup },
+                                       { "bms", formatGroup } } },
+                                   { "additionalProperties", false } };
+        auto       settingsFields = Json::array();
         for ( const auto* field : { "title",
                                     "author",
                                     "difficulty",
                                     "playerLaneCount",
                                     "bgmLaneCount",
-                                    "draftLaneCount" } )
+                                    "draftLaneCount",
+                                    "formatMetadata" } )
             settingsFields.push_back(
                 { { "required", Json::array({ field }) } });
         variants.push_back({ { "type", "object" },
@@ -553,7 +584,8 @@ public:
                                  { "difficulty", metadataText },
                                  { "playerLaneCount", playerCount },
                                  { "bgmLaneCount", bgmCount },
-                                 { "draftLaneCount", draftCount } } },
+                                 { "draftLaneCount", draftCount },
+                                 { "formatMetadata", formatMetadata } } },
                              { "required", Json::array({ "op" }) },
                              { "anyOf", std::move(settingsFields) },
                              { "additionalProperties", false } });
@@ -572,6 +604,88 @@ public:
                                    "draft.polyline.update",
                                    "draft.polyline.delete" } )
             appendVariant(name);
+        // 多批注独立于物件属性。创建新 ID；修改与删除只用批注自身的 ID。
+        // 目标使用带判别字段的对象，以区分自由时间、正式物件和自动采样。
+        // 字符串上限来自原生常量；领域层按 UTF-8 字节复核客户端的字符长度。
+        // 创作者会使用原有的单行 Creator 规则；不提供伪造默认身份的回退。
+        // 批注身份与目标都可能来自旧文件，不能限定成新生成的十六进制形状。
+        // 对象目标和批注本身分别有身份，使用相同的长度约束保证可落盘。
+        const Json annotationKey{ { "type", "string" },
+                                  { "minLength", 1 },
+                                  { "maxLength",
+                                    MAX_BEATMAP_ANNOTATION_ID_BYTES } };
+        const Json author{ { "type", "string" },
+                           { "minLength", 1 },
+                           { "maxLength",
+                             MAX_BEATMAP_ANNOTATION_AUTHOR_BYTES } };
+        const Json content{ { "type", "string" },
+                            { "minLength", 1 },
+                            { "maxLength",
+                              MAX_BEATMAP_ANNOTATION_CONTENT_BYTES } };
+        // 时间批注直接用秒或同一批读取的拍轴。物件目标由服务端计算回退时间。
+        // 时间目标共享音符的坐标互斥规则，可填秒数或拍位。
+        // 玩家物件目标从 chart_query 获取，segmentId 不接受为独立根。
+        // 采样目标用 chart_settings 的 sampleId，起播偏移自动计入回退值。
+        // 各目标关闭 additionalProperties，避免传入来自其它目标的坐标字段。
+        // 是否随同批动作被删除或移出路径由实时预览判断。
+        // 目标结构的判别键为 kind，与输出中的 targetKind 值对应。
+        // 使用 target 子对象可以单独验证目标形状，保留外层公共的 ref 字段。
+        const Json annotationTarget{
+            { "oneOf",
+              Json::array(
+                  { { { "type", "object" },
+                      { "properties",
+                        { { "kind", { { "const", "timestamp" } } },
+                          { "timeSeconds", seconds },
+                          { "position", position } } },
+                      { "required", Json::array({ "kind" }) },
+                      { "allOf",
+                        Json::array({ endpointRule(
+                            "timeSeconds", "position", true) }) },
+                      { "additionalProperties", false } },
+                    { { "type", "object" },
+                      { "properties",
+                        { { "kind", { { "const", "player_object" } } },
+                          { "objectId", annotationKey },
+                          { "segmentId", annotationKey } } },
+                      { "required", Json::array({ "kind", "objectId" }) },
+                      { "additionalProperties", false } },
+                    { { "type", "object" },
+                      { "properties",
+                        { { "kind", { { "const", "audio_sample" } } },
+                          { "sampleId", annotationKey } } },
+                      { "required", Json::array({ "kind", "sampleId" }) },
+                      { "additionalProperties", false } } }) }
+        };
+        // 现有批注的作者和目标只读，与编辑器已有批注行为一致。
+        // 如需更换作者或目标，可把删除旧批注和创建新批注放在同一历史批次。
+        // 删除只需要 annotationId；旧正文或时间不会成为隐式删除条件。
+        // 可选 ref 关联原请求和提交回执，不进入原生批注字段。
+        for ( const std::string_view verb : { "create", "update", "delete" } ) {
+            const auto name = "annotation." + std::string(verb);
+            Json fields{ { "op", { { "const", name } } }, { "ref", key } };
+            auto required = Json::array({ "op" });
+            if ( verb == "create" ) {
+                // 新增的目标与作者描述附着，外层谱面身份决定存储归属。
+                fields["author"] = author;
+                fields["target"] = annotationTarget;
+                required.push_back("author");
+                required.push_back("target");
+            } else {
+                // 两条现有批注即使目标相同，也必须凭各自的批注身份修改。
+                fields["annotationId"] = annotationKey;
+                required.push_back("annotationId");
+            }
+            if ( verb != "delete" ) {
+                // 新建和更新都需要显式正文，省略时不能靠保留旧文本来改别的字段。
+                fields["content"] = content;
+                required.push_back("content");
+            }
+            variants.push_back({ { "type", "object" },
+                                 { "properties", std::move(fields) },
+                                 { "required", std::move(required) },
+                                 { "additionalProperties", false } });
+        }
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -736,7 +850,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
             "Preview one mixed batch of player and draft note edits, object "
-            "transforms, annotation, sample binding, automatic BGM samples, "
+            "transforms, chart annotations, object properties, automatic BGM "
+            "samples, "
             "timing and chart settings. Preview reports objects affected by "
             "track "
             "reductions. "

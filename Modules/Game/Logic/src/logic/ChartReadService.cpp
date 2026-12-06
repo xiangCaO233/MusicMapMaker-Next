@@ -438,6 +438,9 @@ std::optional<ChartSettingsSnapshot> captureChartSettings(
     result.m_draftLaneCount = context.draftTrackCount;
     result.m_base           = context.currentBeatmap->m_baseMapMetadata;
     result.m_extra          = context.currentBeatmap->m_metadata;
+    // 批注与同次读到的代次和修订绑定，调用方无需另查版本。
+    if ( !timings )
+        result.m_annotations = context.currentBeatmap->m_annotations;
     // 使用会话的当前轨道配置和 ECS 引用，保留偏移与锚点的独立语义。
     result.m_base.track_count     = context.trackCount;
     result.m_base.bgm_track_count = context.bgmTrackCount;

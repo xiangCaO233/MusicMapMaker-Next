@@ -2,7 +2,9 @@
 
 #include "common/LogicCommands.h"
 #include "common/PolylineGeometry.h"
+#include "config/CreatorIdentity.h"
 #include "logic/BeatmapSession.h"
+#include "logic/ChartContentJson.h"
 #include "logic/ChartNoteService.h"
 #include "logic/ChartReadService.h"
 #include "logic/EditorEngine.h"
@@ -14,6 +16,7 @@
 #include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
+#include "logic/session/BeatmapAnnotationAction.h"
 #include "logic/session/EditorAction.h"
 #include "logic/session/NoteAction.h"
 #include "logic/session/NoteIdentity.h"
@@ -21,12 +24,14 @@
 #include "logic/session/TimelineAction.h"
 #include "logic/session/TimelinePlacement.h"
 #include "logic/session/context/SessionContext.h"
+#include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/beatmap/BeatmapMutationObserver.h"
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ChartRead.h"
 #include "mmm/editor/ChartTimeline.h"
 #include "mmm/metadata/BaseMapMeta.h"
+#include "mmm/metadata/MapMetadata.h"
 #include "mmm/note/Note.h"
 #include "mmm/project/AudioResource.h"
 #include "mmm/project/AudioTrackType.h"
@@ -54,6 +59,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -184,7 +190,49 @@ struct SampleEdit {
     std::optional<float> m_volume;
 };
 
-/// @brief chart.update 可填写的文本和三个独立轨道域。
+/// @brief 本次只修改的单个来源属性，空值表示删除该键。
+/// @details 校验阶段借用 JSON 的属性键和值，以免在请求错误时预先复制文本。
+/// 冻结为计划前必须转成自有字符串。
+struct FormatFieldInput {
+    /// @brief 同一来源内的原始键。
+    std::string_view m_key;
+    /// @brief 借用当前 JSON 请求的文本。
+    std::optional<std::string_view> m_value;
+};
+
+/// @brief 按来源管理局部属性变更，同名键不会跨来源覆盖。
+/// @details 来源枚举用于模型索引，静态名称用于序列化计划差异。
+/// 只有显式给出的键会参与比较；补丁不会替换整个来源。
+struct FormatSourceInput {
+    /// @brief 原生扩展属性所属来源。
+    MapMetadataType m_kind;
+    /// @brief 公共字段名，生命周期为静态。
+    std::string_view m_name;
+    /// @brief 非空的有界局部补丁。
+    std::vector<FormatFieldInput> m_fields;
+};
+
+/// @brief 新建批注的目标和可编辑正文，更新只使用正文。
+/// @note 已有批注保留创建时的作者和目标。重新定位须通过删建表达，
+/// 使撤销可以分别恢复旧身份、旧锚点和新建对象。
+/// @details 物件引用借用输入字符串；拍位使用 Operation 共用的起点字段。
+/// 作者先经 Creator 规则规范化，保存时按原生批注限制校验字节数。
+struct AnnotationInput {
+    /// @brief 时间戳是缺省目标，解析物件目标时选择其持久化枚举。
+    BeatmapAnnotationTargetKind m_kind{
+        BeatmapAnnotationTargetKind::TIMESTAMP
+    };
+    /// @brief 新建时使用的规范化 Creator。
+    std::string m_author;
+    /// @brief 保留 Markdown 正文的全部原始空白。
+    std::string_view m_content;
+    /// @brief 已有玩家根或自动采样 ID。
+    std::string_view m_target;
+    /// @brief 指定玩家根上的一个折线子段。
+    std::string_view m_segment;
+};
+
+/// @brief chart.update 可填写的文本、格式属性和三个独立轨道域。
 /// @details 文本暂借请求，冻结后使用拥有所有权的值。数量不相加成为一个总轨数。
 /// 各字段独立区分缺省与显式零值，尤其是未填写 BGM 数量和清空 BGM 区。
 /// 这里只借用 JSON 文本，不能让运行线程从原请求回填元数据。
@@ -195,6 +243,8 @@ struct SettingsEdit {
     std::optional<int>              m_player;      ///< 玩家轨道数。
     std::optional<int>              m_bgm;         ///< BGM 轨道数，可为零。
     std::optional<int>              m_draft;       ///< 持久草稿轨道数。
+    /// @brief 属性补丁按来源分组，省略的域和键继续使用原值。
+    std::vector<FormatSourceInput> m_format;
 };
 
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
@@ -232,6 +282,10 @@ struct Operation {
     std::optional<SampleEdit> m_sample;
     /// @brief 非空表示谱面级补丁，无物件 ID 可寻址。
     std::optional<SettingsEdit> m_settings;
+    /// @brief 谱面级批注有独立 ID，不能当作物件属性补丁。
+    /// @note 按原始批次输入索引回显，不会展开为目标对象的变更。
+    /// 同批若修改目标，两条记录各自持有前态和后态。
+    std::optional<AnnotationInput> m_annotation;
     /// @brief 批量变换已展开为按源物件寻址的操作。
     std::optional<Transform> m_transform;
     /// @brief 同一根的各项目标汇入一个动作，避免更新子段时相互覆盖。
@@ -298,6 +352,54 @@ struct LaneImpact {
     std::vector<std::int64_t> m_lanes;  ///< 移除区中的实际轨道。
 };
 
+/// @brief 一个扩展属性对应的前态和后态，区分缺失与空字符串。
+/// @details 前态既是乐观提交条件，也用于撤销恢复；后态只来自验证后的请求。
+/// 容器在预览和提交之间可能有其它写入，计划不持有实时容器地址。
+struct FormatFieldChange {
+    /// @brief 保存原拼写避免换键。
+    std::string m_key;
+    /// @brief 复核与撤销采用的已冻结值。
+    std::optional<std::string> m_before;
+    /// @brief 空值表示移除此键。
+    std::optional<std::string> m_after;
+};
+
+/// @brief 扩展属性动作按来源成组写入，只保存请求触及的字段。
+/// @details 原先有空组与完全不存在的来源需要分别处理。
+/// 一组的所有字段写入后再清理空组，结果不依赖补丁内的键顺序。
+struct FormatSourceChange {
+    /// @brief 原生存储的命名空间。
+    MapMetadataType m_kind;
+    /// @brief 查看的协议名称。
+    std::string_view m_name;
+    /// @brief 允许撤销恢复原先的空组。
+    bool m_existed{};
+    /// @brief 不包含未被寻址的属性。
+    std::vector<FormatFieldChange> m_fields;
+};
+
+/// @brief 冻结已寻址的谱面批注和新建时依附物件的前态锚点。
+/// @note 时间批注没有物件句柄。拍位坐标使用同批操作的 BPM 前态。
+/// 物件句柄只在当前打开代次内用于复核，持久化始终使用稳定目标 ID。
+/// @details 旧批注的索引只用于同一修订下的提交复核，历史仍按稳定 ID 编辑。
+/// 新建仅有后态，谱面级批注原样保留作者、目标和毫秒回退锚点。
+struct AnnotationChange {
+    /// @brief 新建时为空。
+    std::optional<BeatmapAnnotation> m_before;
+    /// @brief 删除时为空。
+    std::optional<BeatmapAnnotation> m_after;
+    /// @brief 原始批注在会话列表中的位置。
+    std::optional<std::size_t> m_index;
+    /// @brief 新建的物件目标所属注册表句柄。
+    entt::entity m_anchor{ entt::null };
+    /// @brief 折线子段的所属根，采样则为自身。
+    std::string m_rootId;
+    /// @brief 锚点引用折线内嵌子段。
+    bool m_subNote{};
+    /// @brief 提交时验证的原始回退锚点。
+    double m_anchorMs{};
+};
+
 /// @brief 冻结谱面级参数及其对 ECS 对象的影响。
 /// @details 采样迁移表只记录玩家宽度变化时受影响的绝对轨号；
 /// 唯一可写的草稿内容仍由项目服务维护，独立版本必须在提交时复核。
@@ -313,6 +415,10 @@ struct SettingsChange {
     std::vector<LaneImpact> m_impacts;
     /// @brief 被同批显式编辑的自动采样由自己的动作处理，不重复迁移。
     std::vector<TrackCountAction::SampleTrackChange> m_sampleTracks;
+    /// @brief 扩展属性只复制被修改的键，用于复核、差异显示和选择性历史恢复。
+    /// @note 保留请求指定但未发生变化的键，用于完整回显和提交复核。
+    /// 是否产生元数据动作由实际键差异或通用文本变化决定。
+    std::vector<FormatSourceChange> m_format;
 };
 
 /// @brief 对某个实体的冻结差异，原始实体句柄仅保留在会话内部。
@@ -344,6 +450,10 @@ struct Change {
     std::optional<TimingChange> m_timing{};
     /// @brief BGM 采样修改使用独立身份域，不能索引音符或时间线注册表。
     std::optional<SampleChange> m_sample{};
+    /// @brief 谱面批注使用模型列表，与音符和采样注册表分开。
+    /// @note 同一批可并存独立批注、物件旧式注记和格式字段。
+    /// 有批注时，注册表实体的其它分支不处理本条差异。
+    std::optional<AnnotationChange> m_annotation{};
     /// @brief 同一根及其子段的属性差异；属性批次不变更路径。
     std::vector<PropertyChange> m_properties;
     /// @brief 源操作下标；组内每个成员各返回一条差异。
@@ -391,6 +501,10 @@ struct EditPlan {
     std::optional<int> m_bgmTrackCount;
     /// @brief 有草稿物件操作时捕获并校验侧车组，含纯创建请求。
     std::optional<DraftBaseline> m_draft;
+    /// @brief 仅有批注操作时捕获原条数，用于复核同批增删后的总容量。
+    /// @note 没有批注操作时保持空 optional，不会在提交时触碰批注列表。
+    /// 值为零则说明首次写入依赖空表基线。
+    std::optional<std::size_t> m_annotationCount;
     /// @brief 计划发布后只读；顺序与请求相同。
     std::vector<Change> m_changes;
     /// @brief 每批至多一个谱面级补丁；索引用于回执，其他领域仍共用同一历史。
@@ -975,7 +1089,52 @@ std::expected<Operation, const char*> parseSampleFields(
     return op;
 }
 
-/// @brief 只解析可编辑的通用文本和三种轨数，不接收路径或格式专用键。
+/// @brief 将扩展属性补丁拆成已知来源与局部字段。
+/// @param value chart.update 的 formatMetadata 对象。
+/// @pre 旧值尚未读取；删除缺失键或设置相同值是合法请求。
+/// @warning 低频请求解析，只借用本次 JSON，不访问项目或会话。
+/// @details 字符串原样往返，JSON null
+/// 删除单个键。禁止整组替换以免清除未提及值。
+/// @return 有效的非空补丁；复用批次字段预算，防止单项携入无界编辑。
+std::expected<std::vector<FormatSourceInput>, const char*> parseFormatFields(
+    const Json& value)
+{
+    if ( !value.is_object() || value.empty() )
+        return std::unexpected("formatMetadata requires at least one source.");
+    std::vector<FormatSourceInput> sources;
+    // 各来源合计使用同一个预算，避免多个小组绕过单次操作的字段上限。
+    std::size_t fieldCount = 0;
+    for ( const auto& [name, fields] : value.items() ) {
+        const auto source = std::ranges::find(
+            FORMAT_METADATA_SOURCES,
+            name,
+            &std::pair<MapMetadataType, std::string_view>::second);
+        if ( source == FORMAT_METADATA_SOURCES.end() || !fields.is_object() ||
+             fields.empty() || fields.size() > MAX_OPERATIONS - fieldCount )
+            return std::unexpected(
+                "Use osu, malody, rm or bms with 1 to 128 total metadata "
+                "fields.");
+        fieldCount += fields.size();
+        // 按原生字符串类型存储，不把数字、对象等输入隐式转换为文本。
+        auto& group = sources.emplace_back(
+            FormatSourceInput{ source->first, source->second, {} });
+        for ( const auto& [key, field] : fields.items() ) {
+            // 空字符串是有效的属性值；拒绝的是无法用作属性名的空键。
+            if ( key.empty() || (!field.is_null() && !field.is_string()) )
+                return std::unexpected(
+                    "Format properties require a non-empty key and a string or "
+                    "null.");
+            group.m_fields.push_back(
+                { key,
+                  field.is_null() ? std::nullopt
+                                  : std::optional<std::string_view>(
+                                        field.get_ref<const std::string&>()) });
+        }
+    }
+    return sources;
+}
+
+/// @brief 只解析通用文本、轨数与独立的来源属性补丁。
 /// @param value 已确认是 chart.update 的 JSON 对象。
 /// @param op 已检查关联字段的批次操作。
 /// @return 一份局部补丁，空补丁和任何无效字段都会在读取会话前拒绝。
@@ -1028,10 +1187,99 @@ std::expected<Operation, const char*> parseSettingsFields(const Json& value,
         edit.*member = count;
         ++fieldCount;
     }
+    // 来源属性独立于通用设置，即使属性名与 title 等字段相同也不会覆盖通用值。
+    if ( const auto format = value.find("formatMetadata");
+         format != value.end() ) {
+        auto fields = parseFormatFields(*format);
+        if ( !fields ) return std::unexpected(fields.error());
+        edit.m_format = std::move(*fields);
+        ++fieldCount;
+    }
     // 任何未知字段都会拒绝整份补丁，不能因还有一个有效字段而部分成功。
     if ( value.size() != fieldCount || fieldCount == identityFields )
         return std::unexpected(
             "Provide only supported chart settings and at least one field.");
+    return op;
+}
+
+/// @brief 验证谱面级批注的身份、正文和创建目标。
+/// @param value 预览批次中一个 annotation.* 项。
+/// @param op 已获得操作名和 ref 的输入值，交由此处填充批注领域字段。
+/// @return 通过形状校验的操作或错误；目标存在性留给会话捕获。
+/// @warning 只解析 JSON，不读写 Creator 配置、选择状态或谱面。
+/// @details 编辑已有批注沿用界面规则，只修改正文；作者或目标变化由删建表达。
+/// 对象目标采用类型专属字段，避免把草稿、轨号或投影句柄写进持久化引用。
+std::expected<Operation, const char*> parseAnnotation(const Json& value,
+                                                      Operation   op)
+{
+    const bool create = op.m_name == "annotation.create";
+    op.m_delete       = op.m_name == "annotation.delete";
+    if ( !create && !op.m_delete && op.m_name != "annotation.update" )
+        return std::unexpected(
+            "Use annotation.create, annotation.update or annotation.delete.");
+    // 已有批注只按稳定 ID 寻址，不能使用不存在的 ID 隐式补建批注。
+    op.m_objectId = text(value, "annotationId");
+    if ( create ? value.contains("annotationId")
+                : op.m_objectId.empty() ||
+                      op.m_objectId.size() > MAX_BEATMAP_ANNOTATION_ID_BYTES )
+        return std::unexpected(
+            "Only annotation update or delete requires an annotationId.");
+    auto& edit = op.m_annotation.emplace();
+    // 限定形状可阻止更新附加作者或另一个目标。字段计数还需和实际类型校验一起使用。
+    const auto expectedFields =
+        1U + !op.m_ref.empty() + (create ? 3U : 1U + !op.m_delete);
+    if ( value.size() != expectedFields )
+        return std::unexpected("Unexpected or missing annotation fields.");
+    if ( op.m_delete ) return op;
+
+    // 保留 Markdown 换行、空格和 Unicode。文本控件无法显示 NUL；按原生字节限制
+    // 过滤正文则能避免保存后加载时被丢弃。
+    edit.m_content = text(value, "content");
+    if ( edit.m_content.empty() ||
+         edit.m_content.size() > MAX_BEATMAP_ANNOTATION_CONTENT_BYTES ||
+         edit.m_content.contains('\0') )
+        return std::unexpected(
+            "Annotation content requires 1 to 8192 UTF-8 bytes with no NUL.");
+    if ( !create ) return op;
+
+    // 使用已存在的 Creator 规范化，写入作者时不修改用户默认 Creator。
+    edit.m_author     = Config::normalizeCreatorIdentity(text(value, "author"));
+    const auto target = value.find("target");
+    if ( edit.m_author.empty() || target == value.end() ||
+         !target->is_object() )
+        return std::unexpected(
+            "Annotation creation requires a Creator author and a target.");
+    const auto kind = text(*target, "kind");
+    if ( kind == "timestamp" ) {
+        // 自由时间不具有持久化物件身份，坐标留到本批的基线拍轴确定后解析。
+        // 与物件批注不同，此值将直接决定标记显示的位置。
+        // 与其它几何编辑共享拍位和秒数的互斥、范围和有限值规则。
+        const auto start = parsePosition(*target, "timeSeconds", "position");
+        if ( !start || !*start || target->size() != 2 )
+            return std::unexpected(
+                "Timestamp annotations require one timeSeconds or position.");
+        op.m_start = **start;
+        return op;
+    }
+    // 不同目标域使用独立 ID，只有玩家物件还允许从父折线寻址指定子段。
+    if ( kind == "player_object" ) {
+        edit.m_kind    = BeatmapAnnotationTargetKind::PLAYER_OBJECT;
+        edit.m_target  = text(*target, "objectId");
+        edit.m_segment = text(*target, "segmentId");
+    } else if ( kind == "audio_sample" ) {
+        edit.m_kind   = BeatmapAnnotationTargetKind::AUDIO_SAMPLE;
+        edit.m_target = text(*target, "sampleId");
+    } else {
+        return std::unexpected("Unknown annotation target kind.");
+    }
+    // 已识别字段数必须匹配。否则显式空串或非字符串段 ID 可能退化成根批注。
+    if ( target->size() != 2U + !edit.m_segment.empty() ||
+         edit.m_target.empty() ||
+         edit.m_target.size() > MAX_BEATMAP_ANNOTATION_ID_BYTES ||
+         edit.m_segment.size() > MAX_BEATMAP_ANNOTATION_ID_BYTES )
+        return std::unexpected(
+            "Provide the stable target ID and, for a player object, an "
+            "optional segmentId.");
     return op;
 }
 
@@ -1053,6 +1301,8 @@ std::expected<Operation, const char*> parseOperation(const Json& value)
     // 谱面已由外层 chartId 和代次确定，不能把设置补丁当作新建一个音符。
     if ( op.m_name == "chart.update" )
         return parseSettingsFields(value, std::move(op));
+    if ( op.m_name.starts_with("annotation.") )
+        return parseAnnotation(value, std::move(op));
     op.m_draft = op.m_name.starts_with("draft.");
     // 草稿前缀只改变物件域，四种根物件继续使用相同几何字段。
     // 保留完整操作名供回执回显；截去前缀只影响类型和动作后缀的解析。
@@ -1469,6 +1719,62 @@ void appendOutsideLanes(std::vector<std::int64_t>& lanes, NoteType type,
     if ( end < first || end >= last ) lanes.push_back(end);
 }
 
+/// @brief 查询某来源的一项文本，区分缺失和显式空字符串。
+/// @param metadata 当前谱面的原生扩展属性表。
+/// @param kind 与公开名称一一对应的枚举。
+/// @param key 原始属性键，保持其大小写。
+/// @return 键不存在时为空，否则返回现有文本的视图。
+/// @details 透明哈希查询不创建默认组或复制字符串。
+/// @note 结果借用模型，仅在当前锁或同步历史应用中使用。
+std::optional<std::string_view> formatFieldValue(const MapMetadata& metadata,
+                                                 MapMetadataType    kind,
+                                                 std::string_view   key)
+{
+    const auto source = metadata.map_properties.find(kind);
+    if ( source == metadata.map_properties.end() ) return std::nullopt;
+    const auto field = source->second.find(key);
+    if ( field == source->second.end() ) return std::nullopt;
+    return field->second;
+}
+
+/// @brief 冻结被寻址的格式字段，而非复制整个来源属性表。
+/// @param change 计划持有的设置差异。
+/// @param edit 仍引用有效 JSON 的设置请求。
+/// @param metadata 会话锁保护的实时扩展属性。
+/// @warning 仅在显式预览中调用，复制量跟本次寻址的键和值大小相关。
+/// @note 记录原命名空间是否存在，使新建来源的撤销能清理空组。
+void captureFormatFields(SettingsChange& change, const SettingsEdit& edit,
+                         const MapMetadata& metadata)
+{
+    // 在锁内只抓取已被寻址的原值；后态和原值均不再借用实时属性或请求。
+    for ( const auto& source : edit.m_format ) {
+        auto& patch = change.m_format.emplace_back(
+            FormatSourceChange{ source.m_kind,
+                                source.m_name,
+                                metadata.map_properties.contains(source.m_kind),
+                                {} });
+        for ( const auto& field : source.m_fields )
+            patch.m_fields.push_back(
+                { std::string(field.m_key),
+                  std::optional<std::string>(
+                      formatFieldValue(metadata, source.m_kind, field.m_key)),
+                  std::optional<std::string>(field.m_value) });
+    }
+}
+
+/// @brief 判定格式补丁是否至少改变一个原始属性。
+/// @param settings 保存双方字段值的设置计划。
+/// @return 可构成历史动作时为真，输入非空不等于实际发生变化。
+/// @note 发送相同文本或删除缺失键不创建空历史。
+bool hasFormatChanges(const SettingsChange& settings)
+{
+    return std::ranges::any_of(settings.m_format, [](const auto& source) {
+        return std::ranges::any_of(source.m_fields, [](const auto& field) {
+            return field.m_before != field.m_after;
+        });
+    });
+}
+
 /// @brief 冻结元数据、缩轨触及的根物件和相对 BGM 轨的迁移前态。
 /// @note 仅在改键时保存未受编辑的 BGM
 /// 事件轨道，因为改变玩家区会重编码其绝对轨。
@@ -1488,6 +1794,7 @@ void captureSettings(SettingsChange& change, const SettingsEdit& edit,
     auto& after  = change.m_after;
     before       = chartSettingsValues(ctx);
     after        = before;
+    captureFormatFields(change, edit, ctx.currentBeatmap->m_metadata);
     // 草稿组可被同谱面其它画布同步，版本不总是伴随本会话历史推进。
     change.m_draftRevision = ctx.m_draftLaneGroupRevision;
     if ( edit.m_title ) {
@@ -1574,6 +1881,169 @@ void captureSettings(SettingsChange& change, const SettingsEdit& edit,
     }
 }
 
+/// @brief 按持久化 ID 获取正式物件或折线子段的毫秒锚点。
+/// @param note 通过玩家根句柄获得的实时组件。
+/// @param rootId 预览指定的正式根 ID。
+/// @param segmentId 为空时以根为锚点，否则在根的原始路径中找该段。
+/// @pre 请求指定的根和段必须已有协作身份，查找不会在预览阶段分配 ID。
+/// @warning 显式预览和提交才调用，只有段锚点需要扫描所属路径。
+/// @return 存在唯一目标时的毫秒值；投影不能当作根，草稿不在该身份域。
+std::optional<double> playerAnnotationAnchor(const NoteComponent& note,
+                                             std::string_view     rootId,
+                                             std::string_view     segmentId)
+{
+    // 实体句柄可能重用，先以正式根域和稳定 ID 校验再读取路径。
+    if ( note.m_isDraft || note.m_isSubNote ||
+         note.m_collaborationId != rootId )
+        return std::nullopt;
+    if ( segmentId.empty() ) return note.m_timestamp * 1000.0;
+    if ( note.m_type != NoteType::POLYLINE ) return std::nullopt;
+    // 子投影可能被重建，根路径内的稳定 ID 和时间才是持久化真源。
+    const auto segment = std::ranges::find(
+        note.m_subNotes, segmentId, &NoteComponent::SubNote::collaborationId);
+    // 旧路径若有重复 ID，不能默认绑定第一段并将该引用写进谱面。
+    if ( segment == note.m_subNotes.end() ||
+         std::ranges::find(
+             std::ranges::subrange(std::next(segment), note.m_subNotes.end()),
+             segmentId,
+             &NoteComponent::SubNote::collaborationId) !=
+             note.m_subNotes.end() )
+        return std::nullopt;
+    return segment->timestamp * 1000.0;
+}
+
+/// @brief 一次查找本批旧批注和创建所指的物件，不复制未触及的正文或几何。
+/// @param plan 已按展开顺序构建 Change 的计划。
+/// @param operations 与计划同序的请求，ID 视图只借用到捕获结束。
+/// @param ctx 当前会话，源模型与修订已核对。
+/// @return 成功时为空；目标缺失、匹配有歧义或容量超限时拒绝整批。
+/// @details 各目标域分别扫描一次。新增和删除按最终条数计算，已满的谱面
+/// 仍能在同批替换一条批注。现有批注即使原目标已删除也允许编辑正文或删除。
+/// @warning 仅在持有会话尝试锁的显式预览中执行，跳过没有批注操作的批次。
+const char* captureAnnotations(EditPlan&                     plan,
+                               const std::vector<Operation>& operations,
+                               const SessionContext&         ctx)
+{
+    if ( !std::ranges::any_of(operations, [](const auto& op) {
+             return op.m_annotation.has_value();
+         }) )
+        return nullptr;
+    const auto& list       = ctx.currentBeatmap->m_annotations;
+    plan.m_annotationCount = list.size();
+    // 三个查找表分别绑定批注、玩家根和自动采样，不能拿同名 ID 跨域匹配。
+    std::unordered_map<std::string_view, std::size_t>      existing;
+    std::unordered_multimap<std::string_view, std::size_t> playerTargets,
+        sampleTargets;
+    // 原容量用于提交复核，最终容量按照实际命中的已有删除和新建计算。
+    auto finalCount = list.size();
+    for ( std::size_t index = 0; index < operations.size(); ++index ) {
+        const auto& op = operations[index];
+        if ( !op.m_annotation ) continue;
+        const auto& edit   = *op.m_annotation;
+        auto&       change = *plan.m_changes[index].m_annotation;
+        if ( !op.m_objectId.empty() ) {
+            // 已有的独立批注可以远离原物件存活，不要求能再次查到旧目标。
+            existing.emplace(op.m_objectId, index);
+            continue;
+        }
+        ++finalCount;
+        // 正文在锁外解析，捕获时冻结作者和目标，不借用请求进入计划目录。
+        change.m_after =
+            BeatmapAnnotation{ .m_targetKind = edit.m_kind,
+                               .m_targetId = std::string(edit.m_segment.empty()
+                                                             ? edit.m_target
+                                                             : edit.m_segment),
+                               .m_author   = edit.m_author,
+                               .m_content  = std::string(edit.m_content) };
+        change.m_rootId  = edit.m_target;
+        change.m_subNote = !edit.m_segment.empty();
+        // 多条批注可以同时附着一个目标，目标索引需保留全部请求。
+        if ( edit.m_kind == BeatmapAnnotationTargetKind::PLAYER_OBJECT )
+            playerTargets.emplace(edit.m_target, index);
+        if ( edit.m_kind == BeatmapAnnotationTargetKind::AUDIO_SAMPLE )
+            sampleTargets.emplace(edit.m_target, index);
+    }
+    if ( !existing.empty() ) {
+        // 原表只扫一次，保存索引和枚举时取得的完整值。
+        // 复核用索引确认原记录，历史用稳定 ID 承受撤销增删后的列表重排。
+        for ( std::size_t index = 0; index < list.size(); ++index ) {
+            const auto found = existing.find(list[index].m_id);
+            if ( found == existing.end() ) continue;
+            const auto& op     = operations[found->second];
+            auto&       change = *plan.m_changes[found->second].m_annotation;
+            if ( change.m_before ) return "Annotation identity is ambiguous.";
+            change.m_index  = index;
+            change.m_before = list[index];
+            if ( op.m_delete ) {
+                // 仅命中唯一现有条目时释放容量，缺失的删除不能抵消新增。
+                --finalCount;
+            } else {
+                // 更新正文保留旧作者、对象目标和原 fallback 时间。
+                change.m_after            = list[index];
+                change.m_after->m_content = op.m_annotation->m_content;
+            }
+        }
+        for ( const auto& [id, index] : existing )
+            if ( !plan.m_changes[index].m_annotation->m_before )
+                return "An annotation is missing from the chart.";
+    }
+    // 前态条数本身不能判断能否新增；同批资源释放也计入最终总数。
+    if ( finalCount > MAX_BEATMAP_ANNOTATION_COUNT )
+        return "The batch exceeds the chart's 4096-annotation limit.";
+
+    // 已加载的正式根与采样提供公开身份。不要给缺失身份的实体原地分配 ID，
+    // 因为预览不能改变原谱面，也不能从目标的位置猜测要附着哪个物件。
+    // 无物件挂载时不用遍历音符或采样注册表，纯文本和拍位批注可直接退出捕获阶段。
+    if ( !playerTargets.empty() ) {
+        const auto notes = ctx.noteRegistry.view<const NoteComponent>();
+        for ( const auto entity : notes ) {
+            const auto& note = notes.get<const NoteComponent>(entity);
+            if ( note.m_isDraft || note.m_isSubNote ) continue;
+            // 子投影可能被刷新和复用，子段锚点始终由父物件的内嵌数据提供。
+            const auto [first, last] =
+                playerTargets.equal_range(note.m_collaborationId);
+            for ( auto match = first; match != last; ++match ) {
+                const auto index  = match->second;
+                auto&      change = *plan.m_changes[index].m_annotation;
+                const auto time   = playerAnnotationAnchor(
+                    note,
+                    change.m_rootId,
+                    operations[index].m_annotation->m_segment);
+                if ( !time || change.m_anchor != entt::null )
+                    return "Player annotation target is missing or ambiguous.";
+                change.m_anchor   = entity;
+                change.m_anchorMs = *time;
+            }
+        }
+    }
+    // 采样以带有符号偏移的起播时间为锚点；样本仍保留自己的放置时间。
+    if ( !sampleTargets.empty() ) {
+        const auto samples = ctx.sampleRegistry.view<const SampleComponent>();
+        // chart_settings 只公开 BGM 区的稳定采样 ID。
+        // 解析批注目标用相同的轨域下界，不能把玩家区资源当作自动采样对象。
+        for ( const auto entity : samples ) {
+            const auto& sample = samples.get<const SampleComponent>(entity);
+            if ( sample.m_track < static_cast<std::uint32_t>(ctx.trackCount) )
+                continue;
+            const auto [first, last] =
+                sampleTargets.equal_range(sample.m_collaborationId);
+            for ( auto match = first; match != last; ++match ) {
+                auto& change = *plan.m_changes[match->second].m_annotation;
+                if ( change.m_anchor != entt::null )
+                    return "Sample annotation target is ambiguous.";
+                change.m_anchor   = entity;
+                change.m_anchorMs = sample.effectiveTime() * 1000.0;
+            }
+        }
+    }
+    // 未命中的 ID 必须报错，不能把暂存的零秒作为目标位置。
+    for ( const auto* targets : { &playerTargets, &sampleTargets } )
+        for ( const auto& [id, index] : *targets )
+            if ( plan.m_changes[index].m_annotation->m_anchor == entt::null )
+                return "An annotation target is missing from the chart.";
+    return nullptr;
+}
+
 /// @brief 在会话锁内仅捕获指定对象及需要的红线，整批共享同一基线。
 /// @warning 只在显式预览扫描现存对象，命令提交时直接复核已定位的实体。
 /// @param plan 含请求的 chartId、generation 和 revision；输出模型身份及前态。
@@ -1645,6 +2115,10 @@ const char* captureBaseline(
              captureTimingBaseline(plan, ctx.timelineRegistry, timingBaseline) )
         return reason;
     if ( const auto* reason = captureSampleBaseline(plan, ctx, samplePreview) )
+        return reason;
+    // 批注目标和正文旧值必须与物件、采样来自同一修订。
+    // 捕获失败时本计划没有完整的候选状态，不能用锁外数据补猜。
+    if ( const auto* reason = captureAnnotations(plan, operations, ctx) )
         return reason;
     // 只借用已发布的资源快照，引用归一化和回执编码在会话锁释放后执行。
     if ( plan.m_bgmTrackCount || !plan.m_requiredEffects.empty() )
@@ -2430,6 +2904,25 @@ Json settingsJson(const SettingsValues& state)
              { "draftLaneCount", state.m_draft } };
 }
 
+/// @brief 编码本次请求指定的来源键，不泄露未修改的大型原始属性。
+/// @param settings 提供可审阅的局部差异。
+/// @param before 为真时序列化捕获的原值，否则使用计划后态。
+/// @return 保留原名字和键的差异，可直接与提交请求对照。
+/// @note null 表示该侧缺少此键，空字符串是实际存在的属性值。
+Json formatFieldsJson(const SettingsChange& settings, bool before)
+{
+    auto result = Json::object();
+    for ( const auto& source : settings.m_format ) {
+        auto fields = Json::object();
+        for ( const auto& field : source.m_fields ) {
+            const auto& value   = before ? field.m_before : field.m_after;
+            fields[field.m_key] = value ? Json(*value) : Json(nullptr);
+        }
+        result[std::string(source.m_name)] = std::move(fields);
+    }
+    return result;
+}
+
 /// @brief 针对拟提交的根几何列出所属区域最终无法容纳的轨道。
 /// @details 与读取原物件的规则一致，Flick 终点和折线内嵌段均参与判断。
 /// @param change 已经解析拍位、轨号和段结构的拟提交操作。
@@ -2667,6 +3160,43 @@ bool rememberPlan(const std::shared_ptr<EditPlan>& plan)
     catalog.m_items.push_back(plan);
     return true;
 }
+/// @brief 用同一会话的旧批注索引和稳定物件锚点复核计划，避免提交悬空批注。
+/// @param change 包含冻结的旧值或经解析的新建目标。
+/// @param ctx 身份与修订已经过复核的目标会话。
+/// @return 提交所依赖的前态仍匹配时为真。
+/// @details 已有批注直接检查冻结索引，无须在提交时再扫描完整批注表。
+/// @note 更新与删除不要求目标仍存在；新建才比较实际目标和时间。
+bool matchesAnnotation(const AnnotationChange& change,
+                       const SessionContext&   ctx)
+{
+    if ( change.m_before ) {
+        const auto& list = ctx.currentBeatmap->m_annotations;
+        // 仅相同编号不足以保护编辑者刚就地更新的正文、作者或回退位置。
+        return *change.m_index < list.size() &&
+               list[*change.m_index] == *change.m_before;
+    }
+    // 自由时间不引用可变化的物件。它的坐标由预览冻结，不论播放头停在哪里。
+    const auto& after = *change.m_after;
+    if ( after.m_targetKind == BeatmapAnnotationTargetKind::TIMESTAMP )
+        return true;
+    // 两种注册表各自分配句柄，使用冻结的目标域决定去哪个注册表复核。
+    if ( after.m_targetKind == BeatmapAnnotationTargetKind::AUDIO_SAMPLE ) {
+        const auto* sample =
+            ctx.sampleRegistry.try_get<const SampleComponent>(change.m_anchor);
+        return sample && sample->m_collaborationId == after.m_targetId &&
+               sample->m_track >= static_cast<std::uint32_t>(ctx.trackCount) &&
+               sample->effectiveTime() * 1000.0 == change.m_anchorMs;
+    }
+    const auto* note =
+        ctx.noteRegistry.try_get<const NoteComponent>(change.m_anchor);
+    return note &&
+           playerAnnotationAnchor(
+               *note,
+               change.m_rootId,
+               change.m_subNote ? std::string_view(after.m_targetId)
+                                : std::string_view{}) == change.m_anchorMs;
+}
+
 }  // namespace
 
 /// @brief 队列生命周期独立于连接；命令因关闭或权限被丢弃时结束回执。
@@ -2687,6 +3217,84 @@ struct ChartEditJob {
                            "The target session closed or rejected this edit.");
     }
 };
+
+/// @brief 求最终的新批注锚点，保证它指向提交后仍存在的正式物件。
+/// @param plan 正式物件和自动采样的前后态均已求值。
+/// @param change 本批单条批注差异，成功时填充毫秒锚点。
+/// @param op 该差异对应的原始操作。
+/// @param rows 预览捕获的节拍；同批改 BPM 不改变请求坐标的解析基线。
+/// @param fallbackBpm 无可用红线时用于解析拍位的谱面速度。
+/// @return 为空表示可发布；否则给出整批不成立的原因。
+/// @warning 在会话锁外只使用冻结数据，不访问注册表。
+/// @details 时间批注沿用本次冻结的节拍。物件批注读取同批的最终几何；
+/// 若其目标被删除或折线不再保有指定段，拒绝计划，不创建孤立引用。
+/// 已有批注只允许编辑正文或删除，不随目标移动而改写保存的回退时间。
+const char* prepareAnnotation(EditPlan& plan, Change& change,
+                              const Operation&                             op,
+                              const std::vector<Editor::ChartTimelineRow>& rows,
+                              double fallbackBpm)
+{
+    auto& annotation = *change.m_annotation;
+    // 原有批注可能使用不同于对象当前位置的退化锚点，更新只动正文。
+    // 新建、删除分别只有一侧快照，只有正文不变的更新能得到相等的值。
+    change.m_unchanged = annotation.m_before == annotation.m_after;
+    if ( annotation.m_before ) return nullptr;
+
+    auto& after = *annotation.m_after;
+    if ( op.m_start ) {
+        const auto seconds =
+            resolveEditPosition(*op.m_start, rows, fallbackBpm);
+        if ( !seconds || !validSeconds(*seconds) )
+            return "Annotation beat position is outside the chart time range.";
+        after.m_timestamp = *seconds * 1000.0;
+    } else {
+        after.m_timestamp = annotation.m_anchorMs;
+        const bool sample =
+            after.m_targetKind == BeatmapAnnotationTargetKind::AUDIO_SAMPLE;
+        const auto edited =
+            std::ranges::find_if(plan.m_changes, [&](const auto& target) {
+                if ( target.m_entity != annotation.m_anchor ) return false;
+                // 复制不改变来源；属性补丁不改变锚点。独立注册表的句柄可以同值。
+                return sample ? target.m_sample && target.m_sample->m_before
+                              : target.m_before && !target.m_copy &&
+                                    target.m_properties.empty();
+            });
+        // 默认沿用捕获时的锚点；本批触及目标时才从真正写入的后态取值。
+        if ( edited != plan.m_changes.end() ) {
+            if ( sample ) {
+                // 如果样本将消失，原起播时间不能用来保留一条新悬空引用。
+                if ( !edited->m_sample->m_after )
+                    return "The batch deletes a new annotation's sample "
+                           "target.";
+                after.m_timestamp =
+                    edited->m_sample->m_after->effectiveTime() * 1000.0;
+            } else {
+                if ( !edited->m_after )
+                    return "The batch deletes a new annotation's player "
+                           "target.";
+                if ( !annotation.m_subNote ) {
+                    after.m_timestamp = edited->m_after->m_time * 1000.0;
+                } else {
+                    // 替换路径可重排子段。即使原下标仍存在，也要用持久化 ID
+                    // 确认它是原目标，并取该段的最新时间。
+                    const auto& segments = edited->m_after->m_segments;
+                    const auto  segment =
+                        std::ranges::find(segments,
+                                          after.m_targetId,
+                                          &Editor::ChartSegment::m_id);
+                    if ( segment == segments.end() )
+                        return "The batch removes a new annotation's segment "
+                               "target.";
+                    after.m_timestamp = segment->m_time * 1000.0;
+                }
+            }
+        }
+    }
+    // 已有自动采样的提前偏移可使有效起点为负；其回退锚点只要求有限。
+    // 乘以 1000 后也要复核：有限的输入秒数可能溢出原生毫秒范围。
+    return std::isfinite(after.m_timestamp) ? nullptr
+                                            : "Invalid annotation time.";
+}
 
 /// @brief 预览一组变更并分配幂等计划标识；不分配实体及历史项。
 /// @param args 必填显式会话、修订及一个非空操作数组。
@@ -2754,6 +3362,7 @@ Json previewChartEdit(const Json& args)
     std::unordered_multimap<std::string_view, std::size_t> targets;
     std::unordered_set<std::string_view>                   writes;
     std::unordered_set<std::string_view>                   draftWrites;
+    std::unordered_set<std::string_view>                   annotationWrites;
     bool                                                   needsTempo = false;
     // 第二轮冻结来源引用和写入规则，决定哪些操作需要读取基线红线。
     // 采样使用同一份节拍基线，但身份独立于时间线和玩家物件。
@@ -2762,7 +3371,15 @@ Json previewChartEdit(const Json& args)
         const bool  copying =
             op->m_transform && op->m_transform->m_kind == TransformKind::Copy;
         // 复制始终从基线读取，即使待提交的另一个动作随后移动或删除该源。
-        if ( !op->m_timingEffect && !op->m_sample && !op->m_objectId.empty() ) {
+        // 相同目标可以有多条批注，但一个已有批注只允许一个写入者。
+        if ( op->m_annotation ) {
+            if ( !op->m_objectId.empty() &&
+                 !annotationWrites.insert(op->m_objectId).second )
+                return { { "error",
+                           "Each annotationId may be modified only once." },
+                         { "index", op->m_requestIndex } };
+        } else if ( !op->m_timingEffect && !op->m_sample &&
+                    !op->m_objectId.empty() ) {
             // 同批禁止对同一物件重复写入，两个存储域可各自使用相同 ID。
             auto& domainWrites = op->m_draft ? draftWrites : writes;
             if ( !copying && !domainWrites.insert(op->m_objectId).second )
@@ -2810,6 +3427,7 @@ Json previewChartEdit(const Json& args)
         }
         if ( op->m_timingEffect )
             change.m_timing.emplace(TimingChange{ *op->m_timingEffect });
+        if ( op->m_annotation ) change.m_annotation.emplace();
         if ( op->m_sample ) {
             change.m_sample.emplace();
             // 只校验新写入的资源，删除和局部编辑允许处理缺失资源的旧事件。
@@ -2862,9 +3480,13 @@ Json previewChartEdit(const Json& args)
             // 仍保留无变化行以关联
             // ref，整个批次都没有实质变化时继续拒绝空历史。
             change.m_unchanged =
-                plan->m_settings->m_before == plan->m_settings->m_after;
+                plan->m_settings->m_before == plan->m_settings->m_after &&
+                !hasFormatChanges(*plan->m_settings);
             continue;
         }
+        // 批注的对象锚点在所有几何和采样后态就绪后求值。
+        // 跳过音符几何分支，避免把仅含引用的批注误解为无坐标的音符创建。
+        if ( change.m_annotation ) continue;
         if ( auto& sample = change.m_sample ) {
             // 删除已经有可恢复的前态，不需要验证音量、偏移或旧音效是否还可播。
             if ( op.m_delete ) continue;
@@ -2959,6 +3581,13 @@ Json previewChartEdit(const Json& args)
                        "Batch exceeds the 2048-segment geometry budget." },
                      { "index", op.m_requestIndex } };
     }
+    for ( std::size_t index = 0; index < parsed.size(); ++index ) {
+        auto& change = plan->m_changes[index];
+        if ( !change.m_annotation ) continue;
+        if ( const auto* error = prepareAnnotation(
+                 *plan, change, parsed[index], rows, fallbackBpm) )
+            return { { "error", error }, { "index", change.m_requestIndex } };
+    }
     // 完全没有变更时不分配计划；部分已对齐成员可读回但不产生历史条目。
     // 若同批有时间线事件或复制动作，仍提交其正常变化。
     // 复制始终产生新对象，只有每项都是原地无变化时才拒绝整个计划。
@@ -2991,8 +3620,15 @@ Json previewChartEdit(const Json& args)
                   { "op", change.m_operation } };
         // 作为同批一条差异返回，受影响清单统合三个轨道域。
         if ( index == plan->m_settingsIndex ) {
-            row["before"]          = settingsJson(plan->m_settings->m_before);
-            row["after"]           = settingsJson(plan->m_settings->m_after);
+            row["before"] = settingsJson(plan->m_settings->m_before);
+            row["after"]  = settingsJson(plan->m_settings->m_after);
+            // 不涉及格式补丁的设置操作继续返回原来的文本与布局形状。
+            if ( !plan->m_settings->m_format.empty() ) {
+                row["before"]["formatMetadata"] =
+                    formatFieldsJson(*plan->m_settings, true);
+                row["after"]["formatMetadata"] =
+                    formatFieldsJson(*plan->m_settings, false);
+            }
             row["affectedObjects"] = std::move(layout->m_impacts);
         } else if ( !change.m_properties.empty() ) {
             // 只回显该组明确寻址的属性，几何继续供计划内部复核。
@@ -3001,6 +3637,14 @@ Json previewChartEdit(const Json& args)
         } else if ( timing ) {
             row["before"] = timingJson(timing->m_before);
             row["after"]  = timingJson(timing->m_after);
+            // 新建差异与查询共用编码；在提交成功之前不存在可写的新批注 ID。
+        } else if ( const auto& annotation = change.m_annotation ) {
+            row["before"] = annotation->m_before
+                                ? chartAnnotationJson(*annotation->m_before)
+                                : Json(nullptr);
+            row["after"]  = annotation->m_after
+                                ? chartAnnotationJson(*annotation->m_after)
+                                : Json(nullptr);
         } else if ( const auto& sample = change.m_sample ) {
             row["before"] =
                 sampleJson(sample->m_before, plan->m_trackCount, sampleIds);
@@ -3015,6 +3659,7 @@ Json previewChartEdit(const Json& args)
         const auto* idField = change.m_draft ? "draftId" : "objectId";
         if ( timing ) idField = "timingId";
         if ( change.m_sample ) idField = "sampleId";
+        if ( change.m_annotation ) idField = "annotationId";
         if ( change.m_copy ) idField = "sourceObjectId";
         if ( !change.m_objectId.empty() ) row[idField] = change.m_objectId;
         // 已对齐的成员仍映射到原请求组，用于解释为何没有实际动作。
@@ -3153,18 +3798,21 @@ Json readChartEditResult(const Json& args)
             // 删除和更新使用原身份；新建使用逻辑线程生成的真实 ID。
             // 条目索引照原请求回显，可以混查三个领域而无需按实体排序。
             const bool hadTarget =
-                change.m_timing ? change.m_timing->m_before.has_value()
-                : change.m_sample
-                    ? change.m_sample->m_before.has_value()
+                change.m_timing   ? change.m_timing->m_before.has_value()
+                : change.m_sample ? change.m_sample->m_before.has_value()
+                : change.m_annotation
+                    ? change.m_annotation->m_before.has_value()
                     : change.m_before.has_value() && !change.m_copy;
             Json row{ { "index", change.m_requestIndex } };
             // 谱面设置作用于计划绑定的谱面，不分配任何物件身份。
             // 设置回执沿用原操作下标和 ref，避免空字符串看起来像新对象 ID。
+            // 批注和物件使用各自身份键，使调用方可从同一回执读取真正的新增项。
             if ( index != plan->m_settingsIndex )
-                row[change.m_timing   ? "timingId"
-                    : change.m_sample ? "sampleId"
-                    : change.m_draft  ? "draftId"
-                                      : "objectId"] =
+                row[change.m_timing       ? "timingId"
+                    : change.m_sample     ? "sampleId"
+                    : change.m_draft      ? "draftId"
+                    : change.m_annotation ? "annotationId"
+                                          : "objectId"] =
                     hadTarget ? change.m_objectId : plan->m_newIds[index];
             // 复制回执同时返回来源和新根 ID，查询时不会把源当成新建的副本。
             if ( change.m_copy ) row["sourceObjectId"] = change.m_objectId;
@@ -3375,7 +4023,7 @@ BeatmapMutationFlags appendPropertyEntries(
     return flags;
 }
 
-/// @brief 以可撤销字段补丁编辑谱面标题、作者和难度。
+/// @brief 以可撤销字段补丁编辑谱面通用文本和格式扩展属性。
 /// @details 轨道变动由原有轨道动作执行。文本动作不替换路径、资源关联，
 /// 并保留其他入口后来编辑的无关数据。
 /// 选择性历史比较可保护之后从旧 UI 表单提交的同字段值。
@@ -3384,8 +4032,15 @@ class ChartMetadataAction final : public IEditorAction
 {
 public:
     /// @brief 绑定同一谱面预览的字段前态和后态。
-    ChartMetadataAction(SettingsValues before, SettingsValues after)
-        : m_before(std::move(before)), m_after(std::move(after))
+    /// @param before 实时捕获的通用设置前态。
+    /// @param after 局部补丁应用于通用设置的结果。
+    /// @param format 按来源分组的字段级差异。
+    /// @note 设置值里的布局宽度由轨道动作管理，元数据动作不写入宽度。
+    ChartMetadataAction(SettingsValues before, SettingsValues after,
+                        std::vector<FormatSourceChange> format)
+        : m_before(std::move(before))
+        , m_after(std::move(after))
+        , m_format(std::move(format))
     {
     }
 
@@ -3393,17 +4048,27 @@ public:
     /// @param ctx 已到达编辑器历史栈的目标会话。
     void execute(SessionContext& ctx) override
     {
-        apply(ctx, m_before, m_after);
+        applyText(ctx, m_before, m_after);
+        applyFormat(ctx, false);
     }
     /// @brief 仅恢复此次动作触及且仍对应后态的字段。
+    /// @details 来源属性按键匹配当前模型中的预期状态。后来新增的其它键
+    /// 不在本次快照里，撤销也不应将它们与原有快照共同替换。
     /// @param ctx 原会话；撤销时不从其它打开谱面读取元数据。
-    void undo(SessionContext& ctx) override { apply(ctx, m_after, m_before); }
+    void undo(SessionContext& ctx) override
+    {
+        applyText(ctx, m_after, m_before);
+        applyFormat(ctx, true);
+    }
     /// @brief 使用同一补丁重做，无需重新解析 JSON。
     /// @param ctx 原会话，按首次执行相同的字段方向恢复。
     void redo(SessionContext& ctx) override { execute(ctx); }
     /// @brief 返回历史列表中的操作名称。
     std::string getName() const override { return "MCP Chart Metadata Edit"; }
-    /// @brief 文本编辑只产生元数据变更通知，由标准历史同步路径发出。
+    /// @brief 扩展和通用文本统一产生元数据变更通知。
+    /// @return Metadata 类别与普通设置保存使用相同的观察路径。
+    /// @note 不请求重建正式音符或 BGM 装载数据。
+    /// 原格式属性仍由格式自身解析；通用文本的保存路径无需查看补丁来源。
     BeatmapMutationFlags mutationFlags() const override
     {
         return BeatmapMutationFlags::Metadata;
@@ -3416,8 +4081,8 @@ private:
     /// @param from 本次方向期待存在的字段值。
     /// @param to 此动作实际写入的字段值，不含无关设置。
     /// @warning 此处不保存文件或锁工程，持久化复用会话的历史保存点。
-    static void apply(SessionContext& ctx, const SettingsValues& from,
-                      const SettingsValues& to)
+    static void applyText(SessionContext& ctx, const SettingsValues& from,
+                          const SettingsValues& to)
     {
         if ( !ctx.currentBeatmap ) return;
         auto& base = ctx.currentBeatmap->m_baseMapMetadata;
@@ -3434,8 +4099,54 @@ private:
         }
     }
 
-    SettingsValues m_before;  ///< 实际变更前的字段值。
-    SettingsValues m_after;   ///< 实际变更后的字段值。
+    /// @brief 写回被此动作改动且仍匹配旧值的来源字段。
+    /// @param ctx 动作所属的本地会话。
+    /// @param undo true 时从后态向前态恢复；重做与执行方向相同。
+    /// @warning 仅显式历史路径修改属性表，磁盘保存交给会话。
+    /// @note 界面可以直接改属性，撤销时保留动作以外的新值和无关字段。
+    void applyFormat(SessionContext& ctx, bool undo) const
+    {
+        if ( !ctx.currentBeatmap ) return;
+        auto& metadata = ctx.currentBeatmap->m_metadata;
+        for ( const auto& source : m_format ) {
+            bool touched = false;
+            for ( const auto& field : source.m_fields ) {
+                const auto& expected = undo ? field.m_after : field.m_before;
+                const auto& value    = undo ? field.m_before : field.m_after;
+                // 历史重放缺少相匹配的旧值时保留后来通过界面就地改动的字段。
+                if ( value == expected ||
+                     formatFieldValue(metadata, source.m_kind, field.m_key) !=
+                         expected )
+                    continue;
+                touched = true;
+                // 设置时才创建新来源；删除已匹配非空 expected，来源必定存在。
+                if ( value )
+                    metadata.map_properties[source.m_kind][field.m_key] =
+                        *value;
+                else
+                    metadata.map_properties.find(source.m_kind)
+                        ->second.erase(field.m_key);
+            }
+            // 最后一个键删除后移除空组；撤销时保留原本就存在的空来源。
+            // 若后续入口向同一来源追加其它键，非空组仍保留。
+            if ( touched && (!undo || !source.m_existed) ) {
+                auto found = metadata.map_properties.find(source.m_kind);
+                if ( found != metadata.map_properties.end() &&
+                     found->second.empty() )
+                    metadata.map_properties.erase(found);
+            }
+        }
+    }
+
+    /// @brief 作为撤销目标的通用元数据原值。
+    /// @note 原路径和媒体资源引用不在此快照中。
+    SettingsValues m_before;
+    /// @brief 正向执行用于比较的已审批通用设置结果。
+    /// @note 重做沿用此状态，不读取原始预览请求。
+    SettingsValues m_after;
+    /// @brief 按来源分组的属性变更，保存每个被寻址的原值。
+    /// @note 使用有无值区分已有空文本与缺失属性。
+    std::vector<FormatSourceChange> m_format;
 };
 
 /// @brief 在写入前复核设置和迁移表，补足草稿同步的独立版本检查。
@@ -3454,6 +4165,16 @@ const char* settingsConflict(const SettingsChange& settings,
           ctx.m_draftLaneGroupRevision != settings.m_draftRevision) )
         return "Chart settings or draft tracks changed after preview; preview "
                "again.";
+    // 属性表可经旧界面入口原地更新；只复核请求触及的键。
+    // 不能用通用元数据的相等比较覆盖独立属性表；在建立任何动作前按键补查。
+    // 无关字段的后续变更不会阻止安全的局部补丁。
+    // 空文本属于既有属性，比较时不能用默认构造的字符串代替未找到的值。
+    for ( const auto& source : settings.m_format )
+        for ( const auto& field : source.m_fields )
+            if ( formatFieldValue(ctx.currentBeatmap->m_metadata,
+                                  source.m_kind,
+                                  field.m_key) != field.m_before )
+                return "Format metadata changed after preview; preview again.";
     // 样本实体以实际版本检查，避免迁移列表写到已销毁或复用的槽。
     for ( const auto& move : settings.m_sampleTracks ) {
         const auto* sample =
@@ -3560,9 +4281,26 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
             return;
         }
     }
+    // 列表大小与捕获的索引、最终容量约束共用同一个基线。
+    if ( plan.m_annotationCount &&
+         ctx.currentBeatmap->m_annotations.size() != *plan.m_annotationCount ) {
+        plan.finish(EditState::Conflict,
+                    "Chart annotations changed after preview; preview again.");
+        return;
+    }
     // 此轮只读，不允许边检查边分配实体。越靠后的无效项也能阻止整批应用。
     // 由冻结句柄直接访问组件，提交阶段不会为验证计划重新遍历整个谱面。
     for ( const auto& change : plan.m_changes ) {
+        if ( const auto& annotation = change.m_annotation ) {
+            if ( !matchesAnnotation(*annotation, ctx) ) {
+                // 其它领域尚未分配实体或进入历史，此处退出不会留下部分变更。
+                plan.finish(
+                    EditState::Conflict,
+                    "An annotation or its target changed after preview.");
+                return;
+            }
+            continue;
+        }
         if ( const auto& sample = change.m_sample ) {
             if ( sample->m_before ) {
                 // 使用预览定位的带版本句柄，重合事件无须再次从时间或资源反查。
@@ -3662,6 +4400,8 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         const auto& change = plan.m_changes[index];
         // 无效果的采样和物件仍回显身份，既不触发重建，也不进入撤销记录。
         if ( change.m_unchanged || index == plan.m_settingsIndex ) continue;
+        // 批注使用模型动作，待物件与元数据动作建好后再统一追加。
+        if ( change.m_annotation ) continue;
         if ( const auto& sample = change.m_sample ) {
             auto& entry = sampleEntries.emplace_back(
                 BatchSampleAction::Entry{ .entity = change.m_entity,
@@ -3804,10 +4544,43 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
                       before.m_difficulty) != std::tie(after.m_title,
                                                        after.m_titleUnicode,
                                                        after.m_author,
-                                                       after.m_difficulty) )
-            actions.push_back(
-                std::make_unique<ChartMetadataAction>(before, after));
+                                                       after.m_difficulty) ||
+             hasFormatChanges(*settings) )
+            actions.push_back(std::make_unique<ChartMetadataAction>(
+                before, after, settings->m_format));
     }
+    // 在已确定对象动作和布局后建立批注历史；撤销按相反方向恢复整个批次。
+    // 每条动作复用编辑器的批注缓存和持久化标志，只有最外层推进谱面修订。
+    // 不走单项 UI 入栈入口，否则会把一个 MCP 事务拆成多个可撤销动作。
+    // 目标已经移动或删除后才应用批注列表。复合动作完成后统一通知观察者。
+    // 撤销依旧按原模型恢复曾经失去目标的旧批注，不重查它曾依附的物件。
+    // 新增排在修改和删除之后，使已满批注表在任一子动作执行后都不超过上限。
+    // 历史反向执行时先撤销新建，再恢复被删项，同样留出容量。
+    std::vector<std::unique_ptr<IEditorAction>> newAnnotationActions;
+    for ( std::size_t index = 0; index < plan.m_changes.size(); ++index ) {
+        const auto& change = plan.m_changes[index];
+        if ( !change.m_annotation || change.m_unchanged ) continue;
+        const auto& annotation = *change.m_annotation;
+        auto        after      = annotation.m_after;
+        if ( !annotation.m_before ) {
+            // 所有领域均验证通过后才分配身份；重做和重复提交沿用此 ID。
+            after->m_id          = makeNoteCollaborationId();
+            plan.m_newIds[index] = after->m_id;
+        }
+        auto& destination =
+            annotation.m_before ? actions : newAnnotationActions;
+        destination.push_back(
+            makeBeatmapAnnotationAction(annotation.m_before,
+                                        std::move(after),
+                                        "MCP Chart Annotation Edit"));
+    }
+    // 一个批次可以把批注插在音符动作之前传入，但落盘逻辑不依赖请求顺序。
+    // 边界复核失败时，相关 ID 不会被生成、更不会被登记成历史动作。
+    // 实际执行顺序只用于容量约束，ID 回执永远按原操作下标关联调用方。
+    // 同一旧 ID 预览时已确认只有一个写入者，动作重排不会改变任意批注的终态。
+    std::move(newAnnotationActions.begin(),
+              newAnnotationActions.end(),
+              std::back_inserter(actions));
     // 各子动作延迟到本条历史执行，音频同步和布局扩展都包含在同一修订。
     // 子动作只负责写入和标脏，外层命令统一同步时间线，观察者不会收到中间结果。
     auto action = actions.size() == 1

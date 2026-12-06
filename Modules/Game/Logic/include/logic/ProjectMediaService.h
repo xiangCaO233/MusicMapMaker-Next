@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mmm/annotation/BeatmapAnnotation.h"
 #include "mmm/editor/ProjectMediaRead.h"
 #include "mmm/metadata/BaseMapMeta.h"
 #include "mmm/metadata/MapMetadata.h"
@@ -50,6 +51,9 @@ struct ChartSettingsSnapshot {
     MapMetadata m_extra;
     /// @brief 自动采样的位置与引用，调用方在锁外解析项目资源。
     std::vector<ChartAudioPlacement> m_audio;
+    /// @brief 原生谱面级批注，和音符组件自己的批注分开管理。
+    /// @note 持锁复制完整值，释放会话后才能序列化 Markdown 正文。
+    std::vector<BeatmapAnnotation> m_annotations;
 };
 
 /// @brief 按项目目录键读取打开或关闭谱面的元数据。

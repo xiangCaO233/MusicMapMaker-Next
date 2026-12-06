@@ -442,6 +442,8 @@ static std::optional<ChartSettingsSnapshot> readSelectedSettings(
             ChartSettingsSnapshot snapshot;
             snapshot.m_base  = map.m_baseMapMetadata;
             snapshot.m_extra = map.m_metadata;
+            // 关闭谱面同样可读批注；创建模板只需要设置及时间线。
+            if ( !timings ) snapshot.m_annotations = map.m_annotations;
             // 文件的采样锚点为毫秒，换算后与实时读取入口对齐。
             snapshot.m_audio.reserve(map.m_audioSamples.size());
             for ( const auto& sample : map.m_audioSamples ) {

@@ -20,9 +20,9 @@ public:
         // 只转移查询函数。实例不持有编辑器会话、活动模型或连接对象。
         : ProjectMediaTool(
               "chart_settings",
-              "Read chart metadata, its configured song, and "
-              "all automatic BGM samples with edit identities "
-              "for open charts, and grouped main-audio placements.",
+              "Read chart metadata and annotations, the configured song, "
+              "and automatic BGM samples with edit identities for open "
+              "charts, plus grouped main-audio placements.",
               std::move(reader))
     {
     }
