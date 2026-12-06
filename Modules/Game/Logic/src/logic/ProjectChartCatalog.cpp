@@ -310,6 +310,9 @@ Editor::ChartSnapshot readFileObjects(const BeatMap& map, std::size_t offset,
             note.m_isSubNote,
             false
         };
+        // 关闭谱面仍能预览已保存的属性，资源标识不依赖当前会话的播放器。
+        // 此处只读文件领域值，不替旧文件推断或登记缺失音效。
+        object.m_properties = { note.m_annotation, note.getSampleBinding() };
         // 关闭谱面从领域类型派生尾轨，保留已保存的左右滑动方向。
         // 轨差仍是相对值，在协议层才与起轨合成，避免改变文件层数据。
         if ( note.m_type == NoteType::FLICK ) {
@@ -329,11 +332,14 @@ Editor::ChartSnapshot readFileObjects(const BeatMap& map, std::size_t offset,
                         : 0;
                 // 父和子统一换算为源秒，避免读取关闭谱面时出现千倍时间偏差。
                 // 保持实际段首，便于调用方区分合法连续段与历史文件中的断口。
-                object.m_segments.push_back({ segment.m_type,
-                                              segment.m_timestamp / 1000.,
-                                              objectDuration(segment) / 1000.,
-                                              static_cast<int>(segment.m_track),
-                                              delta });
+                object.m_segments.push_back(
+                    { segment.m_type,
+                      segment.m_timestamp / 1000.,
+                      objectDuration(segment) / 1000.,
+                      static_cast<int>(segment.m_track),
+                      delta,
+                      {},
+                      { segment.m_annotation, segment.getSampleBinding() } });
             }
         }
         result.m_objects.push_back(std::move(object));

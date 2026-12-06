@@ -114,6 +114,9 @@ Editor::ChartObject chartObject(const NoteComponent& note)
                                              : std::string{},
         note.m_dtrack
     };
+    // 值快照离开会话锁后才序列化，不能借用组件的字符串或资源绑定。
+    // 顶层子投影公开自己的值，提交时仍以父路径上的身份寻址。
+    object.m_properties = { note.m_annotation, note.m_sampleBinding };
     // 以父组件的内嵌路径为真源；采用渲染索引分页时也保留真实段顺序。
     // 编辑线程提供的子实体可能按可见性被裁掉，而客户端编辑目标是完整路径。
     // 读取根的内嵌数据保证整条折线在翻页时始终由同一对象提供。
@@ -121,14 +124,15 @@ Editor::ChartObject chartObject(const NoteComponent& note)
     // 只有正式根的段 ID 可传给 edit_preview，隐藏草稿的会话身份。
     // 时间、轨和时长不在读取时吸附，保留作者保存的实际几何。
     for ( const auto& segment : note.m_subNotes ) {
-        object.m_segments.push_back({ segment.type,
-                                      segment.timestamp,
-                                      segment.duration,
-                                      segment.trackIndex,
-                                      segment.dtrack,
-                                      object.m_objectId.empty()
-                                          ? std::string{}
-                                          : segment.collaborationId });
+        object.m_segments.push_back(
+            { segment.type,
+              segment.timestamp,
+              segment.duration,
+              segment.trackIndex,
+              segment.dtrack,
+              object.m_objectId.empty() ? std::string{}
+                                        : segment.collaborationId,
+              { segment.annotation, segment.sampleBinding } });
     }
     return object;
 }

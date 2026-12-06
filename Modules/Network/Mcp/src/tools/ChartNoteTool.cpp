@@ -1,10 +1,12 @@
 #include "ChartNoteTool.h"
 
 #include "Tool.h"
+#include "mmm/note/Note.h"
 #include "mmm/timing/BpmNormalization.h"
 
 #include <nlohmann/json.hpp>
 
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -163,6 +165,10 @@ public:
     /// 时间线使用有符号源秒，允许首条红线位于音频原点之前。
     /// 同类曲线的范围冲突依赖现有谱面及本批最终状态，留给领域层判断。
     /// BPM 和 STOP 的数值限制对发现和实际执行保持一致。
+    /// @details 属性组使用根 ID 和可选子段 ID 指定目标。每个补丁只包含调用方
+    /// 需要改动的字段。使用同一个 edit_commit 回执，属性不需要独立的写入权限。
+    /// 发现阶段不能检查某段是否属于指定根，也无法读取项目登记表；
+    /// 这些动态条件在领域预览检查，提交前还会核对谱面修订与绑定资源。
     Json parameters() const override
     {
         const Json key{ { "type", "string" }, { "minLength", 1 } };
@@ -340,6 +346,70 @@ public:
             // 变换与已有每种音符和效果变体共用同一个判别数组，因此能原子混用。
             variants.push_back(std::move(schema));
         }
+        // 子段 ID 只能限定指定根的内嵌路径。补丁必须提供至少一个属性，
+        // 以便调用方略过需要保留的字段。
+        // 绑定对象只接受登记资源 ID。项目自己的 resourceKey 和路径不存入谱面。
+        // 实例音量范围反映 float 存储上界，域层仍须检查有限值和实际舍入结果。
+        // 缺省倍率使用 1.0；零倍率保留资源引用，只有 null 才执行解绑。
+        const Json volume{ { "type", "number" },
+                           { "minimum", 0 },
+                           { "maximum", std::numeric_limits<float>::max() },
+                           { "default", 1 } };
+        const Json binding{ { "type", "object" },
+                            { "required", Json::array({ "resourceId" }) },
+                            { "properties",
+                              { { "resourceId", key }, { "volume", volume } } },
+                            { "additionalProperties", false } };
+        // Schema 只能以字符表示 maxLength，由服务端以 UTF-8
+        // 字节数落实存档限制。 字符串允许空值，使清空批注不必带一个状态开关。
+        const Json annotation{
+            { "type", "string" },
+            { "maxLength", MAX_NOTE_ANNOTATION_BYTES },
+            { "description",
+              "Up to 8192 UTF-8 bytes. Empty clears the annotation." }
+        };
+        // 沿用原生编辑器的音效类型规则。绑定应从工程音频登记表发现，不能推断文件。
+        // Null 只清除目标自身的绑定；折线根的播放回退规则仍由播放端解释。
+        const Json sampleBinding{
+            { "oneOf", Json::array({ binding, { { "type", "null" } } }) },
+            { "description",
+              "Use an effect resourceId from project_resources. "
+              "Null clears the binding." }
+        };
+        const Json edit{
+            { "type", "object" },
+            { "required", Json::array({ "objectId" }) },
+            { "properties",
+              { { "objectId", key },
+                { "segmentId", key },
+                { "annotation", annotation },
+                { "sampleBinding", sampleBinding } } },
+            { "anyOf",
+              Json::array({
+                  { { "required", Json::array({ "annotation" }) } },
+                  { { "required", Json::array({ "sampleBinding" }) } },
+              }) },
+            { "additionalProperties", false }
+        };
+        // 同根补丁在预览时归并，预算仍按每个目标计数。
+        // 不能用 uniqueItems 检查身份，两个对象键相同而属性不同的补丁也算重复。
+        // 一个根的多个子段会共享动作快照。输入仍采用独立补丁，以便为各段
+        // 指定不同音效或音量，也可以只清除其中一段的批注。
+        // 只读查询返回的根和子段 ID 可直接带回此接口，无须转换到 ECS 句柄。
+        // 外层关联值会原样回显到各根，可将预览列表对应到同一个原始请求组。
+        // 将属性作为另一种操作加入同一组枚举，客户端无需单独开启第二个原子批次。
+        variants.push_back(
+            { { "type", "object" },
+              { "required", Json::array({ "op", "edits" }) },
+              { "properties",
+                { { "op", { { "const", "objects.set_properties" } } },
+                  { "ref", key },
+                  { "edits",
+                    { { "type", "array" },
+                      { "minItems", 1 },
+                      { "maxItems", 128 },
+                      { "items", edit } } } } },
+              { "additionalProperties", false } });
         // 上限与领域预览保持一致，帮助客户端在发送前分清可提交的批次大小。
         // 分批提交会产生独立历史，不能用多个请求模拟一个原子批次。
         return { { "chartId", key },
@@ -503,8 +573,8 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
          services.m_editResult ) {
         tools.push_back(std::make_unique<ChartEditTool>(
             "edit_preview",
-            "Preview one mixed batch of note edits, object transforms and "
-            "timing edits. "
+            "Preview one mixed batch of note edits, object transforms, "
+            "annotation and sample binding edits, and timing edits. "
             "Resolve beat positions against the current chart revision. "
             "Preview does not modify the chart.",
             EditToolKind::Preview,

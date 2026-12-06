@@ -66,6 +66,9 @@ struct AudioSampleBinding {
 
     /// @brief 播放音量倍率，1.0 表示原始音量。
     float m_volume{ 1.0F };
+
+    /// @brief 按项目资源身份与实例音量比较绑定状态。
+    bool operator==(const AudioSampleBinding&) const = default;
 };
 
 /// @brief 时间线上无需玩家操作即可自动播放的采样对象。

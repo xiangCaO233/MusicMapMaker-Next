@@ -51,7 +51,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 ### 批量预览、提交与撤销
 
-打开本地可写谱面，先用 `chart_query` 或 `chart_timeline` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 使用 `objectId`；时间线事件使用 `timingId`。关闭谱面、草稿和折线子节点只提供读取数据。
+打开本地可写谱面，先用 `chart_query` 或 `chart_timeline` 取得 `chartId`、`generation` 和 `revision`。正式根 Note、Hold、Flick 和 Polyline 使用 `objectId`，时间线事件使用 `timingId`。折线子段通过所属根和路径中的 `segmentId` 寻址。关闭谱面和草稿仅提供读取。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 | `edit_commit` | `planId` | `accepted` 和 `operationId`。同一计划同时或重复提交只执行一次，操作编号保持不变。 |
 | `edit_result` | `operationId` | `prepared`、`pending`、`succeeded`、`conflict` 或 `failed`。成功附新修订及每项的实际 `objectId` 或 `timingId`；错误和冲突说明原因。 |
 
-四类物件各支持 `.create`、`.update`、`.delete`，例如 `flick.update`。新建需要零起点的 `lane` 及起点。更新、删除使用 `objectId`，同一物件在一批里只出现一次。所有操作可选 `ref` 供回显。已有根物件的注释、采样和配色沿用原值。
+四类物件各支持 `.create`、`.update`、`.delete`，例如 `flick.update`。新建需要零起点的 `lane` 及起点。更新、删除使用 `objectId`，同一根物件在一批里最多接收一次原地变更。所有操作可选 `ref` 供回显。几何更新沿用已有根物件的注释、采样和配色。
 
 - 起点用 `timeSeconds` 或 `position`（含 `measure`、`beat`，可选 `subdivision`）。拍位与 `chart_resolve_beat` 相同，预览冻结为实际秒数。
 - Hold 新建须用 `endSeconds` 或 `endPosition` 给出尾点，尾点必须晚于起点。更新省略尾点时保留时长。
@@ -115,6 +115,25 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
     {"op": "objects.copy", "objectIds": ["<note>"], "deltaLanes": 1},
     {"op": "objects.mirror", "objectIds": ["<flick>"]},
     {"op": "objects.quantize", "objectIds": ["<polyline>"], "divisionsPerBeat": 4}
+  ]
+}
+```
+
+#### 物件批注与采样绑定
+
+`chart_query` 返回物件及其折线子段的 `annotation` 和 `sampleBinding`。使用 `objects.set_properties` 传入 `edits` 数组，每项通过 `objectId` 指定正式玩家物件，另可指定该物件路径中的 `segmentId`。一组可同时编辑 Note、Hold、Flick、折线根和多个子段。预览按根返回一条变化，`before` 和 `after` 数组按该根的目标输入顺序列出属性，根条目省略 `segmentId`。
+
+- 省略字段会保留原值。用空字符串清除批注，用 `null` 解除目标自身的采样绑定。折线首段无绑定时仍沿用播放引擎原有的根绑定回退。批注上限为 8192 个 UTF-8 字节。
+- 新绑定使用 `project_resources.audioResources` 中类型为 `effect` 的 `resourceId`。可指定非负有限音量倍率，省略时使用 1。项目资源自身的音量保持独立。
+- 批次可混用时间线与其他物件操作。对同一根的属性补丁放在同一组，每个根或子段只出现一次。现有规则依然允许读取该根作为复制来源，且一个根只接受一次原地变更。每项补丁占一个展开后的批次名额。
+
+```json
+{
+  "op": "objects.set_properties",
+  "edits": [
+    {"objectId": "<note>", "annotation": "重拍", "sampleBinding": {"resourceId": "<effect>", "volume": 0.75}},
+    {"objectId": "<polyline>", "annotation": "过门"},
+    {"objectId": "<polyline>", "segmentId": "<segment>", "sampleBinding": null}
   ]
 }
 ```

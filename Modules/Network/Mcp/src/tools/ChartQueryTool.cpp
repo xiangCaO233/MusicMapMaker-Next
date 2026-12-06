@@ -24,6 +24,21 @@ using Json = nlohmann::json;
 
 namespace
 {
+/// @brief 导出物件自身的属性，资源用 project_resources 登记的身份表示。
+/// @param row 已创建的物件或子段输出行，不改写已有几何和身份字段。
+/// @param properties 来自实时组件或磁盘文件的已授权值快照。
+/// @details 空值仍明确回传，以区分没有绑定与尚未读取该物件。
+/// 父折线的回退采样由播放引擎解析，查询仅返回各目标自己保存的绑定。
+void writeProperties(Json& row, const Editor::ChartObjectProperties& properties)
+{
+    row["annotation"]   = properties.m_annotation;
+    const auto& binding = properties.m_sampleBinding;
+    row["sampleBinding"] =
+        binding ? Json{ { "resourceId", binding->m_audioResourceId },
+                        { "volume", binding->m_volume } }
+                : Json{};
+}
+
 /// @brief 解析非负整数，不接受浮点数或将负数转为无符号值。
 /// @param args 已通过协议层对象检查的调用参数。
 /// @param name 目标属性名。
@@ -52,9 +67,11 @@ public:
     /// @param reader 与上下文工具共享同一授权读取范围。
     /// @pre reader 由服务装配且非空，响应不会保留请求或 UI 线程对象。
     explicit ChartQueryTool(std::shared_ptr<const ChartReader> reader)
-        : Tool("chart_query",
-               "Read a page from a project chart by projectKey, or from the "
-               "focused chart; visible mode follows its canvas.")
+        : Tool(
+              "chart_query",
+              "Read a page from a project chart by projectKey, or from the "
+              "focused chart. Includes object annotations and sample bindings; "
+              "visible mode follows its canvas.")
         , m_reader(std::move(reader))
     {
     }
@@ -194,6 +211,7 @@ public:
             // 只有活会话中的可编辑根物件提供稳定标识。
             if ( !object.m_objectId.empty() )
                 row["objectId"] = object.m_objectId;
+            writeProperties(row, object.m_properties);
             // 异常旧谱面的轨差仍用宽整数报告，避免诊断读取本身发生溢出。
             // 独立 Flick 和折线的 Flick 投影用同一字段展示绝对尾轨。
             if ( object.m_type == "flick" )
@@ -226,6 +244,7 @@ public:
                     // 文件页和草稿只有几何；正式会话中的 ID 可用于更新父路径。
                     if ( !segment.m_id.empty() )
                         node["segmentId"] = segment.m_id;
+                    writeProperties(node, segment.m_properties);
                     segments.push_back(std::move(node));
                 }
                 // 旧的空折线也返回显式空数组，客户端可识别它缺少可用路径。

@@ -6,6 +6,8 @@
 #include "logic/ChartNoteService.h"
 #include "logic/ChartReadService.h"
 #include "logic/EditorEngine.h"
+#include "logic/ProjectController.h"
+#include "logic/ProjectUiState.h"
 #include "logic/ecs/components/InteractionComponent.h"
 #include "logic/ecs/components/NoteColorUtils.h"
 #include "logic/ecs/components/NoteComponent.h"
@@ -17,9 +19,15 @@
 #include "logic/session/TimelinePlacement.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/beatmap/BeatmapMutationObserver.h"
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ChartRead.h"
 #include "mmm/editor/ChartTimeline.h"
+#include "mmm/note/Note.h"
+#include "mmm/project/AudioResource.h"
+#include "mmm/project/AudioTrackType.h"
+#include "mmm/project/Project.h"
+#include "mmm/sample/AudioSample.h"
 #include "mmm/timing/BpmNormalization.h"
 #include "mmm/timing/Timing.h"
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
@@ -44,6 +52,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -63,6 +72,7 @@ namespace
 /// @brief 工具参数与回执都由调用者在线程间按值交接。
 using Json = nlohmann::json;
 /// @brief 限制执行一次命令时的实体复制、索引失效及回执体积。
+/// @details 单独计入每个目标子段，不能通过反复寻址同一根扩大回执。
 constexpr std::size_t MAX_OPERATIONS = 128;
 /// @brief 批次的前态与后态子段共享预算，限制同步执行及历史快照的规模。
 /// @details 修改的旧段和新段均与动作同寿命；只限制新路径无法覆盖整批删除。
@@ -76,7 +86,7 @@ constexpr double MAX_SECONDS = std::numeric_limits<double>::max() / 1000.0;
 /// @details 解析阶段保留分数，避免先四舍五入到网格再计算长条尾点。
 /// 变体只在预览期间使用，提交载荷以绝对秒存放，无需求值 JSON。
 using Position = std::variant<double, Editor::ChartBeatPosition>;
-/// @brief 计划对外只修改根音符的几何，其他属性继续由编辑器维护。
+/// @brief 单独记录根音符及其子段的几何基线。
 /// @details 根几何与内嵌路径直接对应 ECS。
 /// 计划比较这组值，以发现同一实体被就地调整的情况。
 /// 颜色、采样和注记不会在预览快照里往返，提交从对象的正式组件继承。
@@ -128,6 +138,34 @@ struct Transform {
     int m_divisions{};
 };
 
+/// @brief 同一根对象内的一项属性编辑，字段缺省表示继承旧值。
+/// @details 省略段 ID 时编辑根；为采样传 null 时移除绑定。
+/// 批注和资源 ID 由通过协议校验的值构造，不能借用路径或可变工程状态。
+/// 未指定采样时，即使旧资源已不在登记表也保留原值，便于只修改批注。
+/// 此类型只在解析和预览期间存活，逻辑线程不接收借用请求的字段。
+struct PropertyEdit {
+    /// @brief 临时借用原请求中的子段 ID，空值指根。
+    std::string_view m_segmentId;
+    /// @brief 显式空字符串清除批注。
+    std::optional<std::string> m_annotation;
+    /// @brief 外层为空表示保留，内层为空表示解绑。
+    std::optional<std::optional<AudioSampleBinding>> m_sampleBinding;
+};
+
+/// @brief 预览冻结的属性差异，提交时用段索引对同一条已核验路径定位。
+/// @details 逻辑根与投影在同一历史动作更新。段 ID
+/// 不存成第二份，取自已冻结路径。
+/// 前后态只记录公开属性；生成历史时另从当前组件继承颜色、来源格式和父子关系。
+/// 音量使用实际存储精度比较，舍入后相同的请求不会产生多余历史。
+struct PropertyChange {
+    /// @brief 无值为根，否则索引内嵌子段。
+    std::optional<std::size_t> m_segment;
+    /// @brief 原有属性，用于复核及回显。
+    Editor::ChartObjectProperties m_before;
+    /// @brief 同时保留请求未修改的属性，供提交和完整差异展示使用。
+    Editor::ChartObjectProperties m_after;
+};
+
 /// @brief 保留未求值的请求，使 JSON 解析与节奏计算无需持有会话锁。
 /// @details 字符串视图只在当前 previewChartEdit 调用中使用。
 /// 捕获目标对象前先验证整个请求的字段形状，拒绝无效请求无需借用会话。
@@ -159,6 +197,8 @@ struct Operation {
     std::optional<double> m_timingValue;
     /// @brief 批量变换已展开为按源物件寻址的操作。
     std::optional<Transform> m_transform;
+    /// @brief 同一根的各项目标汇入一个动作，避免更新子段时相互覆盖。
+    std::vector<PropertyEdit> m_properties;
     /// @brief 批量成员共享调用方在 operations 中的原始下标。
     /// @note 展开后的索引只用于内部数组，不泄露给协议回执。
     std::size_t m_requestIndex{};
@@ -204,6 +244,8 @@ struct Change {
     bool m_translatePolyline{};
     /// @brief 时间线走独立注册表，不能与音符几何同时存在。
     std::optional<TimingChange> m_timing{};
+    /// @brief 同一根及其子段的属性差异；属性批次不变更路径。
+    std::vector<PropertyChange> m_properties;
     /// @brief 源操作下标；组内每个成员各返回一条差异。
     std::size_t m_requestIndex{};
     /// @brief 保留 m_before 作源复核，历史仍记录为创建。
@@ -237,6 +279,10 @@ struct EditPlan {
     int m_trackCount{};
     /// @brief 计划发布后只读；顺序与请求相同。
     std::vector<Change> m_changes;
+    /// @brief 本次显式请求绑定的音效 ID，逻辑线程提交前再次核验。
+    /// @note 不包含继承的旧绑定，属性编辑不会阻止修复有缺失资源的旧谱面。
+    /// 在计划发布前收集并去重，之后无需从属性回执反推需校验的资源。
+    std::unordered_set<std::string> m_requiredEffects;
     /// @warning 外部提交者发布 Pending，逻辑线程或最终析构者发布终态；
     /// acquire/release 保护下面的回执字段，常规渲染和更新不访问。
     std::atomic<EditState> m_state{ EditState::Prepared };
@@ -324,16 +370,18 @@ std::optional<TransformKind> transformKind(std::string_view name)
 /// @param value 当前批次中的一个请求对象。
 /// @param kind 已识别的变换类型。
 /// @param index 原始请求下标，预览和回执均用此下标关联结果。
+/// @param remaining 将每个属性目标和几何操作计入后的剩余展开槽位。
 /// @param parsed 按调用方提供的目标顺序追加的操作。
 /// @return 非空时为拒绝理由；任何成员无效都会放弃整批解析结果。
 const char* parseTransform(const Json& value, TransformKind kind,
-                           std::size_t index, std::vector<Operation>& parsed)
+                           std::size_t index, std::size_t remaining,
+                           std::vector<Operation>& parsed)
 {
     // 请求组在扩展前计入剩余预算，避免单个操作描述符生成无限动作或预览结果。
     // 数组顺序决定同组回执顺序，不从散列索引的迭代次序回推。
     const auto ids = value.find("objectIds");
     if ( ids == value.end() || !ids->is_array() || ids->empty() ||
-         ids->size() > MAX_OPERATIONS - parsed.size() )
+         ids->size() > remaining )
         return "Provide objectIds within the 128-object batch limit.";
     const auto ref = text(value, "ref");
     if ( value.contains("ref") && (ref.empty() || ref.size() > 128) )
@@ -400,6 +448,142 @@ const char* parseTransform(const Json& value, TransformKind kind,
         parsed.push_back(std::move(op));
     }
     return nullptr;
+}
+
+/// @brief 验证单项补丁，区分采样缺省、解绑和新绑定。
+/// @param value 根据正式根与可选子段 ID 寻址的单项目标。
+/// @return 可用于冻结的补丁，或不依赖会话状态的入参错误。
+/// @details 批注按底层存储的 UTF-8 字节上限检查，数值按实例音量类型约束。
+/// 只解析绑定的项目身份，不接受路径，也不在协议线程加载音频。
+/// @note 零倍率仍是有效绑定，由项目登记表判断资源类型。
+std::expected<PropertyEdit, const char*> parsePropertyEdit(const Json& value)
+{
+    const auto rootId    = text(value, "objectId");
+    const auto segmentId = text(value, "segmentId");
+    const auto noteText  = value.find("annotation");
+    const auto sample    = value.find("sampleBinding");
+    // 内部用空子段 ID 代表根，显式空串必须拒绝，防止误改父对象。
+    if ( rootId.empty() || (value.contains("segmentId") && segmentId.empty()) )
+        return std::unexpected("Provide objectId and an optional segmentId.");
+    if ( noteText == value.end() && sample == value.end() )
+        return std::unexpected("Provide annotation or sampleBinding.");
+    // 拒绝未知键，避免拼错属性时意外应用同一补丁的另一部分。
+    if ( value.size() != 1U + !segmentId.empty() + (noteText != value.end()) +
+                             (sample != value.end()) )
+        return std::unexpected("Unexpected field for object properties.");
+
+    PropertyEdit edit{ .m_segmentId = segmentId };
+    if ( noteText != value.end() ) {
+        // Schema 的 maxLength 以字符计数，存档和协作协议使用 UTF-8 字节数。
+        if ( !noteText->is_string() ||
+             noteText->get_ref<const std::string&>().size() >
+                 MAX_NOTE_ANNOTATION_BYTES )
+            return std::unexpected(
+                "annotation must be a string of at most 8192 UTF-8 bytes.");
+        edit.m_annotation = noteText->get_ref<const std::string&>();
+    }
+    if ( sample != value.end() ) {
+        // 显式 null 不读取旧资源，把后态直接冻结为无绑定。
+        edit.m_sampleBinding.emplace();
+        if ( !sample->is_null() ) {
+            // 持久化的是项目资源标识，不是用于切片等入口的临时 resourceKey。
+            // 不允许补丁覆盖资源文件和项目级混音配置。
+            const auto id     = text(*sample, "resourceId");
+            const auto volume = sample->find("volume");
+            if ( id.empty() ||
+                 sample->size() != 1U + (volume != sample->end()) ||
+                 (volume != sample->end() && !volume->is_number()) )
+                return std::unexpected(
+                    "sampleBinding must be null or provide resourceId and "
+                    "optional volume.");
+            // 双精度域先校验，再转为实际可保存的浮点倍率。
+            // 缺省使用中性倍率，播放时仍会应用工程资源音量。
+            const double gain =
+                volume == sample->end() ? 1.0 : volume->get<double>();
+            if ( !std::isfinite(gain) || gain < 0.0 ||
+                 gain > std::numeric_limits<float>::max() )
+                return std::unexpected("Sample volume is outside range.");
+            edit.m_sampleBinding->emplace(std::string(id),
+                                          static_cast<float>(gain));
+        }
+    }
+    return edit;
+}
+
+/// @brief 保持根首次出现的顺序，把同一组内的子段合成一份根快照。
+/// @param value 包含一组目标及可选关联值的 JSON 操作。
+/// @param index 外层 operations 下标，同组不同根使用它关联回执。
+/// @param expanded 与几何和时间线动作共享的展开目标数。
+/// @param parsed 按根首次出现顺序记录解析后的批次。
+/// @param plan 收集调用方显式设置的音效身份。
+/// @return 空值代表整组通过形状校验；失败时调用方丢弃全部暂存结果。
+/// @details 每个子段也占用一个展开槽，避免借同一根上的许多补丁绕开批次上限。
+/// 同一根或子段不能有两份补丁，否则请求顺序会决定最终状态。
+const char* parseProperties(const Json& value, std::size_t index,
+                            std::size_t&            expanded,
+                            std::vector<Operation>& parsed, EditPlan& plan)
+{
+    // 在复制批注和值之前限制目标数，多个子段不能绕过批次上限。
+    const auto edits = value.find("edits");
+    if ( edits == value.end() || !edits->is_array() || edits->empty() ||
+         edits->size() > MAX_OPERATIONS - expanded )
+        return "Provide edits within the 128-target batch limit.";
+    const auto ref = text(value, "ref");
+    if ( value.contains("ref") && (ref.empty() || ref.size() > 128) )
+        return "ref must be a non-empty string of at most 128 bytes.";
+    if ( value.size() != 2U + !ref.empty() )
+        return "Unexpected field for the object property group.";
+
+    std::unordered_map<std::string_view, std::size_t> roots;
+    for ( const auto& valueEdit : *edits ) {
+        auto edit = parsePropertyEdit(valueEdit);
+        if ( !edit ) return edit.error();
+        const auto id              = text(valueEdit, "objectId");
+        const auto [root, created] = roots.try_emplace(id, parsed.size());
+        if ( created ) {
+            // 记录展开位置而非地址，后续追加其他根可能移动容器。
+            Operation op;
+            op.m_name         = text(value, "op");
+            op.m_objectId     = id;
+            op.m_ref          = ref;
+            op.m_requestIndex = index;
+            parsed.push_back(std::move(op));
+        }
+        // 此处合并同组根和子段；跨组仍使用外层的根级写入约束。
+        auto& properties = parsed[root->second].m_properties;
+        if ( std::ranges::find(properties,
+                               edit->m_segmentId,
+                               &PropertyEdit::m_segmentId) != properties.end() )
+            return "Each object or segment may be edited once in the group.";
+        // 缺省或解绑无需校验旧音效，允许修复引用已丢失的旧谱面。
+        if ( edit->m_sampleBinding && *edit->m_sampleBinding )
+            plan.m_requiredEffects.insert(
+                (**edit->m_sampleBinding).m_audioResourceId);
+        properties.push_back(std::move(*edit));
+    }
+    expanded += edits->size();
+    return nullptr;
+}
+
+/// @brief 确认新绑定仍然指向当前工程登记的音效。
+/// @param plan 含去重后的新绑定身份，继承的旧值不参与核验。
+/// @return 无新绑定，或所有新绑定均在当前工程登记为音效时为真。
+/// @warning 只在显式预览和命令提交各读取一次已发布的不可变工程快照。
+/// @details 沿用画笔规则排除主音轨，且不会在会话锁内读取音频文件。
+/// 工程资源表可在谱面历史之外改变，不能用谱面修订替代此次检查。
+/// 快照读取短时保留共享所有权，不等待工程写入或目录扫描。
+bool validPropertyResources(const EditPlan& plan)
+{
+    if ( plan.m_requiredEffects.empty() ) return true;
+    const auto project = ProjectController::instance().uiSnapshot();
+    if ( !project || !project->m_details ) return false;
+    const auto& resources = project->m_details->m_audioResources;
+    return std::ranges::all_of(plan.m_requiredEffects, [&](const auto& id) {
+        const auto resource =
+            std::ranges::find(resources, id, &AudioResource::m_id);
+        return resource != resources.end() &&
+               resource->m_type == AudioTrackType::Effect;
+    });
 }
 
 /// @brief 与 Note 创建保持一致，坐标必须非负且可换成毫秒。
@@ -846,10 +1030,76 @@ const char* captureTimingBaseline(EditPlan&             plan,
     return nullptr;
 }
 
+/// @brief 从权威根组件读取指定属性，投影不会成为持久化前态。
+/// @param note 已核对会话身份的正式根组件。
+/// @param segment 为空则借用根字段，有值则定位已确认的内嵌路径。
+/// @details 两个字段的引用只在当前组件借用期间有效，预览随后以值留存。
+/// 提交复核路径几何和段顺序后可沿用该索引，不必重新搜索段 ID。
+auto noteProperties(const NoteComponent&              note,
+                    const std::optional<std::size_t>& segment)
+{
+    if ( segment ) {
+        const auto& sub = note.m_subNotes[*segment];
+        return std::tie(sub.annotation, sub.sampleBinding);
+    }
+    return std::tie(note.m_annotation, note.m_sampleBinding);
+}
+
+/// @brief 按已定位根的稳定段身份冻结补丁，保留未指定的原值。
+/// @param op 应用于该根及其子段的完整补丁组。
+/// @param note 会话中捕获的当前根组件。
+/// @param change 保存实际前后属性和整根是否存在变化。
+/// @pre change 已捕获根几何，子段索引对应同一份组件。
+/// @return 空值表示根和所有子段都成功解析。
+/// @note 旧谱面可能含非标准段。属性编辑只确认已有身份，保留几何和顺序。
+/// @warning 在预览持会话锁时运行，字符串与段查找成本受批次数和路径预算限制。
+/// 子段身份解析只发生一次，后续提交直接通过已定位的路径下标进行核对。
+const char* captureProperties(const Operation& op, const NoteComponent& note,
+                              Change& change)
+{
+    const auto& segments = change.m_before->m_segments;
+    change.m_properties.reserve(op.m_properties.size());
+    for ( const auto& edit : op.m_properties ) {
+        std::optional<std::size_t> index;
+        if ( !edit.m_segmentId.empty() ) {
+            // 必须从指定父路径查找，不能用另一条折线上相同坐标的投影代替。
+            const auto segment = std::ranges::find(
+                segments, edit.m_segmentId, &Editor::ChartSegment::m_id);
+            if ( segment == segments.end() )
+                return "The segmentId does not belong to the selected object.";
+            // 旧文件可能在同一路径保存重复 ID，不能默认把补丁落在第一段。
+            if ( std::ranges::find(std::next(segment),
+                                   segments.end(),
+                                   edit.m_segmentId,
+                                   &Editor::ChartSegment::m_id) !=
+                 segments.end() )
+                return "The selected segmentId is ambiguous.";
+            index = static_cast<std::size_t>(segment - segments.begin());
+        }
+        const auto& [annotation, sampleBinding] = noteProperties(note, index);
+        // 两侧均从同一个真源继承未提到的值，客户端可核对未修改的绑定。
+        auto& state = change.m_properties.emplace_back(
+            PropertyChange{ index,
+                            { annotation, sampleBinding },
+                            { annotation, sampleBinding } });
+        if ( edit.m_annotation )
+            state.m_after.m_annotation = *edit.m_annotation;
+        if ( edit.m_sampleBinding )
+            state.m_after.m_sampleBinding = *edit.m_sampleBinding;
+    }
+    // 无变化目标仍可在预览中核对，整个根无变化时才跳过历史条目。
+    change.m_unchanged =
+        std::ranges::all_of(change.m_properties, [](const auto& property) {
+            return property.m_before == property.m_after;
+        });
+    return nullptr;
+}
+
 /// @brief 在会话锁内仅捕获指定对象及需要的红线，整批共享同一基线。
 /// @warning 只在显式预览扫描现存对象，命令提交时直接复核已定位的实体。
 /// @param plan 含请求的 chartId、generation 和 revision；输出模型身份及前态。
 /// @param targets 本批指定的已有对象标识到操作下标的映射。
+/// @param operations 与变更同序的请求；属性补丁用它冻结根或子段的前后态。
 /// @param needsTempo 仅当请求使用拍位时捕获 BPM 定义。
 /// @param tempo 承载在会话锁外使用的红线值列表。
 /// @param fallbackBpm 无红线时取同一模型的首选 BPM。
@@ -860,8 +1110,9 @@ const char* captureTimingBaseline(EditPlan&             plan,
 const char* captureBaseline(
     EditPlan&                                                     plan,
     const std::unordered_multimap<std::string_view, std::size_t>& targets,
-    bool needsTempo, std::vector<Editor::ChartTimingPoint>& tempo,
-    double& fallbackBpm, TimingBaseline& timingBaseline)
+    const std::vector<Operation>& operations, bool needsTempo,
+    std::vector<Editor::ChartTimingPoint>& tempo, double& fallbackBpm,
+    TimingBaseline& timingBaseline)
 {
     const auto&            engine = EditorEngine::instance();
     const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
@@ -880,6 +1131,9 @@ const char* captureBaseline(
         return "Chart revision changed. Read the chart and preview again.";
     if ( hasActiveGesture(ctx) )
         return "Finish the current gesture or editing lesson.";
+    // 找到可编辑会话和相同修订后再确认音效，失败不会生成可提交计划。
+    if ( !validPropertyResources(plan) )
+        return "sampleBinding must refer to a registered project effect.";
     // 逻辑载荷使用模型控制块识别重载，不用文件路径或可能被复用的裸指针。
     // 保存本次轨道数量，之后即使所有操作仍在范围内也须复核布局一致。
     plan.m_source     = ctx.currentBeatmap;
@@ -922,6 +1176,12 @@ const char* captureBaseline(
                 return "Batch exceeds the 2048-segment geometry budget.";
             change.m_entity = entity;
             change.m_before = geometry(note);
+            // 属性数据由该根提供，投影仅用于后续同步命中和读取。
+            const auto& op = operations[found->second];
+            if ( !op.m_properties.empty() ) {
+                if ( const auto* reason = captureProperties(op, note, change) )
+                    return reason;
+            }
             // 复制只读父组件的原始路径，无需复用或删除源的拾取子实体。
             // 原地变换的子实体依旧由现有根管理，以保留拾取和选择身份。
             if ( change.m_type == NoteType::POLYLINE && !change.m_copy ) {
@@ -1483,6 +1743,31 @@ Json geometryJson(const std::optional<Geometry>& geometry)
     return data;
 }
 
+/// @brief 对同一根输出完整的目标属性列表，根和子段不混用身份字段。
+/// @param change 保存冻结的段身份和该根的补丁差异。
+/// @param before 为真时取修改前属性，否则取以实际存储精度计算的后态。
+/// @details 前后两侧使用相同的顺序，显式 null 代表没有采样绑定。
+/// 组下标与 objectId 在外层，数组中的 segmentId 只用于标记对应的子段。
+Json propertiesJson(const Change& change, bool before)
+{
+    auto rows = Json::array();
+    for ( const auto& target : change.m_properties ) {
+        const auto& properties = before ? target.m_before : target.m_after;
+        // 省略只在请求中表达继承，响应始终给出实际属性值。
+        const auto& sample = properties.m_sampleBinding;
+        Json row{ { "annotation", properties.m_annotation },
+                  { "sampleBinding",
+                    sample ? Json{ { "resourceId", sample->m_audioResourceId },
+                                   { "volume", sample->m_volume } }
+                           : Json{} } };
+        if ( target.m_segment )
+            row["segmentId"] =
+                change.m_before->m_segments[*target.m_segment].m_id;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
 /// @brief 登记完成的预览，在容量内保留排队任务和可重连的近期结果。
 /// @param plan 所有领域检查均完成的计划；函数设置它的公开 ID。
 /// @return 目录有容量时发布计划；全部为 Pending 时显式拒绝本次预览。
@@ -1558,26 +1843,38 @@ Json previewChartEdit(const Json& args)
     plan->m_revision   = revision->get<std::uint64_t>();
     std::vector<Operation> parsed;
     parsed.reserve(operations->size());
+    std::size_t expanded = 0;
     // 第一轮只验证和展开协议形状。效果及音符等普通操作占用一个展开槽。
+    // 属性的实际目标数可能多于合并后的根数，按子段和根各自计入展开预算。
     for ( std::size_t index = 0; index < operations->size(); ++index ) {
         const auto& value = (*operations)[index];
-        if ( const auto kind = transformKind(text(value, "op")) ) {
+        const auto  name  = text(value, "op");
+        if ( name == "objects.set_properties" ) {
             if ( const auto* error =
-                     parseTransform(value, *kind, index, parsed) )
+                     parseProperties(value, index, expanded, parsed, *plan) )
                 return { { "error", error }, { "index", index } };
+        } else if ( const auto kind = transformKind(name) ) {
+            const auto previousSize = parsed.size();
+            if ( const auto* error = parseTransform(
+                     value, *kind, index, MAX_OPERATIONS - expanded, parsed) )
+                return { { "error", error }, { "index", index } };
+            expanded += parsed.size() - previousSize;
         } else {
-            if ( parsed.size() >= MAX_OPERATIONS )
+            if ( expanded == MAX_OPERATIONS )
                 return { { "error", "Batch exceeds 128 expanded operations." },
                          { "index", index } };
             auto op = parseOperation(value);
             if ( !op ) return { { "error", op.error() }, { "index", index } };
             op->m_requestIndex = index;
             parsed.push_back(std::move(*op));
+            ++expanded;
         }
     }
     plan->m_changes.reserve(parsed.size());
     // 来源和原地写入分开索引。允许边复制旧值边修改来源，
     // 同一个实体仍只能有一条原地动作，避免撤销依赖请求顺序。
+    // 多个属性补丁在此之前已按父实体合并，所以一起修改折线的根和若干
+    // 子段只登记一个写入者。复制可读取同一根的批次前状态。
     std::unordered_multimap<std::string_view, std::size_t> targets;
     std::unordered_set<std::string_view>                   writes;
     bool                                                   needsTempo = false;
@@ -1626,8 +1923,13 @@ Json previewChartEdit(const Json& args)
     std::vector<Editor::ChartTimingPoint> tempo;
     double                                fallbackBpm{};
     TimingBaseline                        timingBaseline;
-    if ( const auto* reason = captureBaseline(
-             *plan, targets, needsTempo, tempo, fallbackBpm, timingBaseline) )
+    if ( const auto* reason = captureBaseline(*plan,
+                                              targets,
+                                              parsed,
+                                              needsTempo,
+                                              tempo,
+                                              fallbackBpm,
+                                              timingBaseline) )
         return fail(reason);
     // 共用只读查询的分段规则；两端经过相同的拍号变化与曲线处理。
     // 大量依赖同一模板红线的操作共享一次排序及投影。
@@ -1681,7 +1983,7 @@ Json previewChartEdit(const Json& args)
             // 已对齐或位于镜像轴的成员保留对应行；原位复制仍然是新建。
             change.m_unchanged =
                 !change.m_copy && change.m_after == change.m_before;
-        } else if ( !op.m_delete ) {
+        } else if ( op.m_properties.empty() && !op.m_delete ) {
             // 任何一项不满足领域几何，整批都不会登记成可提交计划。
             // 保存整体平移意图。平移和显式替换可能几何相同，却对无 ID 的
             // 旧段有不同含义：平移沿用属性，替换的无 ID 段由编辑器新建。
@@ -1700,6 +2002,10 @@ Json previewChartEdit(const Json& args)
         if ( change.m_before )
             segmentCount += change.m_before->m_segments.size();
         if ( change.m_after ) segmentCount += change.m_after->m_segments.size();
+        // 属性动作保存前后两个根组件，虽然预览只冻结一份几何。
+        // 子段数维持和几何动作相同的快照预算，长路径不能只按补丁数计费。
+        if ( !change.m_properties.empty() && !change.m_unchanged )
+            segmentCount += change.m_before->m_segments.size();
         if ( segmentCount > MAX_BATCH_SEGMENTS )
             return { { "error",
                        "Batch exceeds the 2048-segment geometry budget." },
@@ -1727,16 +2033,20 @@ Json previewChartEdit(const Json& args)
         const auto& change = plan->m_changes[index];
         const auto& timing = change.m_timing;
         // 复制的冻结前态只用于校验来源，目标实体的公开前态和普通创建一样为空。
-        Json before;
-        if ( !change.m_copy )
-            before = timing ? timingJson(timing->m_before)
-                            : geometryJson(change.m_before);
         Json row{ { "index", change.m_requestIndex },
-                  { "op", change.m_operation },
-                  { "before", std::move(before) },
-                  { "after",
-                    timing ? timingJson(timing->m_after)
-                           : geometryJson(change.m_after) } };
+                  { "op", change.m_operation } };
+        if ( !change.m_properties.empty() ) {
+            // 只回显该组明确寻址的属性，几何继续供计划内部复核。
+            row["before"] = propertiesJson(change, true);
+            row["after"]  = propertiesJson(change, false);
+        } else if ( timing ) {
+            row["before"] = timingJson(timing->m_before);
+            row["after"]  = timingJson(timing->m_after);
+        } else {
+            row["before"] =
+                change.m_copy ? Json{} : geometryJson(change.m_before);
+            row["after"] = geometryJson(change.m_after);
+        }
         // 已有身份可在预览回显。复制来源具备独立键，避免与尚未创建的目标混淆。
         const auto* idField = "objectId";
         if ( timing ) idField = "timingId";
@@ -2004,6 +2314,74 @@ void appendPolylineEntries(entt::registry& registry, const Change& change,
     }
 }
 
+/// @brief 写入实际修改的字段，并报告对应的失效类别。
+/// @param change 同一目标的已核验字段前后值。
+/// @param annotation 该目标的批注存储，可以属于根、内嵌段或子投影。
+/// @param binding 与 annotation 属于同一目标的采样存储。
+/// @return 需要通知的谱面变更类别，批注和对象可同时出现。
+/// @details 批注触发注释刷新，采样绑定触发物件与播放数据刷新。
+/// 投影也只更新当前补丁涉及的字段，保留其它数据。
+BeatmapMutationFlags applyProperties(const PropertyChange& change,
+                                     std::string&          annotation,
+                                     std::optional<AudioSampleBinding>& binding)
+{
+    // 比较实际变化，避免覆盖投影中不属于本次编辑的字段。
+    auto flags = BeatmapMutationFlags::None;
+    if ( change.m_before.m_annotation != change.m_after.m_annotation ) {
+        annotation = change.m_after.m_annotation;
+        flags |= BeatmapMutationFlags::Annotations;
+    }
+    if ( change.m_before.m_sampleBinding != change.m_after.m_sampleBinding ) {
+        binding = change.m_after.m_sampleBinding;
+        flags |= BeatmapMutationFlags::Objects;
+    }
+    return flags;
+}
+
+/// @brief 为权威根和实际受影响的子投影建立一组可撤销快照。
+/// @param registry 读取子投影用于构造历史快照，动作执行前不改注册表。
+/// @param change 根的冻结属性与投影实体映射。
+/// @param root 带正式前态的唯一根条目，内嵌段随后写入其后态。
+/// @param entries 整批历史列表，同时持有根及受影响的子投影。
+/// @return 根和子段所涉及的属性变化类别。
+/// @pre 该根、路径和已有投影已通过整批复核。
+/// @details 缺失投影时只改存档使用的内嵌子段，属性编辑无须重建几何。
+/// 根同批只写一次，多个子段的补丁不会覆盖先前写入的兄弟段。
+BeatmapMutationFlags appendPropertyEntries(
+    const entt::registry& registry, const Change& change,
+    BatchNoteAction::Entry root, std::vector<BatchNoteAction::Entry>& entries)
+{
+    // 父后态先继承完整根，再应用属性，避免影响打击判定和路径持久化。
+    root.after           = root.before;
+    auto       flags     = BeatmapMutationFlags::None;
+    const auto rootIndex = entries.size();
+    entries.push_back(std::move(root));
+    for ( const auto& property : change.m_properties ) {
+        if ( property.m_before == property.m_after ) continue;
+        // 后续追加入栈动作可能重新分配列表，必须重新按下标借用根条目。
+        auto& after = *entries[rootIndex].after;
+        if ( !property.m_segment ) {
+            flags |= applyProperties(
+                property, after.m_annotation, after.m_sampleBinding);
+            continue;
+        }
+        const auto index = *property.m_segment;
+        auto&      sub   = after.m_subNotes[index];
+        flags |= applyProperties(property, sub.annotation, sub.sampleBinding);
+        // 同一段的投影和模型一起进入历史，撤销后拾取也可读到旧属性。
+        const auto child = change.m_children[index];
+        if ( child == entt::null ) continue;
+        const auto& before    = registry.get<const NoteComponent>(child);
+        auto        projected = before;
+        applyProperties(
+            property, projected.m_annotation, projected.m_sampleBinding);
+        entries.push_back({ .entity = child,
+                            .before = before,
+                            .after  = std::move(projected) });
+    }
+    return flags;
+}
+
 /// @brief 在会话队列上复核并提交单一历史，混合批次也只推进一次修订。
 /// @param ctx 会话命令当前绑定的独占逻辑上下文。
 /// @param cmd 独立拥有排队状态和冻结后的变更计划。
@@ -2038,6 +2416,13 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         return;
     }
     auto& reg = ctx.noteRegistry;
+    // 资源表可能独立于谱面历史修订变化，必须在任何写入前再次读取。
+    // 即使合法批注排在失效绑定前面，也不提交其中一部分或新建撤销项。
+    if ( !validPropertyResources(plan) ) {
+        plan.finish(EditState::Conflict,
+                    "A project effect changed after preview; preview again.");
+        return;
+    }
     // 此轮只读，不允许边检查边分配实体。越靠后的无效项也能阻止整批应用。
     // 由冻结句柄直接访问组件，提交阶段不会为验证计划重新遍历整个谱面。
     for ( const auto& change : plan.m_changes ) {
@@ -2068,6 +2453,20 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
                         "An object changed after preview; preview again.");
             return;
         }
+        // 属性也有真实基线。即使同一实体保留了几何和身份，也不能覆盖预览
+        // 之后发生的就地字段变动，尤其是客户端本来省略、打算继承的字段。
+        for ( const auto& property : change.m_properties ) {
+            // 路径几何已确认一致，内嵌段下标仍指向同一逻辑身份。
+            const auto& [annotation, sampleBinding] =
+                noteProperties(*note, property.m_segment);
+            if ( annotation != property.m_before.m_annotation ||
+                 sampleBinding != property.m_before.m_sampleBinding ) {
+                plan.finish(
+                    EditState::Conflict,
+                    "Object properties changed after preview; preview again.");
+                return;
+            }
+        }
         // 投影缺失由预览记录为空槽，可以随合法的更新补建。
         // 已冻结的实体如果在预览后消失，则不能猜测它的新归属。
         for ( std::size_t index = 0; index < change.m_children.size();
@@ -2097,6 +2496,7 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
     // 各子动作自有条目，应用前冻结完两种域的目标才分配实体。
     std::vector<BatchNoteAction::Entry> entries;
     entries.reserve(plan.m_changes.size());
+    auto noteFlags = BeatmapMutationFlags::None;
     // 分别沿用编辑器原有批量动作的快照与注册表信号，由同一个栈条目拥有。
     std::vector<BatchTimelineAction::Entry>           timingEntries;
     std::vector<std::pair<std::size_t, entt::entity>> created;
@@ -2122,6 +2522,14 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         // 预览仍列出未变化的成员；它们不需要重建索引，也不进入撤销栈。
         if ( change.m_unchanged ) continue;
         BatchNoteAction::Entry entry{ .entity = change.m_entity };
+        if ( !change.m_properties.empty() ) {
+            // 一次生成父子快照，没有新的实体或选择状态需要处理。
+            entry.before = reg.get<const NoteComponent>(change.m_entity);
+            noteFlags |=
+                appendPropertyEntries(reg, change, std::move(entry), entries);
+            continue;
+        }
+        noteFlags |= BeatmapMutationFlags::Objects;
         if ( change.m_before && !change.m_copy ) {
             entry.before = reg.get<const NoteComponent>(change.m_entity);
         } else {
@@ -2156,14 +2564,17 @@ void applyChartEdit(SessionContext& ctx, const CmdApplyChartEdit& cmd,
         }
     }
     // 一个动作只推进一次编辑修订；索引、脏标记和撤销均走既有编辑器路径。
+    // 全部未改变的父级在预览排除；部分无变化的父仍保留可查询的回执。
     // 无需归并多条独立历史，下一次 Undo 直接取到整个批次。
     const bool changesTimeline = !timingEntries.empty();
     // 纯音符或纯时间线沿用同一个批量动作；跨域使用复合动作，
-    // 让观察者在一次修订同时得到 Objects 与 Timelines 两个变化类别。
+    // 让观察者在一次修订收到实际涉及的物件、批注及时间线变化类别。
+    // 属性批次沿用正式物件标脏流程，下一次逻辑同步会更新保存数据和打击音缓存。
+    // 合并的标志也交给撤销和重做复用，恢复以前的绑定后播放侧收到同类更新。
     std::vector<std::unique_ptr<IEditorAction>> actions;
     if ( !entries.empty() )
-        actions.push_back(std::make_unique<BatchNoteAction>(std::move(entries),
-                                                            "MCP Chart Edit"));
+        actions.push_back(std::make_unique<BatchNoteAction>(
+            std::move(entries), "MCP Chart Edit", noteFlags));
     if ( changesTimeline )
         actions.push_back(std::make_unique<BatchTimelineAction>(
             std::move(timingEntries), "MCP Chart Edit"));

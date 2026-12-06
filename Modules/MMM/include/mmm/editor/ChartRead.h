@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mmm/note/NoteType.h"
+#include "mmm/sample/AudioSample.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +48,18 @@ inline std::optional<ChartQueryMode> parseChartQueryMode(std::string_view mode)
     return std::nullopt;
 }
 
-/// @brief 折线中一段正交几何，无采样或格式元数据。
+/// @brief 玩家物件或折线子段可单独修改的公共属性。
+/// @details 音量属于该绑定实例，项目资源自身的混音配置不随物件保存。
+struct ChartObjectProperties {
+    /// @brief 存于物件的单条批注，空字符串代表无批注。
+    std::string m_annotation;
+    /// @brief 项目音效及实例音量，未绑定时为空。
+    std::optional<AudioSampleBinding> m_sampleBinding;
+    /// @brief 比较可公开编辑的属性，不检查几何或其它格式字段。
+    bool operator==(const ChartObjectProperties&) const = default;
+};
+
+/// @brief 循序排列的折线子段，使用源秒和零起点的玩家轨。
 /// @details 保留各段的实际起点供旧谱面诊断。编辑器为每段附加稳定标识，
 /// 路径替换可凭此标识继续使用段原有的非几何属性。
 struct ChartSegment {
@@ -63,8 +75,15 @@ struct ChartSegment {
     int m_trackDelta{};
     /// @brief 已打开会话的段标识，文件读取时为空。
     std::string m_id{};
-    /// @brief 比较路径的几何及各段身份，用于提交时复核。
-    bool operator==(const ChartSegment&) const = default;
+    /// @brief 子段自己的属性，与父对象的属性分别保存。
+    ChartObjectProperties m_properties{};
+    /// @brief 对路径校验仅比较几何和身份，属性各自有独立的编辑基线。
+    bool operator==(const ChartSegment& other) const
+    {
+        return m_type == other.m_type && m_time == other.m_time &&
+               m_duration == other.m_duration && m_lane == other.m_lane &&
+               m_trackDelta == other.m_trackDelta && m_id == other.m_id;
+    }
 };
 
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
@@ -87,6 +106,8 @@ struct ChartObject {
     int m_trackDelta{};
     /// @brief 折线子段按父模型顺序返回，只有根物件携带路径。
     std::vector<ChartSegment> m_segments{};
+    /// @brief 此物件自身的批注与采样绑定。
+    ChartObjectProperties m_properties{};
 };
 
 /// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。

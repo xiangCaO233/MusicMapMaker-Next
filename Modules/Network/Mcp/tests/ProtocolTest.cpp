@@ -284,7 +284,7 @@ int verifyChartEditTools()
          schema["required"] !=
              Json::array(
                  { "chartId", "generation", "baseRevision", "operations" }) ||
-         variants.size() != 31 ||
+         variants.size() != 32 ||
          variants[3]["properties"]["op"]["const"] != "hold.create" ||
          definitions[9]["annotations"]["readOnlyHint"] != false ||
          definitions[8]["annotations"]["readOnlyHint"] != true ||
@@ -338,7 +338,7 @@ int verifyChartEditTools()
     const auto& move   = variants[27];
     const auto& copy   = variants[28];
     const auto& mirror = variants[29];
-    // 用最后一个变体检查显式网格和上限，防止分母由客户端默认为零。
+    // 检查显式网格和上限，防止分母由客户端默认为零。
     // 组内 ID 的重复约束由发现与领域同时实施。
     const auto& quantize = variants[30];
     // 量化只接受一个明确网格，防止客户端误把秒或轨偏移填进此变体。
@@ -354,6 +354,23 @@ int verifyChartEditTools()
          quantize["required"] !=
              Json::array({ "op", "objectIds", "divisionsPerBeat" }) ||
          quantize["properties"]["divisionsPerBeat"]["maximum"] != 192 )
+        return 54;
+    // 属性补丁可以单独清除绑定或改批注，根身份必填，子段身份按需提供。
+    // 发现结果必须区分省略字段与显式空值，使只改一个属性的客户端可保留另一项。
+    // 使用独立的输入变体，客户端无法把几何动作中的 ref 当作子段身份。
+    const auto& properties = variants[31];
+    const auto& edit       = properties["properties"]["edits"]["items"];
+    const auto& binding    = edit["properties"]["sampleBinding"]["oneOf"];
+    // 锁定资源 ID 的来源字段和可清除的形状，不用实际存在的项目通过协议单测。
+    // anyOf 允许同时提供两个属性，避免把合法混合补丁错误声明为互斥字段。
+    if ( properties["properties"]["op"]["const"] != "objects.set_properties" ||
+         properties["required"] != Json::array({ "op", "edits" }) ||
+         edit["required"] != Json::array({ "objectId" }) ||
+         edit["anyOf"].size() != 2 ||
+         edit["properties"]["segmentId"]["type"] != "string" ||
+         binding[0]["required"] != Json::array({ "resourceId" }) ||
+         binding[0]["properties"]["volume"]["minimum"] != 0 ||
+         binding[1]["type"] != "null" )
         return 54;
     // 从 MCP 请求包络调用，确保客户端字段不会在 JSON 路由转换过程中丢失。
     // 每次调用重新构造请求，结果不依赖前一个 HTTP 连接保持开启。
