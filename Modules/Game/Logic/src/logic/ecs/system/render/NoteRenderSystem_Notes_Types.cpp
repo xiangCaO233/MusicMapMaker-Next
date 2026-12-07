@@ -341,11 +341,12 @@ void NoteRenderSystem::renderFlick(Batcher&                           batcher,
     }
 
     // 3. 箭头。
-    // 方向使用谱面轨道偏移符号，不通过画布坐标差重新推断。
+    // 箭头指向投影后的终轨，草稿区换位后轨差符号可能与屏幕方向相反。
     if ( note.m_dtrack != 0 &&
          (glowPart == HoverPart::None || glowPart == HoverPart::FlickArrow) ) {
-        TextureID arrowId = (note.m_dtrack < 0) ? TextureID::FlickArrowLeft
-                                                : TextureID::FlickArrowRight;
+        const auto arrowId = endpointCenterX < x + w * 0.5F
+                                 ? TextureID::FlickArrowLeft
+                                 : TextureID::FlickArrowRight;
         // 箭头尺寸和中心均取终点轨道，避免沿根节点轨宽连续外推。
         glm::vec2 arrowSize =
             getDrawSize(snapshot, arrowId, endpointW, endpointH, config.visual);

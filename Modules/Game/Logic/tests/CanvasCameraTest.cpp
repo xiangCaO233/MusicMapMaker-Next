@@ -2369,6 +2369,100 @@ bool testDraggedDraftLayoutExpandsAwayFromPlayer()
     return true;
 }
 
+/// @brief 验证换位后两区向外增长，鼠标、绘制裁剪与原物件轨号共用反向投影。
+/// @details 同时覆盖新版内侧锚点和旧版外侧锚点。两个布局的初始内边界均贴住
+/// 玩家区或紧邻的批注区，追加之后内边界不移动，原有物件及已提交追加轨不跳动。
+/// @par 回归场景
+/// 玩家区固定为 300 到 700，默认批注区向右占 26 像素。
+/// 两组固定使用 50 像素单轨宽度，区别于 100 像素的玩家单轨。
+/// 相机再向右平移 20 像素，确保锚点、槽位和指针都使用同一坐标系。
+/// 旧布局记录的是草稿右缘和 BGM 左缘，加载时没有轨数历史可用于转换。
+/// 这组起点刻意贴边，因此无需猜测旧预设曾保留多少空隙。
+/// @par 故障定位
+/// 只检查总宽度会漏掉向内增长，必须分别验证左右锚和批注接缝。
+/// 只检查绘制边界会漏掉点击落到另一轨，因此比较同一轨的查找和反查。
+/// 反向区间若直接交换 begin 和 end 会成为空区间，边缘轨会消失。
+/// 局部草稿拖动要越界钳制，不能改用可能命中玩家区的通用最近轨。
+/// @par 测试边界
+/// 这里只验证投影的正反换算。抓取提交与撤销由两个手势回归覆盖，
+/// 内侧锚点被正确写入预设则由布局编辑测试负责。
+/// @return 两种布局的边界与命中均符合预期时返回 true。
+bool testSwappedAuxiliaryLanesGrowOutward()
+{
+    using namespace MMM::Logic;
+    // 比较的两边由不同锚点推导，允许归一化与像素换算产生微小舍入差。
+    const auto nearPixel = [](float lhs, float rhs) {
+        return std::abs(lhs - rhs) < 1e-3F;
+    };
+    for ( const bool legacy : { false, true } ) {
+        MMM::Config::TrackLayout layout;
+        layout.left             = 0.3F;
+        layout.right            = 0.7F;
+        layout.draftLanes.width = layout.bgmLanes.width = 0.05F;
+        // 两区最初各有两条持久轨加一条虚拟轨。旧设置锚在错误的外边缘。
+        if ( legacy ) {
+            layout.draftLanes.right = 0.876F;
+            layout.bgmLanes.left    = 0.15F;
+        } else {
+            layout.draftLanes.left = 0.726F;
+            layout.bgmLanes.right  = 0.3F;
+        }
+        const auto before = calculateCanvasLaneProjection(
+            1000.0F, 4, 2, layout, 20.0F, true, true, true, 2, true);
+        const auto after = calculateCanvasLaneProjection(
+            1000.0F, 4, 3, layout, 20.0F, true, true, true, 3, true);
+        // 草稿负轨与 BGM 绝对轨保持一致；新增的虚拟入口出现在更外一格。
+        // 新持久草稿原先是轨 -3，扩充后其局部索引从零升到一。
+        // 新持久 BGM 原先是索引二的追加入口，扩充后索引二仍指原来的视觉槽。
+        // 这里取两个槽的中心附近，避开恰好等于边界时的半开区间约定。
+        const auto draftAdded  = after.laneAt(871.0F);
+        const auto bgmAdded    = after.laneAt(195.0F);
+        const auto draftAppend = after.nearestLane(950.0F);
+        const auto bgmAppend   = after.nearestLane(110.0F);
+        // 最近轨探针各在完整外界之外，验证反转后外端仍指向虚拟追加轨。
+        // 如果 nearestLane
+        // 仍硬编码首尾索引，常规槽命中正常也会在越界拖动时跳轨。
+        const auto draftBounds = after.bounds({ CanvasLaneKind::Draft, 3 });
+        const auto bgmBounds   = after.bounds({ CanvasLaneKind::Bgm, 0 });
+        // 两侧视口各只覆盖最外两格。渲染应收到按逻辑索引升序的半开区间。
+        // 左区新增项从视觉左边进入可见窗口，右区则从视觉右边进入。
+        // 两个视口均切过部分槽位，验证精确裁剪不会丢掉边缘标题和采样物件。
+        const auto drafts = after.visibleDraftRange(847.0F, 943.0F);
+        const auto bgms   = after.visibleBgmRange(121.0F, 219.0F);
+        // 270 和 746 是两区最靠近玩家的持久轨左缘。
+        // 检查固定的首末逻辑地址能区分「整个区向外平移」与「只增加外侧空槽」。
+        // 先检查投影有效性，后续槽位、裁剪和越界结果才具有业务意义。
+        // 可见区间和地址断言都使用投影公开接口，不从实现内部重算槽位。
+        if ( !before.valid || !after.valid || !after.draftReversed ||
+             !after.bgmReversed ||
+             !nearPixel(after.draftLeftX, before.draftLeftX) ||
+             !nearPixel(after.bgmRightX, before.bgmRightX) ||
+             !nearPixel(after.draftLeftX, after.annotationRightX) ||
+             !nearPixel(after.bgmRightX, after.player.leftX) ||
+             !nearPixel(after.draftRightX - before.draftRightX, 50.0F) ||
+             !nearPixel(before.bgmLeftX - after.bgmLeftX, 50.0F) ||
+             !draftAdded ||
+             *draftAdded != CanvasLaneAddress{ CanvasLaneKind::Draft, 1 } ||
+             !bgmAdded ||
+             *bgmAdded != CanvasLaneAddress{ CanvasLaneKind::Bgm, 2 } ||
+             !draftAppend ||
+             *draftAppend != CanvasLaneAddress{ CanvasLaneKind::Draft, 0 } ||
+             !bgmAppend ||
+             *bgmAppend != CanvasLaneAddress{ CanvasLaneKind::Bgm, 3 } ||
+             !draftBounds || !nearPixel(draftBounds->leftX, 746.0F) ||
+             !bgmBounds || !nearPixel(bgmBounds->leftX, 270.0F) ||
+             drafts != std::pair{ 0U, 2U } || bgms != std::pair{ 2U, 4U } ||
+             after.clampedDraftTrackAt(720.0F) != -1 ||
+             after.clampedDraftTrackAt(940.0F) != -4 ) {
+            XERROR(
+                "Swapped auxiliary layout shifted tracks or mapped the wrong "
+                "lane");
+            return false;
+        }
+    }
+    return true;
+}
+
 /// @brief 验证关闭专业模式时不会暴露草稿投影、创建草稿或全选草稿物件。
 /// @return 默认投影隐藏草稿区且编辑入口不会命中草稿数据时返回 true。
 /// @details
@@ -7262,8 +7356,9 @@ bool testBoundNoteHoverInspectAudioPreview()
 }
 
 /// @brief 验证自动采样在 BGM 区拖到追加轨后只提交一次可撤销更新。
+/// @param swapped 是否验证搬到玩家左侧之后的追加轨。
 /// @details
-/// 从现有第一条 BGM 轨拖至右侧追加轨，同时纵向移动半秒。拖动预览可逐帧修改
+/// 从现有第一条 BGM 轨拖至外侧追加轨，同时纵向移动半秒。拖动预览可逐帧修改
 /// 组件，但 EndDrag 只能提交一个 SampleAction；该动作还需隐式扩展 BGM 轨数量。
 /// Undo/Redo 应同时恢复时间、轨道和布局，不能留下独立的中间扩轨步骤。
 /// @par 关键不变量
@@ -7278,8 +7373,15 @@ bool testBoundNoteHoverInspectAudioPreview()
 /// SampleAction 的隐式追加轨处理；往返错误检查完整 before/after 快照。
 /// @par 测试边界
 /// 使用单个 Sample，不覆盖多选整体拖动；批量音量和剪贴板有独立场景。
+/// @par 换位坐标
+/// 换位用例保留 100 像素单轨宽度，将 BGM 的右锚设在玩家左缘外 20 像素处。
+/// 因此既有采样占据 -20 到 80，追加轨占据 -120 到 -20。
+/// 负的局部 X 是合法世界坐标，真实画布横移后可把该轨滚入视口。
+/// 指针只改变横向目标槽，测试的时间轨迹和默认位置用例完全相同。
+/// 如果下游仍用玩家左缘或 BGM 左边缘反推轨号，负坐标会误落入错误领域。
+/// @note 此处只装入样本引用，不解码音频；本测试约束编辑事务及谱面轨道身份。
 /// @return 锚点、轨道、BGM 数量及 Undo/Redo 均正确时返回 true。
-bool testSampleAnchorDragUsesSingleAction()
+bool testSampleAnchorDragUsesSingleAction(bool swapped = false)
 {
     // 抓取 Sample 锚点后发送多次连续鼠标移动。
     // 交互期间 ECS 可逐帧预览，但动作栈不能逐帧增长。
@@ -7289,6 +7391,13 @@ bool testSampleAnchorDragUsesSingleAction()
     // 该结构约束连续手势的合并和本地即时反馈。
     MMM::Logic::SessionContext context;
     configureObjectEditingCanvas(context);
+    // 真实换位同时把草稿区搬出左侧，避免测试指针落在两区重叠的草稿轨。
+    // 不关闭专业模式代替移动草稿，这样仍走带两组辅助区的生产投影入口。
+    if ( swapped ) {
+        auto& layout           = context.lastConfig.visual.trackLayout;
+        layout.bgmLanes.right  = 0.08F;
+        layout.draftLanes.left = 0.55F;
+    }
 
     const auto entity = context.sampleRegistry.create();
     context.sampleRegistry.emplace<MMM::Logic::SampleComponent>(
@@ -7316,13 +7425,14 @@ bool testSampleAnchorDragUsesSingleAction()
     tool.handleUpdateDrag(context,
                           MMM::Logic::CmdUpdateDrag{
                               "Basic2DCanvas",
-                              650.0F,
+                              swapped ? -70.0F : 650.0F,
                               50.0F,
                               true,
                           });
     tool.handleEndDrag(context, MMM::Logic::CmdEndDrag{ "Basic2DCanvas" });
 
     // 鼠标目标映射到 1.5 秒和绝对轨 5，即当前 BGM 区的追加轨。
+    // 右移和左移两种用例都应得到相同的绝对轨号，因为这才是撤销动作的持久身份。
     const auto& moved =
         context.sampleRegistry.get<MMM::Logic::SampleComponent>(entity);
     if ( !near(moved.m_timestamp, 1.5) || moved.m_track != 5 ||
@@ -7975,8 +8085,9 @@ bool testMarqueeToolEntityDragCrossesCanvasAreas()
 }
 
 /// @brief 验证物件拖入草稿追加轨后扩展持久轨道数并保持单次撤销记录。
+/// @param swapped 是否验证搬到玩家右侧之后的追加轨。
 /// @details
-/// 初始四条草稿轨的左侧还显示一条虚拟追加轨。玩家 Note 拖入该位置时，预览阶段
+/// 初始四条草稿轨的外侧还显示一条虚拟追加轨。玩家 Note 拖入该位置时，预览阶段
 /// 可以暂时使用 -5，但不能每次 UpdateDrag 都永久扩轨；即使连续更新 128 次，
 /// draftTrackCount 仍应为四。EndDrag 才一次性扩展到五轨并提交移动动作。
 /// Undo/Redo 要同时恢复物件所属域、负轨位置和草稿轨布局。
@@ -7992,11 +8103,26 @@ bool testMarqueeToolEntityDragCrossesCanvasAreas()
 /// 检查 EndDrag 候选提交；往返不一致检查移动动作是否保存 draftTrackCount。
 /// @par 测试边界
 /// 一百二十八次更新是状态稳定性探针，不作为拖动性能或帧率基准。
+/// @par 换位坐标
+/// 在玩家右侧保留 50 像素间隔，其中包含默认批注区。
+/// 草稿从 550 开始，最外虚拟槽位于 950 到 1050。
+/// 拖到右侧仍提交绝对负轨 -5，不能按鼠标 X 大于玩家区推断为 BGM 采样。
+/// 这一路径从玩家音符开始，才能验证释放时跨域身份与扩轨一起写入历史。
+/// 撤销草稿扩轨也必须撤销所属域变化，否则下次重做会访问错误的 Registry。
+/// 拖动逻辑输入采用相机局部像素，测试没有依赖窗口 DPI 或控件位置。
+/// @note 布局脚本、投影测试和此事务测试共用逻辑轨号，通常不需要修改谱面格式。
 /// @return 拖动、Undo 与 Redo 同步恢复物件轨道和草稿轨道数量时返回 true。
-bool testDraftAppendLaneDragExpandsPersistentCount()
+bool testDraftAppendLaneDragExpandsPersistentCount(bool swapped = false)
 {
     MMM::Logic::SessionContext context;
     configureObjectEditingCanvas(context);
+    // 换位后最负轨仍是追加目标，屏幕位置改在玩家右侧。
+    // 显式设置两边锚点，可以同时检出两区因计数变化交换拾取优先级的错误。
+    if ( swapped ) {
+        auto& layout           = context.lastConfig.visual.trackLayout;
+        layout.bgmLanes.right  = 0.08F;
+        layout.draftLanes.left = 0.55F;
+    }
 
     const auto entity = context.noteRegistry.create();
     context.noteRegistry.emplace<MMM::Logic::NoteComponent>(
@@ -8025,7 +8151,7 @@ bool testDraftAppendLaneDragExpandsPersistentCount()
     for ( int update = 0; update < 128; ++update ) {
         controller.handleCommand(MMM::Logic::CmdUpdateDrag{
             "Basic2DCanvas",
-            -350.0F,
+            swapped ? 990.0F : -350.0F,
             300.0F,
             true,
         });
@@ -8039,6 +8165,7 @@ bool testDraftAppendLaneDragExpandsPersistentCount()
     }
 
     // 仅松手边界可以把虚拟追加轨转为第五条持久草稿轨。
+    // 一旦提交，新的虚拟入口落到比本次目标更外的一格，原目标变成持久轨。
     controller.handleCommand(MMM::Logic::CmdEndDrag{ "Basic2DCanvas" });
 
     const auto moved =
@@ -9313,6 +9440,7 @@ int main()
                    testIndependentAuxiliaryLaneProjection() &&
                    testDynamicDraftAppendLaneProjection() &&
                    testDraggedDraftLayoutExpandsAwayFromPlayer() &&
+                   testSwappedAuxiliaryLanesGrowOutward() &&
                    testProfessionalModeHidesDraftArea() &&
                    testProfessionalModeUpdatesAllCanvases() &&
                    testProfessionalModeClearsAudioPlacement() &&
@@ -9359,6 +9487,7 @@ int main()
                    testSeekScrubStatePropagatesToCanvasSnapshot() &&
                    testBoundNoteHoverInspectAudioPreview() &&
                    testSampleAnchorDragUsesSingleAction() &&
+                   testSampleAnchorDragUsesSingleAction(true) &&
                    testVerticalObjectDragLock() &&
                    testAudioResourceDropRejectsMissingProjectResource() &&
                    testGuestCollaborationResourcesSupportEditing() &&
@@ -9367,6 +9496,7 @@ int main()
                    testSilentSampleDragConvertsToUnboundNote() &&
                    testMarqueeToolEntityDragCrossesCanvasAreas() &&
                    testDraftAppendLaneDragExpandsPersistentCount() &&
+                   testDraftAppendLaneDragExpandsPersistentCount(true) &&
                    testDraftAppendLanePreviewCanBeWithdrawn() &&
                    testPolylineDragMovesBetweenDraftAndPlayer() &&
                    testRejectedPolylineDragRestoresVisibility() &&

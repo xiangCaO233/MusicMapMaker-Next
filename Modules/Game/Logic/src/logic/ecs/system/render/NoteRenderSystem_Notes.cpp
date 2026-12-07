@@ -1868,11 +1868,12 @@ void NoteRenderSystem::generateNoteHitboxes(
                                             fallbackTrackW,
                                             fallbackNoteW,
                                             fallbackNoteH);
-                // 箭头方向取轨差符号，尺寸基准取终点所在域。
+                // 用屏幕端点确定方向，与换位后的草稿箭头绘制选择同一纹理。
                 // 根和终点跨域宽度不同时，箭头命中必须跟随终点图像而非根头大小。
-                TextureID arrowId = (note.m_dtrack < 0)
-                                        ? TextureID::FlickArrowLeft
-                                        : TextureID::FlickArrowRight;
+                TextureID arrowId =
+                    flickEndpoint.centerX() < laneGeometry.centerX()
+                        ? TextureID::FlickArrowLeft
+                        : TextureID::FlickArrowRight;
                 auto it = snapshot->uvMap.find(static_cast<uint32_t>(arrowId));
                 // 缺少方向纹理时使用终点基准宽高。
                 // 存在纹理则分别按 UV

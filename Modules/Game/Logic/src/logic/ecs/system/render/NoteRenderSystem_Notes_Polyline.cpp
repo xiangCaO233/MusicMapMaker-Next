@@ -391,8 +391,10 @@ void NoteRenderSystem::drawPolylineBody(
                                                    : TextureID::Node)
                 : startTexture;
         if ( sub.type == ::MMM::NoteType::FLICK ) {
-            endTexture = sub.dtrack < 0 ? TextureID::FlickArrowLeft
-                                        : TextureID::FlickArrowRight;
+            // 换位后的草稿轨编号与 X 方向相反，必须根据实际端点选纹理。
+            endTexture = endLane.centerX() < startLane.centerX()
+                             ? TextureID::FlickArrowLeft
+                             : TextureID::FlickArrowRight;
             // 同刻接入的 Hold 节点是横滑实际可见终点，两种 Body
             // 必须共用它的中心。
             if ( i + 1 < note.m_subNotes.size() ) {
@@ -1132,15 +1134,7 @@ void NoteRenderSystem::drawPolylineDecoration(
     // 箭头放在滑键到达轨，不以滑键起始轨的独立区域宽度计算末端尺寸。
     const auto lane = resolveNoteLaneGeometry(
         decorationTrack, laneProjection, leftX, singleTrackW, noteW, noteH);
-    const TextureID decorationTexture =
-        last.type == ::MMM::NoteType::FLICK
-            ? (last.dtrack < 0 ? TextureID::FlickArrowLeft
-                               : TextureID::FlickArrowRight)
-            : TextureID::HoldEnd;
-    const glm::vec2 decorationSize = getDrawSize(
-        snapshot, decorationTexture, lane.noteW, lane.noteH, config.visual);
-    const glm::vec2 hitSize =
-        decorationSize * skinTextureScale(decorationTexture);
+    auto decorationTexture = TextureID::HoldEnd;
     // 箭头中心沿用末横段起点的参考头部，落点轨宽只决定箭头大小。
     // 与主体入口选择相同纹理和起始域，跨域轨宽差也不能引入斜率。
     float flickCenterShift = 0.0F;
@@ -1151,6 +1145,10 @@ void NoteRenderSystem::drawPolylineDecoration(
                 : TextureID::Note;
         const auto startLane = resolveNoteLaneGeometry(
             last.trackIndex, laneProjection, leftX, singleTrackW, noteW, noteH);
+        // 装饰与横段共享端点投影，换位时光效也跟随实际箭头方向。
+        decorationTexture        = lane.centerX() < startLane.centerX()
+                                       ? TextureID::FlickArrowLeft
+                                       : TextureID::FlickArrowRight;
         const auto referenceSize = getDrawSize(snapshot,
                                                referenceTexture,
                                                startLane.noteW,
@@ -1165,6 +1163,10 @@ void NoteRenderSystem::drawPolylineDecoration(
                                     config.visual.noteFillMode,
                                     config.visual.noteTexturePosition);
     }
+    const glm::vec2 decorationSize = getDrawSize(
+        snapshot, decorationTexture, lane.noteW, lane.noteH, config.visual);
+    const glm::vec2 hitSize =
+        decorationSize * skinTextureScale(decorationTexture);
     // 箭头与较大头部之间的尺寸差仅影响外观包络，不影响节点时间。
     // 起点所在域用于参考中心，终点所在域用于箭头宽高，不能交换两者。
     // 该偏移随后同时用于装饰顶点和命中框，避免显示与编辑的中心不同。
