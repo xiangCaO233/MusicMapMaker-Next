@@ -505,13 +505,23 @@ inline void storeHorizontalLayoutBounds(Config::TrackLayout&   layout,
     auto& region = index == 1   ? layout.draftLanes
                    : index == 2 ? layout.annotation
                                 : layout.bgmLanes;
-    // 草稿向左增长，继续锁定右锚；其他区域使用左锚，清除竞争的旧右锚。
-    if ( index == 1 ) {
+    // 轨道组贴近玩家区的一边固定，追加轨从远离玩家区的一侧出现。
+    // 吸附坐标经过像素往返可能有舍入误差，不能因此误判成重叠。
+    constexpr float edgeTolerance = 1e-6F;
+    const float     right         = bounds.right();
+    if ( index == 1 && bounds.left < layout.right - edgeTolerance ) {
         region.left.reset();
-        region.right = bounds.right();
+        region.right = right;
+        // 明确保存拖放产生的重叠，避免将它识别成旧版草稿错锚。
+        if ( right > layout.right ) region.left = bounds.left;
+    } else if ( index == 3 && right <= layout.left + edgeTolerance ) {
+        region.left.reset();
+        region.right = right;
     } else {
         region.left = bounds.left;
         region.right.reset();
+        // 左缘在玩家区外但右缘仍重叠时，保留当前拖放边界和原编号方向。
+        if ( index == 3 && bounds.left < layout.left ) region.right = right;
     }
     // 数量变化前后仍按单轨语义存储，零轨道使用一作为防御性分母。
     // 轨道组的总宽度只用于本轮屏幕交互，不作为新的持久化字段。

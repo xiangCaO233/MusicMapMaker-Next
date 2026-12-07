@@ -263,7 +263,7 @@ void SampleRenderSystem::renderLaneLayout(
         batcher.setScissor(
             visibleLeft, topY, visibleRight - visibleLeft, bottomY - topY);
 
-        // 运行时轨数超过持久化轨数时，左侧额外轨作为追加入口显示。
+        // 运行时轨数超过持久化轨数时，将外侧额外轨标为追加入口。
         // 持久化计数先钳到非负，避免转成无符号后误判为极大轨数。
         const bool hasAppendLane =
             projection.draftLaneCount >
@@ -352,7 +352,7 @@ void SampleRenderSystem::renderLaneLayout(
                                              0, persistentBgmTrackCount));
         // 这里只把现有投影中的指定索引标成入口，不负责实际增加持久化轨数。
         // 点击或拖入追加轨后的数据变更属于交互逻辑，不在绘制中完成。
-        // BGM 追加入口在已持久化轨道之后，与草稿区的左侧追加入口位置不同。
+        // 按逻辑索引识别入口，左右换位后追加标记仍落在区域外侧。
         std::string_view labelText{ "BGM +" };
         if ( appendLane ) {
             labelText = "BGM +";
@@ -376,14 +376,13 @@ void SampleRenderSystem::renderLaneLayout(
                                      batcher.snapshot->snapshotSysTime);
     }
 
-    if ( projection.bgmLeftX >= viewLeft && projection.bgmLeftX <= viewRight ) {
-        // 分隔线只标识 BGM 区真实起点，不在横向裁剪后的视口边缘补画。
+    const float innerEdge =
+        projection.bgmReversed ? projection.bgmRightX : projection.bgmLeftX;
+    if ( innerEdge >= viewLeft && innerEdge <= viewRight ) {
+        // 分隔线标识靠近玩家区的真实边缘，不在横向视口裁剪边缘补画。
         batcher.setTexture(TextureID::None);
-        batcher.pushQuad(projection.bgmLeftX - 1.5F,
-                         bottomY,
-                         3.0F,
-                         bottomY - topY,
-                         separator);
+        batcher.pushQuad(
+            innerEdge - 1.5F, bottomY, 3.0F, bottomY - topY, separator);
         // 仍受当前 BGM 区 scissor 约束，不为强调线临时扩张裁剪到邻接玩家区域。
     }
 }
