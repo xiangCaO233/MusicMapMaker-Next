@@ -6,6 +6,7 @@
 #include "log/colorful-log.h"
 #include "mmm/SafeParse.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/beatmap/MalodyMode.h"
 #include "mmm/note/HoldScrollSemantics.h"
 #include <algorithm>
 #include <cmath>
@@ -757,6 +758,24 @@ inline BeatMap loadMalodyMap(std::filesystem::path path)
         wrappedMainSoundNode != nullptr && wrappedFirstTimingPhaseMs > 1e-6
             ? 1.0
             : 0.0;
+    // Slide 的虚拟折线顶点使用 Malody 的整数毫秒轴。同一毫秒格内的 Jump
+    // 往返会因原点不同而改变投影，配对导入移除相位时仍需保留该原点差。
+    if ( wrappedMainSoundNode != nullptr && bpmEvents.size() == 1 &&
+         bpmEvents.front().beat == 0.0 &&
+         beatMap.m_metadata.get_value<std::string>(MapMetadataType::MALODY,
+                                                   "mode") == "7" ) {
+        const auto&  first      = bpmEvents.front();
+        const double beatLength = 60000.0 / (first.bpm > 0 ? first.bpm : 120.0);
+        // 单首红线的真实游戏探针中，虚拟时钟叠加两次 delay。
+        // 这里用偏差还原毫秒格；主音频 offset 为零和配对值时结果相同。
+        const double clockOffsetMs = 2.0 * first.delayMs +
+                                     malodyContentBeatShift * beatLength -
+                                     wrappedFirstTimingPhaseMs;
+        beatMap.m_metadata
+            .map_properties[MapMetadataType::MALODY]
+                           [MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS] =
+            fmt::format("{}", clockOffsetMs);
+    }
     // 正相位包装会让普通内容整体多一拍，导入时从首 BPM 之外的内容移除。
     if ( malodyContentBeatShift != 0.0 && !bpmEvents.empty() ) {
         const std::size_t wrappedFirstBpmSourceOrder =
@@ -1195,7 +1214,9 @@ inline BeatMap loadMalodyMap(std::filesystem::path path)
                         h.m_type      = NoteType::HOLD;
                         h.m_timestamp = startTime;
                         h.m_track     = track;
-                        h.m_duration  = std::max(0.0, firstTime - startTime);
+                        // Slide 的 seg 允许尾点先于头点。极短负时长可跨越
+                        // Scroll 脉冲，截成零会丢失原本可见的长条。
+                        h.m_duration = firstTime - startTime;
                         // 原始 seg 首尾分别采样 HS；简化为 Hold
                         // 后仍须保留此语义。
                         // 多段折线的虚拟载体不加标记，继续共享各自起点 HS。
@@ -1367,7 +1388,9 @@ inline BeatMap loadMalodyMap(std::filesystem::path path)
                 // 更新谱面最大长度
                 double noteEnd = notePtr->m_timestamp;
                 if ( notePtr->m_type == NoteType::HOLD ) {
-                    noteEnd += static_cast<Hold*>(notePtr)->m_duration;
+                    // 反向尾点不缩短谱面总时长，头点仍属于可判定物件。
+                    noteEnd +=
+                        std::max(0.0, static_cast<Hold*>(notePtr)->m_duration);
                 } else if ( notePtr->m_type == NoteType::POLYLINE ) {
                     Polyline& p = *static_cast<Polyline*>(notePtr);
                     if ( !p.m_subNotes.empty() ) {

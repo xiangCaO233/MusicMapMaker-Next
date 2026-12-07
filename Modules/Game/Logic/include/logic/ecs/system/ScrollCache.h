@@ -137,6 +137,10 @@ public:
     double getDisplayDelta(double t, double currentAbsY,
                            double anchorTime) const;
 
+    /// @brief 获取 Malody Slide 虚拟节点附近 Jump 往返的投影采样时间。
+    /// @warning 逐节点热路径，只在重建生成的窄脉冲索引中二分查找。
+    double malodySlideProjectionTime(double t, double rootTime) const;
+
     /// @brief 是否存在 Jump 效果，存在时可见物件集合不再是连续时间区间
     bool hasJumpEffects() const;
 
@@ -219,6 +223,15 @@ private:
 
     /// @brief 按起始时间排序的亚帧抵消脉冲窗口。
     std::vector<MicroImpulseWindow> m_microImpulseWindows;
+
+    /// @brief 按起点排序的亚毫秒 Jump 往返区间，供 Slide 虚拟节点投影。
+    std::vector<std::pair<double, double>> m_malodyJumpPulses;
+
+    /// @brief Malody 整数毫秒轴相对本缓存谱面秒轴的原点差。
+    double m_malodySlideClockOffsetMs{ 0.0 };
+
+    /// @brief 低频整理可应用整数毫秒投影的短 Jump 往返。
+    void rebuildMalodyJumpPulses();
 
     /// @brief 当前缓存是否包含 Jump 断层。
     bool m_hasJumpEffects{ false };

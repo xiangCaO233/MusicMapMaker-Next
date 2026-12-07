@@ -132,7 +132,9 @@ void NoteRenderSystem::renderHold(
     // 不写入持久状态，暂停或向前回跳会立即恢复相应时刻的几何。
     const bool simulate = config.visual.simulateAutoplay &&
                           snapshot->isPlaying && !note.m_isDraft;
-    if ( simulate && currentTime >= holdEndTime ) return;
+    // 反向尾点只影响绘图，长条仍保留到头点完成判定。
+    if ( simulate && currentTime >= std::max(note.m_timestamp, holdEndTime) )
+        return;
     const bool holding = simulate && currentTime >= note.m_timestamp;
 
     // 保留 double 投影直到裁剪完成，避免极大 SV 先转换为超大 float。
