@@ -359,14 +359,19 @@ void NoteRenderSystem::drawPolylineBody(
         const auto& sub = note.m_subNotes[i];
 
         // 子节点时间是绝对谱面时间，不需要再次加上折线根组件的 timestamp。
-        const double subAnchor = polylineCarrierAnchor(note, i);
-        double       displayDeltaStart =
-            cache->getDisplayDelta(sub.timestamp, currentAbsY, subAnchor);
+        // Jump 兼容只替换查询累计位移的端点，HS 继续使用原始载体的时刻。
+        const double subAnchor         = polylineCarrierAnchor(note, i);
+        double       displayDeltaStart = cache->getDisplayDelta(
+            polylineProjectionTime(note, *cache, sub.timestamp),
+            currentAbsY,
+            subAnchor);
         // 时间端点与 HS 锚点分开传递，长条末端仍继承头部的载体缩放。
         const double subEndTime       = getSubCarrierEndTime(sub);
         const double subEndAnchorTime = subAnchor;
-        double       displayDeltaEnd =
-            cache->getDisplayDelta(subEndTime, currentAbsY, subEndAnchorTime);
+        double       displayDeltaEnd  = cache->getDisplayDelta(
+            polylineProjectionTime(note, *cache, subEndTime),
+            currentAbsY,
+            subEndAnchorTime);
 
         // 可见性函数接收滚动距离，先将画布上下界反解到相同单位。
         double maxDelta =
@@ -541,13 +546,9 @@ void NoteRenderSystem::drawPolylineBody(
             batcher.setTexture(TextureID::HoldBodyVertical);
             // 本体的两个横向边缘共享宽度，纵向端点由各自的显示距离决定。
             float sy = judgmentLineY -
-                       static_cast<float>(cache->getDisplayDelta(
-                           sub.timestamp, currentAbsY, sub.timestamp)) *
-                           renderScaleY;
+                       static_cast<float>(displayDeltaStart) * renderScaleY;
             float ey = judgmentLineY -
-                       static_cast<float>(cache->getDisplayDelta(
-                           subEndTime, currentAbsY, subEndAnchorTime)) *
-                           renderScaleY;
+                       static_cast<float>(displayDeltaEnd) * renderScaleY;
             // 按住当前竖段后，起点固定在判定线，尾部越线时压缩为零长度。
             // 钳制只发生在当前已判定的载体，未来载体仍保留反向几何。
             // 不把终点距离取绝对值，否则负 Scroll 会被错误翻转成向前延长。
@@ -650,17 +651,16 @@ void NoteRenderSystem::drawPolylineBody(
             // 同一时间的相邻节点仍保留连接请求，不在这里按时长删除拓扑边。
             // 过渡从载体结束处接出：Hold 要跳过自身持续区间，Flick
             // 已完成横向位移。
-            double tStart       = getSubCarrierEndTime(sub);
-            double tStartAnchor = subAnchor;
-            double tEnd         = next.timestamp;
+            const double tStart = subEndTime;
+            const double tEnd   = next.timestamp;
 
-            float sy =
-                judgmentLineY - static_cast<float>(cache->getDisplayDelta(
-                                    tStart, currentAbsY, tStartAnchor)) *
-                                    renderScaleY;
+            float sy = judgmentLineY -
+                       static_cast<float>(displayDeltaEnd) * renderScaleY;
             float ey =
                 judgmentLineY - static_cast<float>(cache->getDisplayDelta(
-                                    tEnd, currentAbsY, nextAnchor)) *
+                                    polylineProjectionTime(note, *cache, tEnd),
+                                    currentAbsY,
+                                    nextAnchor)) *
                                     renderScaleY;
 
             float x1 = curBodyX;
@@ -814,8 +814,10 @@ void NoteRenderSystem::drawPolylineNodes(
             std::abs(previous.timestamp - sub.timestamp) <= 1e-7;
         const double nodeAnchor =
             polylineCarrierAnchor(note, isFlickEnd ? i - 1 : i);
-        double displayDeltaStart =
-            cache->getDisplayDelta(sub.timestamp, currentAbsY, nodeAnchor);
+        double displayDeltaStart = cache->getDisplayDelta(
+            polylineProjectionTime(note, *cache, sub.timestamp),
+            currentAbsY,
+            nodeAnchor);
         // 节点是单时刻载体，两端距离相等仍需保留纹理高度的可见性余量。
         double displayDeltaEnd = displayDeltaStart;
 
@@ -947,7 +949,9 @@ void NoteRenderSystem::drawPolylineHead(
     const auto& firstSub = note.m_subNotes.front();
 
     double displayDeltaStart = cache->getDisplayDelta(
-        firstSub.timestamp, currentAbsY, firstSub.timestamp);
+        polylineProjectionTime(note, *cache, firstSub.timestamp),
+        currentAbsY,
+        firstSub.timestamp);
     // 只判断头部时刻可见性；首节点为 Hold 也不让其尾部替头部保活。
     const bool holding = config.visual.simulateAutoplay &&
                          snapshot->isPlaying && !note.m_isDraft &&
@@ -1120,7 +1124,9 @@ void NoteRenderSystem::drawPolylineDecoration(
     double targetAnchorTime =
         polylineCarrierAnchor(note, note.m_subNotes.size() - 1);
     double displayDelta =
-        cache->getDisplayDelta(targetTime, currentAbsY, targetAnchorTime);
+        cache->getDisplayDelta(polylineProjectionTime(note, *cache, targetTime),
+                               currentAbsY,
+                               targetAnchorTime);
     if ( config.visual.simulateAutoplay && snapshot->isPlaying &&
          !note.m_isDraft && currentTime >= note.m_subNotes.front().timestamp )
         displayDelta = std::max(0.0, displayDelta);
@@ -1197,10 +1203,12 @@ void NoteRenderSystem::drawPolylineDecoration(
         return;
     }
 
-    float lStartY =
-        judgmentLineY - static_cast<float>(cache->getDisplayDelta(
-                            last.timestamp, currentAbsY, targetAnchorTime)) *
-                            renderScaleY;
+    float lStartY = judgmentLineY -
+                    static_cast<float>(cache->getDisplayDelta(
+                        polylineProjectionTime(note, *cache, last.timestamp),
+                        currentAbsY,
+                        targetAnchorTime)) *
+                        renderScaleY;
 
     if ( last.type == ::MMM::NoteType::FLICK ) {
         if ( glowPart == HoverPart::None ||

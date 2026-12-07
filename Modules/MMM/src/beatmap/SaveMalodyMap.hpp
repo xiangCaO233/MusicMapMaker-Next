@@ -511,8 +511,9 @@ inline bool buildMalodyMapDocument(const BeatMap& beatMap, json& fileData,
              beatMap.m_metadata.map_properties.find(MapMetadataType::MALODY);
          it != beatMap.m_metadata.map_properties.end() ) {
         for ( const auto& [key, val] : it->second ) {
-            // 旧内部键已由相位逻辑取代，不属于标准 Malody meta。
-            if ( key == "initialDelay" || key == "audioOffset" ) {
+            // 兼容相位与预览时钟属于 MMM 内部属性，不写入标准 Malody meta。
+            if ( key == "initialDelay" || key == "audioOffset" ||
+                 key == MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS ) {
                 continue;
             }
             if ( key == "mode_ext" ) {

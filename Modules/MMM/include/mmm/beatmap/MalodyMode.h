@@ -14,6 +14,10 @@ enum class MalodyMode : std::uint8_t {
     Slide = 7,
 };
 
+/// @brief MMM 保存的 Slide 渲染时钟原点差，单位毫秒，写回 MC 时省略。
+inline constexpr char MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS[] =
+    "slideProjectionClockOffsetMs";
+
 /// @brief 将 Malody 模式转换为格式元数据中的整数值。
 /// @param mode Malody 谱面模式。
 /// @return Malody meta.mode 对应的整数值。

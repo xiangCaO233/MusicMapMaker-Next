@@ -1,6 +1,8 @@
 #include "config/Utf8Path.h"
 #include "log/colorful-log.h"
+#include "mmm/SafeParse.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/beatmap/MalodyMode.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -4163,6 +4165,66 @@ void testMalodyImportBudgets(const std::filesystem::path& path)
     std::filesystem::remove(path, error);
 }
 
+/// @brief 确认 Slide 单段 Hold 的反向尾点在导入及保存为 MMM 后仍保有原拍差。
+/// @param path CTest 构建目录内的 MC 夹具路径。
+/// @details 主 SOUND 和首个 delay 复用现场谱面的配对形态，用同一夹具验证
+/// 原生格式能保留预览毫秒格的原点差，便于重建短 Jump 的投影。
+/// @pre 两种格式写入测试传入的目录，不访问现场曲包或主配置。
+void testSlideHoldKeepsEarlierTail(const fs::path& path)
+{
+    // 128 BPM 下 1/2048 拍不足 1 毫秒，但它可跨越 Scroll 的高速往返段。
+    // 直接写原始 seg，避免 MC 导出分拍网格在进入加载器前改变精度。
+    std::ofstream fixture(path);
+    TEST_ASSERT(fixture.good(), "open reverse Slide hold fixture");
+    // 放在第二拍保证音频相位还原后两个端点都为正，避免和负前导的裁剪混淆。
+    // SOUND 与 meta.song.file 同名且同首红线拍位，故走配对识别。
+    // 非整数 delay 同时保证测试能发现原点差被提前取整的问题。
+    fixture
+        << R"({"meta":{"mode":7,"song":{"title":"Reverse hold","file":"song.ogg"}},
+                   "time":[{"beat":[0,0,1],"bpm":128,"delay":352.4751}],
+                   "note":[{"beat":[2,1,2048],"x":31,"w":64,
+                            "seg":[{"beat":[0,-1,2048]}]},
+                           {"beat":[0,0,1],"type":1,"sound":"song.ogg","offset":352}]})";
+    fixture.close();
+
+    auto imported = MMM::BeatMap::loadFromFile(path);
+    // 同轨单 seg 必须仍建成独立 Hold。折线子载体或 Flick 不能代替它。
+    TEST_ASSERT(imported.m_noteData.holds.size() == 1,
+                "single same-track seg should import as Hold");
+    constexpr double EXPECTED_DURATION_MS = -468.75 / 2048.0;
+    const auto&      hold                 = imported.m_noteData.holds.front();
+    // 期望时长来自原分拍差，端点断言独立校验主音轨配对后的绝对相位。
+    TEST_ASSERT(std::abs(hold.m_duration - EXPECTED_DURATION_MS) < 1e-9,
+                "Hold should keep the original negative duration");
+    TEST_ASSERT(std::abs(hold.m_timestamp + hold.m_duration - 585.0249) < 1e-9,
+                "Hold tail should land at the earlier beat boundary");
+    // 谱面末尾只放这一个玩家物件，尾点早于头点也不能使总长少掉头点。
+    TEST_ASSERT(imported.m_baseMapMetadata.map_length >= hold.m_timestamp,
+                "earlier tail should not shorten chart length");
+
+    // MMM 持久化使用原始时长，重开不能再次丢失尾点方向。
+    auto savedPath = path;
+    savedPath.replace_extension(".mmm");
+    TEST_ASSERT(imported.saveToFile(savedPath), "save reverse Hold to MMM");
+    auto reopened = MMM::BeatMap::loadFromFile(savedPath);
+    // 重开走通用载入入口，确保持续时间由保存器和加载器共同保留。
+    TEST_ASSERT(reopened.m_noteData.holds.size() == 1 &&
+                    std::abs(reopened.m_noteData.holds.front().m_duration -
+                             EXPECTED_DURATION_MS) < 1e-9,
+                "reopened MMM should keep the earlier tail");
+    // 游戏轴的相位差也要随原生谱面持久化，重开后才可重建 Jump 的位置。
+    const auto offset = reopened.m_metadata.get_value<std::string>(
+        MMM::MapMetadataType::MALODY,
+        MMM::MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS);
+    // 数值比对避免把合法的字符串精度变化当成投影回归。
+    TEST_ASSERT(
+        std::abs(MMM::Internal::safeStod(offset) - 1057.4253) < 1e-9,
+        "reopened MMM should keep the imported projection clock offset");
+    // 只清理新增原生夹具，原 MC 路径留给之后的预算测试复用。
+    std::error_code error;
+    fs::remove(savedPath, error);
+}
+
 /**
  * @brief 依次执行全部 Malody 边界场景并汇总失败数量。
  *
@@ -4224,7 +4286,10 @@ int main(int argc, char** argv)
     testPolylineSubnoteSampleBindingRejected();
     testMalodyTimelineUsesFixedHighPrecisionFractions();
     // 预算测试独占 CTest 分配的夹具路径，不占用现有临时谱面文件名。
-    if ( argc == 2 ) testMalodyImportBudgets(argv[1]);
+    if ( argc == 2 ) {
+        testSlideHoldKeepsEarlierTail(argv[1]);
+        testMalodyImportBudgets(argv[1]);
+    }
 
     XINFO("========================================");
     // 只以累计断言结果决定进程状态，保持与 CTest 的退出码约定一致。

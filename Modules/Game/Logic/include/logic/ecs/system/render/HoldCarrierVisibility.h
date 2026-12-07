@@ -33,7 +33,9 @@ inline bool isIndependentHoldCarrierVisible(const NoteComponent& note,
     const double endTime = note.m_timestamp + note.m_duration;
     // 沿用已有载体的判定时间余量；这是非阻塞的相交判断，不是等待窗口。
     // 停卷轴可能使很早或很晚的音符仍在视口内，不能仅按秒数截断生命周期。
-    if ( note.m_timestamp <= currentTime + 0.1 && endTime >= currentTime - 0.1 )
+    // Slide 反向尾点可以早于头点，时间门禁仍使用完整起止区间。
+    if ( std::min(note.m_timestamp, endTime) <= currentTime + 0.1 &&
+         std::max(note.m_timestamp, endTime) >= currentTime - 0.1 )
         return true;
     // 此处两端必须共用头部 HS；分别取 HS 会让异号端点在极远处永久跨屏。
     // 通过门禁后，主体长度和尾部拾取仍使用各自节点的 HS，不在这里改几何。

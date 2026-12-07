@@ -17,6 +17,7 @@
 #include "logic/ecs/system/render/DragRenderPinnedEntities.h"
 #include "logic/ecs/system/render/HoldCarrierVisibility.h"
 #include "logic/ecs/system/render/NoteLaneGeometry.h"
+#include "logic/ecs/system/render/PolylineCarrierAnchor.h"
 #include "logic/ecs/system/render/SkinTextureScale.h"
 #include "logic/session/CanvasCamera.h"
 #include "logic/session/SessionUtils.h"
@@ -509,7 +510,8 @@ void NoteRenderSystem::renderNotes(
             // 折线结束时间以最后一个实际节点为准，容器 duration 不参与猜测。
             if ( snapshot->isPlaying && config.visual.simulateAutoplay ) {
                 if ( note->m_type == ::MMM::NoteType::HOLD &&
-                     ctx.currentTime >= note->m_timestamp + note->m_duration )
+                     ctx.currentTime >=
+                         note->m_timestamp + std::max(0.0, note->m_duration) )
                     return true;
                 if ( note->m_type == ::MMM::NoteType::POLYLINE &&
                      !note->m_subNotes.empty() ) {
@@ -804,13 +806,11 @@ NoteRenderSystem::NoteRenderContext NoteRenderSystem::prepareNoteRenderContext(
 /// @warning 重建与精查共用的局部计算，禁止扩展为全谱扫描。
 static std::pair<double, double> getNoteTimeRange(const NoteComponent& note)
 {
-    // 负持续值按零处理，避免错误反向跨度扩展索引范围。
+    // 独立长条可以有先于头点的尾点；两端都参与滚动索引。
     // 折线随后以全部局部子项扩大包络，不假定最后子项时间最大。
-    double minTime = note.m_timestamp;
-    double maxTime = note.m_timestamp + std::max(0.0, note.m_duration);
-    if ( minTime > maxTime ) {
-        std::swap(minTime, maxTime);
-    }
+    const double endTime = note.m_timestamp + note.m_duration;
+    double       minTime = std::min(note.m_timestamp, endTime);
+    double       maxTime = std::max(note.m_timestamp, endTime);
 
     if ( note.m_type == ::MMM::NoteType::POLYLINE ) {
         // 子项可能未按时间排序，用最小和最大聚合保持保守覆盖。
@@ -846,11 +846,26 @@ static void forEachNoteVisibilitySampleTime(const NoteComponent& note,
     };
 
     emitFinite(note.m_timestamp);
-    emitFinite(note.m_timestamp + std::max(0.0, note.m_duration));
+    // 反向尾点可能恰好在高速区外，必须单独采样其真实坐标。
+    emitFinite(note.m_timestamp + note.m_duration);
     if ( note.m_type == ::MMM::NoteType::POLYLINE ) {
         for ( const auto& sub : note.m_subNotes ) {
+            const double subEnd = sub.timestamp + std::max(0.0, sub.duration);
             emitFinite(sub.timestamp);
-            emitFinite(sub.timestamp + std::max(0.0, sub.duration));
+            emitFinite(subEnd);
+            if ( cache ) {
+                // 脉冲峰值可落在折线时间包络外，索引也必须考虑实际绘制端点。
+                // 实际端点同时保留，给使用原始拍位的可见性边界留余量。
+                const double startProjected =
+                    polylineProjectionTime(note, *cache, sub.timestamp);
+                const double endProjected =
+                    polylineProjectionTime(note, *cache, subEnd);
+                // 缓存重建与精查共用同一端点，暂停和播放读取相同包络。
+                // 未发生投影变化时避免重复提交积分采样。
+                if ( startProjected != sub.timestamp )
+                    emitFinite(startProjected);
+                if ( endProjected != subEnd ) emitFinite(endProjected);
+            }
         }
     }
 
@@ -1260,7 +1275,10 @@ static void collectNotesInRange(
              (note.m_type == ::MMM::NoteType::HOLD ||
               note.m_type == ::MMM::NoteType::POLYLINE) ) {
             const auto [start, end] = getNoteTimeRange(note);
-            if ( currentTime >= start && currentTime < end ) return true;
+            // 负持续值是绘图尾点前置，不代表从尾点开始按住头部。
+            const double headTime =
+                note.m_type == ::MMM::NoteType::HOLD ? note.m_timestamp : start;
+            if ( currentTime >= headTime && currentTime < end ) return true;
         }
 
         // 索引包络只负责粗筛，不能代表根载体已经进入显示窗口。
