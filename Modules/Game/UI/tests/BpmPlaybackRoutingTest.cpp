@@ -113,6 +113,19 @@ int main()
                            1.0 + HALF_WINDOW_48K + offset, offset, 48000.0) -
                        1.0) < 1e-12;
     }
+    // 同一源中的瞬态在三张谱面上分别延后、原样和提前出现，单独叠加图形校准。
+    // 波形查源 PCM，频谱还需扣半窗，两张视图的内容都应指向同一次出声。
+    constexpr double GRAPH_OFFSET = .035;
+    for ( double start : { .262, 0.0, -.262 } ) {
+        const double visible = 1.0 + start + GRAPH_OFFSET;
+        ok &= std::abs(MMM::UI::audioAnalysisSourceTimeAtVisualTime(
+                           visible, start, GRAPH_OFFSET) -
+                       1.0) < 1e-12;
+        ok &= std::abs(
+                  MMM::UI::spectrumWindowStartAtVisualTime(
+                      visible + HALF_WINDOW_48K, GRAPH_OFFSET, 48000.0, start) -
+                  1.0) < 1e-12;
+    }
     // 不同内部采样率使用自己的半窗时长，不能固定为某个毫秒补偿值。
     // 文件若经重采样，读取窗宽度依据内部格式，不能依据导入文件元数据。
     ok &= std::abs(MMM::UI::spectrumWindowStartAtVisualTime(

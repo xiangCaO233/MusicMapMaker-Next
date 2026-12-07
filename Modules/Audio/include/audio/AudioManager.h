@@ -756,19 +756,21 @@ public:
 
     /// @brief 供可视化后台分析使用的同代次时间线来源。
     struct BgmAnalysisSource {
-        /// @brief 当前复合时间线中第一条可解码的音轨。
+        /// @brief 当前时间线的首个可用主音轨，无主音轨时回退到首个可用片段。
         std::shared_ptr<ice::AudioTrack> track;
         /// @brief 与音轨同时发布的时间线时长。
         double duration{ 0.0 };
         /// @brief 调度安装或撤销后递增，即使同一音轨被缓存复用。
         std::uint64_t generation{ 0 };
+        /// @brief 此音轨在同一份已安装时间线上的实际起播秒数，包含采样偏移。
+        double startSeconds{ 0.0 };
     };
 
     /// @brief 复制可视化来源，锁只保护固定大小快照。
     /// @warning UI 热路径，临界区只复制值，不访问调度、解码器或设备。
     BgmAnalysisSource getBgmAnalysisSource() const;
 
-    /// @brief 获取当前时间线首个成功加载的轨道数据，供旧可视化入口兼容。
+    /// @brief 只读取当前的原始分析音轨，供不需要谱面时间换算的入口使用。
     std::shared_ptr<ice::AudioTrack> getBGMTrack() const;
 
     /// @brief 获取单片段兼容时间线的文件路径。

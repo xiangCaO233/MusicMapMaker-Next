@@ -147,7 +147,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     const bool transitioning =
         sourceManager && sourceManager->isProjectTransitionInProgress();
     auto& audioManager = Audio::AudioManager::instance();
-    // 同一次发布同时给出轨道和时间线末端，不允许在切换窗口分别询问。
+    // 同一次发布给出轨道、实际起播点及时间线末端，切谱时不能分别查询。
     // 过渡期使用空来源，并撤回已经排队的计算与 GPU 上传。
     const auto source = transitioning ? Audio::AudioManager::BgmAnalysisSource{}
                                       : audioManager.getBgmAnalysisSource();
@@ -163,7 +163,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     // 先撤回旧来源再轮询。即使旧任务恰好此帧完成，也不能安排上传。
     pollCalculation();
     if ( m_sourceAvailable && m_recalculateRequested && !m_calcFuture.valid() )
-        startAsyncRecalculate(source.track, source.duration);
+        startAsyncRecalculate(source.track);
 
     // 完成、过渡与无来源都要处理已打开的模态，不能在关闭它之前早退。
     // 持续保留进度弹窗直到已经退出或正在过渡；不在弹窗内部迁移结果。
@@ -431,7 +431,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     }
 
     // 连续触控显示本地已提交的浏览中心，空闲时仍读取真实播放时间。
-    // 频谱采样专用偏移保持在几何采样中，不进入正式音频 Seek。
+    // 实际起播点和频谱专用偏移只参与几何采样，不进入谱面 Seek。
     // 当前半窗先生成两个声道几何，再统一消费本帧原始输入。
     visualTime = m_touchNavigation.begin(
         visualTime, snapshot ? snapshot->beatmapInstanceId : 0);
@@ -452,6 +452,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     m_spectrumDrawCmds.clear();
     // 即使 Vulkan 描述符仍有效，换轨后的旧离屏像素也没有显示资格。
     // 活动纹理和四边形的索引解释来自同一批次；上传不完整时保持空白。
+    // 起播点来自本帧的来源快照，不存入纹理，也不沿用旧视野的列坐标。
     if ( m_spectrumReady ) {
         // 左声道从第一标题下方开始生成分块纹理几何。
         buildChannelGeometry(m_texturesL,
@@ -460,6 +461,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
                              plotH,
                              viewStart,
                              viewEnd,
+                             source.startSeconds,
                              spectrumVisualOffset);
         // 右声道位于第二标题下方，使用相同时间窗和偏移。
         buildChannelGeometry(m_texturesR,
@@ -468,6 +470,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
                              plotH,
                              viewStart,
                              viewEnd,
+                             source.startSeconds,
                              spectrumVisualOffset);
     }
 
@@ -584,7 +587,7 @@ void AudioSpectrumView::addSpectrumQuad(float x, float y, float w, float h,
 void AudioSpectrumView::buildChannelGeometry(
     const std::vector<std::unique_ptr<Graphic::VKTexture>>& textures,
     float plotY, float plotW, float plotH, double viewStart, double viewEnd,
-    float spectrumVisualOffset)
+    double sourceStartSeconds, float spectrumVisualOffset)
 {
     // 无纹理或无有效绘制区域时直接返回。
     if ( textures.empty() || plotW <= 0.0f || plotH <= 0.0f ) return;
@@ -592,12 +595,12 @@ void AudioSpectrumView::buildChannelGeometry(
     // FFT 窗口中心相对读取起点延迟半个窗口，需要从显示时间中扣除。
     const double sampleRate =
         static_cast<double>(ice::ICEConfig::internal_format.samplerate);
-    // 视觉时间先扣频谱专用偏移和 FFT 中心偏移，得到缓存音频时间。
-    // 两种工具共用转换，防止 BPM 图表漏掉半窗而出现固定延迟差。
+    // 用本帧发布的起点查原始 PCM。零偏移谱面不会继承上一代的非零起点。
+    // 两种工具继续共用半窗换算，频谱缓存本身不存储任何谱面偏移。
     const double audioViewStart = spectrumWindowStartAtVisualTime(
-        viewStart, spectrumVisualOffset, sampleRate);
+        viewStart, spectrumVisualOffset, sampleRate, sourceStartSeconds);
     const double audioViewEnd = spectrumWindowStartAtVisualTime(
-        viewEnd, spectrumVisualOffset, sampleRate);
+        viewEnd, spectrumVisualOffset, sampleRate, sourceStartSeconds);
     // 秒数乘缓存段密度映射到全局横向像素坐标。
     const double pixelStart = audioViewStart * m_cacheSegmentsPerSecond;
     const double pixelEnd   = audioViewEnd * m_cacheSegmentsPerSecond;
@@ -1079,13 +1082,13 @@ void AudioSpectrumView::pollCalculation()
     prepareFullGlobalTextures();
 }
 
-/// @brief 将同一代次的音轨与时长移动到独立文件任务。
+/// @brief 将同一代次的原始音轨交给独立文件任务。
 /// @param track 已发布音轨，工作者保留其所有权直到所有子任务退出。
-/// @param duration 同一调度的复合时长，决定末端显示范围。
+/// @details 只在后台读取已解码帧数，谱面时长仅用于前端导航。
 /// @note 文件池在解码池之前关闭。FFT 子任务由仍可运行的通用池推进。
 /// @warning UI 低频提交，禁止探测文件或查询可能等待解码的帧数。
 void AudioSpectrumView::startAsyncRecalculate(
-    const std::shared_ptr<ice::AudioTrack>& track, double duration)
+    const std::shared_ptr<ice::AudioTrack>& track)
 {
     m_recalculateRequested = false;
     auto& workers          = Runtime::AppThreadPool::instance();
@@ -1109,17 +1112,15 @@ void AudioSpectrumView::startAsyncRecalculate(
     // 重算由 UI 帧调度。任务先完成后才能再次提交，因此不需争用强度缓存。
     m_calcStopSource = std::stop_source{};
     m_calcFuture     = filePool->enqueue([this,
-                                      track,
-                                      duration,
-                                      stop    = m_calcStopSource.get_token(),
-                                      eq      = std::move(eq),
-                                      maxFreq = m_maxFreq,
-                                      logBias = m_logBias,
-                                      detail] {
+                                          track,
+                                          stop    = m_calcStopSource.get_token(),
+                                          eq      = std::move(eq),
+                                          maxFreq = m_maxFreq,
+                                          logBias = m_logBias,
+                                          detail] {
         // 文件任务可等待解码与 FFT，通用池工作者无需等待本池中的下属任务。
         return backgroundRecalculate(stop,
                                      track,
-                                     duration,
                                      eq,
                                      maxFreq,
                                      logBias,
@@ -1131,7 +1132,6 @@ void AudioSpectrumView::startAsyncRecalculate(
 /// @brief 后台频谱重算使用完整缓存，多个 FFT 工作者不能竞争流式预读页。
 /// @param stopToken 析构或任务替换请求的协作式停止令牌。
 /// @param track 启动时冻结的时间线音轨。
-/// @param totalTime 与音轨同一代次的时间线时长。
 /// @param eq 启动时捕获的主音轨 EQ 设置。
 /// @param maxFreq 频谱纵轴最高频率。
 /// @param logBias 频率分桶的指数偏置。
@@ -1151,8 +1151,8 @@ void AudioSpectrumView::startAsyncRecalculate(
 /// @warning 仅由低频后台任务调用，允许加载和等待 PCM，不能移入绘制回调。
 bool AudioSpectrumView::backgroundRecalculate(
     std::stop_token stopToken, std::shared_ptr<ice::AudioTrack> track,
-    double totalTime, const Audio::OfflineAnalysisEQSettings& eq, float maxFreq,
-    float logBias, Config::SpectrumDetailLevel detailLevel,
+    const Audio::OfflineAnalysisEQSettings& eq, float maxFreq, float logBias,
+    Config::SpectrumDetailLevel   detailLevel,
     Config::SpectrumDetailProfile detailProfile)
 {
     if ( stopToken.stop_requested() || !track ) return false;
@@ -1171,30 +1171,33 @@ bool AudioSpectrumView::backgroundRecalculate(
         if ( !track ) return false;
     }
     // 完整缓存帧数只等待一次，工作者不在每个 FFT 窗重新查询解码状态。
-    // 用解码后的真实帧上限截取 PCM；时间轴可以包含晚于这条轨的其他片段。
-    // 分开保留两种长度使尾部保持静音，避免读取第一轨范围之外的样本。
+    // 负起播点会在谱面原点之前消耗一部分 PCM。按源帧数构建缓存，避免
+    // 较短的谱面时长把仍可听到的曲尾排除在热力图之外。
     const auto totalFrames = track->num_frames();
     // 完整解码可能需要等待，此处是无需启动 FFT 即可观察停止的第一个边界。
     if ( totalFrames == 0 || stopToken.stop_requested() ) return false;
 
-    // 时间、采样率和 profile 共同决定热力图尺寸。
-    double       sampleRate        = ice::ICEConfig::internal_format.samplerate;
-    const double segmentsPerSecond = detailProfile.segmentsPerSecond;
+    // 缓存列以实际整帧步长前进，显示端使用同一密度，避免越到曲尾偏差越大。
+    const double sampleRate = ice::ICEConfig::internal_format.samplerate;
+    const auto   hopSize    = std::max<std::size_t>(
+        1U,
+        static_cast<std::size_t>(sampleRate / detailProfile.segmentsPerSecond));
+    const double segmentsPerSecond = sampleRate / hopSize;
     const int    frequencyBins     = detailProfile.frequencyBins;
     // 数量乘两个声道后仍须能在进度计数器中表示，再生成端点额外段。
-    const double segments = totalTime * segmentsPerSecond;
-    if ( !std::isfinite(segments) || segments < 0.0 ||
-         segments >= std::numeric_limits<int>::max() / 2 - 1 )
+    // 正起播造成的前置静音由几何裁剪；缓存里只排列原始音轨的列。
+    // 曲尾是否还有物件和 STOP 不改变同一原始音轨的频谱分段。
+    const auto segments = totalFrames / hopSize;
+    if ( segments >=
+         static_cast<std::size_t>(std::numeric_limits<int>::max() / 2 - 1) )
         return false;
-    // 用尾部额外一列覆盖非整数段边界。转换发生在有限值及计数上限检查之后。
+    // 用尾部额外一列覆盖非整段边界。未满足完整读取窗的列仍保持空白。
     const int numTotalSegments = static_cast<int>(segments) + 1;
     // 输出固定绘制左右声道，输入声道数用于决定是否复制左侧。
     uint16_t numChannels = ice::ICEConfig::internal_format.channels;
 
     // 2048 点 FFT 在时间与频率分辨率之间保持现有平衡。
     const int fftSize = SPECTRUM_FFT_WINDOW_FRAMES;
-    // hopSize 把每秒段数映射为相邻 FFT 窗起点帧距。
-    const size_t hopSize = static_cast<size_t>(sampleRate / segmentsPerSecond);
 
     // 复用应用线程池，并只占用请求工作者的一半以给其他任务留出容量。
     const int requestedWorkers = std::max<int>(
