@@ -4,10 +4,14 @@
 
 #include "config/EditorConfig.h"
 #include "log/colorful-log.h"
+#include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/ecs/components/TransformComponent.h"
 #include "logic/ecs/system/NoteRenderSystem.h"
 #include "logic/ecs/system/ScrollCache.h"
+#include "mmm/beatmap/BeatMap.h"
+#include "mmm/beatmap/MalodyMode.h"
+#include "mmm/metadata/NoteMetadata.h"
 
 #include <algorithm>
 #include <cmath>
@@ -639,6 +643,88 @@ bool testRenderedCarriers(const MMM::Logic::NoteComponent& note,
 }
 }  // namespace
 
+/// @brief 核对独立 Malody 探针中三个阶梯转角与单点的 Jump 位置。
+/// @return 保留配对的整数毫秒原点且线性模式能关闭该效果时返回真。
+/// @details 基准来自重新播放的 Slide 夹具，三个拐点同对应单点的显示坐标相等。
+/// 移动到以整拍为根的摘录时只移除整数毫秒，故目标格的占用与原段一致。
+/// @note 不使用本机原谱、皮肤或游戏运行时，测试可在普通 CTest 下独立执行。
+/// @note 根所在整拍与第一个拐点相隔四分之一拍，后二者依次增加同样时长。
+/// @note 该场景覆盖短往返的端点采样，HS
+/// 转换、主体纹理与反向显示由其他用例覆盖。
+static bool testMalodySlideJumpProjection()
+{
+    using namespace MMM::Logic;
+    using namespace MMM::Logic::System;
+    constexpr double ROOT         = 30.1162749;
+    constexpr double BEAT_SECONDS = 0.46875;
+    entt::registry   timeline;
+    // 极慢的正向 Scroll 下，两个角之间的普通积分几乎为零。
+    // 斜阶是否被压平只取决于 Jump 断层，不能依赖轨道形状补出结果。
+    timeline.emplace<TimelineComponent>(
+        timeline.create(), 0.0, MMM::TimingEffect::SCROLL, 0.0001);
+    // 相邻两个 Jump 的前后相差不足一毫秒；三个拐点在精确分拍上都早于脉冲。
+    constexpr double JUMP_START_BEATS[] = { 0.25125, 0.50075, 0.75225 };
+    constexpr double JUMP_END_BEATS[]   = { 0.25150, 0.50125, 0.75275 };
+    // 第一组事件相距 0.117 毫秒，其余约 0.234 毫秒。
+    // 尽管这些间隔均比一个游戏毫秒格短，游戏轴上的反向点落在后一个格。
+    // 幅度刻意不同，便于区分始终取第一个脉冲或仅恢复一个转角的错误。
+    for ( std::size_t i = 0; i < 3; ++i ) {
+        const double amplitude = 878906.25 * (i + 1);
+        timeline.emplace<TimelineComponent>(
+            timeline.create(),
+            ROOT + JUMP_START_BEATS[i] * BEAT_SECONDS,
+            MMM::TimingEffect::JUMP,
+            amplitude);
+        timeline.emplace<TimelineComponent>(
+            timeline.create(),
+            ROOT + JUMP_END_BEATS[i] * BEAT_SECONDS,
+            MMM::TimingEffect::JUMP,
+            -amplitude);
+    }
+    MMM::BeatMap map;
+    // 导入层已经将成对编码的主音轨对齐到原点，逻辑缓存仅消费保留的原点差。
+    // 这里提供值语义元数据，不再引入重复的 MC 解析测试和文件依赖。
+    auto& metadata =
+        map.m_metadata.map_properties[MMM::MapMetadataType::MALODY];
+    metadata["mode"]                                       = "7";
+    metadata[MMM::MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS] = "1057.4253";
+    MMM::Config::EditorConfig config;
+    config.visual.enableLinearScrollMapping = false;
+    ScrollCache cache;
+    // 使用正式缓存重建来计算 Jump 位置，让测试同时检查事件索引的边界识别。
+    cache.rebuild(timeline, config, &map);
+
+    NoteComponent note;
+    note.m_type      = MMM::NoteType::POLYLINE;
+    note.m_timestamp = ROOT;
+    // 空来源属性表依然代表导入的 Slide 对象，不需要额外的私有节点标记。
+    note.m_metadata.note_properties[MMM::NoteMetadataType::MALODY];
+    for ( std::size_t i = 0; i < 3; ++i ) {
+        const double corner = ROOT + (i + 1) * BEAT_SECONDS / 4.0;
+        const double tap    = ROOT + JUMP_START_BEATS[i] * BEAT_SECONDS;
+        // 游戏探针中转角的纵向坐标等于同毫秒的 Tap。拍号与根时刻原样保留。
+        // Tap 使用其原始时间建立期望，避免用被测的舍入公式推导两边。
+        if ( std::abs(polylineProjectionTime(note, cache, corner) - tap) >
+             1e-9 ) {
+            XERROR("Malody Slide corner {} missed its Jump pulse", i);
+            return false;
+        }
+    }
+    const double firstCorner = ROOT + BEAT_SECONDS / 4.0;
+    note.m_metadata.note_properties.clear();
+    // 原生折线即使处于相同时间线也继续用精确拍轴。
+    // 该断言防止兼容条件仅检查谱面来源而影响后续新增的物件。
+    if ( polylineProjectionTime(note, cache, firstCorner) != firstCorner )
+        return false;
+    // 恢复来源身份，确保随后关闭效果是线性映射的结果。
+    note.m_metadata.note_properties[MMM::NoteMetadataType::MALODY];
+    config.visual.enableLinearScrollMapping = true;
+    // 重用上一轮缓存而非新建实例，防止线性显示意外使用上轮的脉冲索引。
+    // 这个开关仅改变显示坐标，测试始终用相同的原始转角时间。
+    cache.rebuild(timeline, config, &map);
+    return polylineProjectionTime(note, cache, firstCorner) == firstCorner;
+}
+
 /// @brief 用截图谱面的首个跨 HS 折线检查 RMSlide 虚拟载体投影。
 /// @return 所有载体使用正确锚点且投影符合首尾同倍率规则时返回零。
 /// @details 固定真实时间值，不打开或重写用户谱面；避免测试污染最近项目。
@@ -653,6 +739,7 @@ int main()
         return 9;
     using namespace MMM::Logic;
     using namespace MMM::Logic::System;
+    if ( !testMalodySlideJumpProjection() ) return 10;
     if ( !testReverseCarrierVisibility() ) return 5;
     // 领域文件以毫秒存储，ECS 边界换成秒；保留小数防止事件边界被截断。
     constexpr double start = 3.418202916142714;

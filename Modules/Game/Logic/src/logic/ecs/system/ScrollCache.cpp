@@ -1,7 +1,9 @@
 #include "logic/ecs/system/ScrollCache.h"
 #include "config/EditorConfig.h"
 #include "logic/ecs/components/TimelineComponent.h"
+#include "mmm/SafeParse.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/beatmap/MalodyMode.h"
 #include "mmm/timing/BpmNormalization.h"
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
 #include <algorithm>
@@ -83,6 +85,15 @@ void ScrollCache::rebuild(const entt::registry&       timelineRegistry,
         timelineZoom = 1.0;
     }
     m_lastZoom = timelineZoom;
+    const auto slideClockOffset =
+        beatmap && enableEffects ? beatmap->m_metadata.get_value<std::string>(
+                                       MapMetadataType::MALODY,
+                                       MALODY_SLIDE_PROJECTION_CLOCK_OFFSET_MS)
+                                 : std::string{};
+    m_malodyJumpPulses.clear();
+    // 只有导入器明确保留了原点差的谱面才使用这个预览兼容路径。
+    m_malodySlideClockOffsetMs = ::MMM::Internal::safeStod(
+        slideClockOffset, std::numeric_limits<double>::quiet_NaN());
     // 记录规范后的基础缩放，动画缩放另由 setAnimatedZoomScale 管理。
 
     // 复用暂存容量，仅在本次重建期间借用注册表中的组件地址。
@@ -422,6 +433,8 @@ void ScrollCache::rebuild(const entt::registry&       timelineRegistry,
     // 时间顺序段落与位置反查索引的顺序不同，不能直接把时间段号当位置索引。
     rebuildAbsYRangeIndex();
     rebuildMicroImpulseWindows();
+    if ( m_hasJumpEffects && std::isfinite(m_malodySlideClockOffsetMs) )
+        rebuildMalodyJumpPulses();
     isDirty = false;
     ++m_revision;
 }
@@ -572,6 +585,71 @@ void ScrollCache::rebuildMicroImpulseWindows()
         // 已配对的第二片段不再作为下一窗口起点，避免相邻窗口重叠。
         ++i;
     }
+}
+
+/// @brief 缓存滚速恒定时成对抵消的亚毫秒 Jump。
+/// @note 只有真实事件触发此规则；普通加速与持续位移仍用原积分。
+/// @pre m_segments 已按时间排序，旧脉冲索引已在 rebuild 入口清空。
+/// @warning 只在脏缓存重建时扫描时间线，不在物件查询时调用。
+void ScrollCache::rebuildMalodyJumpPulses()
+{
+    constexpr double MAX_PULSE_SECONDS = 0.001;
+    for ( std::size_t i = 1; i < m_segments.size(); ++i ) {
+        const auto& first = m_segments[i - 1];
+        const auto& end   = m_segments[i];
+        // 要求两个断层相邻，避免跨过独立变速或另一处 Jump 误配对。
+        // 速度一致意味着量值相消时空间位移也相消，HS 一致使两个边界投影可比较。
+        if ( !(first.effects & SCROLL_EFFECT_JUMP) ||
+             !(end.effects & SCROLL_EFFECT_JUMP) ||
+             end.time - first.time > MAX_PULSE_SECONDS ||
+             first.speed != end.speed || first.speed == 0.0 ||
+             first.hs != end.hs ) {
+            continue;
+        }
+        const double peak = std::abs(first.jumpValue);
+        // 源数据可用单精度写回负向 Jump，允许相对幅度上的舍入误差。
+        if ( peak > 0.0 && first.jumpValue * end.jumpValue < 0.0 &&
+             std::abs(first.jumpValue + end.jumpValue) <= peak * 1e-6 ) {
+            m_malodyJumpPulses.emplace_back(first.time, end.time);
+            // 已配对的返回点不再作为下一个起点，保持区间互不重叠。
+            ++i;
+        }
+    }
+}
+
+/// @brief 按游戏侧整毫秒轴选取折线顶点对应的短脉冲。
+/// @param t 物件模型中的精确端点时间，单位秒。
+/// @param rootTime 顶层折线头点时间，单位秒。
+/// @return 对应脉冲峰值的实际时刻，未命中则沿用 t。
+/// @details 虚拟载体的时间由舍入后的根时间与舍入后的相对时长相加。
+/// 原始分拍仍服务于编辑、音频与判定，只在脉冲边缘替换空间查询时刻。
+/// @warning 渲染逐节点查询；有短脉冲时只做一次二分查找。
+double ScrollCache::malodySlideProjectionTime(double t, double rootTime) const
+{
+    const auto& source = integralSource();
+    const auto& pulses = source.m_malodyJumpPulses;
+    // 折线头部和普通音符一样使用源事件时刻，已处在 Jump 开始位置。
+    if ( pulses.empty() || t == rootTime ) return t;
+
+    // 先分别舍入根与相对时长。若先相加，在半毫秒边界可能会错一格。
+    const double phase = source.m_malodySlideClockOffsetMs;
+    const double tick  = std::round(rootTime * 1000.0 + phase) +
+                         std::round((t - rootTime) * 1000.0);
+    // 在连续轴上定位目标毫秒格左边界，命中才返回精确 Jump 的位置。
+    // 这保留纯亚毫秒分段的积分，主滚动轴不需要额外量化。
+    const double earliest = (tick - phase - 0.5) / 1000.0;
+    const auto   pulse    = std::lower_bound(
+        pulses.begin(),
+        pulses.end(),
+        earliest,
+        [](const auto& item, double time) { return item.first < time; });
+    // 首尾在同一毫秒格的亚毫秒脉冲对虚拟载体没有可见跨度。
+    if ( pulse != pulses.end() &&
+         std::round(pulse->first * 1000.0 + phase) == tick &&
+         std::round(pulse->second * 1000.0 + phase) > tick ) {
+        return pulse->first;
+    }
+    return t;
 }
 
 /// @brief 将缓存积分位置映射到当前动画缩放空间。

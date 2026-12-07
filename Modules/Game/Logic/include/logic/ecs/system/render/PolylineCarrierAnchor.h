@@ -1,12 +1,29 @@
 #pragma once
 
 #include "logic/ecs/components/NoteComponent.h"
+#include "logic/ecs/system/ScrollCache.h"
+#include "mmm/metadata/NoteMetadata.h"
 
 #include <cmath>
 #include <cstddef>
 
 namespace MMM::Logic::System
 {
+/// @brief 返回折线用于积分投影的时刻，逻辑节点仍使用原始分拍。
+/// @param time 以秒为单位的节点或载体端点时间。
+/// @return 用于查询累计滚动距离的秒时刻，HS 仍使用逻辑载体锚点。
+/// @warning 逐节点热路径，只查询来源域和已重建的短 Jump 索引。
+inline double polylineProjectionTime(const NoteComponent& note,
+                                     const ScrollCache& cache, double time)
+{
+    // 原生折线保留连续时间投影，兼容规则只涉及 Malody 导入的虚拟节点。
+    if ( !note.m_metadata.note_properties.contains(
+             ::MMM::NoteMetadataType::MALODY) ) {
+        return time;
+    }
+    return cache.malodySlideProjectionTime(time, note.m_timestamp);
+}
+
 /// @brief 返回 RMSlide 虚拟载体用于采样 HS 的起点时间。
 /// @param note 已展开为 Hold/Flick 序列的折线。
 /// @param index 合法子物件索引。
