@@ -88,8 +88,7 @@ private:
     void pollCalculation();
 
     /// @brief 向文件线程池提交冻结来源的频谱计算。
-    void startAsyncRecalculate(const std::shared_ptr<ice::AudioTrack>& track,
-                               double duration);
+    void startAsyncRecalculate(const std::shared_ptr<ice::AudioTrack>& track);
 
     /// @brief 后台重新计算完整频谱缓存。
     /// @param eq 计算时捕获的 EQ 设置。
@@ -100,8 +99,8 @@ private:
     /// @warning 后台耗时路径：执行完整音频 FFT 计算，不在 UI/渲染热路径运行。
     bool backgroundRecalculate(
         std::stop_token stopToken, std::shared_ptr<ice::AudioTrack> track,
-        double duration, const std::vector<Audio::OfflineAnalysisEQBand>& eq,
-        float maxFreq, float logBias, Config::SpectrumDetailLevel detailLevel,
+        const std::vector<Audio::OfflineAnalysisEQBand>& eq, float maxFreq,
+        float logBias, Config::SpectrumDetailLevel detailLevel,
         Config::SpectrumDetailProfile detailProfile);
 
     /// @brief 添加一个带自定义 UV 的频谱分块矩形。
@@ -115,11 +114,12 @@ private:
     /// @param plotH 通道绘制区域高度。
     /// @param viewStart 当前全局视觉视野起点，单位为秒。
     /// @param viewEnd 当前全局视觉视野终点，单位为秒。
+    /// @param sourceStartSeconds 同代次选中音轨的谱面起点，单位为秒。
     /// @param spectrumVisualOffset 频谱采样内容使用的专用偏移，单位为秒。
     void buildChannelGeometry(
         const std::vector<std::unique_ptr<Graphic::VKTexture>>& textures,
         float plotY, float plotW, float plotH, double viewStart, double viewEnd,
-        float spectrumVisualOffset);
+        double sourceStartSeconds, float spectrumVisualOffset);
 
     /// @brief 绘制指定通道的 ImGui 交互覆盖层。
     /// @param seekId ImGui 隐形交互区域 ID。

@@ -164,8 +164,7 @@ bool testShortRead(const std::shared_ptr<TestDecoderFactory>& factory,
         "partial", decodePool, factory, ice::CachingStrategy::CACHY);
     if ( !track ) return false;
 
-    // 工程可比当前分析音轨更长，末尾两个桶因此会请求音轨 EOF 之后的数据。
-    constexpr double          timelineDuration = 0.03;
+    // 包络的长度现在只由源 PCM 决定，短读的尾桶仍须保留。
     const auto                format  = ice::ICEConfig::internal_format;
     const std::size_t         full    = format.samplerate / 100U;
     const std::size_t         samples = full + PARTIAL_TAIL_FRAMES;
@@ -176,8 +175,7 @@ bool testShortRead(const std::shared_ptr<TestDecoderFactory>& factory,
         MMM::Audio::OfflineAnalysisEQSettings settings;
         if ( withEQ ) settings.push_back({ 850.0F, 8.0F, 0.8F });
         // 这里刻意保持参数代次随请求可交付，单独验证短读处理；取消由主用例覆盖。
-        analysis.start(
-            track, timelineDuration, settings, 0U, filePool, decodePool);
+        analysis.start(track, settings, 0U, filePool, decodePool);
         // 线程池可并行运行多个任务，不能用排在后方的空任务推断包络已结束。
         // 走正式界面的轮询路径，测试端给工作者让出时间而不等待固定时长。
         // 截止时间只是用例错误上界，不将机器的处理速度作为正确性标准。
@@ -185,7 +183,7 @@ bool testShortRead(const std::shared_ptr<TestDecoderFactory>& factory,
             std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while ( analysis.isRunning() &&
                 std::chrono::steady_clock::now() < deadline ) {
-            analysis.poll(track, timelineDuration, 0U);
+            analysis.poll(track, 0U);
             if ( analysis.isRunning() ) std::this_thread::yield();
         }
         // 超时仍保有观察句柄，析构将请求取消，避免无用分析拖延测例退出。
@@ -193,7 +191,7 @@ bool testShortRead(const std::shared_ptr<TestDecoderFactory>& factory,
         // 得到完整结果后先验证窗口数量，避免访问没有成功交付的数组。
         // 箱线结果只借用到下一次 start，参考采样在此范围内完成。
         const auto& bins = analysis.bins();
-        if ( !check(bins.size() == 4, "partial-track bucket count") )
+        if ( !check(bins.size() == 2, "partial-track bucket count") )
             return false;
 
         // 参考 PCM 只含真实帧并一次性连续滤波，独立于工作者的分块和读取缓冲。
@@ -212,7 +210,7 @@ bool testShortRead(const std::shared_ptr<TestDecoderFactory>& factory,
             settings, format.samplerate, format.channels);
         eq.process(reference);
         for ( std::size_t bucket = 0; bucket < bins.size(); ++bucket ) {
-            // 末两桶没有任何可用数据，空参考区间的上下边界保持零。
+            // 最后一桶只包含实际短读的数据，不能拖入工作缓冲的残余值。
             const auto begin   = std::min(bucket * full, samples);
             const auto end     = std::min((bucket + 1U) * full, samples);
             float      minimum = 0.0F;
@@ -274,9 +272,9 @@ int main()
 
     // 当前 UI 线程持有状态机，队列仍关闭时无需等待开始或完成通知。
     MMM::UI::WaveformAnalysis analysis;
-    analysis.start(first, DURATION, {}, 7U, filePool, decodePool);
+    analysis.start(first, {}, 7U, filePool, decodePool);
     // 正式绘制循环只观察 future，本线程必须在屏障仍关闭时继续下一步。
-    analysis.poll(first, DURATION, 7U);
+    analysis.poll(first, 7U);
     bool passed =
         check(analysis.isRunning() && analysis.bins().empty(),
               "poll must return immediately while the waveform is pending");
@@ -284,19 +282,19 @@ int main()
     // 关闭窗口丢弃交付句柄，即使立即重开并请求相同音轨。
     analysis.cancel();
     // 正式绘制循环只观察 future，本线程必须在屏障仍关闭时继续下一步。
-    analysis.poll(first, DURATION, 7U);
+    analysis.poll(first, 7U);
     passed &= check(!analysis.isRunning() && analysis.bins().empty(),
                     "closed request is still deliverable");
     // 擦除旧交付句柄后，相同来源允许立即重新提交。
-    analysis.start(first, DURATION, {}, 7U, filePool, decodePool);
+    analysis.start(first, {}, 7U, filePool, decodePool);
 
     // 时间线改成第二首立即使旧结果失效，后台仍保活其独立资源。
-    analysis.poll(second, DURATION, 7U);
+    analysis.poll(second, 7U);
     passed &= check(!analysis.isRunning() && analysis.bins().empty(),
                     "track switch must cancel the pending first result");
     // 模拟工程卸载主动丢弃自己的强引用，后台不得借用 UI 中的句柄。
     first.reset();
-    analysis.start(second, DURATION, {}, 7U, filePool, decodePool);
+    analysis.start(second, {}, 7U, filePool, decodePool);
     // 放行时前两个请求已被取消，只有第二首应进行完整统计。
     release.set_value();
 
@@ -310,7 +308,7 @@ int main()
         return 1;
     // EQ 代次在后台计算期间变化；即使已完成也不能交付旧参数的包络。
     // 曲目身份仍然相同，唯一变化的参数代次足以拒绝后台结果。
-    analysis.poll(second, DURATION, 8U);
+    analysis.poll(second, 8U);
     passed &=
         check(!analysis.isRunning() && analysis.bins().empty(),
               "a completed result with a stale EQ revision was published");
@@ -319,17 +317,17 @@ int main()
     // 观察端销毁也必须在队列排空前返回，遗留任务不得访问视图或尝试交付。
     {
         MMM::UI::WaveformAnalysis closing;
-        closing.start(second, DURATION, {}, 8U, filePool, decodePool);
+        closing.start(second, {}, 8U, filePool, decodePool);
     }
 
     // 即使前一观察端已销毁，当前实例也能独立接受它自己的完整结果。
-    analysis.start(second, DURATION, {}, 8U, filePool, decodePool);
+    analysis.start(second, {}, 8U, filePool, decodePool);
     finished = filePool.enqueue([] {});
     if ( !check(finished.valid() && finished.wait_for(std::chrono::seconds(
                                         10)) == std::future_status::ready,
                 "replacement waveform worker did not drain") )
         return 1;
-    analysis.poll(second, DURATION, 8U);
+    analysis.poll(second, 8U);
     // 左右声道上界必须匹配第二首，下界为零，不能混入第一首的负峰值。
     // 只在同一次 poll 后借用数组，不跨越清空或交付动作。
     const auto& bins = analysis.bins();
@@ -340,7 +338,7 @@ int main()
         "only the current track and EQ generation may populate the view");
     // 已交付的包络也必须在切曲时作废，防止新窗口先绘制上一首的曲线。
     // 输入音轨释放不依赖下一次手工点击，空来源应在首次轮询生效。
-    analysis.poll({}, 0.0, 8U);
+    analysis.poll({}, 8U);
     passed &= check(analysis.bins().empty(),
                     "released track left a visible envelope");
     passed &= testShortRead(factory, filePool, decodePool);

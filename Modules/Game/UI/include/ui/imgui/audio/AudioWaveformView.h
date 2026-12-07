@@ -35,10 +35,9 @@ private:
 
     /// @brief 按当前视野刷新波形包络采样缓存。
     /// @param visualTime 当前全局视觉时间，单位为秒。
-    /// @param duration 音频总时长，单位为秒。
-    /// @param speed 播放速度，预留给后续采样策略。
+    /// @param sourceStartSeconds 当前谱面上音轨的实际起播点，单位为秒。
     /// @param waveformVisualOffset 波形采样内容使用的专用偏移，单位为秒。
-    void updateEnvelopes(double visualTime, double duration, double speed,
+    void updateEnvelopes(double visualTime, double sourceStartSeconds,
                          float waveformVisualOffset);
     /// @brief 独占任务的观察状态与已接收包络，后台任务不访问该对象。
     std::unique_ptr<WaveformAnalysis> m_analysis;

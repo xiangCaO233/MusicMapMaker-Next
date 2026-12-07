@@ -40,8 +40,12 @@ namespace MMM::Audio
 struct PreparedAudioTimeline {
     /// @brief 已完成解码和离线处理的片段。
     std::vector<PreparedTimelineClip> m_clips;
-    /// @brief 兼容单 BGM 接口所用的首个有效音轨。
-    std::shared_ptr<ice::AudioTrack> m_firstTrack;
+    /// @brief 供波形和频谱读取的原始解码音轨。
+    /// @details 准备阶段优先选主音轨，任何情况下仍只分析一条源。
+    std::shared_ptr<ice::AudioTrack> m_analysisTrack;
+    /// @brief 与分析音轨配对的实际调度起点。
+    /// @note 两项一起随准备对象移动，避免切谱时在缓存音轨上保存旧偏移。
+    double m_analysisStartSeconds{ 0.0 };
     /// @brief 仅单事件时间线公开其源路径。
     std::string m_singlePath;
     /// @brief 加载诊断和计数，在安装成功后补齐调度结果。
@@ -391,8 +395,10 @@ std::shared_ptr<PreparedAudioTimeline> AudioManager::TimelinePlayback::prepare(
     preparedAudioByProcessingKey.reserve(events.size());
     // 同源多次触发共用调音台；只为主音轨解析一次源文件身份。
     std::unordered_map<std::string, std::shared_ptr<StemPlaybackSource>>
-          stemSourcesByPath;
-    auto& firstLoadedTrack = prepared->m_firstTrack;
+        stemSourcesByPath;
+    // 选择首次成功准备的主音轨。没有主轨的工程继续显示首个可用自动采样。
+    // 列表顺序来自会话时间线描述符，多条主轨时选择稳定，不依赖解码完成顺序。
+    bool hasAnalysisMain = false;
 
     // 同一文件可能被多个事件使用；一次收集离线需求，避免逐资源扫描整张事件表。
     std::unordered_set<std::string> offlinePaths;
@@ -483,8 +489,22 @@ std::shared_ptr<PreparedAudioTimeline> AudioManager::TimelinePlayback::prepare(
             continue;
         }
 
-        if ( !firstLoadedTrack ) firstLoadedTrack = track;
-        // 首个解码轨仅供旧可视化接口兼容，不决定复合时钟。
+        // 播放调度和分析起点采用同一份舍入后的帧时间。有效负偏移会在混音时
+        // 预先消耗源 PCM，频谱仍保留那部分源帧以支持同坐标下查询。
+        // 只有已经成功准备的片段才能成为分析来源。
+        // 路径无效、解码失败或离线处理失败均在此之前退出。
+        const auto startFrame = secondsToTimelineFrame(startSeconds);
+        if ( !prepared->m_analysisTrack ||
+             (event.isMainTrack && !hasAnalysisMain) ) {
+            // 音轨和起点必须出自同一事件。同一文件可重复使用，文件身份无法
+            // 推断应取哪一个采样实例的偏移。
+            prepared->m_analysisTrack = track;
+            prepared->m_analysisStartSeconds =
+                static_cast<double>(startFrame) /
+                ice::ICEConfig::internal_format.samplerate;
+            hasAnalysisMain = event.isMainTrack;
+        }
+        // 分析来源只用于离线视图，不改变复合时钟或其它片段的混音顺序。
         const float resourceVolume =
             event.resourceConfig.muted
                 ? 0.0F
@@ -505,7 +525,7 @@ std::shared_ptr<PreparedAudioTimeline> AudioManager::TimelinePlayback::prepare(
             // 负 startFrame 由 MixerNode 在时间线零点裁切。
             .eventId       = event.eventId,
             .sourceKey     = event.resourceKey,
-            .startFrame    = secondsToTimelineFrame(startSeconds),
+            .startFrame    = startFrame,
             .bgmTrackIndex = event.bgmTrackIndex,
             .volume = resourceVolume * sanitizedEventVolume(event.eventVolume),
             .audio  = std::move(preparedAudio),
@@ -584,10 +604,12 @@ AudioTimelineLoadResult AudioManager::TimelinePlayback::install(
     m_fingerprint      = fingerprint;
     m_clipCount        = m_node->clipCount();
     m_missingClipCount = result.missingClipCount;
-    // 调度已经就位，长度与这次准备的首轨公开为一个值。
-    // 读者无需接触 Mixer 或先读音轨再读取可能已经更新的时长。
-    publishAnalysisSource(std::move(prepared.m_firstTrack),
-                          manager.getTotalTime());
+    // 调度已经就位，长度、选中音轨和它的左端点公开为一个值。
+    // 原始解码缓存可能在两个谱面间共享，仍按本次安装更新起点，零值同样写入。
+    // 读者无需接触 Mixer 或从谱面模型旁路查询偏移。
+    publishAnalysisSource(std::move(prepared.m_analysisTrack),
+                          manager.getTotalTime(),
+                          prepared.m_analysisStartSeconds);
     m_singleFilePath = std::move(prepared.m_singlePath);
     // 只有严格单事件时间线可暴露旧“单 BGM 路径”语义。
     m_syncKey = fingerprint;
@@ -966,28 +988,35 @@ void AudioManager::unloadBGM()
     unloadAudioTimeline();
 }
 
-/// @brief 将一份轨道与时间线时长同时提交给 UI。
+/// @brief 将轨道、实际起点与时间线时长同时提交给 UI。
 /// @param track 由调度准备阶段提供，空值代表清除可分析来源。
 /// @param duration 调度提交时的复合长度，单位为秒。
+/// @param startSeconds 与选中原始音轨对应的谱面起播秒数。
+/// @details 偏移归属时间线，不能写进可在多谱面复用的音轨对象。
+/// @warning 控制侧发布；短锁范围不访问设备、解码器和渲染会话。
 void AudioManager::TimelinePlayback::publishAnalysisSource(
-    std::shared_ptr<ice::AudioTrack> track, double duration)
+    std::shared_ptr<ice::AudioTrack> track, double duration,
+    double startSeconds)
 {
     // 参数接收旧音轨，离开锁域后才允许释放解码器和 PCM。
+    // 卸载时原始音轨可由尚未退出的分析任务保活，但旧调度坐标不再可见。
+    // 清除及空时间线沿用默认零点，不保留上一份调度的分析位置。
     {
         std::lock_guard lock(m_bgmAnalysisMutex);
+        m_bgmAnalysisSource.startSeconds = track ? startSeconds : 0.0;
         m_bgmAnalysisSource.track.swap(track);
         m_bgmAnalysisSource.duration = duration;
         ++m_bgmAnalysisSource.generation;
     }
 }
 
-/// @brief 获取单次发布中的轨道、时长与代次。
+/// @brief 获取单次发布中的轨道、起播点、时长与代次。
 AudioManager::BgmAnalysisSource AudioManager::getBgmAnalysisSource() const
 {
     return m_timeline->analysisSource();
 }
 
-/// @brief 读取同一代次的来源与时长。
+/// @brief 读取同一代次的来源和时间轴对应关系。
 AudioManager::BgmAnalysisSource
 AudioManager::TimelinePlayback::analysisSource() const
 {
@@ -995,7 +1024,7 @@ AudioManager::TimelinePlayback::analysisSource() const
     return m_bgmAnalysisSource;
 }
 
-/// @brief 获取当前时间线首个成功加载的音轨，供旧可视化入口兼容。
+/// @brief 获取当前时间线选中的原始分析音轨。
 /// @return 没有有效采样时返回空指针。
 std::shared_ptr<ice::AudioTrack> AudioManager::getBGMTrack() const
 {
