@@ -993,8 +993,34 @@ bool testJoinedHorizontalLayouts()
            near(*layout.bgmLanes.width, 0.05F);
 }
 
+/// @brief 换位拖放后保存靠近玩家区的一边，并保留单轨宽度。
+/// @return 两个锚点及其 JSON 往返布局与原始拖放结果一致时返回 true。
+/// @details 草稿在右边时保存它的新左边界，BGM 在左边时保存它的新右边界。
+/// 配置沿用原来的可选坐标字段，测试直接经 TrackLayout 的 ADL 序列化，
+/// 以便发现任何一侧只在运行时生效、重新加载预设后却回到旧停靠方向的问题。
+/// 轨数刻意取不同值，借此检出误用玩家键数或另一辅助区的轨数作分母。
+bool testSwappedAuxiliaryLayoutAnchors()
+{
+    using MMM::Canvas::storeHorizontalLayoutBounds;
+    MMM::Config::TrackLayout layout;
+    layout.left  = 0.25F;
+    layout.right = 0.65F;
+    // 故意留有间隙。锚点记录拖放坐标，而不是把两区重新拉到玩家边缘。
+    storeHorizontalLayoutBounds(layout, 1, { 0.70F, 0.24F }, 4, 2);
+    storeHorizontalLayoutBounds(layout, 3, { 0.05F, 0.16F }, 4, 2);
+    const auto restored =
+        nlohmann::json(layout).get<MMM::Config::TrackLayout>();
+    // 单轨宽度需要分别除以所属区域轨数，重新打开预设时也不应重复放大。
+    return restored.draftLanes.left && !restored.draftLanes.right &&
+           near(*restored.draftLanes.left, 0.70F) &&
+           near(*restored.draftLanes.width, 0.06F) && restored.bgmLanes.right &&
+           !restored.bgmLanes.left && near(*restored.bgmLanes.right, 0.21F) &&
+           near(*restored.bgmLanes.width, 0.08F);
+}
+
 int main()
 {
+    if ( !testSwappedAuxiliaryLayoutAnchors() ) return 21;
     if ( !testJoinedHorizontalLayouts() ) return 20;
     // 1：异常轨道布局规范化。
     if ( !testSanitizeInvalidLayout() ) {

@@ -39,7 +39,7 @@ struct CanvasLaneAddress {
         std::uint32_t playerTrackCount, std::uint32_t draftTrackCount = 0) const
     {
         if ( kind == CanvasLaneKind::Draft ) {
-            // 草稿从负 count 排到 -1，区域内索引零对应最左侧可访问轨道。
+            // 草稿从负 count 排到 -1，索引与画布左右顺序无关。
             const auto count =
                 draftTrackCount > 0 ? draftTrackCount : playerTrackCount;
             return static_cast<std::int32_t>(index) -
@@ -57,7 +57,7 @@ struct CanvasLaneAddress {
     /// @param draftTrackCount 当前可访问的草稿轨道数量；零时兼容为玩家轨道数。
     /// @return 负轨返回 Draft 地址，玩家区返回 Player 地址，其余返回 Bgm
     /// 地址。
-    /// @note 超出草稿左边界的负轨映射到首轨，不保证非法输入可逆。
+    /// @note 超出草稿范围的负轨映射到首轨，不保证非法输入可逆。
     /// @note BGM 上限不在该接口检查，实际访问须再调用投影 bounds 校验。
     /// @warning 交互热路径只做数值分类，不按像素位置判断区域。
     [[nodiscard]] static CanvasLaneAddress fromAbsoluteTrack(
@@ -92,7 +92,7 @@ struct CanvasLaneAddress {
     std::int32_t absoluteTrack, std::int32_t persistentDraftTrackCount)
 {
     const auto count = std::max(0, persistentDraftTrackCount);
-    // 左侧运行时追加轨尚无持久编号，显示其确认扩充后对应的一号轨。
+    // 运行时追加轨尚无持久编号，显示其确认扩充后对应的一号轨。
     if ( absoluteTrack < -count ) return 1;
     return std::max(1, absoluteTrack + count + 1);
 }
@@ -162,7 +162,7 @@ struct CanvasLaneProjection {
     /// @brief 批注时间戳标记区固定逻辑宽度。
     static constexpr float ANNOTATION_GUTTER_WIDTH = 26.0F;
 
-    /// @brief 当前可访问的草稿轨道数量，包含最左侧运行时追加轨。
+    /// @brief 当前可访问的草稿轨道数量，包含外侧运行时追加轨。
     std::uint32_t draftLaneCount{ 0 };
 
     /// @brief 草稿轨道区左边界。
@@ -173,6 +173,9 @@ struct CanvasLaneProjection {
 
     /// @brief 单条草稿轨道宽度。
     float draftLaneWidth{ 0.0F };
+
+    /// @brief 草稿区位于玩家右侧时，较小的逻辑索引位于右侧。
+    bool draftReversed{ false };
 
     /// @brief 玩家轨道区投影。
     CanvasTrackProjection player;
@@ -198,8 +201,26 @@ struct CanvasLaneProjection {
     /// @brief 单条 BGM 轨道宽度。
     float bgmLaneWidth{ 0.0F };
 
+    /// @brief BGM 区位于玩家左侧时，较小的逻辑索引位于右侧。
+    bool bgmReversed{ false };
+
     /// @brief 投影是否有效。
     bool valid{ false };
+
+    /// @brief 在逻辑索引与从左起的视觉槽位之间换算，两种方向使用同一映射。
+    /// @param index 当前索引，来自谱面地址或按 X 排序的视觉槽位。
+    /// @param count 同一投影中的可访问轨数，包含临时追加槽。
+    /// @param reversed 索引是否随屏幕 X 递减。
+    /// @return 与输入相对的另一种索引。用于位置换算，不能反写谱面编号。
+    /// @pre index 小于有效轨道数。
+    /// @warning 渲染与拾取热路径，仅执行整数换算。
+    [[nodiscard]] static std::uint32_t mapLaneIndex(std::uint32_t index,
+                                                    std::uint32_t count,
+                                                    bool          reversed)
+    {
+        // 反向映射互为逆运算，索引始终保留谱面的原编号。
+        return reversed ? count - 1U - index : index;
+    }
 
     /// @brief 获取指定统一轨道地址的横向边界。
     /// @param address 区域内轨道地址。
@@ -213,8 +234,10 @@ struct CanvasLaneProjection {
         if ( address.kind == CanvasLaneKind::Draft ) {
             if ( address.index >= draftLaneCount ) return std::nullopt;
             // 草稿轨独立宽度用于渲染、拾取与拖动的同一边界。
+            const auto slot =
+                mapLaneIndex(address.index, draftLaneCount, draftReversed);
             const float left =
-                draftLeftX + static_cast<float>(address.index) * draftLaneWidth;
+                draftLeftX + static_cast<float>(slot) * draftLaneWidth;
             return CanvasLaneBounds{ left, left + draftLaneWidth };
         }
         if ( address.kind == CanvasLaneKind::Player ) {
@@ -226,8 +249,9 @@ struct CanvasLaneProjection {
         }
         if ( address.index >= bgmLaneCount ) return std::nullopt;
         // BGM 轨道不再借用玩家单轨宽度。
-        const float left =
-            bgmLeftX + static_cast<float>(address.index) * bgmLaneWidth;
+        const auto slot =
+            mapLaneIndex(address.index, bgmLaneCount, bgmReversed);
+        const float left = bgmLeftX + static_cast<float>(slot) * bgmLaneWidth;
         return CanvasLaneBounds{ left, left + bgmLaneWidth };
     }
 
@@ -269,20 +293,45 @@ struct CanvasLaneProjection {
         }
         // 草稿区与 BGM 区分别按自身宽度换算，允许区域之间存在空隙。
         if ( x >= draftLeftX && x < draftRightX ) {
-            const auto index = static_cast<std::uint32_t>(
+            const auto slot = static_cast<std::uint32_t>(
                 std::floor((x - draftLeftX) / draftLaneWidth));
-            if ( index < draftLaneCount ) {
-                return CanvasLaneAddress{ CanvasLaneKind::Draft, index };
+            if ( slot < draftLaneCount ) {
+                return CanvasLaneAddress{
+                    CanvasLaneKind::Draft,
+                    mapLaneIndex(slot, draftLaneCount, draftReversed)
+                };
             }
         }
         if ( x >= bgmLeftX && x < bgmRightX ) {
-            const auto index = static_cast<std::uint32_t>(
+            const auto slot = static_cast<std::uint32_t>(
                 std::floor((x - bgmLeftX) / bgmLaneWidth));
-            if ( index < bgmLaneCount ) {
-                return CanvasLaneAddress{ CanvasLaneKind::Bgm, index };
+            if ( slot < bgmLaneCount ) {
+                return CanvasLaneAddress{
+                    CanvasLaneKind::Bgm,
+                    mapLaneIndex(slot, bgmLaneCount, bgmReversed)
+                };
             }
         }
         return std::nullopt;
+    }
+
+    /// @brief 将指针限制在草稿区，返回对应的负轨道号。
+    /// @param x 当前画布局部 X。允许指针拖离草稿区。
+    /// @return 最近草稿槽的负轨道号，包含当前可编辑的追加轨。
+    /// @details 端点拖动属于原物件，不能调用可能选中玩家区的 nearestLane。
+    /// @pre 投影有效且草稿轨数量非零。
+    /// @warning 草稿局部拖动热路径，只做常量级数值运算。
+    [[nodiscard]] std::int32_t clampedDraftTrackAt(float x) const
+    {
+        if ( !std::isfinite(x) ) x = draftLeftX;
+        // 局部编辑不跨区。先限制浮点槽位，再按实际排列还原谱面的负轨号。
+        const auto slot = static_cast<std::uint32_t>(
+            std::floor(std::clamp((x - draftLeftX) / draftLaneWidth,
+                                  0.0F,
+                                  static_cast<float>(draftLaneCount - 1U))));
+        const auto index = mapLaneIndex(slot, draftLaneCount, draftReversed);
+        return CanvasLaneAddress{ CanvasLaneKind::Draft, index }.absoluteTrack(
+            playerLaneCount, draftLaneCount);
     }
 
     /// @brief 将空隙或区域外横坐标吸附到最近的合法轨道。
@@ -306,25 +355,35 @@ struct CanvasLaneProjection {
         const auto consider = [&](CanvasLaneKind kind,
                                   std::uint32_t  count,
                                   float          left,
-                                  float          right) {
+                                  float          right,
+                                  bool           reversed) {
             if ( count == 0U || right <= left ) return;
             const float candidateDistance =
                 x < left ? left - x : (x >= right ? x - right : 0.0F);
             if ( candidateDistance >= distance ) return;
             // 区域内部空隙理论上不存在；这里仍按最近端点做防御性处理。
-            const std::uint32_t index =
+            const std::uint32_t slot =
                 x < left ? 0U : (x >= right ? count - 1U : 0U);
-            nearest  = CanvasLaneAddress{ kind, index };
+            nearest =
+                CanvasLaneAddress{ kind, mapLaneIndex(slot, count, reversed) };
             distance = candidateDistance;
         };
         // 平距时沿用拾取优先级：玩家、草稿、BGM。
         consider(CanvasLaneKind::Player,
                  playerLaneCount,
                  player.leftX,
-                 player.rightX);
-        consider(
-            CanvasLaneKind::Draft, draftLaneCount, draftLeftX, draftRightX);
-        consider(CanvasLaneKind::Bgm, bgmLaneCount, bgmLeftX, bgmRightX);
+                 player.rightX,
+                 false);
+        consider(CanvasLaneKind::Draft,
+                 draftLaneCount,
+                 draftLeftX,
+                 draftRightX,
+                 draftReversed);
+        consider(CanvasLaneKind::Bgm,
+                 bgmLaneCount,
+                 bgmLeftX,
+                 bgmRightX,
+                 bgmReversed);
         return nearest;
     }
 
@@ -332,65 +391,76 @@ struct CanvasLaneProjection {
     /// @param viewportLeft 视口左边界。
     /// @param viewportRight 视口右边界。
     /// @return `[begin,end)`；没有可见草稿轨时返回空。
-    /// @note 接受反向视口边界，内部统一规整为从左到右。
+    /// @note 接受反向视口边界；返回值按逻辑索引升序排列。
     /// @warning 渲染裁剪热路径直接计算索引范围，不逐轨测试相交。
     [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
     visibleDraftRange(float viewportLeft, float viewportRight) const
     {
-        if ( !valid || draftLaneCount == 0 || !std::isfinite(viewportLeft) ||
-             !std::isfinite(viewportRight) ) {
-            return std::nullopt;
-        }
-        if ( viewportLeft > viewportRight ) {
-            std::swap(viewportLeft, viewportRight);
-        }
-        if ( viewportRight <= draftLeftX || viewportLeft >= draftRightX ) {
-            return std::nullopt;
-        }
-
-        const auto begin = static_cast<std::uint32_t>(
-            // 左侧向下、右侧向上取整，将仅部分露出的轨道也纳入绘制范围。
-            std::clamp(std::floor((viewportLeft - draftLeftX) / draftLaneWidth),
-                       0.0F,
-                       static_cast<float>(draftLaneCount)));
-        const auto end = static_cast<std::uint32_t>(
-            std::clamp(std::ceil((viewportRight - draftLeftX) / draftLaneWidth),
-                       0.0F,
-                       static_cast<float>(draftLaneCount)));
-        if ( begin >= end ) return std::nullopt;
-        return std::pair{ begin, end };
+        return visibleAuxiliaryRange(viewportLeft,
+                                     viewportRight,
+                                     { draftLeftX, draftRightX },
+                                     draftLaneWidth,
+                                     draftLaneCount,
+                                     draftReversed);
     }
 
     /// @brief 计算视口内可见的 BGM 轨道索引半开区间。
     /// @param viewportLeft 视口左边界。
     /// @param viewportRight 视口右边界。
     /// @return `[begin,end)`；没有可见 BGM 轨时返回空。
-    /// @note 结果使用 BGM 局部索引，需要绝对索引时再加玩家轨道数。
+    /// @note 结果按 BGM 局部索引升序排列，需要绝对索引时再加玩家轨道数。
     /// @note 运行时追加轨若已包含在 bgmLaneCount 中，也按普通可见轨道参与计算。
     /// @warning 渲染裁剪热路径常量换算，结果上界可等于轨道总数。
     [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
     visibleBgmRange(float viewportLeft, float viewportRight) const
     {
-        if ( !valid || bgmLaneCount == 0 || !std::isfinite(viewportLeft) ||
+        return visibleAuxiliaryRange(viewportLeft,
+                                     viewportRight,
+                                     { bgmLeftX, bgmRightX },
+                                     bgmLaneWidth,
+                                     bgmLaneCount,
+                                     bgmReversed);
+    }
+
+private:
+    /// @brief 将与视口相交的辅助轨槽位换算为逻辑索引半开区间。
+    /// @param viewportLeft 视口一侧的局部横坐标。
+    /// @param viewportRight 视口另一侧的局部横坐标。
+    /// @param region 辅助区完整屏幕边界，包含可见的追加轨。
+    /// @param width 每轨宽度；投影有效时为正数。
+    /// @param count 当前可访问槽位总数。
+    /// @param reversed 视觉槽位是否从右往左对应逻辑索引。
+    /// @return 升序逻辑索引区间；区间内的绘制顺序无需匹配屏幕方向。
+    /// @warning 渲染裁剪热路径，只做常量级数值运算。
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    visibleAuxiliaryRange(float viewportLeft, float viewportRight,
+                          CanvasLaneBounds region, float width,
+                          std::uint32_t count, bool reversed) const
+    {
+        if ( !valid || count == 0 || !std::isfinite(viewportLeft) ||
              !std::isfinite(viewportRight) ) {
             return std::nullopt;
         }
         if ( viewportLeft > viewportRight ) {
             std::swap(viewportLeft, viewportRight);
         }
-        if ( viewportRight <= bgmLeftX || viewportLeft >= bgmRightX ) {
+        // 仅贴边没有像素宽度，不产生可见候选。
+        if ( viewportRight <= region.leftX || viewportLeft >= region.rightX ) {
             return std::nullopt;
         }
 
+        // 外向取整纳入仅部分露出的槽位，钳制后再转成无符号索引。
         const auto begin = static_cast<std::uint32_t>(
-            std::clamp(std::floor((viewportLeft - bgmLeftX) / bgmLaneWidth),
+            std::clamp(std::floor((viewportLeft - region.leftX) / width),
                        0.0F,
-                       static_cast<float>(bgmLaneCount)));
+                       static_cast<float>(count)));
         const auto end = static_cast<std::uint32_t>(
-            std::clamp(std::ceil((viewportRight - bgmLeftX) / bgmLaneWidth),
+            std::clamp(std::ceil((viewportRight - region.leftX) / width),
                        0.0F,
-                       static_cast<float>(bgmLaneCount)));
+                       static_cast<float>(count)));
         if ( begin >= end ) return std::nullopt;
+        // end 为排除端点，反转区间时不能将它当成有效槽位传给 mapLaneIndex。
+        if ( reversed ) return std::pair{ count - end, count - begin };
         return std::pair{ begin, end };
     }
 };
@@ -448,15 +518,13 @@ struct CanvasLaneProjection {
 /// @param persistentBgmTrackCount 持久化 BGM 轨道数量。
 /// @param layout 玩家边界及辅助区域的可选位置与宽度配置。
 /// @param horizontalOffsetX 相机产生的内容横向逻辑像素偏移。
-/// @param includeAppendLane 是否在 BGM 持久轨道后显示一条运行时追加轨。
+/// @param includeAppendLane 是否在 BGM 区外侧显示一条运行时追加轨。
 /// @param includeBgmLanes 是否显示并允许访问 BGM 轨道区。
 /// @param includeDraftLanes 是否显示并允许访问当前谱面的草稿轨道区。
-/// @param includeDraftAppendLane 是否在草稿持久轨道前显示一条运行时追加轨。
+/// @param includeDraftAppendLane 是否在草稿区外侧显示一条运行时追加轨。
 /// @return 可供渲染、拾取、框选和拖动共用的统一投影。
-/// @par 草稿扩展方向
-/// 布局编辑器写入右锚点后，草稿区随轨道数量增加只向左扩展。缺少右锚点的
-/// 旧配置继续按左边界解析，避免加载时改变既有自定义布局；再次编辑该区域时会
-/// 由布局编辑器物化右锚点。
+/// @details 交换辅助区左右位置后，锚定贴近玩家区的一边。翻转逻辑轨道到
+/// 屏幕槽位的映射让原有轨道保持位置，追加入口则始终在远端。
 /// @warning 逻辑与渲染热路径可能每帧调用；只允许常量级数值运算。
 [[nodiscard]] inline CanvasLaneProjection calculateCanvasLaneProjection(
     float viewportWidth, std::int32_t playerTrackCount,
@@ -477,17 +545,9 @@ struct CanvasLaneProjection {
     // 玩家投影是统一布局基础，基础无效时不构造看似可用的辅助区域。
 
     // 自定义位置使用归一化世界坐标，并与玩家区应用同一个相机偏移。
-    const auto resolveLeft = [viewportWidth, horizontalOffsetX](
-                                 const std::optional<float>& value,
-                                 float                       fallback) {
-        return value && std::isfinite(*value)
-                   ? viewportWidth * *value + horizontalOffsetX
-                   : fallback;
-    };
-    // 草稿区可保存右锚点，使最左追加轨增长时不侵入玩家区。
-    const auto resolveRight = [viewportWidth, horizontalOffsetX](
-                                  const std::optional<float>& value,
-                                  float                       fallback) {
+    const auto resolvePosition = [viewportWidth, horizontalOffsetX](
+                                     const std::optional<float>& value,
+                                     float                       fallback) {
         return value && std::isfinite(*value)
                    ? viewportWidth * *value + horizontalOffsetX
                    : fallback;
@@ -513,23 +573,6 @@ struct CanvasLaneProjection {
             ? persistentDraftCount +
                   static_cast<std::uint32_t>(includeDraftAppendLane)
             : std::uint32_t{ 0 };
-    // 草稿区优先以右边界为锚点向左增长；旧配置没有右锚点时仍沿用左边界。
-    result.draftLaneWidth =
-        resolveWidth(layout.draftLanes.width, result.player.singleTrackWidth);
-    const float legacyDraftLeft =
-        result.player.leftX -
-        static_cast<float>(result.draftLaneCount) * result.draftLaneWidth;
-    const float leftAnchoredDraftLeft =
-        resolveLeft(layout.draftLanes.left, legacyDraftLeft);
-    const float leftAnchoredDraftRight =
-        leftAnchoredDraftLeft +
-        static_cast<float>(result.draftLaneCount) * result.draftLaneWidth;
-    result.draftRightX =
-        resolveRight(layout.draftLanes.right, leftAnchoredDraftRight);
-    result.draftLeftX =
-        result.draftRightX -
-        static_cast<float>(result.draftLaneCount) * result.draftLaneWidth;
-
     const auto persistentCount =
         includeBgmLanes ? static_cast<std::uint32_t>(std::max(
                               std::int32_t{ 0 }, persistentBgmTrackCount))
@@ -540,19 +583,80 @@ struct CanvasLaneProjection {
             : std::uint32_t{ 0 };
     // 批注区宽度表示整个沟槽，默认值继续保持固定 26 逻辑像素。
     result.annotationLeftX =
-        resolveLeft(layout.annotation.left, result.player.rightX);
+        resolvePosition(layout.annotation.left, result.player.rightX);
     const float annotationWidth = resolveWidth(
         layout.annotation.width, CanvasLaneProjection::ANNOTATION_GUTTER_WIDTH);
     result.annotationRightX = result.annotationLeftX + annotationWidth;
-    // 批注沟槽独立存在，不随 BGM 区可见性消失，也不属于任何轨道地址。
-    // BGM 区按自身单轨宽度排列，默认位置仍从批注区右侧开始。
+    // 编辑器在贴合位置保存单边锚；容差吸收归一化坐标与像素间的往返误差。
+    // 保存双边表示用户主动将区域叠到玩家区上，不能当作旧版交换布局纠正。
+    // 旧预设只有外缘和单轨宽度，缺少保存时的轨数，因此只能从当前可见范围推导。
+    constexpr float NO_ANCHOR = std::numeric_limits<float>::quiet_NaN();
+    const float     tolerance = 1e-6F * viewportWidth;
+    const float draftLeft = resolvePosition(layout.draftLanes.left, NO_ANCHOR);
+    const float draftRight =
+        resolvePosition(layout.draftLanes.right, NO_ANCHOR);
+    const float bgmLeft  = resolvePosition(layout.bgmLanes.left, NO_ANCHOR);
+    const float bgmRight = resolvePosition(layout.bgmLanes.right, NO_ANCHOR);
+    const bool  legacyDraftOnRight =
+        !std::isfinite(draftLeft) &&
+        draftRight > result.player.rightX + tolerance;
+    const bool legacyBgmOnLeft =
+        !std::isfinite(bgmRight) && bgmLeft < result.player.leftX - tolerance;
+    result.draftReversed =
+        legacyDraftOnRight || (!std::isfinite(draftRight) &&
+                               draftLeft >= result.player.rightX - tolerance);
+    result.bgmReversed =
+        legacyBgmOnLeft || (!std::isfinite(bgmLeft) &&
+                            bgmRight <= result.player.leftX + tolerance);
+
+    result.draftLaneWidth =
+        resolveWidth(layout.draftLanes.width, result.player.singleTrackWidth);
     result.bgmLaneWidth =
         resolveWidth(layout.bgmLanes.width, result.player.singleTrackWidth);
-    result.bgmLeftX =
-        resolveLeft(layout.bgmLanes.left, result.annotationRightX);
-    result.bgmRightX =
-        result.bgmLeftX +
+    const float draftExtent =
+        static_cast<float>(result.draftLaneCount) * result.draftLaneWidth;
+    const float bgmExtent =
         static_cast<float>(result.bgmLaneCount) * result.bgmLaneWidth;
+
+    if ( result.draftReversed ) {
+        // 旧版交换布局只记录了外侧边界。尽量保留可见位置，但推导出的
+        // 内边界不能吞掉玩家区或贴在玩家右侧的批注沟槽。
+        // 已保存的内侧锚点精确保留用户留下的间隙，不参与兼容位置推导。
+        const float innerLimit =
+            std::abs(result.annotationLeftX - result.player.rightX) <= tolerance
+                ? result.annotationRightX
+                : result.player.rightX;
+        result.draftLeftX = legacyDraftOnRight
+                                ? std::max(draftRight - draftExtent, innerLimit)
+                                : draftLeft;
+        result.draftRightX = result.draftLeftX + draftExtent;
+    } else {
+        // 默认草稿锚定玩家左边界；更早的自定义布局也允许只保存左坐标。
+        result.draftRightX =
+            std::isfinite(draftRight)
+                ? draftRight
+                : (std::isfinite(draftLeft) ? draftLeft + draftExtent
+                                            : result.player.leftX);
+        result.draftLeftX = result.draftRightX - draftExtent;
+    }
+
+    if ( result.bgmReversed ) {
+        // 保留自定义左侧批注沟槽，与默认右侧批注采用相同的接缝保护。
+        // 只在旧版推导路径应用限制，独立位置仍由布局编辑器在拖放时决定。
+        const float innerLimit =
+            std::abs(result.annotationRightX - result.player.leftX) <= tolerance
+                ? result.annotationLeftX
+                : result.player.leftX;
+        result.bgmRightX = legacyBgmOnLeft
+                               ? std::min(bgmLeft + bgmExtent, innerLimit)
+                               : bgmRight;
+        result.bgmLeftX  = result.bgmRightX - bgmExtent;
+    } else {
+        // 默认仍从批注右侧开始；玩家、批注和 BGM 可以在布局模式下独立拖放。
+        result.bgmLeftX =
+            std::isfinite(bgmLeft) ? bgmLeft : result.annotationRightX;
+        result.bgmRightX = result.bgmLeftX + bgmExtent;
+    }
 
     // 独立区域允许空隙和重叠，但每个区间自身必须有限且非负向。
     // 区域顺序由布局决定，命中冲突的优先级由 laneAt 统一处理。

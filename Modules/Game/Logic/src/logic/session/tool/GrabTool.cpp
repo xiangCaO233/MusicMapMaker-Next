@@ -1722,7 +1722,7 @@ void GrabTool::handleUpdateDrag(SessionContext& ctx, const CmdUpdateDrag& cmd)
     int   minimumTrack = 0;
     int   maximumTrack = ctx.trackCount - 1;
     // 草稿局部编辑沿原轨道域钳制，不把玩家像素投影套到负轨号上。
-    // 草稿区可能独立移动或改变宽度，原点取其右边界（绝对轨零）。
+    // 草稿区移到玩家右侧后，负轨号随屏幕 X 反向变化。
     // 独立草稿尾参数也使用负轨投影，不能因未进入折线分支而回退玩家轨。
     if ( (m_isPolylineSubDrag || ctx.draggedPart == HoverPart::FlickArrow ||
           ctx.draggedPart == HoverPart::HoldStart ||
@@ -1748,13 +1748,12 @@ void GrabTool::handleUpdateDrag(SessionContext& ctx, const CmdUpdateDrag& cmd)
         maximumTrack = -1;
         // 可访问数量取真实投影，包含运行时附加草稿轨，不仅取配置中的数量。
         // 上界始终为负，鼠标进入玩家区也不能改变本次局部编辑的对象领域。
-        leftX        = lanes.draftRightX;
-        singleTrackW = lanes.draftLaneWidth;
-        // 先在浮点域限制鼠标位置，避免远离画布的输入转换成无界整数。
-        targetTrack = static_cast<int>(
-            std::floor(std::clamp((cmd.mouseX - leftX) / singleTrackW,
-                                  static_cast<float>(minimumTrack),
-                                  static_cast<float>(maximumTrack))));
+        targetTrack = lanes.clampedDraftTrackAt(cmd.mouseX);
+        // 缓存线性坐标用带方向的步长，负一轨在反向区域对应视觉第一槽。
+        leftX = lanes.draftReversed ? lanes.draftLeftX - lanes.draftLaneWidth
+                                    : lanes.draftRightX;
+        singleTrackW =
+            lanes.draftReversed ? -lanes.draftLaneWidth : lanes.draftLaneWidth;
     }
 
     // --- 2. 计算参考点的初始位置 ---
@@ -2049,14 +2048,13 @@ void GrabTool::handleUpdateDrag(SessionContext& ctx, const CmdUpdateDrag& cmd)
                         ctx.draggedPart == HoverPart::FlickArrow ) {
                 note->m_dtrack = targetTrack - note->m_trackIndex;
                 // 指针仍在起轨时用相对轨道中心的左右位置决定暂时方向。
-                // 随后仍按玩家边界钳制，所以边缘条件可能再次得到零轨差。
+                // 随后按当前轨道域边界钳制；反向区的屏幕右侧对应较小轨号。
                 if ( note->m_dtrack == 0 ) {
+                    const float center = leftX +
+                                         note->m_trackIndex * singleTrackW +
+                                         std::abs(singleTrackW) / 2.0F;
                     note->m_dtrack =
-                        (cmd.mouseX > leftX +
-                                          note->m_trackIndex * singleTrackW +
-                                          singleTrackW / 2.0f)
-                            ? 1
-                            : -1;
+                        (cmd.mouseX > center) == (singleTrackW > 0.0F) ? 1 : -1;
                 }
                 // 允许的轨差由根轨到玩家左右边界推导，确保箭头不越界。
                 // 此处不移动根节点，属于局部箭头编辑。
