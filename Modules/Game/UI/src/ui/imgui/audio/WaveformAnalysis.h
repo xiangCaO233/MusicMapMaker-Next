@@ -38,19 +38,18 @@ public:
 
     /// @brief 提交一次完整包络重算，保留同一音轨已接收的包络。
     /// @param track 调用方持有的活动音轨，只在提交时为后台复制拥有权。
-    /// @param duration 工程的音频时长，单位为秒。
     /// @param eq 为本次任务获取的整组 EQ 参数。
     /// @param eqRevision 与参数快照匹配的控制线程代次。
     /// @param filePool 处理全曲桶统计的文件线程池。
     /// @param decodePool 解码池，须与文件池分离且后于文件池关闭。
-    void start(const std::shared_ptr<ice::AudioTrack>& track, double duration,
+    void start(const std::shared_ptr<ice::AudioTrack>& track,
                Audio::OfflineAnalysisEQSettings eq, std::uint64_t eqRevision,
                ice::ThreadPool& filePool, ice::ThreadPool& decodePool);
 
-    /// @brief 按当前音轨、时长及 EQ 代次检查已完成结果，未完成时立即返回。
+    /// @brief 按当前音轨及 EQ 代次检查已完成结果，未完成时立即返回。
     /// @warning UI 每帧调用；只轮询 future，任务未就绪时禁止等待。
-    void poll(const std::shared_ptr<ice::AudioTrack>& track, double duration,
-              std::uint64_t eqRevision);
+    void poll(const std::shared_ptr<ice::AudioTrack>& track,
+              std::uint64_t                           eqRevision);
 
     /// @brief 关闭窗口时取消未完成请求，保留此前接收的同音轨包络。
     void cancel();
@@ -70,15 +69,13 @@ public:
     }
 
 private:
-    /// @brief 音轨所有权标识或时间线长度变化时丢弃旧来源的数据。
+    /// @brief 音轨所有权标识变化时丢弃旧来源的数据。
+    /// @note 同源的不同谱面共享原始包络，起播点只用于界面查表。
     /// @warning UI 每帧调用；仅比较控制块，不锁定弱引用或持有音轨。
-    void retarget(const std::shared_ptr<ice::AudioTrack>& track,
-                  double                                  duration);
+    void retarget(const std::shared_ptr<ice::AudioTrack>& track);
 
     /// @brief 活动来源的所有权标识，防止音轨销毁并在同地址创建后误命中。
     std::weak_ptr<ice::AudioTrack> m_track;
-    /// @brief 统计与显示共同使用的工程音频时长。
-    double m_duration{ 0.0 };
     /// @brief 当前请求读取的 EQ 代次，仅由 UI 线程管理。
     std::uint64_t m_eqRevision{ 0U };
     /// @brief 仅保留最新有效的交付句柄，丢弃旧句柄后结果不可回写到视图。

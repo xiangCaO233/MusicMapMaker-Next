@@ -22,16 +22,15 @@ namespace
 /// @brief 波形离线 EQ 单次处理的最大帧数，限制独立工作缓冲的容量。
 constexpr std::size_t WAVEFORM_EQ_BLOCK_FRAMES{ 44100U };
 
-/// @brief 根据请求持有的音轨、时长和 EQ 统计整曲包络。
+/// @brief 根据请求持有的原始音轨和 EQ 统计整曲包络。
 /// @param track 音轨句柄按值接管，可替换为仅供分析的完整解码音轨。
-/// @param duration 工程音频时长，单位为秒。
 /// @param eqSettings 不可变的当前主轨 EQ 参数。
 /// @param stop 用于在准备解码前或每个时间桶之间协作取消。
 /// @param decodePool 独立于执行本函数的线程池，避免同池等待自身任务。
 /// @warning 后台文件任务入口。流式音轨重新打开文件并等待完整解码，不能由
 /// 绘制线程调用。已进入解码时，协作停止在解码返回后生效。
 std::vector<WaveformBin> calculateWaveform(
-    std::shared_ptr<ice::AudioTrack> track, double duration,
+    std::shared_ptr<ice::AudioTrack>        track,
     const Audio::OfflineAnalysisEQSettings& eqSettings, std::stop_token stop,
     ice::ThreadPool& decodePool)
 {
@@ -54,19 +53,26 @@ std::vector<WaveformBin> calculateWaveform(
     }
 
     // 等待真实帧数只占用后台线程，并在全曲缓冲分配之前检查解码失败与取消。
-    // 复合音轨投影仍沿用工程时长；读到的 PCM 来自兼容接口给出的第一条有效音轨。
+    // 谱面时长可能比源音轨短（负偏移预滚）或长（后续还有物件），两者不能混用。
     // 解码先完成，后续逐桶 read 只复制缓存，不触发磁盘读取。
-    if ( track->num_frames() == 0U || stop.stop_requested() ) return {};
+    const auto totalFrames = track->num_frames();
+    if ( totalFrames == 0U || stop.stop_requested() ) return {};
     // ICE 内部输出格式在运行前确定；等值参数用于读入、滤波和帧边界换算。
     const auto   format     = ice::ICEConfig::internal_format;
     const double sampleRate = format.samplerate;
 
-    // 时长来自复合音轨；末端额外点保留既有桶边界语义。
-    // 每个桶一次性值初始化为静音，提交前均由本任务独占，没有中间发布。
-    std::vector<WaveformBin> bins(
-        static_cast<std::size_t>(duration *
-                                 WaveformAnalysis::POINTS_PER_SECOND) +
-        1U);
+    // 以真实 PCM 帧数推导桶数，末端的部分桶同样保留，以便对齐实际出声范围。
+    // 转换桶端点时最多多读一个桶，给最后一次秒数转帧留出余量。
+    const double duration = static_cast<double>(totalFrames) / sampleRate;
+    const double maxDuration =
+        static_cast<double>(std::numeric_limits<std::size_t>::max()) /
+            sampleRate -
+        1.0;
+    if ( duration >= maxDuration ) return {};
+    const auto bucketCount =
+        std::ceil(duration * WaveformAnalysis::POINTS_PER_SECOND);
+    // 每个桶初值为静音，提交前均由本任务独占，没有中间发布。
+    std::vector<WaveformBin> bins(static_cast<std::size_t>(bucketCount));
 
     // 等效滤波器在任务内创建，递推状态不与播放或其他分析请求共享。
     Audio::OfflineAnalysisEQ eq(eqSettings, sampleRate, format.channels);
@@ -128,36 +134,26 @@ WaveformAnalysis::~WaveformAnalysis()
 /// @details 即使两次请求指向同一音轨，后者也有独立的停止令牌；先前的结果
 /// 不能覆盖后来的请求。原有完整数据可继续供同一音轨使用。
 void WaveformAnalysis::start(const std::shared_ptr<ice::AudioTrack>& track,
-                             double                                  duration,
                              Audio::OfflineAnalysisEQSettings        eq,
                              std::uint64_t                           eqRevision,
                              ice::ThreadPool&                        filePool,
                              ice::ThreadPool&                        decodePool)
 {
-    // 拒绝无音轨或无法用于整段桶计数的时长，不污染现有包络。
-    if ( !track || !std::isfinite(duration) || duration <= 0.0 ) return;
-    // 给最后一个桶的右端预留一秒，保证秒数转为帧位置时可表示。
-    const double maxDuration =
-        static_cast<double>(std::numeric_limits<std::size_t>::max()) /
-            ice::ICEConfig::internal_format.samplerate -
-        1.0;
-    if ( duration >= maxDuration ) return;
-
-    // 新来源先清除原包络；同来源重新同步仅替换待处理请求。
-    retarget(track, duration);
+    if ( !track ) return;
+    // 新音轨清除上一条包络。同一音轨重新同步只替换待处理请求。
+    // 同源切谱不需重算原始包络，绘制时直接使用新的时间线坐标。
+    retarget(track);
     cancel();
     // 修订号留在 UI，用于判定交付资格，后台只需冻结后的滤波器设置。
     m_eqRevision = eqRevision;
     m_stopSource = std::stop_source{};
     // 后台只持有音轨、参数和令牌；唯一借用项是比文件池后关闭的解码池。
     m_future = filePool.enqueue([track,
-                                 duration,
                                  eq   = std::move(eq),
                                  stop = m_stopSource.get_token(),
                                  &decodePool]() mutable {
         // 任务既不捕获视图，也不捕获 AudioManager。
-        return calculateWaveform(
-            std::move(track), duration, eq, stop, decodePool);
+        return calculateWaveform(std::move(track), eq, stop, decodePool);
     });
 }
 
@@ -165,9 +161,9 @@ void WaveformAnalysis::start(const std::shared_ptr<ice::AudioTrack>& track,
 /// @details future 是唯一交付渠道，后台不会直接写 UI 观察状态。
 /// @warning UI 每帧调用，轮询等待必须为零，只有 ready 时才可 get。
 void WaveformAnalysis::poll(const std::shared_ptr<ice::AudioTrack>& track,
-                            double duration, std::uint64_t eqRevision)
+                            std::uint64_t                           eqRevision)
 {
-    retarget(track, duration);
+    retarget(track);
     // 即使结果已就绪，也要先判定当前参数是否仍匹配其提交代次。
     if ( m_eqRevision != eqRevision ) cancel();
     // 空句柄表示没有有效交付资格，运行中的句柄只能做零超时轮询。
@@ -198,24 +194,19 @@ void WaveformAnalysis::reset()
 {
     cancel();
     m_track.reset();
-    m_duration = 0.0;
     // 仅缩短容器长度，无需在重新定向时触及旧 PCM 或释放解码资源。
     m_bins.clear();
 }
 
-/// @brief 为已选择的音轨身份和时长维护统一包络缓存。
-/// @warning UI 每帧调用；稳定时仅比较弱引用身份和标量。
-void WaveformAnalysis::retarget(const std::shared_ptr<ice::AudioTrack>& track,
-                                double duration)
+/// @brief 为当前音轨维护只含原始源坐标的波形缓存。
+/// @warning UI 每帧调用；稳定时仅比较弱引用身份。
+void WaveformAnalysis::retarget(const std::shared_ptr<ice::AudioTrack>& track)
 {
     // 比较所有权标识可区分随后在同一地址分配的两个不同音轨。
-    if ( !m_track.owner_before(track) && !track.owner_before(m_track) &&
-         duration == m_duration )
-        return;
+    if ( !m_track.owner_before(track) && !track.owner_before(m_track) ) return;
     reset();
     // 弱引用不延长音轨生命周期，窗口长期打开时也不阻碍音频池回收。
-    m_track    = track;
-    m_duration = duration;
+    m_track = track;
 }
 
 }  // namespace MMM::UI

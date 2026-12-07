@@ -715,6 +715,44 @@ bool testCompositePlayback(MMM::Audio::AudioManager& manager,
     return true;
 }
 
+/// @brief 验证同一缓存音轨切换谱面后使用新调度的起播点。
+/// @details 把同源音效放在主音轨前，检测可视化误选首个音效事件的回归。
+/// 第一谱面延后起播，下一谱面零偏移，再切到负起播检查符号和代次。
+bool testAnalysisSourceFollowsTimeline(MMM::Audio::AudioManager& manager,
+                                       const std::string&        samplePath)
+{
+    MMM::Audio::AudioTimelineLoadEvent effect{ .eventId     = 771U,
+                                               .resourceKey = "effect",
+                                               .filePath    = samplePath,
+                                               .effectiveStartSeconds = .04 };
+    MMM::Audio::AudioTimelineLoadEvent main{ .eventId     = 772U,
+                                             .resourceKey = "main",
+                                             .filePath    = samplePath,
+                                             .isMainTrack = true };
+    // 音效和主音轨引用相同路径。选择依据应是调度事件，
+    // 不能从解码对象身份反查该路径唯一的播放位置。
+    // 保留第一次的音轨句柄，后续调度应复用解码而更新属于谱面的起点。
+    MMM::Audio::AudioManager::BgmAnalysisSource previous;
+    for ( const double start : { .262, 0.0, -.262 } ) {
+        main.effectiveStartSeconds = start;
+        const auto loaded          = manager.loadAudioTimeline(
+            { effect, main }, 1.0, "analysis-switch-" + std::to_string(start));
+        const auto source = manager.getBgmAnalysisSource();
+        // 较短测试资源在负起点可能一开始就已越过尾端，调度仍须发布有符号起点。
+        const double sampleRate = ice::ICEConfig::internal_format.samplerate;
+        if ( !loaded.success || !source.track ||
+             (previous.track && (source.track != previous.track ||
+                                 source.generation == previous.generation)) ||
+             std::abs(source.startSeconds - start) > .5 / sampleRate ||
+             source.duration != manager.getTotalTime() ) {
+            XERROR("Analysis source did not follow timeline start {}", start);
+            return false;
+        }
+        previous = source;
+    }
+    return true;
+}
+
 /// @brief 验证卸载时间线会释放音频池中已无使用者的完整解码音轨。
 /// @param manager 已初始化音频管理器。
 /// @param samplePath 可解码短音频路径。
@@ -752,7 +790,8 @@ bool testTimelineUnloadReleasesDecodedTrack(MMM::Audio::AudioManager& manager,
     const auto unloaded = manager.getBgmAnalysisSource();
     // 新一代的无轨状态不能沿用先前时间线时长，也不能保活已移除轨道。
     if ( !decodedTrack.expired() || unloaded.track ||
-         unloaded.duration != 0.0 || unloaded.generation == generation ) {
+         unloaded.duration != 0.0 || unloaded.startSeconds != 0.0 ||
+         unloaded.generation == generation ) {
         XERROR("Timeline unload left decoded track retained by AudioPool");
         return false;
     }
@@ -1470,6 +1509,7 @@ int main(int argc, char** argv)
         testDualUseEffectSharesPreparedAudio(manager, samplePath) &&
         testLegacyBgmWrapper(manager, samplePath) &&
         testCompositePlayback(manager, samplePath) &&
+        testAnalysisSourceFollowsTimeline(manager, samplePath) &&
         testTimelineUnloadReleasesDecodedTrack(manager, samplePath) &&
         testStreamingSelection(manager, samplePath) &&
         testSharedMainStretcher(manager, samplePath) &&

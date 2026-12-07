@@ -51,8 +51,9 @@ struct AudioManager::TimelinePlayback {
     findPreparedResource(const std::string& cacheKey) const;
 
     /// @brief 发布分析资源并增加代次，旧资源句柄在锁外释放。
+    /// @param startSeconds 选中片段的谱面起播点，空来源清零。
     void publishAnalysisSource(std::shared_ptr<ice::AudioTrack> track,
-                               double                           duration);
+                               double duration, double startSeconds = 0.0);
     /// @brief 复制当前分析快照，不访问设备或解码器。
     [[nodiscard]] BgmAnalysisSource analysisSource() const;
 
@@ -104,7 +105,7 @@ private:
 
     /// @brief 保护分析来源交换，不用于加载、设备访问或实时回调。
     mutable std::mutex m_bgmAnalysisMutex;
-    /// @brief 独立发布的可视化音轨、时长和代次。
+    /// @brief 独立发布的可视化音轨、起播点、时长和代次。
     BgmAnalysisSource m_bgmAnalysisSource;
 
     /// @brief 跨相邻时间线提交复用的资源级 DSP 弱缓存项。

@@ -16,6 +16,7 @@
 #include "logic/EditorEngine.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/UIManager.h"
+#include "ui/imgui/audio/AudioAnalysisTimeMapping.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/layout/LayoutContext.h"
 #include "ui/layout/box/CLayBox.h"
@@ -115,11 +116,13 @@ void AudioWaveformView::update(UIManager* sourceManager)
     }
 
     // AudioManager 是当前 BGM 音轨、播放时间与速度的运行态真值。
-    // 音频管理器可以复用一个解码音轨；后台缓存的身份还要包含工程音频时长。
+    // 原始 PCM 可以跨谱面复用；只在抽取视野时使用当前谱面的起播点。
     // 这里只借当前控制侧状态判断来源，后台不调用音频管理器。
     auto& audioManager = Audio::AudioManager::instance();
-    // 该拥有型句柄本来就是本帧判断是否有音轨的输入；任务只在按钮触发时复制。
-    auto track = audioManager.getBGMTrack();
+    // 与热力图读取同一份来源快照，避免切谱时把旧音轨与新偏移配在一起。
+    const auto source = audioManager.getBgmAnalysisSource();
+    // 后台包络只绑定音轨身份；同文件在两个谱面之间可复用原始数据。
+    const auto& track = source.track;
 
     if ( !track ) {
         m_touchNavigation.suspend();
@@ -139,13 +142,13 @@ void AudioWaveformView::update(UIManager* sourceManager)
     // 修改波形专用偏移只改变缓存采样位置，不要求重跑 EQ 或重建时间桶。
     double audioTime  = audioManager.getCurrentTime();
     double visualTime = audioTime + globalVisualOffset;
-    double totalTime  = audioManager.getTotalTime();
-    double speed      = audioManager.getPlaybackSpeed();
+    // 可拖拽范围取调度末端；可显示的 PCM 则由实际包络长度决定。
+    double totalTime = source.duration;
 
     // 先按当前来源与 EQ 代次淘汰旧请求，再尝试接收已完成结果。
     // EQ 代次是控制侧标量；这里不通过逐频段 getter 获取滤波器锁。
     // 播放速度改变墙钟推进速率，不改变已采样的原始音频时间。
-    m_analysis->poll(track, totalTime, audioManager.getMainTrackEQRevision());
+    m_analysis->poll(track, audioManager.getMainTrackEQRevision());
 
     // 优先使用逻辑层平滑时间，使预览拖拽和主画布视野保持实时同步。
     std::string activeCameraId =
@@ -320,7 +323,6 @@ void AudioWaveformView::update(UIManager* sourceManager)
                       if ( filePool && decodePool ) {
                           m_analysis->start(
                               track,
-                              totalTime,
                               Audio::captureOfflineAnalysisEQ(audioManager),
                               audioManager.getMainTrackEQRevision(),
                               *filePool,
@@ -345,7 +347,7 @@ void AudioWaveformView::update(UIManager* sourceManager)
 
     // 包络抽样只读取已经接收的缓存。
     // 换轨后屏幕坐标必须立刻映射新来源；等待结果时不会继续描绘旧曲。
-    updateEnvelopes(visualTime, totalTime, speed, waveformVisualOffset);
+    updateEnvelopes(visualTime, source.startSeconds, waveformVisualOffset);
 
     // 两个声道和本帧包络必须使用同一旧半窗；输入的新缩放在下一帧统一绘制。
     // 本帧包络已经按当前半窗提取，不能在下声道单独采用新倍率。
@@ -468,9 +470,9 @@ void AudioWaveformView::update(UIManager* sourceManager)
             }
 
             if ( touchInput ) {
-                const ImVec2 min   = ImPlot::GetPlotPos(),
-                             size  = ImPlot::GetPlotSize();
-                const bool blocked = ImGui::IsPopupOpen(
+                const ImVec2 min     = ImPlot::GetPlotPos(),
+                             size    = ImPlot::GetPlotSize();
+                const bool   blocked = ImGui::IsPopupOpen(
                     nullptr,
                     ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
                 // 命中仅限实际 Plot 内容，坐标轴和顶部滑块不能成为定位起点。
@@ -509,9 +511,9 @@ void AudioWaveformView::update(UIManager* sourceManager)
                  (ImPlot::IsPlotHovered() || s_lastActive[chanIdx]) ) {
                 // Plot 屏幕矩形用于后续鼠标坐标归一化命令。
                 // 展示仍使用转换之前的时间，指针命令才需要换成纯音频偏移坐标。
-                ImVec2 plotMin         = ImPlot::GetPlotPos();
-                ImVec2 plotMax         = { plotMin.x + ImPlot::GetPlotSize().x,
-                                           plotMin.y + ImPlot::GetPlotSize().y };
+                ImVec2 plotMin = ImPlot::GetPlotPos();
+                ImVec2 plotMax = { plotMin.x + ImPlot::GetPlotSize().x,
+                                   plotMin.y + ImPlot::GetPlotSize().y };
                 double hoverVisualTime = currentHoverVisualTime;
                 double hoverAudioTime  = currentHoverAudioTime;
 
@@ -639,19 +641,17 @@ void AudioWaveformView::update(UIManager* sourceManager)
 
 /// @brief 从完整缓存提取当前视觉时间窗的固定数量包络点。
 /// @param visualTime 当前播放头视觉时间，单位秒。
-/// @param totalTime 音轨总时长，单位秒。
-/// @param speed 当前播放速度；保留用于与视图更新接口一致。
+/// @param sourceStartSeconds 当前谱面上原始音轨的起点，单位秒。
 /// @param waveformVisualOffset 波形相对音频时间的有效偏移，单位秒。
 ///
 /// 输出 X 坐标保留视觉时间，只有查缓存时转换回音频时间。因此 Plot
 /// 播放头、主画布 覆盖框和悬浮提示可共用视觉坐标系，而波形内容仍与实际 PCM
 /// 对齐。
 ///
-/// `speed` 当前不参与采样：播放速度改变时间推进速率，不改变某个时间点对应的 PCM
-/// 桶。参数保留在接口中，以明确调用方提供的是完整播放上下文。
+/// 倍速只改变播放头推进速率，同一个谱面时刻仍落在同一个 PCM 桶。
 /// @warning UI 热路径：每帧调用；只执行固定 `m_samplePoints` 次数组读取。
-void AudioWaveformView::updateEnvelopes(double visualTime, double totalTime,
-                                        double speed,
+void AudioWaveformView::updateEnvelopes(double visualTime,
+                                        double sourceStartSeconds,
                                         float  waveformVisualOffset)
 {
     // 新音轨结果到达前也更新时间轴，以静音绘制空包络，不沿用上一音轨的切片。
@@ -671,11 +671,16 @@ void AudioWaveformView::updateEnvelopes(double visualTime, double totalTime,
         // 即使还没有包络，先更新图表时间轴保障播放头和指针定位。
         m_times[i] = t;
 
-        // 缓存索引属于音频时间，需要扣除波形视觉偏移。
+        // 缓存索引属于 PCM 时间，每帧按当前轨道的起播点换算。
         // 播放头位置与鼠标事件继续解释为原来的视觉 X 坐标。
-        double audioT = t - waveformVisualOffset;
+        const double audioT = audioAnalysisSourceTimeAtVisualTime(
+            t, sourceStartSeconds, waveformVisualOffset);
+        const double position = audioT * WaveformAnalysis::POINTS_PER_SECOND;
 
-        if ( bins.empty() || !(audioT >= 0.0 && audioT < totalTime) ) {
+        // 先在浮点域裁剪再转下标，负源时间不能被转成零号桶。
+        // 即使谱面有长于原曲的尾部，越过实际桶范围后仍绘制静音基线。
+        if ( !(position >= 0.0 &&
+               position < static_cast<double>(bins.size())) ) {
             // 音轨范围外用静音填充，Plot 时间轴仍保持连续。
             // 这也覆盖正视觉偏移造成的音轨前空白和末端窗口越界。
             m_viewMinL[i] = m_maxEnvelopeL[i] = m_viewMinR[i] =
@@ -685,21 +690,12 @@ void AudioWaveformView::updateEnvelopes(double visualTime, double totalTime,
 
         // 秒数按缓存密度映射到最近的离散桶索引。
         // static_cast 对非负时间向下取整，与后台分析的桶起点保持一致。
-        size_t p =
-            static_cast<size_t>(audioT * WaveformAnalysis::POINTS_PER_SECOND);
-        // 四个字段来自一个桶，不需要分别检查各声道数组长度。
-        if ( p < bins.size() ) {
-            // 左右声道拷贝到各自的可见切片，满足 ImPlot 连续输入要求。
-            m_viewMinL[i]     = bins[p].minL;
-            m_maxEnvelopeL[i] = bins[p].maxL;
-            m_viewMinR[i]     = bins[p].minR;
-            m_maxEnvelopeR[i] = bins[p].maxR;
-        } else {
-            // 舍入、时间线变化或首个包络仍未提交都可能使索引越界。
-            // 回写四个零值防止复用数组时显示上一帧残余的有声包络。
-            m_viewMinL[i] = m_maxEnvelopeL[i] = m_viewMinR[i] =
-                m_maxEnvelopeR[i]             = 0;
-        }
+        // 左右声道拷贝同一个桶，满足 ImPlot 连续输入要求。
+        const auto& bin   = bins[static_cast<std::size_t>(position)];
+        m_viewMinL[i]     = bin.minL;
+        m_maxEnvelopeL[i] = bin.maxL;
+        m_viewMinR[i]     = bin.minR;
+        m_maxEnvelopeR[i] = bin.maxR;
     }
 }
 
