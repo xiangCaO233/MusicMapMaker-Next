@@ -3976,6 +3976,19 @@ const char* prepareAnnotation(EditPlan& plan, Change& change,
                                             : "Invalid annotation time.";
 }
 
+/// @brief 以原始请求的下标排列公开差异或回执。
+/// @details BPM 保速成员须等其它操作完成求值才展开，故可以晚于请求尾项加入。
+/// 仅排序输出，计划内部索引还用于批注、设置和新实体身份，不能在这里重排。
+/// @param rows 包含数值 index 的回包数组，行由本服务构造。
+/// @note 稳定排序让同一请求的多个成员仍保持原生模板顺序或补偿生成次序。
+static void orderEditRows(Json& rows)
+{
+    std::stable_sort(
+        rows.begin(), rows.end(), [](const Json& left, const Json& right) {
+            return left["index"] < right["index"];
+        });
+}
+
 /// @brief 预览一组变更并分配幂等计划标识；不分配实体及历史项。
 /// @param args 必填显式会话、修订及一个非空操作数组。
 /// @return 冻结后的 before/after 和可提交 ID，拒绝时带明确错误。
@@ -4456,6 +4469,7 @@ Json previewChartEdit(const Json& args)
         if ( !change.m_ref.empty() ) row["ref"] = change.m_ref;
         diff.push_back(std::move(row));
     }
+    orderEditRows(diff);
     // 仍返回完整差异供调用方修复目标，但此响应不会抢占计划目录的空间。
     if ( layout->m_blocked )
         return {
@@ -4621,6 +4635,8 @@ Json readChartEditResult(const Json& args)
             if ( !change.m_ref.empty() ) row["ref"] = change.m_ref;
             changes.push_back(std::move(row));
         }
+        // 回执顺序与预览一致，晚展开的成员仍按原请求定位。
+        orderEditRows(changes);
         result["changes"] = std::move(changes);
         break;
     }
