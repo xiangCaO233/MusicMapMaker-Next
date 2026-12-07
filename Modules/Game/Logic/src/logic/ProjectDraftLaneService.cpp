@@ -665,9 +665,12 @@ void ProjectDraftLaneService::sync(SessionContext& ctx)
     } else {
         canonicalizeGroupPayload(*group);
     }
-    /// @brief 最新共享载荷的编码宽度；旧项目零值沿用当前玩家键数。
-    const auto latestTrackCount =
-        group->m_trackCount > 0 ? group->m_trackCount : ctx.trackCount;
+    /// @brief 最新共享载荷的编码宽度；零值沿用打开时捕获的草稿宽度。
+    // 组首次写入或旧格式缺少宽度时仍采用草稿基线。
+    // 本批也可能修改玩家键数，直接使用其新值会改动未指定的草稿宽度。
+    const auto latestTrackCount = group->m_trackCount > 0
+                                      ? group->m_trackCount
+                                      : ctx.m_draftLaneBaseTrackCount;
     // 比较基线宽度区分用户主动改宽与同谱面其他画布改宽，不能只比较当前值。
     const bool localTrackCountChanged =
         ctx.draftTrackCount != ctx.m_draftLaneBaseTrackCount;

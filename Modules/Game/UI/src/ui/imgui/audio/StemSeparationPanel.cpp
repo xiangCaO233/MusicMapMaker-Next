@@ -47,6 +47,21 @@ namespace
 class MainTrackStemPanel final : public StemSeparationPanel
 {
 public:
+    /// @brief 根面板等待宿主绑定项目主轨。
+    MainTrackStemPanel() = default;
+
+    /// @brief 子面板直接借用父代次的声部来源，不把缓存文件登记为项目资源。
+    MainTrackStemPanel(const Audio::StemPlaybackBranch& branch,
+                       const MainTrackStemPanel&        parent)
+        : m_ancestors(parent.m_ancestors)
+        , m_isBranch(true)
+        , m_stemSource(branch.source)
+        , m_sourcePath(branch.path)
+    {
+        // 只有创建面板时获取祖先所有权，绘制时不复制活动音频图。
+        m_ancestors.push_back(parent.m_stemSource);
+    }
+
     /// @brief 停止本窗口尚未完成的作业。
     /// @details 作业持有自己的路径及停止令牌，释放控制器时无需等待。
     /// @details 模型缓存维护与窗口无关，已经确认的清理继续由文件线程完成。
@@ -120,6 +135,7 @@ public:
         } else {
             m_cacheVisible = false;
         }
+        // 删除确认由当前框的实例负责，避免多个声部复用同一个弹窗 ID。
         drawModelRemovalConfirmation(dpiScale);
         m_expanded = expanded;
     }
@@ -263,7 +279,10 @@ private:
         if ( !m_stemSource ) return;
         const auto current = m_stemSource->mix();
         // 同源的其他窗口也可能删除缓存，释放本窗口保留的目录引用。
-        if ( !current->catalog ) m_labelCatalog.reset();
+        if ( !current->catalog ) {
+            m_labelCatalog.reset();
+            m_children.clear();
+        }
         // 同一个源可能有不止一个控制器。另一处切换后同步当前播放页；
         // 设置页没有选中的播放页，因此仍停在原来的设置界面。
         if ( m_lastPlaybackTab && *m_lastPlaybackTab != current->useStems )
@@ -381,6 +400,13 @@ private:
     /// 手动刷新和动作结束均设置同一个请求位，便于把重叠刷新合成一次。
     void drawCacheControls(const Audio::StemPlaybackMix& current)
     {
+        // 工具请求也会切换活动代次；打开的缓存面板能随同新目录刷新。
+        // 设置路径与当前缓存代次绑定，推子变化无需重新请求磁盘统计。
+        if ( m_cacheSettingsPath != current.settingsPath ) {
+            m_cacheSettingsPath = current.settingsPath;
+            m_refreshCache      = true;
+        }
+
         if ( (!m_cacheVisible || m_refreshCache) && !m_cacheQuery.valid() &&
              !m_cacheAction.valid() ) {
             m_refreshCache = false;
@@ -517,7 +543,13 @@ private:
                                             path   = m_sourcePath,
                                             modelKey,
                                             activate,
+                                            ancestors = m_ancestors,
                                             decode] {
+                const auto parents = Audio::tryLockStemPlaybackAncestors(
+                    { path, source, ancestors });
+                if ( !parents )
+                    return std::make_error_code(
+                        std::errc::device_or_resource_busy);
                 return activate ? source->activateCachedPlayback(
                                       path, modelKey, *decode)
                                 : source->deleteCachedPlayback(path, modelKey);
@@ -1054,7 +1086,8 @@ private:
         const auto& environment =
             m_boundEnvironment ? *m_boundEnvironment : *m_environment;
         ImGui::BeginDisabled(!m_model || environment.backend.empty());
-        if ( FeedbackButton("分离主音轨") ) startSeparation();
+        if ( FeedbackButton(m_isBranch ? "继续分离此声部" : "分离主音轨") )
+            startSeparation();
         ImGui::EndDisabled();
     }
 
@@ -1092,42 +1125,20 @@ private:
                                                    : *m_environment,
                                  progress    = m_progress,
                                  playback    = m_stemSource,
+                                 ancestors   = m_ancestors,
                                  decode]() -> LoadResult {
-            // 所有退出路径都通知主视口收起弹窗，实际结果仍写回原 future。
-            const auto run = [&]() -> LoadResult {
-                const auto stop = progress->stop.get_token();
-                // 按模型文件、音源缓存的顺序尝试取得锁。竞争发生时立即反馈，
-                // 不让等待同一资源的文件作业耗尽执行槽。
-                const auto modelFiles = tryLockStemModelFiles();
-                if ( !modelFiles )
-                    return std::unexpected("正在卸载模型，请稍后分离。");
-                // 同源控制器不能在推理或发布期间删除缓存，也不能并行重复推理。
-                const auto lock = playback->tryLockCache();
-                if ( !lock )
-                    return std::unexpected("此音轨已有分离或清理任务。");
-                auto result = runStemSeparation(model,
-                                                source,
-                                                environment.python,
-                                                environment.backend,
-                                                environment.cpu,
-                                                *decode,
-                                                *progress,
-                                                playback->mix()->useStems);
-                if ( !result )
-                    return std::unexpected(std::move(result.error()));
-                if ( stop.stop_requested() )
-                    return std::unexpected("已取消分离。");
-                // 推理耗时期间用户可能切换播放模式。结果接入时读取最新值，
-                // 避免刚生成的声部强行切走此刻正在播放的原版主轨。
-                result->useStems  = playback->mix()->useStems;
-                const bool stored = !result->settingsPath.empty();
-                // 发布也属于事务，防止删除后安装仍滞留在 future 内的旧结果。
-                if ( !playback->publish(std::move(*result)) )
-                    return std::unexpected("无法准备分轨播放。");
-                playback->queueSettingsSave();
-                return stored;
-            };
-            auto result = run();
+            // 同一条祖先路径上不能切换缓存；兄弟声部仍由各自的源负责。
+            const auto parents = Audio::tryLockStemPlaybackAncestors(
+                { source, playback, ancestors });
+            LoadResult result =
+                parents
+                    ? separateAndPublishStems(model,
+                                              source,
+                                              environment,
+                                              *decode,
+                                              *progress,
+                                              *playback)
+                    : LoadResult(std::unexpected("上级声部已切换缓存或忙碌。"));
             progress->stage.store(StemSeparationStage::Finished,
                                   std::memory_order_relaxed);
             return result;
@@ -1156,6 +1167,9 @@ private:
             // 文件名只在目录变更时转为展示文本，连续拖动不解析路径。
             m_labelCatalog = current.catalog;
             m_labels.clear();
+            // 旧组的子界面和作业属于旧 WAV，不能随同名声部切到新代次。
+            m_children.clear();
+            m_children.resize(current.branches.size());
             // 常见模型的声部使用短中文名；自定义模型保留原文件名。
             constexpr std::array<std::pair<std::string_view, std::string_view>,
                                  6>
@@ -1182,72 +1196,37 @@ private:
             if ( !edited ) edited = current;
             return *edited;
         };
-        const auto& style = ImGui::GetStyle();
-        const float width = ImGui::GetContentRegionAvail().x;
-        const float em    = ImGui::GetFontSize();
-        // 宽窗口两组并排；窄 Dock 直接改为单列声部，不生成内部横向滚动。
-        const int   groups = width >= 44.0F * em && m_labels.size() > 1 ? 2 : 1;
-        const float groupWidth  = width / static_cast<float>(groups);
-        const bool  compact     = groupWidth < 18.0F * em;
-        const char* muteLabel   = compact ? "M" : "静音";
-        const char* soloLabel   = compact ? "S" : "独听";
-        const float buttonWidth = std::max(ImGui::CalcTextSize(muteLabel).x,
-                                           ImGui::CalcTextSize(soloLabel).x) +
-                                  2.0F * style.FramePadding.x;
-        // 保留足够宽的音量滑块；长模型文件名限制在自己的列内并提供完整提示。
-        // 列宽按每组计算，保持所有声部的推子宽度一致；
-        // 全名提示只在固定标签列不足以容纳实际文字时显示。
-        const float nameWidth =
-            std::clamp(groupWidth * 0.23F, 2.0F * em, 7.0F * em);
-        ImGui::PushStyleVar(
-            ImGuiStyleVar_CellPadding,
-            ImVec2(style.CellPadding.x,
-                   std::max(3.0F * dpiScale, style.CellPadding.y)));
-        const float tableTop = ImGui::GetCursorScreenPos().y;
-        if ( ImGui::BeginTable("StemMixer",
-                               groups * 4,
-                               ImGuiTableFlags_RowBg |
-                                   ImGuiTableFlags_BordersInnerH |
-                                   ImGuiTableFlags_SizingFixedFit) ) {
-            for ( int group = 0; group < groups; ++group ) {
-                ImGui::TableSetupColumn(
-                    "##name", ImGuiTableColumnFlags_WidthFixed, nameWidth);
-                ImGui::TableSetupColumn(
-                    "##gain", ImGuiTableColumnFlags_WidthStretch, 1.0F);
-                ImGui::TableSetupColumn(
-                    "##mute", ImGuiTableColumnFlags_WidthFixed, buttonWidth);
-                ImGui::TableSetupColumn(
-                    "##solo", ImGuiTableColumnFlags_WidthFixed, buttonWidth);
-            }
-            std::optional<float> dividerX;
-            for ( std::size_t index = 0; index < m_labels.size(); ++index ) {
-                // 同一声部始终使用目录索引作为 ID，改变列数不会重置音量。
-                ImGui::PushID(static_cast<int>(index));
-                // 独听只覆盖听感状态，静音仍独立显示自身的开关值。
-                // 关闭独听后可恢复之前各轨的开关，不需要回写一组被覆盖的静音。
-                const bool audible = current.solo ? *current.solo == index
-                                                  : current.enabled[index];
-                const bool muted   = !current.enabled[index];
-                const bool solo    = current.solo == index;
-                ImGui::TableNextColumn();
-                // 以右组第一列的实际边缘定位，兼容列取整和主题单元格内边距。
-                if ( groups == 2 && index == 1 )
-                    dividerX =
-                        ImGui::GetCursorScreenPos().x - style.CellPadding.x;
-                ImGui::AlignTextToFramePadding();
-                if ( !audible )
-                    ImGui::PushStyleColor(ImGuiCol_Text,
-                                          style.Colors[ImGuiCol_TextDisabled]);
-                const auto* name = m_labels[index].c_str();
-                ImGui::TextUnformatted(name);
-                if ( !audible ) ImGui::PopStyleColor();
-                if ( ImGui::CalcTextSize(name).x > nameWidth )
-                    ImGui::SetItemTooltip("%s", name);
+        for ( std::size_t index = 0; index < m_labels.size(); ++index ) {
+            // 未持久化或已达到深度上限的输入仍拥有同样的推子，只有进一步分离不可用。
+            const auto* branch =
+                current.branches.empty() ? nullptr : &current.branches[index];
+            // 折叠状态属于具体代次。重跑模型不会继承另一份同名 WAV
+            // 的展开与页签。
+            ImGui::PushID(static_cast<int>(index));
+            if ( branch ) ImGui::PushID(branch->key.c_str());
+            if ( ImGui::BeginChild(
+                     "StemNode",
+                     ImVec2(0, 0),
+                     ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY) ) {
+                const bool  hasBranch = branch && branch->source;
+                const auto* name      = m_labels[index].c_str();
+                const bool  open = hasBranch && ImGui::CollapsingHeader(name);
+                if ( !hasBranch ) ImGui::TextUnformatted(name);
 
-                ImGui::TableNextColumn();
-                // 贴合伸展列的剩余宽度，让缩窄时音量控件随本组调整。
-                ImGui::SetNextItemWidth(-FLT_MIN);
-                // UI 用百分数表示电平，发布时仍使用混音器的线性倍率。
+                const bool muted = !current.enabled[index];
+                const bool solo  = current.solo == index;
+                // 可见性与播放行为独立：折叠后的节点仍可调推子或静音。
+                const auto& style = ImGui::GetStyle();
+                // 计算本行所需实际宽度，深层窄卡片自动换行。
+                const auto buttons = ImGui::CalcTextSize("静音").x +
+                                     ImGui::CalcTextSize("独听").x +
+                                     4.0F * style.FramePadding.x +
+                                     2.0F * style.ItemSpacing.x;
+                const auto width   = ImGui::GetContentRegionAvail().x;
+                const bool inlineControls =
+                    width >= buttons + 6.0F * ImGui::GetFontSize();
+                ImGui::SetNextItemWidth(inlineControls ? width - buttons
+                                                       : -FLT_MIN);
                 float percent = current.gains[index] * 100.0F;
                 if ( ImGui::SliderFloat("##gain",
                                         &percent,
@@ -1256,43 +1235,91 @@ private:
                                         "%.0f%%",
                                         ImGuiSliderFlags_AlwaysClamp) )
                     edit().gains[index] = percent * 0.01F;
-
-                ImGui::TableNextColumn();
-                if ( FeedbackSelectableButton(
-                         muteLabel, muted, ImVec2(buttonWidth, 0)) )
+                // 窄窗口把按钮放到下行，保证多级缩进仍能操作推子。
+                if ( inlineControls ) ImGui::SameLine();
+                if ( FeedbackSelectableButton("静音", muted, ImVec2(0, 0)) )
                     edit().enabled[index] = muted;
-                ImGui::SetItemTooltip("%s", muted ? "取消静音" : "静音");
-
-                ImGui::TableNextColumn();
-                // 独听状态用选中色提示，退出后恢复通道原有的静音组合。
-                if ( FeedbackSelectableButton(
-                         soloLabel, solo, ImVec2(buttonWidth, 0)) ) {
+                ImGui::SameLine();
+                if ( FeedbackSelectableButton("独听", solo, ImVec2(0, 0)) ) {
                     if ( solo )
                         edit().solo.reset();
                     else
                         edit().solo = index;
                 }
-                ImGui::SetItemTooltip("%s", solo ? "退出独听" : "独听");
-                ImGui::PopID();
+                ImGui::SetItemTooltip("仅独听本层这个节点及其子混音");
+                if ( open ) {
+                    // 展开只构建控件，子树什么时候参与混音由其显式切换按钮决定。
+                    auto& panel = m_children[index];
+                    // 创建子控件只接管已恢复的来源，不读取 WAV 或运行模型。
+                    if ( !panel )
+                        panel = std::make_unique<MainTrackStemPanel>(*branch,
+                                                                     *this);
+                    panel->drawBranchWorkspace(dpiScale);
+                }
             }
-            ImGui::EndTable();
-            if ( dividerX ) {
-                // 在表格合并绘制通道后画线，避免被斑马纹盖住或被单元格裁剪。
-                const float tableBottom =
-                    ImGui::GetCursorScreenPos().y - style.ItemSpacing.y;
-                ImGui::GetWindowDrawList()->AddLine(
-                    ImVec2(*dividerX, tableTop),
-                    ImVec2(*dividerX, tableBottom),
-                    ImGui::GetColorU32(ImGuiCol_Text, 0.35F),
-                    std::max(1.0F, dpiScale));
-            }
+            ImGui::EndChild();
+            if ( branch ) ImGui::PopID();
+            ImGui::PopID();
         }
-        ImGui::PopStyleVar();
-        // 同一画面上的多项输入只产生一次更新，下一音频块可看到完整组态。
-        // 发布成功才请求写盘，旧目录的草稿若被拒绝就不覆盖新缓存的设置。
+        // 一个父组在帧尾发布一次，子层只改自己的同源快照。
         if ( edited && m_stemSource->publishSettings(std::move(*edited)) )
             m_stemSource->queueSettingsSave();
     }
+
+    /// @brief 展开子级时始终提供控制，原声与混音模式不跟随浏览的节点变化。
+    /// @warning UI 热路径；完成状态非阻塞领取，绑定文件只在配置修订时刷新。
+    void drawBranchWorkspace(float dpiScale)
+    {
+        pollJobs();
+        if ( !m_expanded || m_bindingsRevision != stemModelBindingsRevision() )
+            restoreBindings();
+        m_expanded         = true;
+        const auto current = m_stemSource->mix();
+        if ( current->catalog ) {
+            // 切换只替换父声部的输出源，不改变任何采样位置或其他支路。
+            if ( FeedbackSelectableButton(
+                     "父声部原声", !current->useStems, ImVec2(0, 0)) &&
+                 current->useStems )
+                setBranchPlayback(false, *current);
+            ImGui::SameLine();
+            if ( FeedbackSelectableButton(
+                     "子声部混音", current->useStems, ImVec2(0, 0)) &&
+                 !current->useStems )
+                setBranchPlayback(true, *current);
+            drawTrackControls(dpiScale);
+        } else {
+            m_labelCatalog.reset();
+            m_children.clear();
+        }
+        // 先呈现播放控制，再展开独立设置区；调整布局不会触发缓存选中。
+        const bool cacheVisible = ImGui::CollapsingHeader(
+            "模型与缓存",
+            current->catalog ? ImGuiTreeNodeFlags_None
+                             : ImGuiTreeNodeFlags_DefaultOpen);
+        // 设置区沿用原有目录和缓存选择，调整布局不会自动选中任意模型。
+        if ( cacheVisible ) drawSetup(*current, dpiScale);
+        m_cacheVisible = cacheVisible;
+        drawModelRemovalConfirmation(dpiScale);
+    }
+
+    /// @brief 原子发布此支路的输出选择，保留同组推子与静音。
+    /// @warning 用户动作入口，无 I/O；保存由现有后台队列执行。
+    void setBranchPlayback(bool                          useChildren,
+                           const Audio::StemPlaybackMix& current)
+    {
+        auto edited = current;
+        // 只更新本级选源；父增益、源时间轴和此层各个节点的调音参数保持同一次读取。
+        edited.useStems = useChildren;
+        if ( m_stemSource->publishSettings(std::move(edited)) )
+            m_stemSource->queueSettingsSave();
+    }
+
+    /// @brief 与当前分离目录对齐，按需创建子面板实例。
+    std::vector<std::unique_ptr<MainTrackStemPanel>> m_children;
+    /// @brief 父面板保存了这些源，后台使用同一顺序冻结当前活动缓存。
+    std::vector<std::shared_ptr<Audio::StemPlaybackSource>> m_ancestors;
+    /// @brief 仅影响子界面文字，所有音频行为仍由共享源决定。
+    bool m_isBranch{};
 
     /// @brief 上一帧区域已展开，用于按交互刷新模型绑定。
     bool m_expanded = false;
@@ -1301,6 +1328,8 @@ private:
     /// @details 结果只报告发布是否成功及是否落盘，播放数据已直接交给共享音源。
     /// 主轨切换后仍取走就绪值以回收槽位，但可忽略旧音源的界面反馈。
     std::future<LoadResult> m_load;
+    /// @brief 观察缓存代次即可刷新表格，不从 UI 热路径查询文件属性。
+    std::filesystem::path m_cacheSettingsPath;
     /// @brief 当前源最近一次成功取得的磁盘状态。
     std::optional<std::vector<Audio::StemPlaybackCacheInfo>> m_cacheInfo;
     /// @brief 目录统计结果；未完成时保留上一份展示。

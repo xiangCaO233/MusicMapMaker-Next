@@ -1,5 +1,6 @@
 #include "BeatmapSession_Domains.h"
 #include "logic/BeatmapSession.h"
+#include "logic/ChartViewportState.h"
 #include "mmm/metadata/BaseMapMeta.h"
 #include "mmm/metadata/MapMetadata.h"
 
@@ -2404,6 +2405,20 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
         // 使用动画时间 m_ctx->animateTime 进行剔除和位置映射
         // 所有交互、元数据和画笔状态准备好后才生成几何。
         // 音符及采样索引作为借用参数传入，不在渲染器里全量重建。
+        // 辅助视图和对比画布各有缩放，它们不得覆盖当前谱面主画布的范围。
+        ChartViewportState* viewport = nullptr;
+        if ( isActiveSession && hasBeatmap && !camera.comparison &&
+             SessionUtils::isMainCanvasCameraId(cameraId) ) {
+            // 在既有会话锁的写侧发布，只允许原始主画布覆盖。ECS
+            // 槽首次生成时分配。
+            auto& storage = m_ctx->noteRegistry.ctx();
+            viewport      = storage.find<ChartViewportState>();
+            if ( !viewport ) viewport = &storage.emplace<ChartViewportState>();
+            // 几何生成失败时显式清空范围，不能让查询读取上一次残留视野。
+            viewport->m_window.reset();
+            // 记录模型实例，载入命令执行后调用方可以拒绝陈旧实体集合。
+            viewport->m_beatmapInstanceId = snapshotBeatmapInstanceId;
+        }
         System::NoteRenderSystem::generateSnapshot(
             m_ctx->noteRegistry,
             m_ctx->sampleRegistry,
@@ -2424,7 +2439,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             finalMainHeight,
             &m_ctx->hitFXSystem,
             m_ctx->m_pointerPreviewAreaRatio.value_or(0.0f),
-            cache);
+            cache,
+            viewport);
 
         // 布局生成后才有最终 renderScaleY，批注屏幕坐标在此统一补齐。
         // 批注时间使用自身段的 HS 参考，保持与对应目标的显示映射一致。

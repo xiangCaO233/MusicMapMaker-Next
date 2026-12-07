@@ -296,7 +296,8 @@ bool reanchorTimingTemplate(TimingTemplate& value, std::size_t anchor)
 // 求逆、函数重新编译和拍轴重建都属于低频编辑提交。
 std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
     const TimingTemplate& value, double anchorSeconds,
-    std::span<const Timing> tempo, double fallbackBpm)
+    std::span<const Timing> tempo, double fallbackBpm,
+    TimingTemplateBeatBinding binding)
 {
     if ( const auto error = definitionError(value); !error.empty() )
         return std::unexpected(error);
@@ -315,6 +316,7 @@ std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
     // 负相对偏移允许，负绝对时间则拒绝整组。
     // 时间有限仍可能在秒乘毫秒时溢出，因此另行检查最终单位。
     std::vector<Timing> result;
+    result.reserve(value.m_points.size());
     for ( const auto& point : value.m_points ) {
         const double start = timeAt(point.m_offset);
         if ( !std::isfinite(start) || start < 0 )
@@ -333,6 +335,9 @@ std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
             // 输出采样密度随原定义复制，不用目标拍长任意重置 Hz。
             const double oldDuration = curve.m_duration;
             curve.m_duration         = timeAt(point.m_endOffset) - start;
+            // 先排除小于最短时长的目标，避免计算公式尺度时除以失去精度的零。
+            if ( !std::isfinite(curve.m_duration) || curve.m_duration < .001 )
+                return std::unexpected("目标段落时长至少为 1 ms。");
             // 时间函数随模板段长缩放，保持形状；拍函数保留每拍语义。
             // 拍轴重新绑定会更新累计映射和函数定义域，不能沿用来源缓存。
             if ( curve.m_variable == TimingVariable::Time && curve.m_function &&
@@ -347,8 +352,6 @@ std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
                          error) )
                     return std::unexpected(error);
             }
-            if ( !std::isfinite(curve.m_duration) || curve.m_duration < .001 )
-                return std::unexpected("目标段落时长至少为 1 ms。");
         }
         // 同组段落互相占用内部区间时整组拒绝，普通同刻点允许并存。
         // 目标注册表的冲突仍由逻辑线程在实际写入时复核。
@@ -377,10 +380,13 @@ std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
     // 因此不能在生成首个条目时立即用不完整的目标拍轴绑定。
     // 新红线的时间已确定，不参与拍域模板位置反解的循环依赖。
     // 最终绑定失败仍拒绝完整组，不降级为普通时间点。
-    std::vector<Timing> effectiveTempo(tempo.begin(), tempo.end());
-    for ( const auto& line : result ) {
-        if ( line.m_timingEffect == TimingEffect::BPM )
-            effectiveTempo.push_back(line);
+    std::vector<Timing> effectiveTempo;
+    if ( binding == TimingTemplateBeatBinding::Complete ) {
+        effectiveTempo.assign(tempo.begin(), tempo.end());
+        for ( const auto& line : result ) {
+            if ( line.m_timingEffect == TimingEffect::BPM )
+                effectiveTempo.push_back(line);
+        }
     }
     // 拍轴依赖目标 BPM，来源窗口中的缓存不能直接复用。
     // 秒域曲线没有拍轴，但仍需检查改变段长后的数学定义。
@@ -388,6 +394,11 @@ std::expected<std::vector<Timing>, std::string> placeTimingTemplate(
     // 这次重建只发生在编辑提交，不影响逐帧绘制成本。
     for ( auto& line : result ) {
         if ( !line.m_interpolation ) continue;
+        // 批处理的其他操作可能迁移、删除或新增红线。先验证秒域，
+        // 将拍域交给事务用完整后态绑定，避免用单组 BPM 提前拒绝。
+        if ( binding == TimingTemplateBeatBinding::Deferred &&
+             line.m_interpolation->m_variable == TimingVariable::Beat )
+            continue;
         if ( !bindTimingInterpolationBeatAxis(*line.m_interpolation,
                                               line.m_timestamp / 1000.0,
                                               effectiveTempo,
@@ -476,8 +487,9 @@ std::expected<TimingTemplate, std::string> readTimingTemplate(
         point.m_offset    = row["offset"].get<double>();
         point.m_endOffset = row["end"].get<double>();
         const auto effect = row["effect"].get<std::string>();
+        // 原生目录也可导出 STOP，读取时继续由定义规则验证等待秒数。
         if ( effect != "bpm" && effect != "scroll" && effect != "jump" &&
-             effect != "hs" )
+             effect != "hs" && effect != "stop" )
             return failure();
         point.m_timing.m_timingEffect          = timingEffectFromString(effect);
         point.m_timing.m_timingEffectParameter = row["value"].get<double>();

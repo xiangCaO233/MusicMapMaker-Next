@@ -288,7 +288,12 @@ target_link_libraries(AudioPresetApplyTest PRIVATE Audio Config Log)
 # 不初始化输出后端，验证不依赖 CI 主机是否存在声卡。
 mmm_register_test_case(NAME AudioPresetApplyTest COMMAND AudioPresetApplyTest)
 
-# 独立 PCM 夹具验证播放、切轨和取样一致性，无需声卡或模型权重。
+# 独立 PCM 夹具验证播放、切轨和取样一致性，无需声卡或模型权重。 分离树验证任意子声部替换、推子传递和父节点回退，使用真实混音回调。
+mmm_add_test_executable(Audio StemPlaybackTreeTest
+                        tests/StemPlaybackTreeTest.cpp)
+target_link_libraries(StemPlaybackTreeTest PRIVATE Audio)
+mmm_register_test_case(NAME StemPlaybackTreeTest COMMAND StemPlaybackTreeTest)
+
 mmm_add_test_executable(Audio StemAuditionTest tests/StemAuditionTest.cpp)
 target_link_libraries(StemAuditionTest PRIVATE Audio)
 mmm_register_test_case(

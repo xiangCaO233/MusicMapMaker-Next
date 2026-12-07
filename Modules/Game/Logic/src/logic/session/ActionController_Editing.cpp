@@ -24,12 +24,16 @@
 #include "logic/ecs/components/TransformComponent.h"
 #include "logic/ecs/system/ScrollCache.h"
 #include "logic/session/ActionController.h"
+
+#include "logic/session/BeatmapAnnotationAction.h"
 #include "logic/session/NoteAction.h"
 #include "logic/session/NoteIdentity.h"
 #include "logic/session/SampleAction.h"
 #include "logic/session/SelectionState.h"
 #include "logic/session/SessionUtils.h"
 #include "logic/session/TimelineAction.h"
+#include "logic/session/TimelinePlacement.h"
+#include "logic/session/TimelineSpeedCompensation.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/timing/BpmNormalization.h"
@@ -853,35 +857,6 @@ bool isValidTimelineValue(::MMM::TimingEffect effect, double value)
            (effect != ::MMM::TimingEffect::BPM || value >= 0.0);
 }
 
-/// @brief 判定两个已校验时间点是否占用同效果的互斥区间。
-/// @details 普通点不占长度，段首和段尾允许另一个独立状态锚点。
-/// @note 两段完全同起点也属于重叠，不能只检查端点是否在内部。
-/// @note 统一服务单项、批量创建和批量更新，避免不同入口拥有不同规则。
-/// @warning 编辑提交低频路径，只进行常量级区间计算。
-bool timelineRangesConflict(const TimelineComponent& left,
-                            const TimelineComponent& right)
-{
-    if ( left.m_effect != right.m_effect ) return false;
-    const double leftEnd =
-        left.m_timestamp +
-        (left.m_interpolation ? left.m_interpolation->m_duration : 0.0);
-    const double rightEnd =
-        right.m_timestamp +
-        (right.m_interpolation ? right.m_interpolation->m_duration : 0.0);
-    // 普通点与段落内部互斥，但边界不阻挡两个段落接续。
-    if ( left.m_interpolation && right.m_timestamp > left.m_timestamp + 1e-9 &&
-         right.m_timestamp < leftEnd - 1e-9 )
-        return true;
-    if ( right.m_interpolation && left.m_timestamp > right.m_timestamp + 1e-9 &&
-         left.m_timestamp < rightEnd - 1e-9 )
-        return true;
-    // 包含关系同样拒绝，区间交集必须为空或仅为共同端点。
-    return left.m_interpolation && right.m_interpolation &&
-           std::min(leftEnd, rightEnd) -
-                   std::max(left.m_timestamp, right.m_timestamp) >
-               1e-9;
-}
-
 /// @brief 在编辑提交边界使用当前红线重建节拍定义，拒绝过期 UI 映射。
 /// @param context 拥有权威时间线的会话，调用方已经处于逻辑编辑路径。
 /// @param candidate 独立的新值，失败时不执行任何撤销动作。
@@ -1140,10 +1115,8 @@ bool appendSpeedPreservingScrolls(
         // 滑条倍率前后相同；参考 BPM 不同时仍须参与精确换算。
         // 旧 SV 可为零或负值，补偿必须保留停止或反向滚动的符号。
         // 即使 BPM 都合法，极端输入的倍率乘积仍可能超出 double 范围。
-        const long double adjusted =
-            static_cast<long double>(oldScroll) * oldBpm * newReference /
-            (static_cast<long double>(oldReference) * newBpm);
-        const double targetScroll = static_cast<double>(adjusted);
+        const double targetScroll = compensatedScrollMultiplier(
+            oldBpm, oldScroll, oldReference, newBpm, newReference);
         if ( !std::isfinite(targetScroll) ||
              !isValidTimelineValue(::MMM::TimingEffect::SCROLL, targetScroll) )
             return false;
@@ -2447,6 +2420,17 @@ private:
     /// @brief 动作名称。
     std::string m_name;
 };
+
+/// @brief 将同一条批注动作暴露给需要合成历史的调用方。
+/// @note 新增的编号和目标校验由调用方完成，工厂不会读写实时会话。
+/// 只有动作入栈时才写入批注列表，并按原有规则标记渲染缓存失效。
+std::unique_ptr<IEditorAction> makeBeatmapAnnotationAction(
+    std::optional<BeatmapAnnotation> before,
+    std::optional<BeatmapAnnotation> after, std::string name)
+{
+    return std::make_unique<BeatmapAnnotationAction>(
+        std::move(before), std::move(after), std::move(name));
+}
 
 /// @brief 批量替换 Timeline 的可撤销动作。
 /// @details
@@ -4578,7 +4562,7 @@ void ActionController::handleCommand(const CmdUpsertBeatmapAnnotation& cmd)
         // 新增用空 before 与完整 after 表达，撤销时按 ID 删除。
     }
 
-    auto action = std::make_unique<BeatmapAnnotationAction>(
+    auto action = makeBeatmapAnnotationAction(
         std::move(before), std::move(after), "Edit Beatmap Annotation");
     m_ctx.actionStack.pushAndExecute(std::move(action), m_ctx);
     m_ctx.lastActionMessage = "已保存谱面批注";
@@ -4604,7 +4588,7 @@ void ActionController::handleCommand(const CmdRemoveBeatmapAnnotation& cmd)
         m_ctx.lastActionMessage = "要删除的批注已经不存在";
         return;
     }
-    auto action = std::make_unique<BeatmapAnnotationAction>(
+    auto action = makeBeatmapAnnotationAction(
         *found, std::nullopt, "Remove Beatmap Annotation");
     m_ctx.actionStack.pushAndExecute(std::move(action), m_ctx);
     m_ctx.lastActionMessage = "已删除谱面批注";

@@ -99,6 +99,9 @@ namespace MMM::Logic
                 std::is_same_v<T, CmdApplyBrushPaletteToEntity> ||
                 std::is_same_v<T, CmdClearNoteColorOverrides> ||
                 std::is_same_v<T, CmdClearAllNoteColorOverrides> ||
+                std::is_same_v<T, CmdInsertChartNote> ||
+                // 批次与单 Note 使用相同的对象权限，预览没有会话写命令。
+                std::is_same_v<T, CmdApplyChartEdit> ||
                 std::is_same_v<T, CmdRemoveComposeLessonNote> ) {
                 // 镜像、对齐和局部配色都只修改玩家物件几何或显示属性。
                 // 选择集内容在执行阶段解析，但不会跨出 Objects 数据域。

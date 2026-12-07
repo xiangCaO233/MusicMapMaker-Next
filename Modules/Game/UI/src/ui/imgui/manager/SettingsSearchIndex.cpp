@@ -113,6 +113,10 @@ SettingsSearchIndex::SettingsSearchIndex()
         entry.m_tab = CATEGORY_KEYS[found - CATEGORY_NAMES.begin()].first;
         entry.m_sectionKey = value["section"].get_ref<const std::string&>();
         entry.m_labelKey   = value["label"].get_ref<const std::string&>();
+#ifdef __ANDROID__
+        // Android 不装配本机 MCP，搜索不能导航到不可见的桌面设置行。
+        if ( entry.m_labelKey == "ui.settings.software.mcp.enabled" ) continue;
+#endif
         if ( value.contains("fields") && value["fields"].is_array() ) {
             // 显式说明及可选值来自原行的翻译键，不能根据匹配词猜测控件类型。
             // 未知字段被忽略，保持目录升级前后读取的向前兼容边界。

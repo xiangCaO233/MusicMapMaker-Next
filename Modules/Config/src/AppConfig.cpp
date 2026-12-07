@@ -5,6 +5,7 @@
 #include "config/CreatorIdentity.h"
 #include "config/EditorConfig.h"
 #include "config/LayoutPresets.h"
+#include "config/McpPreferences.h"
 #include "config/MobileWorkspaceSettings.h"
 #include "config/Utf8Path.h"
 #include "log/colorful-log.h"
@@ -12,11 +13,33 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iomanip>
 
 namespace MMM::Config
 {
+namespace
+{
+/// @brief 客户端的本机服务开关，不随项目或逻辑线程的编辑器快照复制。
+/// @warning 主线程在低频配置加载或设置操作中写，主循环和保存线程可读。
+/// 单个布尔值不发布其他状态，宽松读写即可。
+std::atomic<bool> g_mcpEnabled{ false };
+}  // namespace
+
+/// @brief 读取独立的桌面服务启用意愿。
+/// @warning 每帧读取，禁止等待配置保存锁。
+bool mcpEnabled() noexcept
+{
+    return g_mcpEnabled.load(std::memory_order_relaxed);
+}
+
+/// @brief 更新服务启用意愿，网络生命周期由主循环负责。
+void setMcpEnabled(bool enabled) noexcept
+{
+    g_mcpEnabled.store(enabled, std::memory_order_relaxed);
+}
+
 /// @brief 完整配置和两类客户端预设的长期存储，只在单例构造时创建。
 struct AppConfig::State {
     /// @brief 配置仍按值拥有；重置、加载不会更换这一字段的地址。
@@ -181,6 +204,7 @@ void AppConfig::reset()
     m_state->m_audioPresets    = AudioPresets();
     m_state->m_layoutPresets   = LayoutPresets();
     m_state->m_mobileWorkspace = {};
+    setMcpEnabled(false);
 }
 
 /// @brief 从指定或默认 JSON 文件加载编辑器配置与协作者稳定标识。
@@ -263,6 +287,9 @@ bool AppConfig::load(const std::filesystem::path& path)
         std::lock_guard<std::mutex> lock(m_mutex);
         // EditorConfig 的 from_json 自行处理缺失字段与范围约束。
         m_state->m_editorConfig = j.get<EditorConfig>();
+        // 旧配置缺字段或字段类型错误都采用安全的默认关闭状态。
+        const auto mcp = j.find("mcpEnabled");
+        setMcpEnabled(mcp != j.end() && mcp->is_boolean() && mcp->get<bool>());
         // 移动布局属于根级客户端状态，切换谱面和桌面预设不得覆盖它。
         m_state->m_mobileWorkspace = {};
         if ( const auto mobile = j.find("mobileWorkspace"); mobile != j.end() )
@@ -369,6 +396,8 @@ nlohmann::json AppConfig::snapshotForSave() const
         j["audioPresets"]               = presets;
         j["mobileWorkspace"]            = m_state->m_mobileWorkspace;
         j["collaborationParticipantId"] = m_collaborationParticipantId;
+        // 只保存开关。实际绑定端口由运行时发布。
+        j["mcpEnabled"] = mcpEnabled();
     }
 
     return j;

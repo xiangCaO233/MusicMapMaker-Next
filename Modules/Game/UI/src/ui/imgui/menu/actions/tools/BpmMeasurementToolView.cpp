@@ -435,18 +435,6 @@ void popBpmCompactTextButtonStyleVars()
     ImGui::PopStyleVar(2);
 }
 
-/// @brief 获取 FFTW 计划互斥锁，保护全局 planner 状态。
-/// @return 进程内唯一 FFTW planner 互斥锁。
-/// @note 计划创建和销毁需要串行化，执行已创建计划不使用该锁。
-/// @details FFTW planner 的全局状态可能被不同功能的后台任务共享；
-/// 函数静态互斥避免额外生命周期管理，也不扩大到耗时 FFT 执行阶段。
-std::mutex& fftwPlanMutex()
-{
-    // 函数静态对象避免跨翻译单元初始化顺序依赖。
-    static std::mutex mutex;
-    return mutex;
-}
-
 /// @brief 计算节拍器允许补响的时间窗口。
 /// @param beatLengthSeconds 当前拍长，单位为秒。
 /// @return 已越过拍点但仍允许立即补响的时间窗口，单位为秒。
@@ -803,7 +791,7 @@ PlaybackTimelineState readPlaybackTimelineState(BpmPlaybackRoute route)
     state.visualTime = state.audioTime + state.visualOffset;
     state.totalTime  = getPlaybackTotalTime(route, audioManager);
     state.isPlaying  = getPlaybackStatus(route, audioManager) ==
-                      Audio::PlaybackStatus::Playing;
+                       Audio::PlaybackStatus::Playing;
 
     if ( route != BpmPlaybackRoute::SynchronizedWithEditor ) {
         // audition 路由到此已经获得完整状态，无需查询画布同步缓冲。
@@ -3261,8 +3249,8 @@ void BpmMeasurementToolView::updateMetronomePlayback()
         std::abs(m_metronomeScheduledBeatLength - activeBeatLength) > 1e-9;
     // 超过两拍或逆向移动视为 seek，不能沿用连续播放游标。
     const double jumpThreshold = std::max(0.25, activeBeatLength * 2.0);
-    const bool   jumped        = audioTime + 1e-4 < m_lastMetronomeAudioTime ||
-                        audioTime - m_lastMetronomeAudioTime > jumpThreshold;
+    const bool   jumped = audioTime + 1e-4 < m_lastMetronomeAudioTime ||
+                          audioTime - m_lastMetronomeAudioTime > jumpThreshold;
     // 修改视觉偏移使未来预约失效，不能让旧时间的一拍与新时间的一拍同时响。
     // 只清除本工具的两个音效池，不改动歌曲 transport 或其他编辑器音效。
     if ( m_metronomeScheduleInitialized && (gridChanged || jumped) ) {
@@ -3365,7 +3353,7 @@ bool BpmMeasurementToolView::ensureMetronomeSoundEffects()
     // 皮肤可分别覆盖普通拍和重拍音效；缺项时回退内置资源路径。
     const auto& skinData         = Config::SkinManager::instance().getData();
     auto        resolveAudioPath = [&](const char*                  key,
-                                const std::filesystem::path& fallback) {
+                                       const std::filesystem::path& fallback) {
         if ( const auto it = skinData.audioPaths.find(key);
              it != skinData.audioPaths.end() ) {
             // 皮肤表记录的路径已经由 SkinManager 解析为文件系统路径。
@@ -3644,9 +3632,9 @@ void BpmMeasurementToolView::renderSpectrumImage(const ImVec2& size)
             const double intersectStart = std::max(texStart, pixelStart);
             const double intersectEnd   = std::min(texEnd, pixelEnd);
             const float  uv0x = static_cast<float>((intersectStart - texStart) /
-                                                  texture->width());
+                                                   texture->width());
             const float  uv1x = static_cast<float>((intersectEnd - texStart) /
-                                                  texture->width());
+                                                   texture->width());
             const float  screenX0 =
                 imageMin.x + static_cast<float>((intersectStart - pixelStart) /
                                                 pixelWidth * size.x);
@@ -4166,8 +4154,8 @@ void BpmMeasurementToolView::handleBeatMarkerDrag(
     };
 
     // 命中扫描保留距离最近的线，解决高缩放下多个候选半径重叠。
-    const bool touch = !workspaceAllowsHoverFeedback() &&
-                       Interaction::activeProfile().touchGestures();
+    const bool   touch = !workspaceAllowsHoverFeedback() &&
+                         Interaction::activeProfile().touchGestures();
     const ImVec2 mousePos =
         touch ? m_mobilePlotResult.m_point : ImGui::GetMousePos();
     // 移动拍点模式整条竖线保留至少 48dp 命中宽度，不改变细线外观。
@@ -4625,8 +4613,8 @@ void BpmMeasurementToolView::handlePlaybackCursorDrag(
         // 限制单帧时间跨度，避免窗口恢复或调试暂停后一次越过过长距离。
         const double frameSeconds = std::clamp<double>(io.DeltaTime, 0.0, 0.1);
         const double scrollDelta  = static_cast<double>(edgeDistance) *
-                                   edgeScrollSensitivity * frameSeconds;
-        m_viewCenter = std::clamp<double>(
+                                    edgeScrollSensitivity * frameSeconds;
+        m_viewCenter              = std::clamp<double>(
             m_viewCenter + scrollDelta, 0.0, playbackCanvasDuration());
         // 边缘滚动属于用户视野选择，需要纳入持久化偏好。
         markUserPreferencesChanged(false, true);
@@ -5433,7 +5421,7 @@ void BpmMeasurementToolView::startPendingAnalysis()
 
             // 独立音轨不占用播放器缓存或访问已可能关闭的 AudioManager。
             ice::AudioPool analysisPool;
-            auto           track = analysisPool
+            auto track = analysisPool
                              .get_or_load(*decodePool,
                                           Config::pathToUtf8(request.path),
                                           ice::CachingStrategy::CACHY)
@@ -5791,7 +5779,10 @@ void BpmMeasurementToolView::analyzeTrack(
     // FFTW 计划创建与销毁使用进程级互斥，规避库的计划器并发限制。
     fftw_plan fftPlan = nullptr;
     {
-        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        // 自动新建谱面的 BPM 检测也可调用规划器；必须与它共用同一把锁。
+        // 已规划的执行仍可并行，不能让谱面创建等待绘制或整段分析。
+        // 同一入口的销毁路径也必须使用此锁。
+        std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
         fftPlan =
             // ESTIMATE 避免后台任务为测量最优计划额外阻塞。
             fftw_plan_dft_r2c_1d(fftSize, fftInput, fftOutput, FFTW_ESTIMATE);
@@ -5828,7 +5819,7 @@ void BpmMeasurementToolView::analyzeTrack(
         if ( stopToken.stop_requested() ) {
             {
                 // 计划销毁与创建使用同一互斥约束。
-                std::lock_guard<std::mutex> lock(fftwPlanMutex());
+                std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
                 fftw_destroy_plan(fftPlan);
             }
             fftw_free(fftInput);
@@ -5891,7 +5882,7 @@ void BpmMeasurementToolView::analyzeTrack(
                 // 使用模平方比较避免循环内重复开方。
                 const double magSq = fftOutput[i][0] * fftOutput[i][0] +
                                      fftOutput[i][1] * fftOutput[i][1];
-                maxMagnitude = std::max(maxMagnitude, magSq);
+                maxMagnitude       = std::max(maxMagnitude, magSq);
             }
             // 仅峰值确定后开方并归一化到 FFT 大小，再转换为 dB。
             const double db =
@@ -5910,7 +5901,7 @@ void BpmMeasurementToolView::analyzeTrack(
 
     {
         // 正常路径同样在计划器互斥下销毁 FFTW plan。
-        std::lock_guard<std::mutex> lock(fftwPlanMutex());
+        std::lock_guard<std::mutex> lock(bpmFftPlanMutex());
         fftw_destroy_plan(fftPlan);
     }
     // plan 销毁后输入输出缓冲不再被 FFTW 引用。

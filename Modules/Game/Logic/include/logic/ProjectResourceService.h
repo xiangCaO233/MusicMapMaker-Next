@@ -47,6 +47,13 @@ public:
     /// @brief 保留资源服务结果的嵌套名称，沿用独立 DTO 的值语义。
     using LegacyAudioMigrationResult = MMM::Logic::LegacyAudioMigrationResult;
 
+    /// @brief 解析项目持久化路径为可访问的文件系统路径。
+    /// @param project 路径所属项目。
+    /// @param path 项目相对路径或绝对路径。
+    /// @return 规范化后的文件系统路径。
+    static std::filesystem::path resolveProjectPath(
+        const Project& project, const std::filesystem::path& path);
+
     /// @brief 根据初次目录扫描结果填充项目的谱面和音频资源列表。
     /// @param project 需要写入资源列表的项目实例。
     /// @param scanResult 项目目录扫描结果。
@@ -223,13 +230,6 @@ private:
     /// @param path 需要转换的文件系统路径。
     /// @return UTF-8 编码的项目相对路径。
     static std::string makeProjectRelativeUtf8(
-        const Project& project, const std::filesystem::path& path);
-
-    /// @brief 解析项目持久化路径为可访问的文件系统路径。
-    /// @param project 路径所属项目。
-    /// @param path 项目相对路径或绝对路径。
-    /// @return 规范化后的文件系统路径。
-    static std::filesystem::path resolveProjectPath(
         const Project& project, const std::filesystem::path& path);
 
     /// @brief 将文件系统路径转换为项目相对路径。

@@ -1,11 +1,16 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <vector>
 
 namespace MMM::UI
 {
+
+/// @brief 自动检测和测量视图共用的 FFTW 计划创建、销毁锁。
+/// @warning 仅在后台分析中保护 planner，不在 FFT 执行期间持有。
+std::mutex& bpmFftPlanMutex();
 
 /// @brief BPM 测量工具使用的自动测量结果。
 struct BpmAutoTimingResult {

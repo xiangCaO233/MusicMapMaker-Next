@@ -16,6 +16,11 @@
 #include "graphic/imguivk/VKRenderer.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#ifndef __ANDROID__
+#    include "McpRuntime.h"
+#    include "config/McpPreferences.h"
+#    include "ui/StemAutomation.h"
+#endif
 #include "network/collaboration/CollaborationRoom.h"
 #include "platform/StartupCommandLinePath.h"
 #include "runtime/AppThreadPool.h"
@@ -268,6 +273,11 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         // 启动独立逻辑线程 (必须在音频加载后启动，防止字典竞态)
         Logic::EditorEngine::instance().start();
 
+#ifndef __ANDROID__
+        // 实例与主循环同寿命。监听和停止任务独立于渲染线程。
+        Game::McpRuntime mcp;
+#endif
+
         // 路径适配器统一以空路径表示未指定参数或无法解析，启动仍继续。
         if ( const auto inputPath = readStartupCommandLinePath(argc, argv);
              !inputPath.empty() ) {
@@ -291,6 +301,10 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         while ( !window.shouldClose() ) {
             // 本帧只读取设置引用，用户修改在下一帧自然生效。
             auto& settings = Config::AppConfig::instance().getEditorSettings();
+
+#ifndef __ANDROID__
+            mcp.update(Config::mcpEnabled());
+#endif
 
             // FIFO 继续负责无撕裂呈现；同时按刷新率做 CPU 侧兜底，避免部分
             // 驱动或合成器未通过 acquire/present 对主循环形成有效背压。
@@ -367,6 +381,12 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         m_uiManager.captureProjectWorkspaceState();
         Logic::EditorEngine::instance().saveProject();
 
+#ifndef __ANDROID__
+        // 首先关闭本机监听并回收请求线程，随后才能关停编辑器会话。
+        mcp.stop();
+        // 已入队的 Lua 声部任务也不能继续部署，尽早通知外部进程取消。
+        UI::stopStemAutomation();
+#endif
         // 停止逻辑线程
         Logic::EditorEngine::instance().stop();
 

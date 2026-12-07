@@ -257,3 +257,138 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 `beatmap_set_imd_note_parameter` 等结构化入口修改。输出路径后缀必须是输入
 格式以外的三种之一，`beatmap_save` 会再次核对后缀。文本格式保存时直接写入
 传入的 `text`，调用方必须保存并传入用户最后编辑的预览全文。
+
+
+## 读取项目谱面
+
+这些 API 只在工具插件的 `on_action` 中可用。忙碌、无项目、无相应谱面或参数不合法时返回含 `error` 的表。返回表由插件拥有，修改它不会更改编辑器。
+
+| 函数 | 参数 | 返回 |
+| --- | --- | --- |
+| `api.project_charts()` | 无 | `projectTitle`、`charts` 和可选的 `focusedChartId`。`charts` 包含完整的项目谱面目录。 |
+| `api.chart_context()` | 无 | 当前焦点谱面的身份、标题、轨数、物件数和未保存状态。 |
+| `api.chart_query(offset, limit, projectKey, mode)` | 偏移默认 0，页容量默认 65,536、上限 1,000,000。第三个参数可省略。第四个参数可取 `"all"`（默认）或 `"visible"`。 | 同一份谱面上下文，以及 `offset` 和 `objects`。传目录返回的 `projectKey` 查询指定谱面，省略时读取当前焦点。 |
+
+目录行包含 `name`、`relativePath`、`format`、`open`、`focused`。可查询的条目包含 `projectKey`；打开并载入的谱面另有 `chartId`、`title`、`playerLaneCount` 和 `dirty`。Lua 数组从 1 开始，查询偏移和谱面轨道从 0 开始。 `limit` 是单页的物件条数，编辑器索引里的折线子节点和草稿也各占一条。
+
+查询结果含 `source`。值为 `editor` 时读取已打开谱面的内存状态，包括未保存编辑；值为 `file` 时读取未打开谱面的保存文件，只返回已保存的顶层物件。文件读取在显式用户动作中同步完成，不打开标签或切换焦点。物件字段为 `type`、`timeSeconds`、`durationSeconds`、`lane`、`subNote` 和 `draft`。重新打开或切换工程后应重新取目录。翻页保留同一 `projectKey`，下一页偏移为 `page.offset + #page.objects`。每次查询独立读取当时的状态。
+
+上下文字段还包括 `schemaVersion`、`chartId`、`generation`、`title`、`playerLaneCount`、`dirty`、`objectCount`，取得修订号时另带 `revision`。关闭谱面的 `chartId` 等于目录键，`generation` 为空。定向查询会回显 `projectKey`。
+
+```lua
+on_action = function(id, _, api)
+    if id ~= "inspect" then return end
+    local catalog = api.project_charts()
+    if catalog.error then
+        state.status = catalog.error
+        return
+    end
+    for _, chart in ipairs(catalog.charts) do
+        if chart.projectKey and not chart.open then
+            local page = api.chart_query(0, 16, chart.projectKey)
+            state.status = page.error or (page.title .. " · " .. tostring(page.objectCount))
+            return
+        end
+    end
+end
+```
+
+外部客户端使用[同一套项目谱面字段](../beatmap-mcp-roadmap.md#项目谱面只读工具)。
+
+### 查询当前画布可见区域
+
+```lua
+local page = api.chart_query(0, 128, nil, "visible")
+if page.error then
+    state.status = page.error
+    return
+end
+state.status = string.format("%.3f–%.3f 秒 · %d 个物件",
+    page.viewport.startSeconds, page.viewport.endSeconds, page.viewport.objectCount)
+```
+
+在 `on_action` 中调用，第三个参数留空以使用当前焦点谱面的主画布。`viewport` 给出最近一次发布的视野与可见物件总数，`objects` 按可见集合分页。跨过边界的长条和折线也会返回，折线子节点归在所属折线内。滚动和缩放会改变后续调用的结果。字段与 [MCP 可见区域查询](../beatmap-mcp-roadmap.md#查询当前画布可见区域)一致。
+
+### 查询谱面时间线
+
+`api.chart_timeline(projectKey, kind)` 在 `on_action` 中使用。两个参数都是必填字符串。先调用 `api.project_charts()` 获取键，再选择 `"bpm"`（红线和节拍衔接）或 `"effects"`（绿线、Jump、HS、Stop 及附带效果）。返回表的 `points` 是 1 起点数组，包含该类全部已写事件。打开的谱面读取未保存的编辑，关闭的谱面读取保存文件。读取失败返回带 `error` 的表。
+
+```lua
+local timeline = api.chart_timeline(chart.projectKey, "bpm")
+if timeline.error then
+    state.status = timeline.error
+    return
+end
+for _, point in ipairs(timeline.points) do
+    if point.transition == "phase_reset" then
+        state.status = string.format("%.3f 秒 · 偏离上一整拍 %.4f 拍",
+                                     point.timeSeconds, point.previousBeatOffset)
+    end
+end
+```
+
+节奏段、拍号、衔接类别和效果参数见[共用时间线字段](../beatmap-mcp-roadmap.md#时间线查询)。
+
+### 拍位换算与创建 Note
+
+在 `on_action` 中调用 `api.chart_resolve_beat({projectKey = key, measure = 16, beat = 2, subdivision = "1/16"})`。查询提交到后台，在后续用户动作通过 `api.project_media_status()` 领取，秒时间位于 `result.timeSeconds`。拍号和分拍的规则与 [MCP 工具](../beatmap-mcp-roadmap.md#定位拍位与写入-note) 一致。
+
+普通 Note 写入在用户动作中提交，直接返回 `operationId` 或 `error`。后续动作可以用 `api.chart_note_status({operationId = id})` 查询。它返回 `pending`、`succeeded`（附 `timeSeconds` 与 `lane`）或 `failed`（附 `message`）。
+
+```lua
+local chart = api.chart_context()
+if chart.error then return end
+local queued = api.chart_add_note({
+    chartId = chart.chartId,
+    generation = chart.generation,
+    lane = 0,
+    timeSeconds = 12.345678901234,
+})
+state.pending_note = queued.operationId
+```
+
+也可以用 `measure = 16, beat = 2, subdivision = "1/16"` 替换 `timeSeconds`。轨道从 0 开始。写入进入同一撤销栈，不会自动保存谱面。
+
+### 后台新建谱面
+
+在 `on_action` 调用 `api.chart_create({resourceKey = audioKey, name = "Expert", metadataFrom = chartKey, timelineFrom = chartKey})`，在后续动作通过 `api.project_media_status()` 领取结果。省略 `timelineFrom` 和 `bpm` 时自动测 BPM。该操作保存新文件并更新项目谱面列表，当前编辑标签、播放和选区保持原状态。结果与参数见 [MCP 后台新建谱面](../beatmap-mcp-roadmap.md#后台新建谱面)。
+
+## 读取项目资源、谱面设置与音频
+
+四个函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。
+
+| 函数 | 参数 |
+| --- | --- |
+| `api.project_resources()` | 无。返回项目文件和 `audioResources`。 |
+| `api.chart_settings({projectKey = key})` | 键来自 `api.project_charts()`。设置指向的单个歌曲资源是 `configuredMainAudio`，实际 BGM 主音轨和放置位置是 `mainAudioTracks`。 |
+| `api.audio_list_stems({resourceKey = key})` | 使用登记主音轨的 `resourceKey`。声部 ID 从返回的 `stems` 取得。 |
+| `api.audio_slice({resourceKey = key, startSeconds = from, endSeconds = to, stemIds = ids})` | `stemIds` 是从 1 开始的 Lua 字符串数组，省略时取原声。区间基于源时间，最长 30 秒。 |
+
+在后续的 `on_action` 调用 `api.project_media_status()`。无任务返回 `idle`，后台未完成返回 `running`。完成返回 `success` 或 `error`，带 `tool` 与 `result`。失败原因位于 `result.error`。音频切片成功时另外返回 `wav`，它是保留零字节的 Lua 字符串。领取完成结果会释放任务槽。插件可继续保存该表用于后续动作。
+
+```lua
+-- 第一次用户操作提交查询。master_key 来自项目资源或谱面设置。
+local submitted = api.audio_slice({
+    resourceKey = master_key, startSeconds = 10, endSeconds = 14,
+    stemIds = {"vocals"},
+})
+-- 后续用户操作领取；running 时可以稍后再次领取。
+local status = api.project_media_status()
+if status.state == "success" and status.tool == "audio_slice" then
+    local riff, sample_rate = status.wav:sub(1, 4), status.result.sampleRate
+end
+```
+
+
+## 委托主音轨声部分离
+
+桌面工具插件可通过 `api.audio_list_separation_models()` 读取预设，选定能输出所需声部的模型后，在 `on_action` 中调用 `api.audio_start_separation({resourceKey = key, modelId = "scnet", stemIds = {"bass", "drums"}})`。下一次用户动作调用 `api.project_media_status()`，在 `result.jobId` 取得已接受任务的 ID。
+
+通过 `api.audio_separation_status({jobId = id})` 发起一次状态查询，再通过 `api.project_media_status()` 领取。领取完成的状态查询结果会释放插件的短任务槽，长期部署与分离继续由编辑器管理。成功后按同一个主音轨键查询声部或切片。部署默认允许，可传 `deployIfMissing = false` 仅使用已有绑定。
+
+部署、分离进度和用户取消都在 MMM 主窗口。模型目录字段、任务阶段和终态见 [MCP 声部任务文档](../beatmap-mcp-roadmap.md#委托-mmm-部署模型并分离主音轨)。
+
+
+### 多级声部分离与缓存
+
+`api.audio_list_stems`、`api.audio_slice` 和 `api.audio_start_separation` 都接受可选的 `stemPath` 表。将父列表返回的 `branchKey` 逐级追加到从 1 开始的数组，可以在该节点继续分离或取样。用同一组 `resourceKey` 和 `stemPath` 调用 `api.audio_list_stem_caches` 查询该层缓存，再用列表返回的 `cacheKey` 调用 `api.audio_select_stem_cache`。所有操作的返回值都通过 `api.project_media_status()` 领取。切换后重新列出声部，子键与其父缓存的代次关联。

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -105,7 +106,7 @@ using json = nlohmann::json;
 /// - 子节点不允许继续嵌套 Polyline。
 ///
 /// Polyline 恢复分成三步：
-/// - 预扫描所有 sub_notes 的时间戳与轨道键，识别旧文件重复顶层节点；
+/// - 预扫描所有 sub_notes 的时间戳、轨道和稳定身份，识别旧文件重复顶层节点；
 /// - 先把 JSON 节点读入 TempSub 值数组，避免拥有容器扩容造成引用失效；
 /// - 根据批注或协作身份决定保留原结构，或执行零段清理与同类合并；
 /// - 确定最终结构后才向 NoteData 各拥有容器插入对象并建立折线引用。
@@ -708,9 +709,11 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
     // 第四阶段解析玩家物件及折线结构。
     auto noteIt = root.find("note");
     if ( noteIt != root.end() && noteIt->is_array() ) {
-        // 旧保存器可能把折线节点同时写进 sub_notes 和顶层 note。预扫描节点键，
-        // 后续基础物件分支用时间戳与轨道识别重复项。
-        std::set<std::pair<double, uint32_t>> subNoteKeys;
+        // 旧保存器可能把折线节点同时写进 sub_notes 和顶层 note。
+        // 几何只能作为没有身份的旧节点的回退；带独立 ID 的普通物件可以重合。
+        // 量化和复制不改变这个区分，存档重开也不能吞掉合法的独立物件。
+        std::map<std::pair<double, uint32_t>, std::set<std::string>>
+            subNoteKeys;
         // 第一遍只收集身份键，不构造模型或保存 JSON 引用。
         for ( const auto& nJson : *noteIt ) {
             if ( !nJson.is_object() ) continue;
@@ -719,14 +722,29 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
                 if ( subNotesIt != nJson.end() && subNotesIt->is_array() ) {
                     for ( const auto& snJson : *subNotesIt ) {
                         if ( !snJson.is_object() ) continue;
-                        // set 自动去重，同位置节点共享同一旧数据防御键。
-                        subNoteKeys.insert(
-                            { readMMMDouble(snJson, "timestamp", 0.0),
-                              readMMMU32(snJson, "track", 0) });
+                        // 同一位置可能存在多个折线的子段，任一完全匹配的身份
+                        // 都能识别旧保存器额外写入的顶层投影。
+                        subNoteKeys[{ readMMMDouble(snJson, "timestamp", 0.0),
+                                      readMMMU32(snJson, "track", 0) }]
+                            .insert(readMMMString(snJson, "collaboration_id"));
                     }
                 }
             }
         }
+
+        /// @brief 判断顶层基础物件是否只是嵌套折线节点的旧式副本。
+        /// @param item 顶层普通、长条或滑键的原始 JSON。
+        /// @return 位置相同且身份一致，或无身份的旧数据匹配位置时为真。
+        /// @note 两个不同 ID 的实体同刻同轨仍然独立；空 ID 沿用旧存档规则。
+        const auto isDuplicateChild = [&](const nlohmann::json& item) {
+            const auto found =
+                subNoteKeys.find({ readMMMDouble(item, "timestamp", 0.0),
+                                   readMMMU32(item, "track", 0) });
+            if ( found == subNoteKeys.end() ) return false;
+            // 现代存档稳定 ID 可区分独立根和子投影，不能用位置覆盖这种区分。
+            const auto id = readMMMString(item, "collaboration_id");
+            return id.empty() || found->second.contains(id);
+        };
 
         // 第二遍才构造拥有对象；未知 type 按普通 Note 兼容处理。
         for ( const auto& nJson : *noteIt ) {
@@ -1006,11 +1024,8 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
                     }
                 }
             } else if ( type == "hold" ) {
-                // 命中预扫描键的旧版重复 Hold 已随所属折线恢复，跳过顶层副本。
-                if ( subNoteKeys.count({ readMMMDouble(nJson, "timestamp", 0.0),
-                                         readMMMU32(nJson, "track", 0) }) ) {
-                    continue;
-                }
+                // 已识别的旧版重复 Hold 已随所属折线恢复，跳过顶层副本。
+                if ( isDuplicateChild(nJson) ) continue;
                 // 非重复 Hold 进入拥有容器并加载全部正交属性。
                 Hold& h       = beatMap.m_noteData.holds.emplace_back();
                 h.m_type      = NoteType::HOLD;
@@ -1022,11 +1037,8 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
                 loadNoteAnnotation(h, nJson);
                 loadNoteCollaborationIdentity(h, nJson);
             } else if ( type == "flick" ) {
-                // 命中预扫描键的旧版重复 Flick 不再构造顶层副本。
-                if ( subNoteKeys.count({ readMMMDouble(nJson, "timestamp", 0.0),
-                                         readMMMU32(nJson, "track", 0) }) ) {
-                    continue;
-                }
+                // 已识别的旧版重复 Flick 不再构造顶层副本。
+                if ( isDuplicateChild(nJson) ) continue;
                 // 非重复 Flick 保存时间、轨道和离散目标轨偏移。
                 Flick& f      = beatMap.m_noteData.flicks.emplace_back();
                 f.m_type      = NoteType::FLICK;
@@ -1039,10 +1051,7 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
                 loadNoteCollaborationIdentity(f, nJson);
             } else {
                 // 未知 type 按普通 Note 兼容；旧版重复键仍优先跳过。
-                if ( subNoteKeys.count({ readMMMDouble(nJson, "timestamp", 0.0),
-                                         readMMMU32(nJson, "track", 0) }) ) {
-                    continue;
-                }
+                if ( isDuplicateChild(nJson) ) continue;
                 // 普通 Note 只需公共字段、采样、元数据、批注和身份。
                 Note& n       = beatMap.m_noteData.notes.emplace_back();
                 n.m_type      = NoteType::NOTE;

@@ -20,6 +20,8 @@
 #include "log/colorful-log.h"
 #include "logic/BeatmapLoadDiagnosticPublisher.h"
 #include "logic/BmsPackageExportService.h"
+#include "logic/ChartEditService.h"
+#include "logic/ChartNoteService.h"
 #include "logic/EditorEngine.h"
 #include "logic/ImdPackageExportService.h"
 #include "logic/MalodyPackageCompatibility.h"
@@ -3341,6 +3343,14 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdSelectAll> ) {
                     m_interaction->handleCommand(arg);
                 }
+                // 外部 Note 与用户动作同序入队，在此生成标准撤销记录。
+                else if constexpr ( std::is_same_v<T, CmdInsertChartNote> ) {
+                    applyChartNote(*m_ctx, arg);
+                } else if constexpr ( std::is_same_v<T, CmdApplyChartEdit> ) {
+                    // 整批复核与一个历史动作在同一会话命令中完成。
+                    applyChartEdit(
+                        *m_ctx, arg, isCollaborationClipboardIsolated());
+                }
                 // ActionController 管理可撤销的数据变更及剪贴板事务。
                 else if constexpr (
                     std::is_same_v<T, CmdUndo> || std::is_same_v<T, CmdRedo> ||
@@ -3405,6 +3415,8 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdUpdateBgmTrackCount> ||
                     std::is_same_v<T, CmdUpdateDraftTrackCount> ||
                     std::is_same_v<T, CmdPaste> ||
+                    std::is_same_v<T, CmdInsertChartNote> ||
+                    std::is_same_v<T, CmdApplyChartEdit> ||
                     std::is_same_v<T, CmdDeleteSelected> ||
                     std::is_same_v<T, CmdRemoveComposeLessonNote> ||
                     std::is_same_v<T, CmdMirrorSelected> ||
@@ -4186,6 +4198,9 @@ bool BeatmapSession::Persistence::beginAsyncBeatmapSave(
 /// 会话路径、安装后台计算的文件哈希、校验动作修订、迁移项目及草稿路径，最后
 /// 保存项目清单。失败只恢复启动前已经存在的元数据尾随请求，不覆盖任务期间新建
 /// 的请求。
+/// @details 同路径保存也可能改变项目的草稿侧车，例如复合编辑修改了草稿轨宽。
+/// 当前会话修订已写出时，把匹配的项目快照交给已有后台写入队列。
+/// 这条路径不在轮询保存结果时等待第二次磁盘写入。
 ///
 /// 工作线程已经独立发布文件结果和结束进度，这里不重复发布 UI 事件。该安排保证
 /// 会话在任务完成前被关闭时气泡仍能结束，同时被关闭对象也不会再参与项目提交。
@@ -4223,8 +4238,8 @@ void BeatmapSession::Persistence::finalizeAsyncBeatmapSave(
         m_savedBeatmapFileHashes.erase(hashKey);
     }
     // 保存期间有新编辑时保留脏状态；旧快照成功不能替后续内容背书。
-    static_cast<void>(
-        context.actionStack.markSavedIfUnchanged(operation->actionRevision));
+    const bool savedCurrentRevision =
+        context.actionStack.markSavedIfUnchanged(operation->actionRevision);
     if ( operation->oldPath != operation->storedSavePath ) {
         EditorEngine::instance().updateBeatmapFilePathInProject(
             operation->oldPath, operation->storedSavePath);
@@ -4240,6 +4255,13 @@ void BeatmapSession::Persistence::finalizeAsyncBeatmapSave(
     if ( projectMetadataChanged ) {
         // 路径同步入口已自行保存结构变化；这里只补交随后发生的名称更新。
         EditorEngine::instance().saveProject();
+    } else if ( savedCurrentRevision && !context.collaborationProject &&
+                context.m_draftLaneGroupRevision != 0 &&
+                operation->oldPath == operation->storedSavePath ) {
+        // 草稿数据位于项目侧车，谱面路径和目录名称不变也可能有新的轨数或物件。
+        // 旧保存完成时不代替新历史提交侧车，避免落盘的谱面键数与后续草稿状态混用。
+        // 复用已记录的工作区，只补交当前工程侧车，保留工作区既有保存时机。
+        ProjectController::instance().queueDirectorySave();
     }
 }
 

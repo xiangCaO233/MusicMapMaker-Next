@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace MMM
@@ -54,6 +55,15 @@ public:
     /// @return 新建谱面的处理结果。
     CreateBeatmapResult createBeatmap(Project&                project,
                                       const CmdCreateBeatmap& cmd) const;
+
+    /// @brief 使用调用方已冻结的默认作者创建谱面，供后台事务使用。
+    /// @param project 已串行化的当前项目。
+    /// @param cmd 新建谱面命令。
+    /// @param defaultCreator 作者缺省时的值。空值允许保存未署名谱面。
+    /// @return 与普通创建路径相同的持久化结果。
+    CreateBeatmapResult createBeatmap(Project&                project,
+                                      const CmdCreateBeatmap& cmd,
+                                      std::string_view defaultCreator) const;
 
     /// @brief 导入音频文件并登记到项目资源列表。
     /// @param project 当前打开的项目。

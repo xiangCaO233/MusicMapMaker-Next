@@ -154,9 +154,17 @@ float measureSettingsTabLabelWidth(Event::SettingsTab     tab,
     case Event::SettingsTab::Software: {
         // 软件页标签最多，覆盖外观、保存、自动任务、时间与同步配置。
         // 数组顺序按页面分组排列，便于与 SoftwareTab 的控件清单人工核对。
-        const std::array<const char*, 49> labels{
+        const std::array labels{
             TR_CACHE("ui.settings.software.professional_mode").data(),
             TR_CACHE("ui.settings.software.show_update_on_startup").data(),
+#ifndef __ANDROID__
+            // 即使未启用服务也测量连接行，启停不会推移其他设置的值列。
+            // 只测量稳定的左列名称，当前地址和临时状态不会影响宽度缓存。
+            // Android 不展示本机服务，也不应计入这些名称。
+            TR_CACHE("ui.settings.software.mcp.enabled").data(),
+            TR_CACHE("ui.settings.software.mcp.address").data(),
+            TR_CACHE("ui.settings.software.mcp.status").data(),
+#endif
             TR_CACHE("ui.settings.software.language").data(),
             TR_CACHE("ui.settings.shortcut.interaction_profile").data(),
             TR_CACHE("ui.settings.software.default_creator").data(),
@@ -737,7 +745,7 @@ SettingsView::LayoutMetricsCache SettingsView::buildLayoutMetrics(
     const float categorySize    = std::floor(sidebarBaseW * scale);
     const float categorySpacing = std::floor(snapshot.itemSpacing * scale);
     const float categoryHeight  = std::floor(8.0f * scale) * 2.0f +
-                                 categorySize * 8.0f + categorySpacing * 7.0f;
+                                  categorySize * 8.0f + categorySpacing * 7.0f;
 
     // 标签列额外留出间隔，使文字与右侧控件不贴合。
     cache.tabLabelWidth =
@@ -1170,9 +1178,9 @@ void SettingsView::drawContent()
                 // 标签在分隔线右侧留出固定缩放 padding，并垂直居中。
                 ImVec2 labelSize       = ImGui::CalcTextSize(label.c_str());
                 float  textLeftPadding = std::floor(8.0f * dpiScale);
-                ImVec2 labelPos        = { sepX + textLeftPadding,
-                                           rect.y +
-                                               (rect.height - labelSize.y) * 0.5f };
+                ImVec2 labelPos = { sepX + textLeftPadding,
+                                    rect.y +
+                                        (rect.height - labelSize.y) * 0.5f };
                 ImGui::GetWindowDrawList()->AddText(
                     menuFont,
                     ImGui::GetFontSize(),

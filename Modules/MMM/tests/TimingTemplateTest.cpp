@@ -134,7 +134,9 @@ bool testCurvesAndStorage()
     curve.m_interpolation->m_curve    = MMM::TimingCurve::Bezier;
     curve.m_metadata.timing_properties[MMM::TimingMetadataType::OSU]["volume"] =
         "42";
-    const std::vector curves{ curve };
+    // STOP 是零长度时间点，等待秒数不随来源和目标的拍长缩放。
+    // 与真实曲线一起往返导出定义，可检测原生读取器漏掉某一效果的回归。
+    const std::vector curves{ curve, point(3, MMM::TimingEffect::STOP, .25) };
     const std::vector source{ point(0, MMM::TimingEffect::BPM, 120) };
     auto              saved =
         MMM::makeTimingTemplate(curves, 0, MMM::TimingVariable::Beat, source);
@@ -143,7 +145,7 @@ bool testCurvesAndStorage()
     nlohmann::json serialized = *saved;
     auto           loaded     = MMM::readTimingTemplate(
         nlohmann::json::parse(serialized.dump(), nullptr, false));
-    ok &= check(loaded && loaded->m_points.size() == 1 &&
+    ok &= check(loaded && loaded->m_points.size() == 2 &&
                     loaded->m_points[0].m_timing.m_interpolation &&
                     loaded->m_points[0].m_timing.m_metadata.timing_properties ==
                         curve.m_metadata.timing_properties,
@@ -161,6 +163,12 @@ bool testCurvesAndStorage()
         placed && near((*placed)[0].m_interpolation->m_duration, .5) &&
             (*placed)[0].m_interpolation->m_curve == MMM::TimingCurve::Bezier,
         "beat template rescales segment range");
+    // STOP 落点按拍轴换算，效果值仍是来源定义的四分之一秒。
+    ok &= check(placed &&
+                    (*placed)[1].m_timingEffect == MMM::TimingEffect::STOP &&
+                    near((*placed)[1].m_timestamp, 4500) &&
+                    near((*placed)[1].m_timingEffectParameter, .25),
+                "STOP survives template export, import, and beat placement");
     // 保存的是定义而非运行时缓存；损坏字段不能回退成别的类型。
     // 分别从有效数据构造每个坏例，确保拒绝原因不依赖先前污染。
     // 这些坏例仍是合法 JSON，不能仅靠 JSON 语法错误拒绝。

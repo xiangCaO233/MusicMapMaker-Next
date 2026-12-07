@@ -48,6 +48,17 @@ add_library(
   src/logic/MczAudioOriginAlignment.cpp
   # 注册表管理会话与渲染同步身份，项目服务管理目录、资源和保存命令。
   src/logic/SessionRegistry.cpp
+  src/logic/ChartReadService.cpp
+  # Note 提交、拍号定位和回执共用一份编辑器领域服务。
+  src/logic/ChartNoteService.cpp
+  # 批次计划由显式 MCP 请求产生，复用会话历史原子应用。
+  src/logic/ChartEditService.cpp
+  # 新建谱面的后台准备逻辑独立于向导窗口和命令路由。
+  src/logic/ChartCreationService.cpp
+  src/logic/ProjectChartCatalog.cpp
+  # 媒体只读服务由 MCP 和 Lua 共用，音频解码独立于目录和元数据投影。
+  src/logic/ProjectMediaService.cpp
+  src/logic/ProjectAudioRead.cpp
   src/logic/RenderSyncRegistry.cpp
   src/logic/ProjectDirectoryScanner.cpp
   # 目录扫描和目录变更过滤分别登记，不能只链接其中一个替代完整项目刷新。

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -64,6 +66,32 @@ readStemPlaybackCache(const std::string& filePath);
 [[nodiscard]] std::filesystem::path storeStemPlaybackResult(
     const StemSourceIdentity& identity, std::span<const std::string> files,
     const StemPlaybackMix& mix, std::stop_token stop = {});
+
+/// @brief 从新一代已保存的 WAV 建立子来源，并恢复各层分离结果。
+/// @warning 文件与解码操作。只在构造未发布的快照时调用，禁止实时访问磁盘。
+void attachStemPlaybackBranches(StemPlaybackMix& mix,
+                                ice::ThreadPool& decodePool);
+
+/// @brief 已解析的原曲或某一代次的声部输入。
+struct StemPlaybackTarget {
+    /// @brief 实际源 WAV 或原曲，来自已授权的根或父快照。
+    std::string path;
+    /// @brief 持有对应源对象，允许后台读取、分离或切换缓存。
+    std::shared_ptr<StemPlaybackSource> source;
+    /// @brief 按根到直接父级排列，提交任务时冻结分支所依附的缓存。
+    std::vector<std::shared_ptr<StemPlaybackSource>> parents;
+};
+
+/// @brief 从已校验的主音轨逐级匹配父代次发出的子键。
+/// @warning 低频后台入口。可恢复磁盘缓存，解码池必须和调用线程分离。
+[[nodiscard]] std::optional<StemPlaybackTarget> findStemPlaybackTarget(
+    const std::string& root, std::span<const std::string> keys,
+    ice::ThreadPool& decodePool);
+
+/// @brief 锁住目标祖先并复核各指针仍为其活动子级；目标自身由具体事务锁定。
+/// @warning 后台调用。锁定始终按根到叶的顺序，不等待竞争或被切换的祖先。
+[[nodiscard]] std::optional<std::vector<std::unique_lock<std::mutex>>>
+tryLockStemPlaybackAncestors(const StemPlaybackTarget& target);
 
 /// @brief 加载同一源版本已保存的分轨与调音台，无有效产物则返回空。
 /// @warning 后台文件与解码任务；decodePool 必须与执行本函数的池分离。

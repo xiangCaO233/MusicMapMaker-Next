@@ -598,6 +598,24 @@ struct CmdPaste {
     std::optional<double> m_targetTime;
 };
 
+/// @brief 外部 Note 请求只在服务和会话执行文件中展开。
+struct ChartNoteJob;
+
+/// @brief 将一次显式创建移交给目标会话的撤销事务。
+struct CmdInsertChartNote {
+    /// @brief 请求生命周期与排队命令一致；丢弃时关闭未完成回执。
+    std::shared_ptr<ChartNoteJob> m_job;
+};
+
+/// @brief 外部编辑计划及其执行回执在逻辑模块内定义。
+struct ChartEditJob;
+
+/// @brief 把已预览的 Note/Hold 变更交给会话，一次生成整批撤销项。
+struct CmdApplyChartEdit {
+    /// @brief 排队期间保活计划与回执，命令丢弃时结束未完成回执。
+    std::shared_ptr<ChartEditJob> m_job;
+};
+
 /**
  * @brief 剪切指令
  */

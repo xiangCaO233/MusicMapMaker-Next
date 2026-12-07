@@ -8,6 +8,7 @@
 #include "config/VisualConfig.h"
 #include "config/skin/SkinConfig.h"
 #include "config/visual/InteractionHitboxConfig.h"
+#include "logic/ChartViewportState.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/ecs/system/BackgroundRenderSystem.h"
 #include "logic/ecs/system/CanvasComponentRenderSystem.h"
@@ -23,7 +24,9 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "logic/ecs/system/HitFXSystem.h"
 
@@ -336,7 +339,7 @@ void NoteRenderSystem::generateSnapshot(
     int32_t trackCount, int32_t bgmTrackCount, int32_t draftTrackCount,
     const Config::EditorConfigView& config, float mainViewportHeight,
     HitFXSystem* hitFXSystem, float previewAreaRatio,
-    const ScrollCache* viewportCache)
+    const ScrollCache* viewportCache, ChartViewportState* chartViewport)
 {
     // 相机 ID 决定视图职责，不根据视口尺寸猜测主画布。
     // 多个主画布会话都应走相同的主画布分支。
@@ -472,6 +475,11 @@ void NoteRenderSystem::generateSnapshot(
     // 基础二维视口先作为兼容范围，只有主画布能添加透视可见的额外区域。
     // 辅助预览不能继承主摄像机配置，否则缩略图也会错误增加横向候选。
     batcher.m_viewRightX = viewportWidth;
+    // 可见区取谱面轨道的投影。普通二维画布后续直接用轨道裁剪区域。
+    // 透视剪裁输出仅依赖当前帧矩阵和已知轨道平面，不独立读取 UI 状态。
+    std::optional<std::pair<float, float>> observedTrackY;
+    // 透视视锥无交集与普通二维画布分开记录，不能回退到正视范围。
+    bool observation = false;
     if ( isMainCanvas ) {
         // 全部视口均使用本次传入的有效布局。范围、厚度补偿和 GPU 投影
         // 必须保持相同的观察参数，独立相机不会缓存或读取主视图的姿态。
@@ -532,6 +540,21 @@ void NoteRenderSystem::generateSnapshot(
                           100.0F
                     : 0.0F
             };
+            // 只有前台原始画布需要公开查询范围；其它相机无需额外平面裁剪。
+            if ( chartViewport ) {
+                observation = true;
+                // 只把真实轨道平面投影到视口，查询时间边界不引入渲染候选余量。
+                if ( const auto bounds =
+                         Common::Render::canvasPlaneVisibleBounds(
+                             matrix,
+                             { content.leftX,
+                               viewportHeight * (visual.trackLayout.top -
+                                                 batcher.m_cameraExtension),
+                               content.rightX,
+                               viewportHeight * 1.5F }) ) {
+                    observedTrackY.emplace(bounds->m_top, bounds->m_bottom);
+                }
+            }
             // 包含贴图边缘与效果的余量，避免中心在视锥外但图元仍有可见像素。
             // 余量仅影响候选，实际区域边框、轨宽和本体坐标始终保留原始数值。
             // 不能把整个二维画布按相机距离缩小来换取更多显示内容。
@@ -1009,6 +1032,33 @@ void NoteRenderSystem::generateSnapshot(
                                       singleTrackW,
                                       renderScaleY,
                                       noteLaneProjectionPtr);
+        // 发布点在物件已完成该相机筛选之后，范围和候选属于同一渲染轮次。
+        if ( chartViewport && (!observation || observedTrackY) &&
+             bottomY > topY && std::abs(renderScaleY) > 1e-6F ) {
+            // 使用绘制时同一判定线、动画缩放与滚动锚点。透视窗口用裁剪后的源平面。
+            // 二维源与屏幕共用朝下的 Y 轴，布局可以超出屏幕，先夹取。
+            const float top    = observedTrackY
+                                     ? std::max(topY, observedTrackY->first)
+                                     : std::max(0.0F, topY);
+            const float bottom = observedTrackY
+                                     ? std::min(bottomY, observedTrackY->second)
+                                     : std::min(viewportHeight, bottomY);
+            // 逆变换与物件绘制采用同样的卷轴位置基准，滚速动画已包含在缓存。
+            const double anchor = cache->getVisualAnchorAbsY(renderTime);
+            // 发布未缩放的空间边界，暂停或播放期间都保留当帧的几何。
+            // 卷轴反查可能扫描多个分段，只在工具实际调用时进行。
+            const double first = cache->toUnscaledAbsY(
+                anchor + (judgmentLineY - bottom) / renderScaleY);
+            const double last = cache->toUnscaledAbsY(
+                anchor + (judgmentLineY - top) / renderScaleY);
+            // 无有效高度或异常位置时不发布窗口，让调用方识别无视野。
+            if ( top < bottom && std::isfinite(first) && std::isfinite(last) )
+                chartViewport->m_window.emplace(
+                    first, last, cache->getRevision());
+            // 候选已经为本相机生成；交换容量，避免额外逐物件复制。
+            // 该暂存容器不随渲染数据传给 UI 消费者，交换后不会影响绘制。
+            chartViewport->m_candidates.swap(snapshot->noteQueryScratch);
+        }
         if ( isMainCanvas ) {
             const auto laneProjection = calculateCanvasLaneProjection(
                 viewportWidth,

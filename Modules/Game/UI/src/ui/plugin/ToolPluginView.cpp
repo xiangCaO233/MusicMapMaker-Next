@@ -1,4 +1,5 @@
 #include "ui/plugin/ToolPluginView.h"
+#include "ChartReadLua.h"
 
 // 工具插件的调用边界分成三层：
 // 1. 加载期执行入口 Lua，校验清单并构造首份控件快照；
@@ -860,6 +861,8 @@ struct ToolPluginView::Impl {
         // 每个文件或模型操作再次检查 actionActive，阻止 build 阶段滥用。
         // 返回的错误使用字符串或含 error 的表，脚本无需依赖 C++ 异常。
         plugin.api = plugin.lua.create_table();
+        bindChartReadLua(plugin.api, plugin.lua, plugin.actionActive);
+        bindProjectMediaLua(plugin.api, plugin.lua, plugin.actionActive);
         plugin.api.set_function(
             "beatmap_read", [&plugin](const std::string& path) {
                 // 读取是一项显式动作，避免恶意 build 在每次控件重建时扫描磁盘。

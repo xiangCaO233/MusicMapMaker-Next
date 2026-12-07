@@ -15,6 +15,16 @@
     {
       "tab": "Software",
       "section": "ui.settings.software.general",
+      "label": "ui.settings.software.mcp.enabled",
+      "fields": [
+        "ui.settings.software.mcp.enabled_hint"
+      ],
+      "keywords": "mcpEnabled Streamable HTTP LLM",
+      "aliases": "启用本机 MCP 模型客户端 连接地址 Enable Local MCP Model Context Protocol"
+    },
+    {
+      "tab": "Software",
+      "section": "ui.settings.software.general",
       "label": "ui.settings.software.language",
       "fields": [],
       "keywords": "software.language language",

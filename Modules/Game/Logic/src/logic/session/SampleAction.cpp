@@ -3,7 +3,6 @@
 #include "config/skin/translation/Translation.h"
 #include "log/colorful-log.h"
 #include "logic/ecs/components/InteractionComponent.h"
-#include "logic/ecs/components/NoteComponent.h"
 #include "logic/session/NoteIdentity.h"
 #include "logic/session/SelectionState.h"
 #include "logic/session/context/SessionContext.h"
@@ -296,32 +295,18 @@ std::string BatchSampleAction::getName() const
     return fmt::format("{}: {}", m_name, m_entries.size());
 }
 
-/// @brief 应用玩家轨道宽度，同时迁移草稿坐标和已记录的样本绝对轨道。
+/// @brief 应用玩家轨道宽度，同时迁移已记录的样本绝对轨道。
 /// @param ctx 动作所属会话。
 /// @param trackCount 已由调用方验证的目标玩家轨道数。
 /// @param useAfterTrack 选择样本迁移记录中的后态或前态。
 /// @pre 目标宽度及迁移表应由命令构造方校验；这里不截断或删除越界正式音符。
-/// @warning 轨道布局编辑路径，遍历音符与子节点，不用于普通 update。
+/// @details 草稿以独立的负轨道编号表示，玩家轨数变化无需移动或重新保存草稿。
+/// @warning 轨道布局编辑路径，仅遍历迁移表，不用于普通 update。
 void TrackCountAction::apply(SessionContext& ctx, std::int32_t trackCount,
                              bool useAfterTrack)
 {
-    // 草稿坐标编码依赖玩家区宽度，先保留旧宽度再换算到新编码。
-    const std::int32_t previousTrackCount = ctx.trackCount;
-    // 此处读取实际会话宽度，草稿编码差量必须基于应用前的布局。
-    auto noteView = ctx.noteRegistry.view<NoteComponent>();
-    for ( const auto entity : noteView ) {
-        auto& note = noteView.get<NoteComponent>(entity);
-        if ( !note.m_isDraft ) continue;
-        // 正式音符轨道不迁移；草稿根节点和子节点需使用同一个宽度差。
-        note.m_trackIndex = note.m_trackIndex + previousTrackCount - trackCount;
-        for ( auto& subNote : note.m_subNotes ) {
-            // 子节点使用绝对编码轨道而非根节点相对位移，需要逐个同步换算。
-            subNote.trackIndex =
-                subNote.trackIndex + previousTrackCount - trackCount;
-        }
-    }
+    // 草稿的负轨以草稿区右侧为原点。只有 BGM 绝对轨叠加玩家区宽度。
     ctx.trackCount = trackCount;
-    // 草稿已完成旧宽度换算后才发布新宽度，避免同一轮使用混合坐标基准。
     if ( ctx.currentBeatmap ) {
         // 会话布局立即生效，模型存在时同步元数据，保证后续保存使用新宽度。
         ctx.currentBeatmap->m_baseMapMetadata.track_count = trackCount;
@@ -336,11 +321,10 @@ void TrackCountAction::apply(SessionContext& ctx, std::int32_t trackCount,
         // 使用构造动作时记录的绝对轨道，避免多次撤销重做累加位移误差。
         sample.m_track = useAfterTrack ? change.afterTrack : change.beforeTrack;
     }
-    // 布局影响几何与排序，草稿和样本分别标记回写，不在这里全量重建。
-    ctx.isTransformDirty      = true;
-    ctx.isNoteOrderDirty      = true;
-    ctx.m_needsDraftNotesSync = true;
-    ctx.m_needsSamplesSync    = true;
+    // 玩家区宽度变化参与音频时间线的布局解释，仍由会话统一同步采样。
+    ctx.isTransformDirty   = true;
+    ctx.isNoteOrderDirty   = true;
+    ctx.m_needsSamplesSync = true;
 }
 
 /// @brief 首次提交玩家轨道变化并记录诊断日志。

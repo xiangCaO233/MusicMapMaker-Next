@@ -5,6 +5,7 @@
 #include "log/colorful-log.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/ecs/system/ScrollCache.h"
+#include "logic/session/TimelineSpeedCompensation.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/timing/TimingInterpolation.h"
@@ -17,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -1233,6 +1235,130 @@ bool testMeasuredBpmReplacementRequiresReference()
            registry.view<MMM::Logic::TimelineComponent>().size() == 3;
 }
 
+/// @brief 用实际 ScrollCache 验证范围内等速和范围外的原节奏恢复。
+/// @details 曲线尾刚好接到起点；后续依次覆盖反向、Malody 继承、普通红线
+/// 重置、停止以及终点补点。中段 Jump 用来验证累计位置而不仅是当前速度。
+/// @note 不通过原公式反推预期像素；用同一个真实缓存分别重建编辑前后状态。
+/// @note 无需 UI、磁盘或外部音源；会话自己的历史栈完成组件恢复。
+/// @return 计划拒绝路径无写入，成功路径维持速度及积分，撤销恢复实体数。
+bool testRangedBpmCompensation()
+{
+    using MMM::TimingEffect;
+    using namespace MMM::Logic;
+    SessionContext context;
+    context.currentBeatmap = std::make_shared<MMM::BeatMap>();
+    // 与目标 BPM 不同的固定基准，防止基准跟着变动时表面上仍保持同一倍率。
+    // map_length 覆盖全部样点，并使结束边界独立于谱面尾。
+    context.currentBeatmap->m_baseMapMetadata.preference_bpm = 120.0;
+    context.currentBeatmap->m_baseMapMetadata.map_length     = 8.0;
+    auto&      registry = context.timelineRegistry;
+    const auto add      = [&](double       time,
+                              TimingEffect effect,
+                              double       value) -> TimelineComponent& {
+        // 注册表会决定同刻事件次序；用真实实体构建与缓存一致的输入。
+        return registry.emplace<TimelineComponent>(
+            registry.create(), time, effect, value);
+    };
+    // 第一条红线的尾值 150 与段首 120 不同，能够识别错误的起点继承。
+    // 曲线在新范围左端正好结束，不能被当作交叠或让虚拟尾覆盖新的红线。
+    // 左端后的采样涵盖红线再次变化之前的区间，能检测缺少起点补偿。
+    auto& initial    = add(0.0, TimingEffect::BPM, 120.0);
+    auto& curve      = initial.m_interpolation.emplace();
+    curve.m_duration = 1.0;
+    curve.m_endValue = 150.0;
+    // 原速取目标开始前的有效倍率，不能默认为 1。
+    add(.5, TimingEffect::SCROLL, 1.25);
+    // 反向段上的位移脉冲必须按负速度积分。
+    // 放在两条红绿线之间，避免同时测试不同类型同刻触发顺序。
+    add(2.0, TimingEffect::SCROLL, -2.0);
+    add(2.5, TimingEffect::JUMP, 75.0);
+    auto& inherited = add(3.0, TimingEffect::BPM, 240.0);
+    // 格式域的存在本身决定继承行为，不读取具体扩展字段的文本。
+    // 这个红线改值以后仍须保留其来源属性。
+    inherited.m_metadata
+        .timing_properties[MMM::TimingMetadataType::MALODY]["probe"] = "keep";
+    add(4.0, TimingEffect::BPM, 60.0);
+    // 普通红线将负速复位，再用显式零值形成独立停滚段。
+    // 恢复端点前的 1.5 是生效倍率，需要在新恢复红线后补回。
+    add(4.5, TimingEffect::SCROLL, 0.0);
+    add(5.25, TimingEffect::SCROLL, 1.5);
+    // 终点之后有另一条未触及的普通红线，确保原来的后续变化仍能重置。
+    // 6 秒没有原事件，必须确实产生恢复边界，不能借 7 秒的普通红线掩盖错误。
+    add(7.0, TimingEffect::BPM, 100.0);
+    // 与运行时使用同一个遍历顺序；复制组件不会标脏或预留实体槽。
+    const auto view          = registry.view<const TimelineComponent>();
+    const auto originalCount = view.size();
+    std::vector<SpeedTimingPoint> baseline;
+    for ( const auto entity : view ) {
+        const auto& point = view.get<const TimelineComponent>(entity);
+        // 与 MCP 捕获一致，Jump 留在运行时但不参与基础速度规划。
+        if ( point.m_effect == TimingEffect::BPM ||
+             point.m_effect == TimingEffect::SCROLL )
+            baseline.push_back({ entity, point });
+    }
+    // 范围跨越曲线时整批拒绝；预算不足也不能留下部分补偿。
+    // 有意给后一例保留合法区间，只减少展开名额，区分两类拒绝的原因。
+    // 第一例覆盖红线曲线内部；同一曲线仅在下一次合法规划中作为起点前态。
+    if ( planBpmRangeWithScrollCompensation(baseline, .5, 6, 180, 120, 128) ||
+         planBpmRangeWithScrollCompensation(baseline, 1, 6, 180, 120, 2) )
+        return false;
+    // 正常规划仍不在会话中留下注入点；下面通过动作写入预览的内容。
+    auto planned =
+        planBpmRangeWithScrollCompensation(baseline, 1, 6, 180, 120, 128);
+    if ( !planned || planned->empty() || view.size() != originalCount )
+        return false;
+    MMM::Config::EditorConfig config;
+    // 线性映射会掩盖任何作用于基础速度的错误，必须在非线性模式下比较。
+    config.visual.enableLinearScrollMapping = false;
+    System::ScrollCache cache;
+    const auto          refresh = [&] {
+        // 强制从权威事件重建。否则可能在提交后读取编辑前的缓存而得到假阳性。
+        cache.rebuild(registry, config, context.currentBeatmap.get());
+    };
+    refresh();
+    // 在曲线内部、起止点、反向、停滚和恢复后的区间连续观测实际积分。
+    // 相同速度但不同 Jump 位移会让绝对位置断言失败。
+    const std::array times{ .25, 1.0, 1.3, 2.2, 2.6, 3.5,
+                            4.1, 4.8, 5.9, 6.0, 6.5, 7.5 };
+    const auto       measure = [&] {
+        // 两个观测量从相同运行时快照读取，保证时间点和积分状态一致。
+        std::array<std::pair<double, double>, times.size()> values;
+        for ( std::size_t i = 0; i < times.size(); ++i )
+            values[i] = { cache.getSpeedAt(times[i]),
+                          cache.getUnscaledRawAbsY(times[i]) };
+        return values;
+    };
+    // 保存基线之后才执行动作，测量器始终访问同一个会话。
+    const auto before  = measure();
+    const auto matches = [&] {
+        refresh();
+        const auto after = measure();
+        // 逐点比较而非取平均，避免前后的速度误差或正反向位移相抵。
+        for ( std::size_t i = 0; i < times.size(); ++i ) {
+            if ( !near(before[i].first, after[i].first) ||
+                 !near(before[i].second, after[i].second) ) {
+                XERROR("Ranged BPM compensation changed scroll mapping at {}",
+                       times[i]);
+                return false;
+            }
+        }
+        return true;
+    };
+    // 通过正常动作栈执行，复核撤销会移除所有恢复点和补偿点。
+    context.actionStack.pushAndExecute(
+        std::make_unique<BatchTimelineAction>(std::move(*planned), "range bpm"),
+        context);
+    // 自动新增的多条红绿线要与原地更新共同进入同一历史记录。
+    // 数值相同也可能来自误写参考值，所以单独核对谱面元数据。
+    if ( !matches() || context.actionStack.getUndoStackSize() != 1 ||
+         context.currentBeatmap->m_baseMapMetadata.preference_bpm != 120.0 )
+        return false;
+    context.actionStack.undo(context);
+    // 回退后重新取速度和积分，并检查自动补入的实体都已移除。
+    // 重建后的积分位置必须与首次观测一致，不能仅靠实体数判断撤销成功。
+    return matches() && view.size() == originalCount;
+}
+
 }  // namespace
 
 /// @brief 运行批量 Timeline 创建元数据测试。
@@ -1253,6 +1379,7 @@ int main()
                    testSelectedBpmKeepSpeedBatch() &&
                    testSelectedBpmKeepSpeedBoundaries() &&
                    testMeasuredBpmReplacementKeepsVisualSpeed() &&
+                   testRangedBpmCompensation() &&
                    testMeasuredBpmReplacementRequiresReference() &&
                    testNegativeBpmMutationsAreRejected() &&
                    testNonUndoableDirtyState()

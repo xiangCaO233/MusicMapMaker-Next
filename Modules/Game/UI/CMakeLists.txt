@@ -111,6 +111,11 @@ add_library(
   # 声明式 Lua 工具插件只在加载与用户动作时执行脚本。
   # 普通 UI 帧由 C++ 读取缓存控件，不调用脚本或文件系统。
   src/ui/plugin/ToolPluginView.cpp
+  src/ui/plugin/ChartReadLua.cpp
+  # 两种自动化入口复用既有 BPM 检测，但不会接管已打开的测量工具。
+  src/ui/plugin/ChartCreationAutomation.cpp
+  # 媒体只读任务在线程池中执行，Lua 表只在对应虚拟机线程构造。
+  src/ui/plugin/ProjectMediaLua.cpp
   # 工程拖放入口和欢迎页打开动作。
   src/ui/project/ProjectDropRouter.cpp
   src/ui/imgui/menu/actions/help/OpenWelcomeAction.cpp
@@ -264,6 +269,8 @@ add_library(
   src/ui/imgui/manager/SettingsView_ShortcutTab.cpp
   src/ui/imgui/manager/SettingsView_SkinPackage.cpp
   src/ui/imgui/manager/SettingsView_SoftwareTab.cpp
+  # 本机 MCP 设置只消费组合根发布的连接状态。
+  src/ui/imgui/manager/McpConnectionSettings.cpp
   src/ui/imgui/manager/SettingsView_Tabs.cpp
   src/ui/imgui/manager/SettingsView_VisualTab.cpp
   src/ui/imgui/manager/ToolbarView.cpp
@@ -277,6 +284,8 @@ add_library(
   src/ui/imgui/audio/StemModelCatalog.cpp
   src/ui/imgui/audio/StemResourceSampler.cpp
   src/ui/imgui/audio/StemSeparationJob.cpp
+  # 桌面提供 MCP/Lua 声部作业，移动端通过平台条件排除实现。
+  src/ui/imgui/audio/StemAutomation.cpp
   src/ui/imgui/audio/ProjectAudioPreviewControls.cpp
   src/ui/imgui/audio/AudioWaveformView.cpp
   src/ui/imgui/audio/WaveformAnalysis.cpp

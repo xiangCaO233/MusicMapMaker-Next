@@ -1503,23 +1503,84 @@ void AudioTimelineMixerNode::mixSegment(ice::AudioBuffer& output,
                 *clip.audio, sourceStart, requestedFrames, 0U, effectiveVolume);
             continue;
         }
-        const auto tracks = mix->catalog->tracks();
-        for ( std::size_t index = 0; index < tracks.size(); ++index ) {
-            const float gain = mix->gains[index] * effectiveVolume;
-            if ( gain <= 0.0F ||
-                 !(mix->solo ? *mix->solo == index : mix->enabled[index]) )
-                continue;
-            const auto& track = tracks[index];
-            // 声部使用原曲帧坐标。首帧晚到或尾部较短时自然补静音。
-            const auto trackStart = static_cast<std::size_t>(track.startFrame);
-            const auto offset =
-                trackStart > sourceStart ? trackStart - sourceStart : 0U;
-            if ( offset >= requestedFrames ) continue;
-            const auto first = sourceStart + offset - trackStart;
-            if ( first >= track.audio->numFrames() ) continue;
-            mixSource(
-                *track.audio, first, requestedFrames - offset, offset, gain);
-        }
+        /// @brief
+        /// 按树层累积推子和时移，逐叶复用同一读取缓冲，防止父子重复发声。
+        /// @warning 实时音频路径。只借用已发布的组合，不加锁、不分配；
+        /// 每一层受分离深度限制，静音支路不读取子快照。
+        /// @param self 用模板闭包递归，无需在回调内创建类型擦除的函数对象。
+        /// @param branchMix 当前读区拥有的父层混音快照。
+        /// @param start 该层原始输入的起始帧，由祖先偏移逐层换算。
+        /// @param count 允许从该层读取的帧数，已受上层声部范围约束。
+        /// @param destination 该区间相对调度片段在输出中的帧偏移。
+        /// @param level 包含父层推子及谱面轨道增益的线性倍率。
+        /// @param depth 已下降的层数，用于保护实时栈和错误缓存数据。
+        const auto mixBranch = [&](const auto&            self,
+                                   const StemPlaybackMix& branchMix,
+                                   std::size_t            start,
+                                   std::size_t            count,
+                                   std::size_t            destination,
+                                   float                  level,
+                                   std::size_t            depth) -> void {
+            // 父目录不包含已展平的 PCM，任意一级推子变更只需发布本级状态。
+            // 共享目录的顺序与推子、静音、独听和支路引用的索引一致。
+            const auto tracks = branchMix.catalog->tracks();
+            for ( std::size_t index = 0; index < tracks.size(); ++index ) {
+                // 父级的静音或独听从树上剪枝，后代不能重新打开被祖先静音的输入。
+                // 局部独听只屏蔽此组的兄弟节点，祖先或其他活跃采样仍由其自身选择决定。
+                const float gain = branchMix.gains[index] * level;
+                if ( gain <= 0.0F ||
+                     !(branchMix.solo ? *branchMix.solo == index
+                                      : branchMix.enabled[index]) )
+                    continue;
+
+                const auto& track = tracks[index];
+                // 子模型以父声部首帧为零；裁剪到父实际长度，防止推理填充尾帧。
+                const auto trackStart =
+                    static_cast<std::size_t>(track.startFrame);
+                const auto offset =
+                    trackStart > start ? trackStart - start : 0U;
+                if ( offset >= count ) continue;
+                // 到达声部范围才转换到该声部的局部坐标。父区间之前的输出保持其他片段已混入的值。
+                const auto first = start + offset - trackStart;
+                if ( first >= track.audio->numFrames() ) continue;
+                // 分离模型的补齐帧不能扩大源时间轴，一层只能向下一层传递真实父音频长度。
+                const auto available =
+                    std::min(count - offset, track.audio->numFrames() - first);
+                // 局部源帧重置到父 WAV 的零点，但输出仍锚定最初那段 transport
+                // 区间。
+                const auto target = destination + offset;
+                // 按引用进入读区。录音或导出仍走原有 m_offlineMix 策略。
+                // 只有选择子混音的支路才进入其读区。原声模式直接读父 WAV 的
+                // PCM。
+                // 祖先读区从上层调用一直保活到叶片处理完成，子树切换不能释放正在读取的对象。
+                const StemPlaybackSource::Read child(
+                    depth < MAX_STEM_BRANCH_DEPTH &&
+                            index < branchMix.branches.size()
+                        ? branchMix.branches[index].source.get()
+                        : nullptr);
+                // 选择子混音时独占本声部的输出来源。静音子树只贡献零，不能回退，
+                // 否则会在用户关闭所有子轨时重新听到该声部的原版。
+                if ( const auto* nested = child.get() )
+                    self(self,
+                         *nested,
+                         first,
+                         available,
+                         target,
+                         gain,
+                         depth + 1);
+                else
+                    mixSource(*track.audio, first, available, target, gain);
+            }
+        };
+        // 主轨本身的替换状态在外层决定；这个调用只改变其当前音频块中的贡献。
+        // 不让设备持有文件、控制锁或信号量，即使 UI 等待模型也不会阻塞此调用。
+        mixBranch(mixBranch,
+                  *mix,
+                  sourceStart,
+                  requestedFrames,
+                  0U,
+                  effectiveVolume,
+                  0U);
     }
 }
 
