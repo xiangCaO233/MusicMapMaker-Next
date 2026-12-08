@@ -195,8 +195,8 @@ if(COMMAND prebuilt_copy_runtime_files)
   prebuilt_copy_runtime_files(MusicMapMaker-Next)
 endif()
 
-if(APPLE)
-  # 普通构建的 .app 需要与发布包一致的 Vulkan 运行时布局和完整签名。 平台脚本放在目标全部定义之后，便于收集最终依赖和 Bundle 属性。
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # macOS 开发应用束沿用发布包的 Vulkan 布局和签名。iOS 构建静态 MoltenVK，不解析桌面的动态 ICD 规则。
   include("${CMAKE_SOURCE_DIR}/cmake/macos-development-bundle.cmake")
 endif()
 

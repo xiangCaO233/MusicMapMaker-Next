@@ -185,11 +185,11 @@ include("test-suites")
 
 # 第三方依赖默认使用预编译库；需要重建依赖时显式开启。 OFF 模式缺失任何预编译内容都应由 Find 模块报错，不能自动回退源码。
 option(SOURCES_BUILD "Build Deps from sources." OFF)
-# Android 尚未发布独立 ABI 预编译包，必须显式选择源码构建。 在依赖入口前拒绝缺包模式，避免把宿主 Linux 库误识别为 Android 产物。
-if(ANDROID AND NOT SOURCES_BUILD)
+# Android 与 iOS 尚未发布独立 ABI 预编译包。 在依赖入口前要求显式选择源码构建，避免移动目标拾取宿主平台的库。
+if((ANDROID OR IOS) AND NOT SOURCES_BUILD)
   message(
     FATAL_ERROR
-      "Android requires explicit SOURCES_BUILD=ON; no Android prebuilts are available."
+      "${CMAKE_SYSTEM_NAME} requires explicit SOURCES_BUILD=ON; no mobile prebuilts are available."
   )
 endif()
 
@@ -223,8 +223,8 @@ add_subdirectory("Modules")
 mmm_finalize_test_suites()
 
 # 平台打包分别管理应用束与系统包；Windows 保留原有单可执行文件发布方式。
-if(APPLE)
-  # 打包逻辑仅在 Apple 主机构建中定义，其他平台不解析其专用工具。
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # DMG 与动态 Vulkan ICD 布局仅用于 macOS，iOS 使用独立应用构建。
   include("macos-package")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # DEB 只收集主程序的专用组件，不把普通 install 与第三方规则打入系统包。
