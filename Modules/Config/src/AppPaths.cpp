@@ -82,8 +82,10 @@ namespace
 /// @brief 应用在 .config 下使用的子目录名。
 constexpr const char* kAppConfigDirectoryName = "mmm";
 
-/// @brief 用户配置基础目录名。
+#ifndef MMM_IOS
+/// @brief 桌面用户配置基础目录名。
 constexpr const char* kBaseConfigDirectoryName = ".config";
+#endif
 
 /// @brief 用户全局配置文件名。
 constexpr const char* kUserConfigFileName = "user_config.json";
@@ -167,9 +169,9 @@ std::filesystem::path userHomePath()
     return ".";
 }
 
-/// @brief 获取基础 .config 目录路径。
-/// @return 优先使用 MMM_CONFIG_ROOT 测试隔离目录；否则 Windows 下固定为
-/// 用户目录/.config，其他平台优先使用 XDG_CONFIG_HOME。
+/// @brief 获取平台允许持久化应用配置与资源的基础目录。
+/// @return 优先使用 MMM_CONFIG_ROOT；iOS 使用沙盒 Application Support，
+/// 桌面继续使用 XDG_CONFIG_HOME 或用户目录下的 .config。
 std::filesystem::path baseConfigPath()
 {
     // 专用覆盖优先级最高，供测试和多客户端实例隔离全部持久化状态。
@@ -177,18 +179,24 @@ std::filesystem::path baseConfigPath()
     if ( collaborationProfileRoot && collaborationProfileRoot[0] != '\0' ) {
         return utf8ToPath(collaborationProfileRoot);
     }
-#ifndef _WIN32
+#if defined(MMM_IOS)
+    // HOME 是应用数据容器，iPadOS 不允许在容器根目录直接创建 .config。
+    // Library 下的数据可跨重启保留，也不会被系统“文件”暴露给用户。
+    return userHomePath() / "Library" / "Application Support";
+#else
+#    ifndef _WIN32
     // 非 Windows 平台遵循 XDG；该值本身已经代表配置基础目录。
     const char* xdgConfigHome = std::getenv("XDG_CONFIG_HOME");
     if ( xdgConfigHome && xdgConfigHome[0] != '\0' ) {
         return utf8ToPath(xdgConfigHome);
     }
-#endif
+#    endif
 
     // 常规回退沿用历史的 ~/.config/mmm 布局，避免迁移既有用户数据。
     std::filesystem::path path = userHomePath();
     path /= kBaseConfigDirectoryName;
     return path;
+#endif
 }
 
 #ifdef _WIN32

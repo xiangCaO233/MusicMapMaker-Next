@@ -27,8 +27,10 @@
 namespace
 {
 
-/// @brief Windows 下需要隐藏的用户日志根目录名。
+#ifndef MMM_IOS
+/// @brief 桌面用户日志根目录名，Windows 下需要隐藏。
 constexpr const char* kLocalDataDirectoryName = ".local";
+#endif
 
 /// @brief 应用日志目录名。
 constexpr const char* kLogAppDirectoryName = "mmm";
@@ -93,12 +95,17 @@ std::filesystem::path userHomePath()
 }
 
 /// @brief 获取日志输出目录。
-/// @return 用户主目录下的 .local/mmm/logs 路径。
+/// @return iOS 日志写入沙盒 Library，桌面日志写入用户目录下的 .local。
 std::filesystem::path logDirectoryPath()
 {
     // 分段拼接便于 filesystem 按平台选择正确的目录分隔符。
     std::filesystem::path path = userHomePath();
+#ifdef MMM_IOS
+    // 由系统预先创建的 Library 可写，日志保留到下次启动以便排查真机问题。
+    path /= std::filesystem::path("Library") / "Application Support";
+#else
     path /= MMM::Config::utf8ToPath(kLocalDataDirectoryName);
+#endif
     path /= MMM::Config::utf8ToPath(kLogAppDirectoryName);
     path /= MMM::Config::utf8ToPath(kLogDirectoryName);
     return path;
