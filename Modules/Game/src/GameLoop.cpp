@@ -16,7 +16,7 @@
 #include "graphic/imguivk/VKRenderer.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    include "McpRuntime.h"
 #    include "config/McpPreferences.h"
 #    include "ui/StemAutomation.h"
@@ -273,7 +273,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         // 启动独立逻辑线程 (必须在音频加载后启动，防止字典竞态)
         Logic::EditorEngine::instance().start();
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
         // 实例与主循环同寿命。监听和停止任务独立于渲染线程。
         Game::McpRuntime mcp;
 #endif
@@ -302,7 +302,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
             // 本帧只读取设置引用，用户修改在下一帧自然生效。
             auto& settings = Config::AppConfig::instance().getEditorSettings();
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
             mcp.update(Config::mcpEnabled());
 #endif
 
@@ -381,7 +381,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         m_uiManager.captureProjectWorkspaceState();
         Logic::EditorEngine::instance().saveProject();
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
         // 首先关闭本机监听并回收请求线程，随后才能关停编辑器会话。
         mcp.stop();
         // 已入队的 Lua 声部任务也不能继续部署，尽早通知外部进程取消。

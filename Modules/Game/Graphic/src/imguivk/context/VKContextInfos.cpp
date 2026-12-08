@@ -12,7 +12,7 @@ void VKContext::initVkAppInfo()
 {
     m_vkAppInfo.setPApplicationName("MMM")
         .setApplicationVersion(VK_MAKE_VERSION(1, 0, 0))
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
         // Android 与官方模拟器使用 Vulkan 1.3
         // 公共能力，不虚报设备尚未提供的 1.4。 现有 RenderPass 路径不需要 1.4
         // 特性；桌面保留原有 API 声明。
@@ -36,9 +36,10 @@ void VKContext::initVkInstanceCreateInfo()
         .setPApplicationInfo(&m_vkAppInfo)
         // 启用的扩展
         .setPEnabledExtensionNames(m_vkExtensions)
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(MMM_IOS)
+        // 只有 macOS 的动态 Vulkan loader 依赖该标志和成对扩展。
         .setFlags(vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR)
-#endif  //__APPLE__
+#endif
         ;
 
     m_diagnostics->configureInstance(m_vkInstanceCreateInfo);

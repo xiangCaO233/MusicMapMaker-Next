@@ -1,7 +1,7 @@
 // 音轨控制实际构造播放参数命令，载荷在此保持按值提交。
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    include "StemSeparationPanel.h"
 #endif
 
@@ -129,7 +129,7 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
     // 与旧占位沿用同一切换标记，也用于阻止分离状态跨项目生命周期。
     const bool projectTransition =
         sourceManager && sourceManager->isProjectTransitionInProgress();
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 控制器未被绘制时也要停止旧项目的分轨，不能依赖 Dock 是否可见。
     // 持久化工作区可以让同名音轨的控制器重新出现，分离状态必须随前一工程结束。
     if ( !m_isOpen || projectTransition ) m_stemSeparation.reset();
@@ -215,7 +215,7 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
         float pitch  = 0.0f;
         bool  muted  = false;
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
         // 资源类型以工程数据为准。已打开的控制器可能仍持有变更前的类型。
         // 两层检查分别限制控制器入口和实时资源类型；同名皮肤音效也不能通过。
         const AudioResource* mainAudio = nullptr;
@@ -227,7 +227,7 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
             for ( const auto& res : project->m_audioResources ) {
                 if ( res.m_id == m_trackId ) {
                     // 首个 ID 匹配即为目标；资源 ID 在项目内应保持唯一。
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
                     if ( m_type == TrackType::Main &&
                          res.m_type == AudioTrackType::Main &&
                          !res.m_path.empty() ) {
@@ -298,7 +298,7 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
         bool speedChanged = false;
         bool pitchChanged = false;
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
         // 在音轨参数之前绘制分离区域，使较窄的 Dock 也能直接操作。
         // 输入只取已绑定的项目资源，文件选择器与皮肤音效池均不参与。
         // 路径只在本帧借用。子面板负责在变化时缓存来源，并在提交时对工作线程复制。
@@ -465,7 +465,7 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
         Config::AppConfig::instance().save();
         m_audioSettingsSavePending = false;
     }
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 点窗口关闭按钮时 Begin 可能不再展开内容，退出也应释放独立的播放节点。
     // 工作区可能直接移除视图，不能把此轮关闭留到下一次 update。
     if ( !m_isOpen ) m_stemSeparation.reset();

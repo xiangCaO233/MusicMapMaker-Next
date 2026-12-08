@@ -61,7 +61,16 @@ public:
     /// @brief Vulkan 检测到 Surface 丢失时推迟至下一轮生命周期处理后重建。
     void markSurfaceChanged() const;
 
+#ifdef MMM_IOS
+    /// @brief 观察绑定于本窗口的 CAMetalLayer，不转移视图所有权。
+    void* metalLayer() const;
+#endif
+
 private:
+#ifdef MMM_IOS
+    /// @brief UIKit 的绘制视图必须比所有引用它的 Vulkan Surface 先创建后销毁。
+    void* m_metalView = nullptr;
+#endif
     /// @brief SDL 窗口资源由本对象持有；创建与销毁都在 UI 主线程。
     PlatformWindowHandle* m_window = nullptr;
     /// @brief 关闭请求只经平台主线程提交与撤销。

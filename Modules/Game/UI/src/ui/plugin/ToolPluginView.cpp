@@ -1296,7 +1296,7 @@ struct ToolPluginView::Impl {
         plugin.api.set_function("audio_status",
                                 [&plugin]() { return audioStatus(plugin); });
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
         plugin.api.set_function(
             "pick_files",
             [&plugin](const std::string& purpose,

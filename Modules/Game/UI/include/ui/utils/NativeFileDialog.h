@@ -67,7 +67,7 @@ using DialogCompletion = std::function<void(nfdresult_t, const std::string&)>;
 /// @brief 打开选择器前确认平台访问方式，并为已授权兼容模式准备共享根目录。
 /// @details Android 原生样式使用 SAF；统一样式仅在拥有用户授权时直接访问目录。
 /// @warning 用户触发的低频操作：Android 查询当前权限，禁止在每帧调用。
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 bool requiresSystemPicker();
 #else
 constexpr bool requiresSystemPicker()
@@ -83,7 +83,7 @@ void openFileAsync(const nfdu8filteritem_t* filters, nfdfiltersize_t count,
 /// @details 桌面返回用户文件原路径。Android 副本由调用方使用后移除。
 /// @warning 用户触发的低频路径；Android 结果由 pollAsyncDialogs 消费。
 void openAssetPackageAsync(DialogCompletion completion);
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 /// @brief 只读选取 MSK 皮肤包，返回独立缓存副本，由调用方使用后清理。
 /// @warning 用户触发的低频路径；结果由 UI 帧消费，不持久化源文档授权。
 void openSkinPackageAsync(DialogCompletion completion);

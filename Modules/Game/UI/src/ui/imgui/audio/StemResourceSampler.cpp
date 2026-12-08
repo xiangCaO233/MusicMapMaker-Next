@@ -1,6 +1,6 @@
 #include "StemResourceSampler.h"
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 
 #    include <SDL3/SDL_loadso.h>
 

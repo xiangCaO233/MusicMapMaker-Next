@@ -1,4 +1,4 @@
-#include "graphic/sdl/AndroidNativeWindow.h"
+#include "graphic/sdl/MobileNativeWindow.h"
 #include "config/AppConfig.h"
 #include "event/core/EventBus.h"
 #include "event/ui/GLFWNativeEvent.h"
@@ -7,6 +7,9 @@
 #include "graphic/window/InputDevices.h"
 #include "log/colorful-log.h"
 #include <SDL3/SDL.h>
+#ifdef MMM_IOS
+#    include <SDL3/SDL_metal.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <imgui.h>
@@ -67,16 +70,34 @@ NativeWindow::NativeWindow(int width, int height, const char* title,
     // 单指控件仍使用 SDL 主触点鼠标合成，真实多指身份另由轻量快照发布。
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    // Android 使用系统 Vulkan loader。iOS 的 SDL 窗口承载静态 MoltenVK 的 Metal
+    // 层。
+#ifdef MMM_IOS
+    constexpr auto graphicsFlag = SDL_WINDOW_METAL;
+#else
+    constexpr auto graphicsFlag = SDL_WINDOW_VULKAN;
+#endif
     m_window = SDL_CreateWindow(title,
                                 width,
                                 height,
-                                SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN |
+                                graphicsFlag | SDL_WINDOW_FULLSCREEN |
                                     SDL_WINDOW_RESIZABLE |
                                     SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if ( !m_window ) {
-        XERROR("Failed to create Android window: {}", SDL_GetError());
+        XERROR("Failed to create SDL window: {}", SDL_GetError());
         return;
     }
+#ifdef MMM_IOS
+    // Metal 视图随窗口拥有，交换链重建期间保持同一个 CAMetalLayer。
+    // 创建失败时完全回收窗口，调用者看到的空句柄仍走原有启动错误处理。
+    m_metalView = SDL_Metal_CreateView(m_window);
+    if ( !m_metalView ) {
+        XERROR("Failed to create iOS Metal view: {}", SDL_GetError());
+        SDL_DestroyWindow(m_window);
+        m_window = nullptr;
+        return;
+    }
+#endif
     // 只有创建成功的窗口能成为活动观察对象，失败对象不能接收 UI 关闭请求。
     // SDLActivity 当前只承载一个原生窗口，桌面多窗口功能仍由 GLFW 实现。
     activeWindow = this;
@@ -87,9 +108,15 @@ NativeWindow::NativeWindow(int width, int height, const char* title,
         Config::AppConfig::instance().setDeviceRefreshRate(
             static_cast<int>(std::lround(mode->refresh_rate)));
     }
-    // Android Surface 的实际尺寸来自系统，不恢复桌面窗口坐标。
+#ifdef MMM_IOS
+    // SDL 的 iOS 窗口和输入坐标已经以点为单位。Retina 倍率只用于
+    // ImGui 的 framebuffer 和 Vulkan 交换链，布局保持逻辑尺寸。
+    Config::AppConfig::instance().setWindowContentScale(1.0f);
+#else
+    // Android Surface 的实际尺寸来自系统，布局使用 SDL 报告的像素缩放。
     Config::AppConfig::instance().setWindowContentScale(
         SDL_GetWindowDisplayScale(m_window));
+#endif
     // 保留业务已经使用的原生窗口命令类型，避免 Android 分支复制 UI 事件层。
     // 状态回传事件不会再次触发命令，防止关闭与最小化事件形成反馈环。
     m_subscription =
@@ -116,6 +143,10 @@ NativeWindow::~NativeWindow()
     // 对象退出后 UI 平台辅助函数安全返回未请求关闭的状态。
     if ( activeWindow == this ) activeWindow = nullptr;
     // VKContext 关闭视频子系统时可能已经销毁窗口，不能再次解引用旧指针。
+#ifdef MMM_IOS
+    // 调用方先释放 Vulkan Surface，再从 UIKit 层级移除 Metal 视图。
+    if ( m_metalView ) SDL_Metal_DestroyView(m_metalView);
+#endif
     if ( SDL_WasInit(SDL_INIT_VIDEO) && m_window ) SDL_DestroyWindow(m_window);
 }
 
@@ -207,6 +238,17 @@ PlatformWindowHandle* NativeWindow::getWindowHandle() const
 {
     return m_window;
 }
+#ifdef MMM_IOS
+/// @brief 借用 Metal 视图托管的 CAMetalLayer，供低频表面创建使用。
+/// @return 视图未初始化时返回空值。
+/// @warning 只在窗口所属主线程调用，不向其他线程发布 UIKit 指针。
+/// @details 视图同时保留窗口逻辑尺寸与像素倍率，调用方用 framebuffer
+/// 像素建立交换链。
+void* NativeWindow::metalLayer() const
+{
+    return m_metalView ? SDL_Metal_GetLayer(m_metalView) : nullptr;
+}
+#endif
 /// @brief 像素尺寸仅供交换链使用，平台 DPI 由 ImGui 后端单独处理。
 void NativeWindow::getFramebufferSize(int& width, int& height) const
 {

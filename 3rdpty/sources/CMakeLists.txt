@@ -6,7 +6,7 @@ include("IonCachyEngine")
 include("luajit")
 include("sol2")
 # * 窗口系统先于 UI 后端配置。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   # Android 使用 SDL3 窗口，不编译桌面 GLFW。
   include("GLFW")
 endif()

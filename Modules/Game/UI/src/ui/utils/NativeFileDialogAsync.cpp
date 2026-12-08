@@ -7,6 +7,16 @@
 
 namespace MMM::UI::NativeFileDialog
 {
+#ifdef MMM_IOS
+/// @brief UIKit 选择结果在常规 UI 更新中取回，保持现有业务回调的线程契约。
+/// @param folder 是否选择完整项目目录；单文件授权不包含兄弟资源。
+/// @param completion 接收沙盒 UTF-8 路径、取消或失败状态。
+void beginIOSDocumentSelection(bool folder, DialogCompletion completion);
+/// @brief 预留一个可由系统「文件」界面访问的独立导出路径。
+void beginIOSDocumentExport(const char* name, DialogCompletion completion);
+/// @brief 正常 UI 帧仅读取已经完成的 UIKit 导入结果。
+void pollIOSDocumentSelection();
+#endif
 namespace
 {
 #ifdef __ANDROID__
@@ -34,7 +44,7 @@ void beginAsync(int kind, const char* name, DialogCompletion completion)
         failed(NFD_ERROR, {});
     }
 }
-#else
+#elif !defined(MMM_IOS)
 /// @brief 桌面同步 NFD 的所有权在回调前转为普通字符串，保持原平台交互顺序。
 /// @details 成功、取消和失败都在原 UI 线程内完成，不额外启动桌面工作线程。
 /// @warning NFD 分配只在这里回收，业务回调不得再次释放路径。
@@ -59,7 +69,9 @@ void completeDesktop(nfdresult_t result, nfdu8char_t* path,
 /// @details 错误诊断写日志后交回原调用者，由其保留现有错误提示和脏位。
 void pollAsyncDialogs()
 {
-#ifdef __ANDROID__
+#ifdef MMM_IOS
+    pollIOSDocumentSelection();
+#elif defined(__ANDROID__)
     if ( !pendingCompletion ) return;
     // Java 只返回短原子结果，不会在这里等待工程复制或系统对话框。
     const auto result = Common::takeDocumentSelection();
@@ -99,6 +111,8 @@ void openFileAsync(const nfdu8filteritem_t* filters, nfdfiltersize_t count,
     (void)count;
     (void)directory;
     beginAsync(0, nullptr, std::move(completion));
+#elif defined(MMM_IOS)
+    beginIOSDocumentSelection(false, std::move(completion));
 #else
     nfdu8char_t* path   = nullptr;
     const auto   result = openFile(&path, filters, count, directory);
@@ -146,6 +160,8 @@ void saveFileAsync(const nfdu8filteritem_t* filters, nfdfiltersize_t count,
     // 默认文件名只复制到 Java 请求，不能保存调用栈内 c_str 的借用指针。
     // 默认名称已由原逻辑按格式生成，选择后仍需走覆盖与兼容性流程。
     beginAsync(1, name, std::move(completion));
+#elif defined(MMM_IOS)
+    beginIOSDocumentExport(name, std::move(completion));
 #else
     nfdu8char_t* path   = nullptr;
     const auto   result = saveFile(&path, filters, count, directory, name);
@@ -164,6 +180,8 @@ void pickFolderAsync(const char* directory, DialogCompletion completion)
     (void)directory;
     // 不传桌面默认目录冒充授权 URI，系统只显示当前可授权的树。
     beginAsync(2, nullptr, std::move(completion));
+#elif defined(MMM_IOS)
+    beginIOSDocumentSelection(true, std::move(completion));
 #else
     nfdu8char_t* path   = nullptr;
     const auto   result = pickFolder(&path, directory);

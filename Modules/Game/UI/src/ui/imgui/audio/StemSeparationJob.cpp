@@ -1,7 +1,7 @@
 #include "StemSeparationJob.h"
 #include "StemModelCatalog.h"
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    include "StemSeparationWorker.h"
 #    include "audio/StemPlaybackStorage.h"
 #    include "config/AppPaths.h"

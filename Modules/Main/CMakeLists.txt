@@ -9,6 +9,47 @@ if(ANDROID)
   set_target_properties(MusicMapMaker-Next PROPERTIES OUTPUT_NAME main)
   # JNI 入口来自主目标对象，静态依赖无需导出符号供其他共享模块替换。 隐藏归档导出也保证 AArch64 汇编对内部表的直接寻址可在共享库内绑定。
   target_link_options(MusicMapMaker-Next PRIVATE "-Wl,--exclude-libs,ALL")
+elseif(IOS)
+  # SDL 启动 UIKit 事件循环；模拟器与真机使用同一应用标识和资源布局。 系统中文字体在真机上可能无法以文件形式读取，冷启动用随包字体补齐字形。
+  # iOS 应用束为扁平布局，CMake 将 Resources 中的字体与许可证复制到可执行文件旁。
+  set(MMM_IOS_BOOTSTRAP_FONT
+      "${CMAKE_SOURCE_DIR}/assets/skins/mmm-default/resources/font/NotoSansMonoCJKsc-Regular.otf"
+  )
+  set(MMM_IOS_BOOTSTRAP_FONT_LICENSE
+      "${CMAKE_SOURCE_DIR}/packaging/ios/licenses/NotoSansCJK-OFL.txt")
+  # 这里复用资源树中的原始 OpenType 文件。若 Git LFS 尚未下载字体，构建系统仍能复制
+  # 指针文本，但真机冷启动会失去中文字形；在生成应用束前校验文件头以阻止这种产物。
+  file(
+    READ "${MMM_IOS_BOOTSTRAP_FONT}" MMM_IOS_BOOTSTRAP_FONT_MAGIC
+    LIMIT 4
+    HEX)
+  if(NOT MMM_IOS_BOOTSTRAP_FONT_MAGIC STREQUAL "4f54544f")
+    message(FATAL_ERROR "The iOS startup font is missing. Run git lfs pull.")
+  endif()
+  # 字体与其许可证跟随应用束签名。启动字体由本地可执行文件位置定位，因此资源名 保持上游文件名，在首次下载或损坏资源包恢复阶段也能使用。
+  # 完整资源仍由启动同步恢复到用户沙盒；应用束只保存冷启动必需的字体， 运行时皮肤设定读取的还是普通资源目录，修改皮肤无需重新签署应用。
+  set_source_files_properties(
+    "${MMM_IOS_BOOTSTRAP_FONT}" "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}"
+    PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+  # 资源列为目标输入，替换字体后 Ninja 会更新应用束中的副本。
+  add_executable(
+    MusicMapMaker-Next MACOSX_BUNDLE src/main.cpp "${MMM_IOS_BOOTSTRAP_FONT}"
+                                     "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}")
+  # SDL 在 QuartzCore 视图上托管 Metal 图层，MoltenVK 需要 IOSurface 支持。 平台框架保持为应用私有依赖，避免把
+  # iOS 窗口规则传播到业务模块。
+  target_link_libraries(
+    MusicMapMaker-Next PRIVATE 3rd_sdl3 "-framework Metal"
+                               "-framework QuartzCore" "-framework IOSurface")
+  # 固定 App ID 以匹配开发描述文件，构建配置切换不会另建一个数据容器。 应用版本沿用主项目；系统部署下限和支持方向由 iOS 的
+  # Info.plist 模板声明。 CMake 的 Ninja 构建只产生应用束；安装前再针对模拟器或具体设备签名，
+  # 因此配置阶段可在没有开发者证书的机器上验证整个编译链。
+  set_target_properties(
+    MusicMapMaker-Next
+    PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER "top.xiang233.musicmapmaker-next"
+               MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+               MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+               MACOSX_BUNDLE_INFO_PLIST
+               "${CMAKE_SOURCE_DIR}/packaging/ios/Info.plist.in")
 elseif(APPLE)
   # macOS 使用标准 .app 应用束，供 CPack DragNDrop 生成可直接拖入 Applications 的 DMG。 图标作为
   # Resources 内容加入 Bundle，不能仅作为普通源文件链接。
@@ -145,7 +186,7 @@ target_include_directories(
 
 # 人工启动的桌面界面预览使用测试目录隔离配置，不登记为自动用例或安装目标。 Android 需由 SDLActivity
 # 提供窗口，不能直接从独立桌面入口启动。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   # 目标始终可显式构建，包括关闭 BUILD_TESTING 的开发构建树。
 
   # 共用生成的 SVG 头以保持两个入口的启动画面一致。

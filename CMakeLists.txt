@@ -21,6 +21,17 @@ else()
     LANGUAGES C CXX)
 endif()
 
+# 移动应用共用 SDL 窗口和触控布局。iOS 专用服务继续用独立定义识别。
+
+# 平台宏在加入子目录前定义，使静态模块和最终应用使用一致的窗口句柄 ABI。
+if(ANDROID OR IOS)
+  set(MMM_MOBILE ON)
+  add_compile_definitions(MMM_MOBILE)
+endif()
+if(IOS)
+  add_compile_definitions(MMM_IOS)
+endif()
+
 # 单配置生成器通过缓存项选择配置；多配置生成器由构建命令决定配置。
 if(NOT CMAKE_CONFIGURATION_TYPES)
   # 缓存字符串保留命令行传入的单配置类型。

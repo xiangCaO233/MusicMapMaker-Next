@@ -149,7 +149,7 @@ bool VKSwapchain::createInternal(vk::PhysicalDevice& vkPhysicalDevice,
     // identity 请求系统合成器补偿显示方向，避免横屏内容再次侧转和比例拉伸。
     // 桌面继续使用原有 currentTransform；后续移动端性能优化可另行接预旋转。
     auto surfaceTransform = caps.currentTransform;
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     if ( caps.supportedTransforms &
          vk::SurfaceTransformFlagBitsKHR::eIdentity ) {
         surfaceTransform = vk::SurfaceTransformFlagBitsKHR::eIdentity;

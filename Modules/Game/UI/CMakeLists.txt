@@ -125,7 +125,7 @@ add_library(
   # 通用绘制画刷及桌面、文件对话框、控件工具。
   src/ui/brush/Brush.cpp
   src/ui/utils/DesktopPathUtils.cpp
-  $<$<NOT:$<BOOL:${ANDROID}>>:${CMAKE_CURRENT_SOURCE_DIR}/src/ui/utils/NativeFileDialog.cpp>
+  $<$<NOT:$<BOOL:${MMM_MOBILE}>>:${CMAKE_CURRENT_SOURCE_DIR}/src/ui/utils/NativeFileDialog.cpp>
   # 文件列表共用本地时间转换，平台差异只在实现文件内处理。
   src/ui/utils/FileModifiedTime.cpp
   src/ui/utils/TimeFormatUtils.cpp
@@ -348,7 +348,7 @@ target_link_libraries(
 # 桌面分离在后台启动独立进程；脚本随 UI 编译，安装包也能直接使用。 configure 阶段只读脚本源码，不寻找解释器或下载模型。 用户选定的
 # Python 和 MSST 入口由运行时加载，构建机无需安装推理依赖。 显式跟踪 Python 源文件，改动入口时由 Ninja 重配并更新内嵌内容。
 # Android 当前没有多文件桌面选择器，也不链接桌面进程启动入口。 SDL 传递参数向量，平台转义集中在该库。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   set(MMM_STEM_WORKER_PATH
       "${CMAKE_SOURCE_DIR}/scripts/audio/separate_stems.py")
   set_property(
@@ -836,8 +836,16 @@ mmm_add_test_executable(UI MobileTableLayoutTest
 target_link_libraries(MobileTableLayoutTest PRIVATE UI Log)
 mmm_register_test_case(NAME MobileTableLayoutTest COMMAND MobileTableLayoutTest)
 # Android 暂不提供桌面文件选择器，兼容层明确报告不支持，不能静默丢失用户文件。
-if(ANDROID)
-  target_sources(UI PRIVATE src/ui/utils/AndroidFileDialog.cpp)
+if(MMM_MOBILE)
+  target_sources(UI PRIVATE src/ui/utils/MobileNativeFileDialog.cpp)
+  if(IOS)
+    # 选择器使用 UIKit，公共 UI 接口继续通过异步 C++ 回调交付本地路径。
+    target_sources(UI PRIVATE src/ui/utils/IOSFileDialog.mm)
+    set_source_files_properties(src/ui/utils/IOSFileDialog.mm
+                                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(UI PRIVATE "-framework UIKit"
+                                     "-framework UniformTypeIdentifiers")
+  endif()
   # 参数弹层在移动组合根的面板结束后提交，不进入桌面工具栏更新流程。
 
   # 移动外壳不编译桌面组合根，避免两套布局分支交织在业务视图中。
@@ -870,7 +878,7 @@ target_sources(UI PRIVATE src/ui/utils/NativeFileDialogAsync.cpp)
 mmm_add_test_executable(UI MobileWidgetGeometryTest
                         tests/MobileWidgetGeometryTest.cpp)
 target_link_libraries(MobileWidgetGeometryTest PRIVATE UI Log)
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   target_sources(
     MobileWidgetGeometryTest PRIVATE src/ui/workspace/MobileButton.cpp
                                      src/ui/workspace/MobileTimelineLabels.cpp)
