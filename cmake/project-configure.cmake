@@ -292,6 +292,9 @@ endif()
 if(WIN32)
   # 发布元数据使用稳定的小写平台标识，与更新服务协议保持一致。
   set(MMM_PLATFORM "windows")
+elseif(IOS)
+  # iOS 应用由系统安装，更新查询不能匹配 macOS 程序包。
+  set(MMM_PLATFORM "ios")
 elseif(APPLE)
   set(MMM_PLATFORM "macos")
 elseif(ANDROID)
