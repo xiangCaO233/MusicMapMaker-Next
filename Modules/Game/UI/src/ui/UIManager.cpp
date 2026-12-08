@@ -205,6 +205,51 @@ struct UIManager::Impl {
 
 namespace
 {
+#ifdef MMM_IOS
+/// @brief 显示 iOS 真机诊断用的帧率、帧间隔和逻辑迭代耗时。
+/// @warning UI 热路径：只累计帧间隔；每半秒读取一次逻辑线程的已发布统计。
+/// 无窗口或控件命中区域，诊断文字不会抢占画布手势。
+void drawIOSPerformanceOverlay()
+{
+    /// @brief 同一 UI 线程内跨帧保存的诊断文字。
+    static char label[128]{};
+    /// @brief 自上次刷新文字以来经过的帧时间，单位秒。
+    static float interval = 0.5f;
+    /// @brief 本统计窗口内最慢一帧，单位毫秒。
+    static float peakMs  = 0.0f;
+    const auto&  io      = ImGui::GetIO();
+    const float  frameMs = io.DeltaTime * 1000.0f;
+    interval += io.DeltaTime;
+    peakMs = std::max(peakMs, frameMs);
+    if ( interval >= 0.5f ) {
+        // 保留慢帧的峰值；只显示平滑 FPS 会掩盖零星的帧间隔跳变。
+        ImFormatString(label,
+                       sizeof(label),
+                       "FPS %.0f  FT %.1f / max %.1f ms  TPU %.0f us",
+                       io.Framerate,
+                       frameMs,
+                       peakMs,
+                       Logic::EditorEngine::instance().getLogicTpuUs());
+        interval = 0.0f;
+        peakMs   = 0.0f;
+    }
+
+    // 在安全区内绘制固定大小的诊断文字，横屏时避开摄像头开孔。
+    auto*        viewport = ImGui::GetMainViewport();
+    const ImVec2 size     = ImGui::CalcTextSize(label);
+    const ImVec2 origin(
+        viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
+        viewport->WorkPos.y + 6.0f);
+    auto* overlay = ImGui::GetForegroundDrawList(viewport);
+    overlay->AddRectFilled(
+        ImVec2(origin.x - 6.0f, origin.y - 3.0f),
+        ImVec2(origin.x + size.x + 6.0f, origin.y + size.y + 3.0f),
+        IM_COL32(14, 18, 25, 220),
+        4.0f);
+    overlay->AddText(origin, IM_COL32_WHITE, label);
+}
+#endif
+
 /// @brief 主音轨波形窗口的稳定 UIManager 视图名。
 ///
 /// 工作区持久化和动态视图清理都使用该键，不应替换为本地化标题。
@@ -1876,6 +1921,10 @@ void UIManager::onUpdateUI()
         // FPS 只发布当前 ImGui 平滑帧率值，不做额外统计。
         m_editorApplicationService->publishRenderFps(ImGui::GetIO().Framerate);
     }
+#ifdef MMM_IOS
+    // 真机临时诊断不依赖移动工作台有无打开谱面。
+    drawIOSPerformanceOverlay();
+#endif
     // 最小化时禁用反馈；可见窗口恢复正常全局鼠标反馈处理。
     SetInteractionFeedbackEnabled(isInteractionFeedbackAllowed(m_nativeWindow));
     ProcessGlobalMouseFeedback();
