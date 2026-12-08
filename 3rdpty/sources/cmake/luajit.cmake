@@ -107,6 +107,37 @@ if(ANDROID)
     VERBATIM)
   # 原生 Windows 使用上游批处理以保持原有 ABI 和导入库命名。
   # Linux 到 MSVC 的构建不能执行 bat，后面使用专用参数翻译包装器。
+elseif(IOS)
+  # 宿主编译器执行生成工具，静态解释器归档使用目标 SDK，保留 iOS 对 JIT 的限制。 arm64 模拟器使用不同的目标 triple，只有 SDK
+  # 路径不足以描述系统 ABI。
+  # 宿主编译器执行生成工具，目标静态解释器始终由 Xcode SDK 编译。
+  # TARGET_SYS 使 LuaJIT 选择 iOS 解释器配置，不生成设备禁止执行的 JIT 代码。
+  # 真机和模拟器可以使用同一个 CPU 架构，必须在目标 triple 标明平台。
+  # 显式传入部署下限，归档与应用链接时保持同一个最低系统版本。
+  # Make 的 CROSS 用于找到同一 Xcode 工具链的归档器和目标 clang。
+  # 只要求归档产物，不生成需要签名或无法在宿主运行的 LuaJIT 命令行。
+  # 工作目录与源码时间戳继续沿用公共入口，依赖分析不会写到 LuaJIT 子模块。
+  set(LJ_LIB_NAME "libluajit.a")
+  set(LJ_OUTPUT_LIB "${LJ_BUILD_SRC}/${LJ_LIB_NAME}")
+  get_filename_component(_lj_apple_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+  set(_lj_apple_triple
+      "${CMAKE_OSX_ARCHITECTURES}-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
+    string(APPEND _lj_apple_triple "-simulator")
+  endif()
+  add_custom_command(
+    OUTPUT "${LJ_BUILD_STAMP}"
+    BYPRODUCTS "${LJ_OUTPUT_LIB}"
+    COMMAND ${LJ_SYNC_SOURCE_COMMAND}
+    COMMAND
+      ${MAKE_CMD} -j${HOST_CORES} BUILDMODE=static ${LJ_G_FLAGS} HOST_CC=cc
+      DEFAULT_CC=clang "CROSS=${_lj_apple_bin}/" TARGET_SYS=iOS
+      "TARGET_FLAGS=-target ${_lj_apple_triple} -isysroot ${CMAKE_OSX_SYSROOT}"
+      "${LJ_LIB_NAME}"
+    COMMAND ${CMAKE_COMMAND} -E touch "${LJ_BUILD_STAMP}"
+    DEPENDS ${LJ_SOURCE_INPUTS}
+    WORKING_DIRECTORY "${LJ_BUILD_SRC}"
+    VERBATIM)
 elseif(MSVC AND NOT CMAKE_CROSSCOMPILING)
   # Windows MSVC 下不传 static 参数会生成 lua51.dll 与导入库，传 static 才生成静态库。
   set(LJ_LIB_NAME "lua51.lib")
