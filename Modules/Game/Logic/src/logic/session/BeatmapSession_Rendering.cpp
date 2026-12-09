@@ -878,8 +878,8 @@ void syncPreviewDragHoverTime(SessionContext&             ctx,
     double currentAbsY = cache->getAbsY(ctx.animateTime);
     // 先把压缩后的屏幕距离还原成滚动距离，再逆映射到时间。
     // 不能直接将鼠标 Y 当作毫秒或线性时间差。
-    double deltaY = (judgmentLineY - ctx.lastMousePos.y) /
-                    static_cast<double>(renderScaleY);
+    double deltaY        = (judgmentLineY - ctx.lastMousePos.y) /
+                           static_cast<double>(renderScaleY);
     ctx.previewHoverTime = cache->getTime(currentAbsY + deltaY);
 }
 }  // namespace
@@ -1244,9 +1244,9 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             std::filesystem::path bgPath;
             // 协作项目优先使用其独立资源根。
             // 没有项目时才回退到谱面父目录，支持单文件载入。
-            auto*                 project      = m_ctx->collaborationProject
-                                                     ? m_ctx->collaborationProject.get()
-                                                     : engine.getCurrentProject();
+            auto* project = m_ctx->collaborationProject
+                                ? m_ctx->collaborationProject.get()
+                                : engine.getCurrentProject();
             std::filesystem::path resourcePath = metadata.main_cover_path;
             const auto resourceKey = Config::pathToUtf8(resourcePath);
             // 协作资源映射可能改变本地文件位置。
@@ -1387,7 +1387,11 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                                         snapshot->atlasUvRevision,
                                         snapshot->asciiFontAtlasMetrics,
                                         snapshot->unicodeFontMetrics);
-        snapshot->isPlaying       = snapshotIsPlaying;
+        snapshot->isPlaying  = snapshotIsPlaying;
+        snapshot->mobilePlay = m_ctx->mobilePlay.status();
+        snapshot->canStartMobilePlay =
+            isActiveSession &&
+            m_ctx->composeLessonInputMode == ComposeLessonInputMode::Off;
         snapshot->isSeekScrubbing = m_ctx->isSeekScrubbing;
         snapshot->currentTime     = m_ctx->animateTime;  // 快照使用动画时间
         // 只有主画布使用水平平移。
@@ -1437,8 +1441,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 note && note->m_collaborationId == practice.collaborationId,
                 note && note->m_collaborationId == practice.collaborationId &&
                         note->m_type == ::MMM::NoteType::POLYLINE
-                                ? static_cast<std::uint32_t>(note->m_subNotes.size())
-                                : 0U
+                    ? static_cast<std::uint32_t>(note->m_subNotes.size())
+                    : 0U
             };
             if ( state.alive ) {
                 // 四个教学句柄是固定上限；只复制根与前 32 个子段的值。
@@ -1564,10 +1568,11 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
         // 统计值已在脏分支算好，此处只复制标量。
         // 工具类型供渲染端选择反馈外观，输入处理仍由逻辑线程负责。
         // 非活动会话可显示已有内容，但不应据此接收编辑命令。
-        snapshot->currentTool        = m_ctx->currentTool;
-        snapshot->acceptsInteraction = isActiveSession;
-        snapshot->noteCount          = m_ctx->noteCount;
-        snapshot->maxCombo           = m_ctx->maxCombo;
+        snapshot->currentTool = m_ctx->currentTool;
+        snapshot->acceptsInteraction =
+            isActiveSession && !m_ctx->mobilePlay.active();
+        snapshot->noteCount = m_ctx->noteCount;
+        snapshot->maxCombo  = m_ctx->maxCombo;
         // 三类轨道数量共同定义统一轨号空间。
         // 草稿与采样不能简单按玩家轨道数量裁剪。
         snapshot->trackCount      = m_ctx->trackCount;
@@ -1576,13 +1581,16 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
         // 区域开关来自会话最后接收的配置状态。
         // 它们必须与统一轨号解释一起交给消费端，不能只发布玩家轨数。
         snapshot->bmsEditingEnabled =
-            m_ctx->lastConfig.settings.isBmsEditingEnabled();
+            m_ctx->lastConfig.settings.isBmsEditingEnabled() &&
+            !m_ctx->mobilePlay.active();
         // 创作教学保留草稿数据作为内部答案，但不向画布发布草稿区域。
         snapshot->draftLanesEnabled =
             m_ctx->lastConfig.settings.professionalMode &&
+            !m_ctx->mobilePlay.active() &&
             m_ctx->composeLessonInputMode == ComposeLessonInputMode::Off;
-        snapshot->isHoveringCanvas =
-            m_ctx->isMouseInCanvas && (m_ctx->mouseCameraId == cameraId);
+        snapshot->isHoveringCanvas = !m_ctx->mobilePlay.active() &&
+                                     m_ctx->isMouseInCanvas &&
+                                     (m_ctx->mouseCameraId == cameraId);
 
         // 核心修复：预览区的拖拽状态广播
         // 如果预览区正在拖拽，所有视口的渲染快照都需要知道预览区当前的悬停时间点。
@@ -1593,7 +1601,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                                        m_ctx->mouseCameraId == "Preview" ||
                                        m_ctx->dragCameraId == "AudioWaveform" ||
                                        m_ctx->dragCameraId == "AudioSpectrum");
-        snapshot->previewHoverTime = m_ctx->previewHoverTime;
+        snapshot->previewHoverTime  = m_ctx->previewHoverTime;
 
         // --- 注入框选状态 ---
         snapshot->isSelecting = m_ctx->isSelecting;
@@ -1606,15 +1614,16 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
 
         // 只复制绘制所需端点与相机身份，不复制选中的实体集合。
         // 屏幕坐标留给渲染系统按当前视口换算。
-        for ( const auto& box : m_ctx->marqueeBoxes ) {
-            RenderSnapshot::MarqueeBoxSnapshot boxSnap;
-            boxSnap.startTime  = box.startTime;
-            boxSnap.endTime    = box.endTime;
-            boxSnap.startTrack = box.startTrack;
-            boxSnap.endTrack   = box.endTrack;
-            boxSnap.cameraId   = box.cameraId;
-            snapshot->marqueeBoxes.push_back(boxSnap);
-        }
+        if ( !m_ctx->mobilePlay.active() )
+            for ( const auto& box : m_ctx->marqueeBoxes ) {
+                RenderSnapshot::MarqueeBoxSnapshot boxSnap;
+                boxSnap.startTime  = box.startTime;
+                boxSnap.endTime    = box.endTime;
+                boxSnap.startTrack = box.startTrack;
+                boxSnap.endTrack   = box.endTrack;
+                boxSnap.cameraId   = box.cameraId;
+                snapshot->marqueeBoxes.push_back(boxSnap);
+            }
 
         // 完整悬浮拟合只为鼠标所在视图生成。
         // 非当前视图仍接收必要的共享预览拖动状态。
@@ -2083,10 +2092,10 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                             inspect.body = makeBeatPoint(note.m_timestamp,
                                                          note.m_trackIndex);
                         } else {
-                            inspect.kind      = HoverInspectKind::FlickHead;
-                            inspect.head      = makeBeatPoint(note.m_timestamp,
-                                                         note.m_trackIndex);
-                            inspect.track     = note.m_trackIndex;
+                            inspect.kind  = HoverInspectKind::FlickHead;
+                            inspect.head  = makeBeatPoint(note.m_timestamp,
+                                                          note.m_trackIndex);
+                            inspect.track = note.m_trackIndex;
                             inspect.showTrack = true;
                         }
                         inspect.showDtrack = true;
@@ -2342,7 +2351,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
         // --- 注入画笔预览状态 ---
         // 只有活跃会话发布未提交画笔状态。
         // 几何数据按值复制，UI 不借用正在追加的折线段数组。
-        if ( isActiveSession && m_ctx->brushState.isActive ) {
+        if ( snapshot->acceptsInteraction && m_ctx->brushState.isActive ) {
             snapshot->brush.isActive = true;
             snapshot->brush.createsAudioSample =
                 m_ctx->brushState.createsAudioSample;
@@ -2365,7 +2374,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
         // --- 注入橡皮擦预览状态 ---
         // 橡皮擦快照记录目标集合及对象种类。
         // 先将子索引设为负值，默认表达整个目标高亮。
-        if ( isActiveSession && m_ctx->eraserState.isActive ) {
+        if ( snapshot->acceptsInteraction && m_ctx->eraserState.isActive ) {
             snapshot->erasingEntities   = m_ctx->eraserState.targetEntities;
             snapshot->erasingObjectKind = m_ctx->eraserState.targetObjectKind;
             snapshot->erasingSubIndex   = -1;

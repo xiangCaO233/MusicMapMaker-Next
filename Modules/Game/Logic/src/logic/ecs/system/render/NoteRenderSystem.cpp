@@ -629,6 +629,13 @@ void NoteRenderSystem::generateSnapshot(
         // 外层已要求正轨数，避免在此分母为零。
         // Preview 与主画布边距来源不同，但都按各自可绘制宽度均分。
         float tempSTW = (tempRX - tempLX) / static_cast<float>(trackCount);
+        if ( isMainCanvas ) {
+            // 发布当前画布的正式轨道拾取区；触点使用实际渲染坐标。
+            snapshot->playLeft       = tempLX;
+            snapshot->playTrackWidth = tempSTW;
+            snapshot->playJudgmentY  = judgmentLineY;
+            snapshot->playBottom     = tempBY;
+        }
 
         // 特效使用 renderTime，使预览拖动的目标位置与主画布即时一致。
         // 这一调用只负责玩家区域，草稿区域另用独立投影。
@@ -804,6 +811,7 @@ void NoteRenderSystem::generateSnapshot(
         const auto beatLineDisplayMode =
             config.sharedVisual.beatLineDisplayMode;
         const bool beatLinesHidden =
+            snapshot->mobilePlay.m_phase != MobilePlayPhase::Editor ||
             beatLineDisplayMode == Config::BeatLineDisplayMode::Hidden;
         bool shouldDrawBeatLines   = !beatLinesHidden;
         bool shouldDrawTimingLines = false;

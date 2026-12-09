@@ -5,6 +5,7 @@
 #include "audio/StereoGainEnvelope.h"
 #include "logic/BeatmapSyncBuffer.h"
 #include "logic/ecs/components/NoteComponent.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -87,7 +88,17 @@ public:
     /// 音效池调度，禁止文件访问或阻塞等待。
     void triggerAudio(const HitEvent& ev, std::int32_t playerTrackCount,
                       std::int32_t                draftTrackCount,
-                      const Config::EditorConfig& config);
+                      const Config::EditorConfig& config,
+                      bool                        immediate = false);
+
+    /// @brief 为触点添加独立的循环帧实例，按触发顺序叠加。
+    /// @warning 触摸热路径：固定容量，不分配特效容器或加载皮肤。
+    void beginTouchEffect(int contact, const HitEvent& event,
+                          const Config::EditorConfig& config);
+
+    /// @brief 触点离开判定区时移除其特效，不影响其他手指。
+    /// @warning 最多扫描十项。
+    void endTouchEffect(int contact);
 
     /// @brief 判断事件是否为严格的折线内部滑键，排除首尾和独立物件。
     /// @warning 逻辑与渲染热路径：仅检查事件原始字段，不进行类型映射或分配。
@@ -257,6 +268,16 @@ private:
 
     // 每个轨道当前激活的特效 (用于新特效覆盖旧特效)
     std::unordered_map<int, ActiveEffect> m_trackActiveEffects;
+
+    /// @brief 触点特效的存储项，身份不受数组压缩影响。
+    struct TouchEffect {
+        int          m_contact{};  ///< 触点的稳定槽号。
+        ActiveEffect m_effect{};   ///< 与普通编辑特效共用绘制过程。
+    };
+    /// @brief 按起始时间排列的触点反馈，固定上限与触摸跟踪器相同。
+    std::array<TouchEffect, 10> m_touchEffects{};
+    /// @brief 定长数组内有效的前缀长度，释放触点时保持剩余顺序。
+    std::size_t m_touchEffectCount{};
 
     /// @brief 最近一秒滚动窗口内的单个已消费打击事件。
     struct RecentHitEvent {

@@ -85,7 +85,8 @@ std::optional<std::size_t> HitFXSystem::loopingEffectFrameIndex(
 void HitFXSystem::triggerAudio(const HitEvent&             ev,
                                std::int32_t                playerTrackCount,
                                std::int32_t                draftTrackCount,
-                               const Config::EditorConfig& config)
+                               const Config::EditorConfig& config,
+                               bool                        immediate)
 {
     // 在申请音效通道与解析绑定采样之前过滤，不让关闭的内部滑键占用资源。
     if ( !shouldScheduleHitAudio(ev, config.settings.sfxConfig) ) return;
@@ -104,6 +105,12 @@ void HitFXSystem::triggerAudio(const HitEvent&             ev,
     // 绑定音量作为乘数合入；未绑定事件保持默认单位音量。
 
     const std::string& sfxKey = soundEffectKeyForEvent(ev);
+
+    // 游玩从真实触摸时刻立即启动可重叠的音效实例，避免落入已过期的预约点。
+    if ( immediate ) {
+        audioManager.playSoundEffect(sfxKey, volumeFactor);
+        return;
+    }
 
     const auto stereoEnvelope = stereoGainEnvelopeForEvent(
         // 声像按真实事件运动计算，不因视觉覆盖模式而丢失滑动方向。
@@ -336,6 +343,40 @@ void HitFXSystem::triggerVisual(const HitEvent&             ev,
     // 每个绝对轨道只保留最新特效，避免快速连续命中无限叠加实例。
 }
 
+/// @brief 触点特效持续到松手，复用 Hold 的循环取帧规则。
+/// @warning 使用固定容量，多个手指与同轨连击互不覆盖。
+void HitFXSystem::beginTouchEffect(int contact, const HitEvent& event,
+                                   const Config::EditorConfig& config)
+{
+    endTouchEffect(contact);
+    if ( !config.visual.enableHitEffects ||
+         m_touchEffectCount == m_touchEffects.size() )
+        return;
+    auto& [slot, effect] = m_touchEffects[m_touchEffectCount++];
+    slot                 = contact;
+    effect               = {};
+    effect.startTime     = event.timestamp;
+    effect.trackIndex    = event.trackIndex;
+    // 按住手指时普通 Note 也循环，但沿用普通 Note 的素材和尺寸。
+    effect.isHold    = true;
+    effect.effectKey = event.type == NoteType::HOLD ? "hold" : "note";
+}
+
+/// @brief 移除离开判定区的触点，维持后来触点覆盖先前触点的顺序。
+/// @warning 数组上限与平台的同时触点数相同。
+void HitFXSystem::endTouchEffect(int contact)
+{
+    const auto end = m_touchEffects.begin() + m_touchEffectCount;
+    const auto found =
+        std::find_if(m_touchEffects.begin(), end, [contact](const auto& item) {
+            return item.m_contact == contact;
+        });
+    if ( found != end ) {
+        std::move(found + 1, end, found);
+        --m_touchEffectCount;
+    }
+}
+
 /// @brief 跳转后恢复覆盖当前时刻的长条视觉特效，不重放声音。
 /// @param animateTime 要恢复的动画时间，单位秒。
 /// @param events 按 timestamp 升序排列的命中事件。
@@ -516,6 +557,7 @@ void HitFXSystem::clearKps()
 void HitFXSystem::clearActiveEffects()
 {
     m_trackActiveEffects.clear();
+    m_touchEffectCount = 0;
     clearKps();
 }
 
@@ -541,7 +583,8 @@ void HitFXSystem::generateSnapshot(Batcher& batcher, double animateTime,
                                    float leftX, float topY, float bottomY,
                                    float singleTrackW, bool renderDraftEffects)
 {
-    if ( !config.visual.enableHitEffects || m_trackActiveEffects.empty() ||
+    if ( !config.visual.enableHitEffects ||
+         (m_trackActiveEffects.empty() && m_touchEffectCount == 0) ||
          trackCount <= 0 || singleTrackW <= 0.0f )
         return;
 
@@ -568,33 +611,34 @@ void HitFXSystem::generateSnapshot(Batcher& batcher, double animateTime,
             ? Config::NoteTexturePosition::Center
             : config.visual.noteTexturePosition);
 
-    for ( const auto& [track, active] : m_trackActiveEffects ) {
-        (void)track;
-        if ( active.isDraft != renderDraftEffects ) continue;
+    /// @brief 两种命中来源共享皮肤采样和轨道裁剪。
+    /// @warning 每个活跃特效只追加当前帧的图元。
+    const auto drawEffect = [&](const ActiveEffect& active) {
+        if ( active.isDraft != renderDraftEffects ) return;
         // 关闭时立即隐藏仍在寿命内的内部滑键，不影响同轨道的首尾或长按动画。
         if ( active.isInternalFlick &&
              !config.visual.enablePolylineInternalFlickEffects )
-            continue;
+            return;
         // 两个区域分别绘制，共享活动表但不重复提交同一特效。
         const auto* seq = resolveVisualSequence(active.effectKey);
-        if ( !seq || seq->frames.empty() ) continue;
+        if ( !seq || seq->frames.empty() ) return;
         // 皮肤没有对应序列时跳过几何，不在快照生成阶段补载资源。
 
         size_t frameCount = seq->frames.size();
         double elapsed    = animateTime - active.startTime;
         if ( elapsed < 0 )
-            continue;  // 尚未到达触发点（虽然 logic 逻辑应该保证触发）
+            return;  // 尚未到达触发点（虽然 logic 逻辑应该保证触发）
 
         // 渲染侧再次判断寿命，避免更新与快照时间差让普通动画多显示一帧。
         if ( !active.isHold &&
              isNonHoldEffectFinished(elapsed,
                                      config.visual.nonHoldHitEffectDuration) ) {
-            continue;
+            return;
         }
         // 持续长条和仍存活的普通特效均循环取帧，结束条件由寿命规则决定。
         const auto frameIndex =
             loopingEffectFrameIndex(elapsed, baseFps, frameCount);
-        if ( !frameIndex ) continue;
+        if ( !frameIndex ) return;
 
         // 使用 SkinManager 统一分配好的起始 ID
         uint32_t textureId = seq->startId + static_cast<uint32_t>(*frameIndex);
@@ -604,7 +648,7 @@ void HitFXSystem::generateSnapshot(Batcher& batcher, double animateTime,
         // 帧 ID 存在不代表图集 UV 已准备，缺失或零尺寸均不生成图元。
         if ( itTex == snapshot->uvMap.end() || itTex->second.z <= 0.0f ||
              itTex->second.w <= 0.0f )
-            continue;
+            return;
         float texAspect = itTex->second.z / itTex->second.w;
 
         // 固定模式继续复用物件横纵缩放；整轨模式只使用其纵横比采样纹理。
@@ -667,7 +711,13 @@ void HitFXSystem::generateSnapshot(Batcher& batcher, double animateTime,
                                    fillMode,
                                    glm::vec4(1.0f));
         }
+    };
+    for ( const auto& [track, active] : m_trackActiveEffects ) {
+        (void)track;
+        drawEffect(active);
     }
+    for ( std::size_t i = 0; i < m_touchEffectCount; ++i )
+        drawEffect(m_touchEffects[i].m_effect);
 
     // 保证末尾同纹理图元形成完整命令，调用方随后可切换其他渲染职责。
     batcher.flush();

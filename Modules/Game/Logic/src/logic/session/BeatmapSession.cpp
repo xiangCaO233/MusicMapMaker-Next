@@ -1240,6 +1240,9 @@ void BeatmapSession::update(double dt, const Config::EditorConfig& config,
         ctx.lastConfig = config;
     }
     ctx.isActiveSession = isActiveSession;
+    if ( !isActiveSession && ctx.mobilePlay.active() )
+        ctx.mobilePlay.handle(
+            ctx, *m_playback, { CmdMobilePlay::Action::Edit });
     // 完成检查不等待后台任务；先提交旧保存结果，再消费本轮可能新增的编辑命令。
     // 这也让保存期间切换到其他标签后，后台会话在维护轮询中正确安装最终哈希。
     // 实际结果气泡由工作线程结束，不依赖当前标签是否仍然可见或会话是否存活。
@@ -1423,87 +1426,95 @@ void BeatmapSession::update(double dt, const Config::EditorConfig& config,
         updateAnimateTime(dt, effectiveConfig, isPlaybackClockActive);
         // 有效播放时直接跟随时钟，避免滚动平滑叠加音画延迟。
 
-        std::vector<System::HitFXSystem::HitEvent> triggeredEvents;
-        // 本轮视觉事件与提前预约音频不是同一列表，预播放不能提前点亮命中特效。
-
-        const bool scheduleHitSounds = ctx.isPlaying && !ctx.isSeekScrubbing;
-        const bool isJump =
-            // 回退、较大跨越、首轮播放或时钟失效都不视作正常连续命中区间。
-            !isPlaybackClockActive || scrubReleased ||
-            (std::abs(ctx.animateTime - previousAnimateTime) > 0.2) ||
-            (ctx.animateTime < previousAnimateTime) || !m_wasPlaying;
-        playbackJumped = isJump;
-
-        if ( isJump ) {
-            // 清除旧状态后重建当前位置，不能把 Seek
-            // 跨越的全部音符当作连续击中。
-            // 跳转不补播跨过区间的事件，清除旧特效后从新位置重新建立状态。
-            if ( scheduleHitSounds && !scrubReleased ) {
-                // 全局预约音效只由播放源清理，跟随画布不能取消源画布的声音。
-                // 拖动首帧和松手已由传输提交撤销旧预约，各中间位置不再重置。
-                Audio::AudioManager::instance().clearAllScheduledSoundEffects();
-            }
-            ctx.hitFXSystem.clearActiveEffects();
-            SessionUtils::syncHitIndex(ctx);
-            ctx.hitFXSystem.restoreActiveHoldEffects(
-                // 长条头可能在跳转点之前，持续效果需要独立于头部命中恢复。
-                ctx.animateTime,
-                ctx.hitEvents,
-                effectiveConfig);
-
-            if ( scheduleHitSounds ) {
-                // 跳转后重建前方音效窗口，不能只等待下一轮新增事件进入窗口。
-                // 预测窗口只用于预约，不通过阻塞等待窗口结束来同步音画。
-                double predictWindow = 0.2;
-                while ( ctx.nextPredictHitIndex < ctx.hitEvents.size() &&
-                        ctx.hitEvents[ctx.nextPredictHitIndex].timestamp <=
-                            (ctx.animateTime + predictWindow) ) {
-                    const auto& ev = ctx.hitEvents[ctx.nextPredictHitIndex];
-                    // 过滤当前播放点之前的事件，不补播已经跨过的音符。
-                    if ( ev.timestamp >= ctx.animateTime ) {
-                        scheduleHitSound(
-                            ctx, ctx.nextPredictHitIndex, effectiveConfig);
-                    }
-                    ctx.nextPredictHitIndex++;
-                }
-            }
+        if ( ctx.mobilePlay.active() ) {
+            ctx.mobilePlay.update(
+                ctx, ctx.animateTime, ctx.restartPlaybackAfterFinishPending);
         } else {
-            // 连续播放只处理窗口新增长的尾部，避免重复预约已经覆盖的音效。
-            if ( scheduleHitSounds ) {
-                double predictWindow = 0.2;
-                while ( ctx.nextPredictHitIndex < ctx.hitEvents.size() &&
-                        ctx.hitEvents[ctx.nextPredictHitIndex].timestamp <=
-                            (ctx.animateTime + predictWindow) ) {
-                    const auto& ev = ctx.hitEvents[ctx.nextPredictHitIndex];
-                    if ( ev.timestamp >
-                         (previousAnimateTime + predictWindow) ) {
-                        // 左边界取上一轮预测窗口末端，不是上一轮实际播放位置。
-                        scheduleHitSound(
-                            ctx, ctx.nextPredictHitIndex, effectiveConfig);
-                    }
-                    ctx.nextPredictHitIndex++;
-                }
-            }
+            std::vector<System::HitFXSystem::HitEvent> triggeredEvents;
+            // 本轮视觉事件与提前预约音频不是同一列表，预播放不能提前点亮命中特效。
 
-            while ( ctx.nextHitIndex < ctx.hitEvents.size() &&
-                    ctx.hitEvents[ctx.nextHitIndex].timestamp <=
-                        ctx.animateTime ) {
-                // 右端点包含当前时间、左端点排除上一时刻，避免同一边界事件重复触发。
-                // 视觉命中只取实际跨越区间，与提前调度的音效游标分开推进。
-                const auto& ev = ctx.hitEvents[ctx.nextHitIndex];
-                if ( ev.timestamp > previousAnimateTime ) {
-                    triggeredEvents.push_back(ev);
+            const bool scheduleHitSounds =
+                ctx.isPlaying && !ctx.isSeekScrubbing;
+            const bool isJump =
+                // 回退、较大跨越、首轮播放或时钟失效都不视作正常连续命中区间。
+                !isPlaybackClockActive || scrubReleased ||
+                (std::abs(ctx.animateTime - previousAnimateTime) > 0.2) ||
+                (ctx.animateTime < previousAnimateTime) || !m_wasPlaying;
+            playbackJumped = isJump;
+
+            if ( isJump ) {
+                // 清除旧状态后重建当前位置，不能把 Seek
+                // 跨越的全部音符当作连续击中。
+                // 跳转不补播跨过区间的事件，清除旧特效后从新位置重新建立状态。
+                if ( scheduleHitSounds && !scrubReleased ) {
+                    // 全局预约音效只由播放源清理，跟随画布不能取消源画布的声音。
+                    // 拖动首帧和松手已由传输提交撤销旧预约，各中间位置不再重置。
+                    Audio::AudioManager::instance()
+                        .clearAllScheduledSoundEffects();
                 }
-                ctx.nextHitIndex++;
+                ctx.hitFXSystem.clearActiveEffects();
+                SessionUtils::syncHitIndex(ctx);
+                ctx.hitFXSystem.restoreActiveHoldEffects(
+                    // 长条头可能在跳转点之前，持续效果需要独立于头部命中恢复。
+                    ctx.animateTime,
+                    ctx.hitEvents,
+                    effectiveConfig);
+
+                if ( scheduleHitSounds ) {
+                    // 跳转后重建前方音效窗口，不能只等待下一轮新增事件进入窗口。
+                    // 预测窗口只用于预约，不通过阻塞等待窗口结束来同步音画。
+                    double predictWindow = 0.2;
+                    while ( ctx.nextPredictHitIndex < ctx.hitEvents.size() &&
+                            ctx.hitEvents[ctx.nextPredictHitIndex].timestamp <=
+                                (ctx.animateTime + predictWindow) ) {
+                        const auto& ev = ctx.hitEvents[ctx.nextPredictHitIndex];
+                        // 过滤当前播放点之前的事件，不补播已经跨过的音符。
+                        if ( ev.timestamp >= ctx.animateTime ) {
+                            scheduleHitSound(
+                                ctx, ctx.nextPredictHitIndex, effectiveConfig);
+                        }
+                        ctx.nextPredictHitIndex++;
+                    }
+                }
+            } else {
+                // 连续播放只处理窗口新增长的尾部，避免重复预约已经覆盖的音效。
+                if ( scheduleHitSounds ) {
+                    double predictWindow = 0.2;
+                    while ( ctx.nextPredictHitIndex < ctx.hitEvents.size() &&
+                            ctx.hitEvents[ctx.nextPredictHitIndex].timestamp <=
+                                (ctx.animateTime + predictWindow) ) {
+                        const auto& ev = ctx.hitEvents[ctx.nextPredictHitIndex];
+                        if ( ev.timestamp >
+                             (previousAnimateTime + predictWindow) ) {
+                            // 左边界取上一轮预测窗口末端，不是上一轮实际播放位置。
+                            scheduleHitSound(
+                                ctx, ctx.nextPredictHitIndex, effectiveConfig);
+                        }
+                        ctx.nextPredictHitIndex++;
+                    }
+                }
+
+                while ( ctx.nextHitIndex < ctx.hitEvents.size() &&
+                        ctx.hitEvents[ctx.nextHitIndex].timestamp <=
+                            ctx.animateTime ) {
+                    // 右端点包含当前时间、左端点排除上一时刻，避免同一边界事件重复触发。
+                    // 视觉命中只取实际跨越区间，与提前调度的音效游标分开推进。
+                    const auto& ev = ctx.hitEvents[ctx.nextHitIndex];
+                    if ( ev.timestamp > previousAnimateTime ) {
+                        triggeredEvents.push_back(ev);
+                    }
+                    ctx.nextHitIndex++;
+                }
             }
+            ctx.hitFXSystem.update(
+                ctx.animateTime,
+                // 跳转时列表为空，但已恢复的持续效果仍需更新。
+                triggeredEvents,
+                ctx.trackCount,
+                effectiveConfig);
+            // 节拍器在全局跳转清空预约后重排，并按画布视觉偏移换算播放时间。
+            m_playback->updateMetronome(playbackJumped);
         }
-        ctx.hitFXSystem.update(ctx.animateTime,
-                               // 跳转时列表为空，但已恢复的持续效果仍需更新。
-                               triggeredEvents,
-                               ctx.trackCount,
-                               effectiveConfig);
-        // 节拍器在全局跳转清空预约后重排，并按画布视觉偏移换算播放时间。
-        m_playback->updateMetronome(playbackJumped);
     } else {
         // 暂停或后台会话仅停止本会话的节拍音，不干扰 BPM 测量工具。
         m_playback->updateMetronome(false);

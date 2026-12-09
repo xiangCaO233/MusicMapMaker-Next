@@ -2735,6 +2735,7 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
     // 四类播放命令只修改试听或定位，不进入项目写入门禁，也不读取活动项目。
     // 保留同一会话队列，使用原有的拖动、播放时钟与教学阶段策略。
     if ( std::holds_alternative<CmdSetPlayState>(cmd) ||
+         std::holds_alternative<CmdMobilePlay>(cmd) ||
          std::holds_alternative<CmdSeek>(cmd) ||
          std::holds_alternative<CmdSetPlaybackSpeed>(cmd) ||
          std::holds_alternative<CmdSetPlaybackPitch>(cmd) ) {

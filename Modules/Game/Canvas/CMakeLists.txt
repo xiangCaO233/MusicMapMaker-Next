@@ -35,6 +35,8 @@ add_library(
   src/AuxiliaryWindowUi.cpp
   src/BackgroundVideoPlayer.cpp
   src/Basic2DCanvas.cpp
+  # 游玩界面复用主画布纹理，不创建第二个谱面会话。
+  src/Basic2DCanvas_MobilePlay.cpp
   # 相机布局采用 UI 辅助几何并复用主画布最终纹理，不增加离屏资源所有者。
   src/CameraLayoutEditor.cpp
   # 编辑练习的快照核对与目标投影单独编译，减轻主画布更新文件的职责。

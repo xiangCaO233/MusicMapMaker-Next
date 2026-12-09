@@ -12,6 +12,8 @@ add_library(
   src/logic/session/InteractionController.cpp
   # 折线节点离散编辑单独编译，复用公共撤销与橡皮擦断开语义。
   src/logic/session/InteractionController_Polyline.cpp
+  # 游玩只复用传输与皮肤反馈，单独维护计分和判定索引。
+  src/logic/session/MobilePlaySession.cpp
   src/logic/session/PlaybackController.cpp
   # 预览触控定位与缩放单独实现，复用会话播放和滚速索引。
   src/logic/session/PlaybackController_Preview.cpp

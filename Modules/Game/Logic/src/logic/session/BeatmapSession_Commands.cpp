@@ -3292,7 +3292,9 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                 // transport、seek、滚动和平移的时间语义。
                 // 教学阶段门禁与这些命令必须落在同一有序队列中：
                 // 先解除旧阶段，再由教学停播和定位，最后锁住新阶段。
-                else if constexpr (
+                else if constexpr ( std::is_same_v<T, CmdMobilePlay> ) {
+                    m_ctx->mobilePlay.handle(*m_ctx, *m_playback, arg);
+                } else if constexpr (
                     std::is_same_v<T, CmdSetPlayState> ||
                     std::is_same_v<T, CmdSetComposeLessonInputLimit> ||
                     std::is_same_v<T, CmdSeek> ||

@@ -31,6 +31,12 @@ public:
     /// @note 用于标明布局编辑范围，不直接访问可变 SessionContext。
     [[nodiscard]] virtual int layoutKeyCount() const { return 0; }
 
+    /// @brief 请求从该画布进入移动游玩，只有已载谱的主画布支持。
+    virtual bool beginMobilePlay() { return false; }
+    /// @brief 更新并绘制游玩画布；已经回到编辑器时返回 false。
+    /// @warning 仅移动游玩帧调用。
+    virtual bool drawMobilePlay() { return false; }
+
     /// @brief 请求下一次 UI 更新时聚焦画布。
     virtual void requestFocus() {}
 

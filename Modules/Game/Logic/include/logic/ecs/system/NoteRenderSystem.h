@@ -290,6 +290,8 @@ private:
     /// @param currentTime 当前画布时间，用于无状态推导模拟判定进度。
     /// @param topY 轨道裁剪区上边界。
     /// @param bottomY 轨道裁剪区下边界。
+    /// @param playerHolding 游玩触点成功占有头点，头部固定到判定线。
+    /// @param playerMissed 使用纯色几何，避免皮肤彩色像素影响灰色判定。
     /// @warning 热路径：单个 Hold
     /// 几何生成时执行；循环范围必须由可见时间段限制。
     static void renderHold(Batcher& batcher, const NoteComponent& note,
@@ -300,7 +302,9 @@ private:
                            const ScrollCache* cache, double currentAbsY,
                            double currentTime, float judgmentLineY,
                            float renderScaleY, float topY, float bottomY,
-                           HoverPart glowPart = HoverPart::None);
+                           HoverPart glowPart      = HoverPart::None,
+                           bool      playerHolding = false,
+                           bool      playerMissed  = false);
 
     /// @brief 按根节点与终点各自轨道几何绘制 Flick。
     /// @param batcher 目标批处理器。

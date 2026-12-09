@@ -1,4 +1,5 @@
 #pragma once
+#include "logic/session/MobilePlaySession.h"
 
 #include "common/ComparisonCanvas.h"
 
@@ -229,6 +230,8 @@ struct SessionContext {
     double nextBoundSoundPrefetchSystemTime{
         0.0
     };  ///< 下一次推进绑定音效后台加载的系统时间
+    /// @brief 独立于谱面、撤销栈和编辑试听的移动游玩会话。
+    MobilePlaySession   mobilePlay;
     System::HitFXSystem hitFXSystem;  ///< 打击特效处理系统
     std::vector<const TimelineComponent*>
          bpmEvents;                 ///< 缓存并排序后的 BPM 事件

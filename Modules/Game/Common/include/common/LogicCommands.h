@@ -1,4 +1,5 @@
 #pragma once
+#include "common/MobilePlayMode.h"
 
 #include "common/ComparisonCanvas.h"
 
@@ -1244,6 +1245,7 @@ struct CmdSaveTemporaryProject {
                 std::is_same_v<T, CmdUpdateEditorConfig> ||
                 std::is_same_v<T, CmdUpdateViewport> ||
                 std::is_same_v<T, CmdSetPlayState> ||
+                std::is_same_v<T, CmdMobilePlay> ||
                 std::is_same_v<T, CmdSetHoveredEntity> ||
                 std::is_same_v<T, CmdSelectEntity> ||
                 std::is_same_v<T, CmdSetMousePosition> ||

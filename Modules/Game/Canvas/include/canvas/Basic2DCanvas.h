@@ -1,4 +1,6 @@
 #pragma once
+#include "common/MobilePlayMode.h"
+#include <array>
 
 #include "common/ComparisonCanvas.h"
 
@@ -65,6 +67,12 @@ public:
     /// @warning 热路径：主渲染线程每帧执行；禁止文件系统访问、完整 ECS
     /// 遍历、完整排序和共享指针所有权复制。
     void update(UI::UIManager* sourceManager) override;
+
+    /// @brief 固定当前谱面会话和活动代次，启动本局游玩。
+    bool beginMobilePlay() override;
+    /// @brief 全屏绘制当前离屏画布与游玩控件。
+    /// @warning 只在游玩帧调用；无编辑工具和跨线程长锁。
+    bool drawMobilePlay() override;
 
     /// @brief 把当前布局编辑器控件绘制到工具栏附着窗口。
     /// @warning UI 每帧调用，只借用已有编辑器，不分配或取得会话锁。
@@ -339,6 +347,30 @@ private:
 
     /// @brief 当前主画布窗口是否真实可见。
     bool m_isCanvasVisible{ true };
+
+    /// @brief UI 内固定容量的触点到轨道映射。手指抬起才释放身份。
+    struct PlayerTouch {
+        std::uint64_t m_device{}, m_finger{};  ///< 原生触摸的组合身份。
+        int           m_lane{ -1 };            ///< 负值表示没有进入判定区。
+        bool          m_active{};              ///< 仅由真实 Down 建立。
+    };
+    /// @brief 接收本帧原始触摸，携带输入的时间点提交判定。
+    /// @warning 单帧最多消费一圈事件与十根手指，不读取可变会话。
+    void consumeMobilePlayTouches(ImVec2 size);
+    /// @brief 将菜单操作和触摸交给启动游玩时绑定的活动会话。
+    void sendMobilePlay(Logic::CmdMobilePlay command);
+    /// @brief 本局启动的播放 target 代次，退出后不复用。
+    std::uint64_t m_mobilePlayGeneration{};
+    /// @brief 原始触摸流水已消费的位置。
+    std::uint64_t m_mobileTouchCursor{};
+    /// @brief 按触点身份维持每个皮肤动画的独立寿命。
+    std::array<PlayerTouch, 10> m_mobileContacts{};
+    /// @brief 逻辑快照确认游玩已开始后才响应输入。
+    bool m_mobilePlaySeen{};
+    /// @brief 本轮请求切换的菜单阶段，等待逻辑快照确认后再接受原始触摸。
+    Logic::MobilePlayPhase m_pendingMobilePhase{
+        Logic::MobilePlayPhase::Playing
+    };
 
     /// @brief 是否显示保存确认弹窗
     bool m_showSaveConfirm{ false };

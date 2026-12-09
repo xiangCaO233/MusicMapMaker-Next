@@ -551,6 +551,16 @@ Walkthrough::Spotlight& UIManager::walkthroughSpotlight()
     return *m_walkthroughSpotlight;
 }
 
+/// @brief 从当前正式画布进入游玩，后续帧继续使用同一画布。
+void UIManager::beginMobilePlay()
+{
+#ifdef MMM_MOBILE
+    const auto id = Logic::EditorEngine::instance().getActiveCameraId();
+    if ( auto* canvas = getCanvasView(id); canvas && canvas->beginMobilePlay() )
+        m_mobilePlayCanvas = id;
+#endif
+}
+
 /// @brief 返回管理器独占的外壳策略，不复制所有权或重新选择平台。
 IWorkspacePresentation& UIManager::workspacePresentation()
 {
@@ -1823,6 +1833,15 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
 /// 遍历或完整排序。
 void UIManager::onUpdateUI()
 {
+#ifdef MMM_MOBILE
+    if ( !m_mobilePlayCanvas.empty() ) {
+        // 只更新游玩画布，跳过工具窗口和编辑输入派发。
+        if ( auto* canvas = getCanvasView(m_mobilePlayCanvas);
+             canvas && canvas->drawMobilePlay() )
+            return;
+        m_mobilePlayCanvas.clear();
+    }
+#endif
     auto& views = m_impl->m_views;
     // 平台策略只在帧边界绑定；触摸归属必须先于画布原始事件转换确定。
     const WorkspaceFrameScope workspaceFrame(

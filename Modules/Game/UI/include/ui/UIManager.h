@@ -68,6 +68,8 @@ public:
     /// @brief 返回本管理器的平台工作区策略，不转移所有权。
     /// @warning UI 热路径：只读取独占实例，不分配或加锁。
     IWorkspacePresentation& workspacePresentation();
+    /// @brief 由移动工具工作台请求启动活动画布的全屏游玩。
+    void beginMobilePlay();
     /// @brief 请求在下一帧打开欢迎页并返回主题目录，不改变启动偏好。
     void openWelcome();
     /// @brief 取得不依赖视图开关的演练服务。
@@ -342,6 +344,8 @@ private:
 
     /// @brief Game 组合根注入的画布工作区服务。
     std::unique_ptr<ICanvasWorkspaceService> m_canvasWorkspaceService;
+    /// @brief 进入游玩时固定的画布名，退出或卸载后清除。
+    std::string m_mobilePlayCanvas;
 
     /// @brief Game 组合根注入的编辑器应用服务。
     std::unique_ptr<IEditorApplicationService> m_editorApplicationService;

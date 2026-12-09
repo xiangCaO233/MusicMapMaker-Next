@@ -1,3 +1,5 @@
+#include "logic/session/MobilePlaySession.h"
+
 #include "common/render/NotePartSizing.h"
 #include "common/render/RenderSnapshot.h"
 #include "common/render/TextureID.h"
@@ -492,14 +494,14 @@ void NoteRenderSystem::renderNotes(
     // 草稿判定只遵循专业模式可见性，不参与玩家自动判定。
     // 子物件由折线分段处理，不能在根候选中独立删除它们。
     // 结束边界使用闭区间比较，恰好到尾时不会多保留一帧。
-    const bool hideJudgedNotes = snapshot->isPlaying &&
-                                 config.visual.simulateAutoplay &&
-                                 config.visual.hideJudgedNotes;
+    const bool autoplay =
+        snapshot->isPlaying && config.visual.simulateAutoplay &&
+        snapshot->mobilePlay.m_phase == MobilePlayPhase::Editor;
+    const bool hideJudgedNotes = autoplay && config.visual.hideJudgedNotes;
     // 草稿区是否存在由本帧快照决定，配置中的专业模式在教学期间仍可保持开启。
     // 此处必须同步移除草稿 Note 候选，否则虽未绘制草稿轨仍会留下物件几何。
     // 保留播放模拟的原筛选分支，避免改变正式主轨道的自动演奏效果。
-    if ( !snapshot->draftLanesEnabled ||
-         (snapshot->isPlaying && config.visual.simulateAutoplay) ) {
+    if ( !snapshot->draftLanesEnabled || autoplay ) {
         std::erase_if(noteEntities, [&](entt::entity entity) {
             const auto* note = registry.try_get<const NoteComponent>(entity);
             if ( !note ) return false;
@@ -527,9 +529,7 @@ void NoteRenderSystem::renderNotes(
             // 同时过滤发光、标签和命中层，避免留下不可见的可选物件。
             // 独立滑键与普通单点分别读取子开关；先过滤根对象可同时去掉头、身体和箭头。
             // 不过滤折线内的横段，避免截断尚未完成的长条。
-            const bool hideFlick = snapshot->isPlaying &&
-                                   config.visual.simulateAutoplay &&
-                                   config.visual.hideJudgedFlicks &&
+            const bool hideFlick = autoplay && config.visual.hideJudgedFlicks &&
                                    note->m_type == ::MMM::NoteType::FLICK;
             return ((hideJudgedNotes &&
                      note->m_type == ::MMM::NoteType::NOTE) ||
@@ -648,21 +648,22 @@ void NoteRenderSystem::renderNotes(
     }
 
     // 4. 发光层渲染
-    NoteRenderSystem::renderNoteGlowLayer(registry,
-                                          snapshot,
-                                          ctx,
-                                          config,
-                                          noteEntities,
-                                          (float)currentTime,
-                                          judgmentLineY,
-                                          leftX,
-                                          clipLeftX,
-                                          rightX,
-                                          topY,
-                                          bottomY,
-                                          singleTrackW,
-                                          renderScaleY,
-                                          laneProjection);
+    if ( snapshot->mobilePlay.m_phase == MobilePlayPhase::Editor )
+        NoteRenderSystem::renderNoteGlowLayer(registry,
+                                              snapshot,
+                                              ctx,
+                                              config,
+                                              noteEntities,
+                                              (float)currentTime,
+                                              judgmentLineY,
+                                              leftX,
+                                              clipLeftX,
+                                              rightX,
+                                              topY,
+                                              bottomY,
+                                              singleTrackW,
+                                              renderScaleY,
+                                              laneProjection);
 
     // 5. 笔刷预览渲染
     // 采样画笔由独立采样渲染路径负责，不能在这里重复绘制成 Note。
@@ -2073,6 +2074,13 @@ void NoteRenderSystem::renderNoteBaseLayer(
         entt::entity entity    = *it;
         const auto&  transform = registry.get<const TransformComponent>(entity);
         const auto&  note      = registry.get<const NoteComponent>(entity);
+        const auto*  playNote =
+            snapshot->mobilePlay.m_phase != MobilePlayPhase::Editor
+                ? registry.try_get<const MobilePlayNote>(entity)
+                : nullptr;
+        if ( playNote && (*playNote == MobilePlayNote::Hit ||
+                          *playNote == MobilePlayNote::HoldComplete) )
+            continue;
         // 根节点与跨区域端点都保留玩家连续投影作为 Preview 回退参数。
         const float fallbackLeftX  = leftX;
         const float fallbackTrackW = singleTrackW;
@@ -2164,6 +2172,12 @@ void NoteRenderSystem::renderNoteBaseLayer(
             alphaMul *= 0.5f;
         }
 
+        // Miss 着色只作用于本局；头、主体和尾部统一变灰，不修改物件颜色。
+        if ( playNote && *playNote == MobilePlayNote::HoldMissed ) {
+            curColorHead     = { .45f, .45f, .45f, curColorHead.a };
+            curColorHoldBody = { .45f, .45f, .45f, curColorHoldBody.a };
+            curColorHoldEnd  = { .45f, .45f, .45f, curColorHoldEnd.a };
+        }
         // 每个部件保留独立基础 alpha，再应用同一交互乘数。
         // 不直接覆盖为固定透明度，避免丢失皮肤自身透明设置。
         curColorNote.a *= alphaMul;
@@ -2203,7 +2217,10 @@ void NoteRenderSystem::renderNoteBaseLayer(
                 judgmentLineY,
                 renderScaleY,
                 topY,
-                bottomY);
+                bottomY,
+                HoverPart::None,
+                playNote && *playNote == MobilePlayNote::HoldActive,
+                playNote && *playNote == MobilePlayNote::HoldMissed);
         else if ( note.m_type == ::MMM::NoteType::FLICK ) {
             // Flick 终点重新使用玩家兼容基准解析，避免根域缩放被再乘一次。
             // 连接体和箭头分别消费终点中心及终点尺寸。

@@ -1,4 +1,5 @@
 #pragma once
+#include "common/MobilePlayMode.h"
 
 #include "common/AsciiFontData.h"
 #include "common/ChartObjectKind.h"
@@ -273,6 +274,12 @@ struct RenderSnapshot {
     float canvasHorizontalOffsetX{ 0.0F };
     /// @brief 未包含视觉偏移的原始谱面播放时间，单位秒。
     double playbackTime{ 0.0 };
+    /// @brief 只读游玩统计，编辑器默认阶段不启用游玩渲染。
+    Logic::MobilePlayStatus mobilePlay;
+    /// @brief 当前会话是否允许从工作台启动游玩。
+    bool canStartMobilePlay{ false };
+    /// @brief 玩家区的逻辑像素边界与判定线，由轨道渲染写入。
+    float playLeft{}, playTrackWidth{}, playJudgmentY{}, playBottom{};
     /// @brief 当前谱面或音频时间线总时长，单位秒。
     double totalTime{ 0.0 };
 
@@ -337,7 +344,7 @@ struct RenderSnapshot {
     double  hoveredNoteTime{ 0.0 };  // 悬浮物件的精确时间戳
     int32_t hoveredNoteTrack{ 0 };   ///< 悬浮物件精确部件所在轨道
     int     hoveredBeatIndex{
-        0
+            0
     };  // 当前悬浮时间点所在的拍序 (从首个BPMTiming开始)
     int hoveredNoteBeatIndex{ 0 };  // 悬浮物件所在的拍序
     /// @brief 当前悬浮物件的结构化检视信息
@@ -547,20 +554,23 @@ struct RenderSnapshot {
         sampleQuerySeenScratch.clear();
         // 资源字段恢复为空，视频和背景状态不能泄漏到下一个项目快照。
         backgroundPath.clear();
-        bgSize                       = glm::vec2(0.0f, 0.0f);
-        backgroundIsVideo            = false;
-        backgroundVideoStartTime     = 0.0;
-        isPlaying                    = false;
-        isSeekScrubbing              = false;
-        currentTime                  = 0.0;
-        canvasHorizontalOffsetX      = 0.0F;
-        playbackTime                 = 0.0;
-        totalTime                    = 0.0;
-        snapshotSysTime              = 0.0;
-        playbackSpeed                = 1.0;
-        allowUiPlaybackInterpolation = false;
-        uiInterpolationAbsYSpeed     = 0.0;
-        uiInterpolationYOffsetScale  = 1.0;
+        bgSize                   = glm::vec2(0.0f, 0.0f);
+        backgroundIsVideo        = false;
+        backgroundVideoStartTime = 0.0;
+        isPlaying                = false;
+        isSeekScrubbing          = false;
+        currentTime              = 0.0;
+        canvasHorizontalOffsetX  = 0.0F;
+        playbackTime             = 0.0;
+        mobilePlay               = {};
+        canStartMobilePlay       = false;
+        playLeft = playTrackWidth = playJudgmentY = playBottom = 0.0f;
+        totalTime                                              = 0.0;
+        snapshotSysTime                                        = 0.0;
+        playbackSpeed                                          = 1.0;
+        allowUiPlaybackInterpolation                           = false;
+        uiInterpolationAbsYSpeed                               = 0.0;
+        uiInterpolationYOffsetScale                            = 1.0;
         // 音乐和滚动上下文恢复安全默认值，供尚未写入的新快照读取。
         fallbackBpm      = 120.0;
         currentBpm       = 120.0;

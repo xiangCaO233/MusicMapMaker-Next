@@ -34,6 +34,7 @@
 #include "ui/imgui/manager/ToolbarView.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
 #include "ui/interaction/EditorInteraction.h"
+#include "ui/utils/MobilePlayText.h"
 #include "ui/workspace/MobileButton.h"
 
 #include <entt/entity/entity.hpp>
@@ -434,6 +435,12 @@ void drawMobileWorkbench(UIManager& manager, float scale)
                             TR("ui.file.save").data(),
                             { -1.0f, 48 * scale }) )
         Interaction::executeAction("SaveBeatmapAction", &manager);
+    if ( MobileActionButton(
+             "MobilePlay",
+             ICON_MMM_PLAY,
+             mobilePlayText("ui.mobile.play.enter", "游玩", "Play"),
+             { -1.0f, 48 * scale }) )
+        manager.beginMobilePlay();
     ImGui::EndDisabled();
     // 选择方式紧邻保存入口，只在触控选择工具下出现，不挤占绘制工具布局。
     if ( tool == Logic::EditTool::Marquee &&

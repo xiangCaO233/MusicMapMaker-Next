@@ -105,7 +105,8 @@ void NoteRenderSystem::renderHold(
     float w, float h, float singleTrackW, glm::vec4 headColor,
     glm::vec4 bodyColor, glm::vec4 endColor, const ScrollCache* cache,
     double currentAbsY, double currentTime, float judgmentLineY,
-    float renderScaleY, float topY, float bottomY, HoverPart glowPart)
+    float renderScaleY, float topY, float bottomY, HoverPart glowPart,
+    bool playerHolding, bool playerMissed)
 {
     // 三种纹理分别按 Note 基准尺寸换算，裁剪不得改变其横向比例。
     // 主体宽度仅由皮肤 UV 和 noteScaleX 决定，与 SV 数值完全无关。
@@ -130,12 +131,15 @@ void NoteRenderSystem::renderHold(
     const double holdEndTime = note.m_timestamp + note.m_duration;
     // 按时间而非投影方向判定完成，负 Scroll 回流不会复活已结束的长条。
     // 不写入持久状态，暂停或向前回跳会立即恢复相应时刻的几何。
-    const bool simulate = config.visual.simulateAutoplay &&
-                          snapshot->isPlaying && !note.m_isDraft;
+    const bool simulate =
+        config.visual.simulateAutoplay &&
+        snapshot->mobilePlay.m_phase == MobilePlayPhase::Editor &&
+        snapshot->isPlaying && !note.m_isDraft;
     // 反向尾点只影响绘图，长条仍保留到头点完成判定。
     if ( simulate && currentTime >= std::max(note.m_timestamp, holdEndTime) )
         return;
-    const bool holding = simulate && currentTime >= note.m_timestamp;
+    const bool holding =
+        playerHolding || (simulate && currentTime >= note.m_timestamp);
 
     // 保留 double 投影直到裁剪完成，避免极大 SV 先转换为超大 float。
     // 头部锚点使用自身时间，确保跨 Timing 段时选择正确积分基准。
@@ -202,7 +206,9 @@ void NoteRenderSystem::renderHold(
         // 完全离屏的连接体会折叠到同一边界，不生成退化三角形。
         if ( std::abs(clippedHeadY - clippedEndY) > 1e-4f ) {
             // 纹理状态只在确有可见主体时切换，避免产生空绘制指令。
-            batcher.setTexture(TextureID::HoldBodyVertical);
+            // Miss 几何保留投影与尺寸，取消皮肤乘色产生的残余色相。
+            batcher.setTexture(playerMissed ? TextureID::None
+                                            : TextureID::HoldBodyVertical);
             // 四个顶点只组合固定 X 与裁剪 Y，不会形成宽度变化或斜边。
             batcher.pushFreeQuad({ bodyX, clippedHeadY },
                                  { bodyX + bodySize.x, clippedHeadY },
@@ -230,7 +236,7 @@ void NoteRenderSystem::renderHold(
          isEndpointVisible(headY + headShift,
                            headSize.y * skinTextureScale(headTexture)) ) {
         // 可见头部保持原始中心坐标，不对固定尺寸纹理进行拉伸。
-        batcher.setTexture(headTexture);
+        batcher.setTexture(playerMissed ? TextureID::None : headTexture);
         batcher.pushFilledQuad(headX,
                                static_cast<float>(headY) + headSize.y * 0.5f,
                                headSize.x,
@@ -245,7 +251,7 @@ void NoteRenderSystem::renderHold(
          isEndpointVisible(endY + endShift,
                            endSize.y * skinTextureScale(TextureID::HoldEnd)) ) {
         // 可见尾部同样保持皮肤尺寸，只有完全离屏时才跳过。
-        batcher.setTexture(TextureID::HoldEnd);
+        batcher.setTexture(playerMissed ? TextureID::None : TextureID::HoldEnd);
         batcher.pushFilledQuad(
             endX,
             static_cast<float>(endY) + endSize.y * 0.5f,

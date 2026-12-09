@@ -19,6 +19,7 @@ struct CmdUpdateViewport;
 
 /// @brief 设置播放状态指令，完整载荷定义位于 LogicCommands.h。
 struct CmdSetPlayState;
+struct CmdMobilePlay;
 
 /// @brief 加载新谱面指令，完整载荷定义位于 LogicCommands.h。
 struct CmdLoadBeatmap;
@@ -328,9 +329,9 @@ struct CmdSaveTemporaryProject;
 /// @brief 所有逻辑指令的原有按值变体，声明边界不改变索引与所有权。
 /// @note 不完整备选类型只允许用于接口声明，不能在本头实例化命令对象。
 using LogicCommand = std::variant<
-    CmdUpdateEditorConfig, CmdUpdateViewport, CmdSetPlayState, CmdLoadBeatmap,
-    CmdCreateBeatmap, CmdSetHoveredEntity, CmdSelectEntity, CmdStartDrag,
-    CmdUpdateDrag, CmdEndDrag, CmdCreateAudioSample,
+    CmdUpdateEditorConfig, CmdUpdateViewport, CmdSetPlayState, CmdMobilePlay,
+    CmdLoadBeatmap, CmdCreateBeatmap, CmdSetHoveredEntity, CmdSelectEntity,
+    CmdStartDrag, CmdUpdateDrag, CmdEndDrag, CmdCreateAudioSample,
     CmdUpdateAudioSampleProperties, CmdDeletePolylineNode,
     CmdUpdateObjectTimestamp, CmdUpdateObjectSampleVolume,
     CmdUpdateSelectedObjectSampleVolume, CmdUpdateTrackCount,
