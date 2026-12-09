@@ -13,7 +13,7 @@
 namespace MMM::UI
 {
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 class StemSeparationPanel;
 #endif
 
@@ -96,7 +96,7 @@ public:
     TrackType getTrackType() const { return m_type; }
 
 private:
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     /// @brief 仅项目主轨控制器可持有分离区域。关闭或切换项目时释放。
     std::unique_ptr<StemSeparationPanel> m_stemSeparation;
 #endif

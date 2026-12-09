@@ -14,7 +14,7 @@
 #include "graphic/imguivk/VKSwapchain.h"
 #include "graphic/system/SystemTheme.h"
 #include "graphic/theme/ImGuiThemeRegistry.h"
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 #    include "imgui_impl_sdl3.h"
 #    include <misc/freetype/imgui_freetype.h>
 #else
@@ -30,9 +30,90 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#ifdef MMM_IOS
+#    include <TargetConditionals.h>
+#endif
 
 namespace MMM::Graphic
 {
+#if defined(MMM_IOS) && TARGET_OS_SIMULATOR
+namespace
+{
+/// @brief 追踪 ImGui 后端的绑定零。渲染命令与状态都写入当前录制线程。
+struct SimulatorVertexBinding {
+    /// @brief 绑定属于此命令缓冲，切到下一份缓冲时不能重用上份状态。
+    VkCommandBuffer m_commands{};
+    /// @brief 只借用 ImGui 后端所有的顶点缓冲，当前 draw 完成后不引用 CPU
+    /// 数据。
+    VkBuffer m_buffer{};
+    /// @brief ImGui 要求的原始字节偏移。
+    VkDeviceSize m_base{};
+    /// @brief 录入命令缓冲的实际字节偏移，用来合并连续相同绑定。
+    VkDeviceSize m_applied{};
+};
+
+/// @brief 不同录制线程的 ImGui 回调无须共享顶点绑定。
+thread_local SimulatorVertexBinding simulatorVertexBinding;
+
+/// @brief 转发顶点绑定，并记录 ImGui 管线的单缓冲绑定。
+/// @warning 仅模拟器 ImGui 命令录制路径；不分配内存或加锁。
+VKAPI_ATTR void VKAPI_CALL bindSimulatorVertices(VkCommandBuffer commands,
+                                                 std::uint32_t   firstBinding,
+                                                 std::uint32_t   count,
+                                                 const VkBuffer* buffers,
+                                                 const VkDeviceSize* offsets)
+{
+    if ( firstBinding == 0 && count == 1 ) {
+        simulatorVertexBinding = {
+            commands, buffers[0], offsets[0], offsets[0]
+        };
+    }
+    vkCmdBindVertexBuffers(commands, firstBinding, count, buffers, offsets);
+}
+
+/// @brief 把 ImGui 的非负 base vertex 转成等价的顶点绑定字节偏移。
+/// @warning 仅模拟器 ImGui 命令录制路径；最多追加一次绑定，不复制索引和顶点。
+VKAPI_ATTR void VKAPI_CALL drawSimulatorIndices(VkCommandBuffer commands,
+                                                std::uint32_t   indexCount,
+                                                std::uint32_t   instanceCount,
+                                                std::uint32_t   firstIndex,
+                                                std::int32_t    vertexOffset,
+                                                std::uint32_t   firstInstance)
+{
+    auto& binding = simulatorVertexBinding;
+    if ( binding.m_commands == commands && binding.m_buffer &&
+         vertexOffset >= 0 ) {
+        // 后端按整份 draw data 上传缓冲，索引仍解释为当前 ImDrawList 的相对值。
+        // 当下一条命令回到 base vertex 零时，同样恢复原始绑定偏移。
+        const auto offset =
+            binding.m_base + VkDeviceSize(vertexOffset) * sizeof(ImDrawVert);
+        if ( offset != binding.m_applied ) {
+            vkCmdBindVertexBuffers(commands, 0, 1, &binding.m_buffer, &offset);
+            binding.m_applied = offset;
+        }
+        vertexOffset = 0;
+    }
+    vkCmdDrawIndexed(commands,
+                     indexCount,
+                     instanceCount,
+                     firstIndex,
+                     vertexOffset,
+                     firstInstance);
+}
+
+/// @brief 仅替换 ImGui 的顶点绑定和索引绘制，其他调用由 MoltenVK 提供。
+PFN_vkVoidFunction loadSimulatorImGuiVulkan(const char* name, void* instance)
+{
+    const std::string_view function(name);
+    if ( function == "vkCmdBindVertexBuffers" )
+        return reinterpret_cast<PFN_vkVoidFunction>(bindSimulatorVertices);
+    if ( function == "vkCmdDrawIndexed" )
+        return reinterpret_cast<PFN_vkVoidFunction>(drawSimulatorIndices);
+    return vkGetInstanceProcAddr(static_cast<VkInstance>(instance), name);
+}
+}  // namespace
+#endif
+
 
 /// @brief 获取当前上下文持有的内置与插件主题注册表。
 /// @return 与 VKContext 生命周期一致的只读注册表引用。
@@ -54,7 +135,7 @@ static constexpr float WAYLAND_PURE_ICON_VISUAL_SCALE = 0.86f;
 /// @warning 字体缩放更新路径：仅查询 GLFW backend，不访问文件系统或字体 atlas。
 static float getPureIconVisualScale()
 {
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     return 1.0f;
 #else
 
@@ -334,7 +415,7 @@ void VKContext::imguiVulkanInit(PlatformWindowHandle* windowHandle,
     // Wayland 不提供顶层窗口定位能力；禁用平台视口后，插件和其他 ImGui
     // 浮动面板仍可停靠或在 MMM 主窗口内移动，而不会创建额外 GLFW 窗口。
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 启动窗口只有一个平台表面，线路弹窗应留在当前窗口内，避免额外系统窗口取得焦点。
     if ( mode != VKWindowResourceMode::Bootstrap &&
          glfwGetPlatform() != GLFW_PLATFORM_WAYLAND ) {
@@ -358,7 +439,7 @@ void VKContext::imguiVulkanInit(PlatformWindowHandle* windowHandle,
 
     // GLFW backend 安装输入 callback；下方会恢复本项目必须保留的 iconify/drop
     // 入口。
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // Android 保留窗口内 Docking，平台只拥有一个原生窗口。
     ImGui_ImplSDL3_InitForVulkan(windowHandle);
 #else
@@ -392,13 +473,24 @@ void VKContext::imguiVulkanInit(PlatformWindowHandle* windowHandle,
     init_info.CheckVkResultFn = check_vk_result;
 
     // backend 初始化必须在字体纹理或任何 ImGui draw command 创建之前完成。
+#if defined(MMM_IOS) && TARGET_OS_SIMULATOR
+    // ImGui 的普通索引绘制使用跨列表 base vertex，模拟器 Metal 无法执行该参数。
+    // 在这里安装定制分派，避免修改上游后端或影响真机管线。
+    if ( !ImGui_ImplVulkan_LoadFunctions(init_info.ApiVersion,
+                                         loadSimulatorImGuiVulkan,
+                                         init_info.Instance) ) {
+        failInitialization(
+            "Failed to load iOS Simulator ImGui Vulkan functions");
+        return;
+    }
+#endif
     ImGui_ImplVulkan_Init(&init_info);
 
     // ImGui GLFW backend 会安装自身
     // callback；重新设置本项目入口以保留窗口状态和 文件拖放桥接，其他输入
     // callback 由 backend chaining 处理。
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     glfwSetWindowIconifyCallback(windowHandle,
                                  NativeWindow::GLFW_IconifyCallback);
     glfwSetDropCallback(windowHandle, NativeWindow::GLFW_DropCallback);
@@ -420,8 +512,8 @@ void VKContext::imguiVulkanInit(PlatformWindowHandle* windowHandle,
 ///
 /// 根据 native/ui scale 建立 atlas
 /// 像素尺寸与运行显示尺寸的比例，按系统字体解析器 返回顺序加载首个字体并把后续
-/// face 合并到同一 atlas。没有可用系统字体时回退 ImGui 默认字体，Bootstrap
-/// 阶段不依赖皮肤字体资源。
+/// face 合并到同一 atlas。iOS 使用应用束字体补充系统缺少的中文字形；
+/// 所有候选均失败时使用 ImGui 默认字体，冷启动不依赖在线下载的皮肤资源。
 ///
 /// @warning 启动低频路径：枚举系统字体并读取字体文件，只在 Bootstrap context
 /// 初始化时调用。
@@ -430,7 +522,7 @@ void VKContext::Appearance::setupBootstrapFonts()
     // 非 2 次幂高度减少系统 CJK 字体 atlas 的无效空白。
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // 新版 Android 系统 CJK 集合为 CFF2，启动 atlas 必须先初始化 FreeType
     // loader。 仅这个临时 context 使用 FreeType，正式编辑器重新创建 atlas
     // 并保持既有策略。
@@ -464,7 +556,16 @@ void VKContext::Appearance::setupBootstrapFonts()
 
     // 第一个成功字体成为默认字体，后续系统候选使用 MergeMode 补充缺失字形。
     ImFont* bootstrapFont = nullptr;
-    for ( const auto& systemFont : Font::resolvePreferredSystemFonts() ) {
+    auto    fonts         = Font::resolvePreferredSystemFonts();
+#ifdef MMM_IOS
+    // 真机的 CoreText 字体可能没有可供 FreeType 直接打开的文件。应用束
+    // 随可执行文件提供独立字体，资源包尚未下载时也可以显示中文错误。
+    fonts.push_back({ Config::AppPaths::executableDirectoryPath() /
+                          "NotoSansMonoCJKsc-Regular.otf",
+                      0,
+                      "Noto Sans Mono CJK SC" });
+#endif
+    for ( const auto& systemFont : fonts ) {
         if ( systemFont.m_filePath.empty() ) continue;
 
         // faceIndex 支持 TTC/OTC 集合；负索引钳制为第一个 face。

@@ -1,6 +1,6 @@
 #include "ui/UIManager.h"
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    include "imgui/audio/StemSeparationJob.h"
 #endif
 #include "audio/AudioManager.h"
@@ -254,7 +254,7 @@ bool isInteractionFeedbackAllowed(Graphic::NativeWindow* window)
         return true;
     }
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // Android 的后台状态由 SDL 生命周期缓存维护，不访问桌面窗口属性。
     return !window->isMinimized();
 #else
@@ -2027,7 +2027,7 @@ void UIManager::onUpdateUI()
             it->second->update(this);
     }
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。
     renderStemSeparationProgress(
         Config::AppConfig::instance().getWindowContentScale());

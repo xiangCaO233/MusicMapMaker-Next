@@ -12,7 +12,7 @@ add_subdirectory("Mcp")
 
 # 公网协作目录与信令中继使用独立可执行文件，部署时不依赖游戏 UI。 APK 只携带客户端，手机启动时不创建服务端命令行进程。
 # 此分支不裁掉编辑器已有的网络与房间客户端接口。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   add_subdirectory("CollaborationServer")
 endif()
 
@@ -28,6 +28,10 @@ target_link_libraries(Network PUBLIC 3rd_curl 3rd_miniz 3rd_nlohmann_json
                                      Config Log Event)
 # Runtime 负责内部任务调度；资产校验仅在实现中使用 mbedTLS 的分块摘要。
 target_link_libraries(Network PRIVATE Runtime 3rd_mbedtls)
+if(IOS)
+  # iOS 通过 SDL 调用系统浏览器，更新器的桌面子进程入口不会编入应用。
+  target_link_libraries(Network PRIVATE 3rd_sdl3)
+endif()
 
 if(WIN32)
   # 更新替换使用 Shell API；后台选路通过系统 Winsock 解析当前地址。

@@ -4,6 +4,9 @@
 
 #include <string>
 #include <system_error>
+#ifdef MMM_IOS
+#    include <SDL3/SDL_misc.h>
+#endif
 
 #if defined(_WIN32)
 #    ifndef WIN32_LEAN_AND_MEAN
@@ -26,11 +29,19 @@
 #    include <unistd.h>
 #endif
 
+#ifdef MMM_IOS
+namespace MMM::UI::NativeFileDialog
+{
+/// @brief 通过 UIKit 的 Files 选择器交付已经写入的导出件。
+bool presentIOSExport(const std::filesystem::path& path);
+}  // namespace MMM::UI::NativeFileDialog
+#endif
+
 namespace MMM::UI::DesktopPathUtils
 {
 namespace
 {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(MMM_IOS)
 /// @brief 通过双重 fork 启动单参数桌面命令。
 /// @param command 桌面环境命令。
 /// @param option 可选命令参数；为空时不传递。
@@ -327,6 +338,9 @@ bool openInFileManager(const std::filesystem::path& path, bool selectItem)
             nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     return reinterpret_cast<INT_PTR>(result) > 32;
+#elif defined(MMM_IOS)
+    // iOS 的 Files 访问普通导出件，目录路径仍由系统应用沙盒管理。
+    return !isDirectory && NativeFileDialog::presentIOSExport(path);
 #elif defined(__APPLE__)
     // macOS 的 -R 表示在 Finder 中 reveal；普通打开不传选项。
     return launchDetached(
@@ -362,6 +376,8 @@ bool openUrlInBrowser(std::string_view url)
     const HINSTANCE result = ShellExecuteA(
         nullptr, "open", urlText.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(result) > 32;
+#elif defined(MMM_IOS)
+    return SDL_OpenURL(urlText.c_str());
 #elif defined(__APPLE__)
     // macOS 与 Linux 共用脱离启动策略，避免遗留浏览器子进程。
     return launchDetachedArgument("open", nullptr, urlText);

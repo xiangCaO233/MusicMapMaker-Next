@@ -1,5 +1,8 @@
 #ifdef __ANDROID__
 #    include "main/AndroidBootstrap.h"
+#endif
+// 两种移动平台的入口包裹由 SDL 负责，业务启动函数仍保持 C++ 签名。
+#ifdef MMM_MOBILE
 #    include <SDL3/SDL_main.h>
 #endif
 #include "config/AppConfig.h"

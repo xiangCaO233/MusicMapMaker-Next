@@ -17,10 +17,13 @@
 #include "graphic/imguivk/VKSwapchain.h"
 #include "imgui.h"
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 #    include "imgui_impl_sdl3.h"
 #    include <SDL3/SDL.h>
 #    include <SDL3/SDL_vulkan.h>
+#    ifdef MMM_IOS
+#        include <vulkan/vulkan_metal.h>
+#    endif
 #else
 #    include "imgui_impl_glfw.h"
 #    include <GLFW/glfw3.h>
@@ -33,6 +36,40 @@
 
 namespace MMM::Graphic
 {
+#ifdef MMM_MOBILE
+namespace
+{
+/// @brief 在窗口线程根据移动平台的原生资源创建 Vulkan Surface。
+/// @warning 仅初始化与低频恢复调用，正常绘制不创建平台资源。
+/// @param window SDL 持有原生窗口；iOS 已在其上绑定 Metal 视图。
+/// @param instance 提供当前启用的平台扩展的 Vulkan 实例。
+/// @param surface 创建成功后成为调用方拥有的 Vulkan 句柄。
+/// @return 原生 Vulkan 错误码或 SDL 转换后的初始化状态。
+/// @details 层和窗口由平台拥有，Surface 由同一个实例负责回收。
+VkResult createMobileSurface(const NativeWindow& window, VkInstance instance,
+                             VkSurfaceKHR* surface)
+{
+    if ( !window.getWindowHandle() ) return VK_ERROR_INITIALIZATION_FAILED;
+#    ifdef MMM_IOS
+    // 通过实例分发查询扩展入口，静态 MoltenVK 不需要加载系统 Vulkan 动态库。
+    const auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(
+        vkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT"));
+    const auto* layer = static_cast<const CAMetalLayer*>(window.metalLayer());
+    if ( !create || !layer ) return VK_ERROR_INITIALIZATION_FAILED;
+    VkMetalSurfaceCreateInfoEXT info{};
+    info.sType  = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+    info.pLayer = layer;
+    return create(instance, &info, nullptr, surface);
+#    else
+    return SDL_Vulkan_CreateSurface(
+               window.getWindowHandle(), instance, nullptr, surface)
+               ? VK_SUCCESS
+               : VK_ERROR_INITIALIZATION_FAILED;
+#    endif
+}
+}  // namespace
+#endif
+
 namespace
 {
 /// @brief 将物理设备类型格式化为短文本。
@@ -228,7 +265,7 @@ VKContext::VKContext()
 
     // 键盘订阅与上下文同生命周期。回调只在完整 Application 模式处理快捷键，
     // 启动同步窗口使用 Bootstrap 模式时不会读取尚未就绪的编辑器资源。
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     m_glfwKeySubscription =
         MMM::Event::EventBus::instance().subscribe<MMM::Event::GLFWKeyEvent>(
             [this](const MMM::Event::GLFWKeyEvent& e) {
@@ -378,7 +415,7 @@ void VKContext::release()
     // 后端借用窗口， 因此两者都要在渲染器、device 与 GLFW 之前关闭。
     if ( ImGui::GetCurrentContext() ) {
         ImGui_ImplVulkan_Shutdown();
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
         ImGui_ImplSDL3_Shutdown();
 #else
         ImGui_ImplGlfw_Shutdown();
@@ -601,15 +638,9 @@ bool VKContext::initVKWindowRess(NativeWindow* native_window_ptr, int w, int h,
     // GLFW 的 C API 根据当前平台创建对应 VkSurfaceKHR；成功后立即包装为
     // Vulkan-Hpp 句柄并纳入上下文释放顺序。
     VkSurfaceKHR surface;
-#ifdef __ANDROID__
-    // Android Surface 对应 SDL 当前持有的 ANativeWindow，不能复用桌面 WSI。
-    const VkResult surfaceResult =
-        SDL_Vulkan_CreateSurface(native_window_ptr->getWindowHandle(),
-                                 m_vkInstance,
-                                 nullptr,
-                                 &surface)
-            ? VK_SUCCESS
-            : VK_ERROR_INITIALIZATION_FAILED;
+#ifdef MMM_MOBILE
+    const auto surfaceResult =
+        createMobileSurface(*native_window_ptr, m_vkInstance, &surface);
 #else
     const VkResult surfaceResult = glfwCreateWindowSurface(
         m_vkInstance, native_window_ptr->getWindowHandle(), nullptr, &surface);
@@ -629,7 +660,7 @@ bool VKContext::initVKWindowRess(NativeWindow* native_window_ptr, int w, int h,
     m_vkSurface = surface;
     // MoltenVK 会在创建 Surface 时安装实际的 CAMetalLayer，必须在此后重新
     // 应用 macOS 圆角裁剪和原生外扩散阴影。
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 预览和正式启动窗同样在实际图层建立后应用原生裁剪。
     // Wayland 没有可附加的桌面 shape，留给下面的透明交换链。
     native_window_ptr->refreshWindowFrameShape();
@@ -662,7 +693,7 @@ bool VKContext::initVKWindowRess(NativeWindow* native_window_ptr, int w, int h,
     // GLFW 提示可能被后端或桌面合成器忽略，只在实际透明的启动窗请求 Alpha。
     // 移动端使用 Activity 的表面，全屏启动不需要露出桌面。
     const bool transparent =
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
         false;
 #else
         mode == VKWindowResourceMode::Bootstrap &&
@@ -733,7 +764,7 @@ bool VKContext::recreateSwapchain(PlatformWindowHandle* window_context,
 {
     // Vulkan 不允许创建零 extent 交换链；等待事件可休眠线程而不是忙等轮询。
     while ( width == 0 || height == 0 ) {
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
         // 零尺寸等待下一轮平台事件，禁止在此阻塞本地渲染线程。
         return false;
 #else
@@ -767,7 +798,7 @@ bool VKContext::recreateSwapchain(PlatformWindowHandle* window_context,
     return true;
 }
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 /// @brief Android 系统重建 ANativeWindow 后更换 Surface，不重新创建业务视图。
 /// @warning 仅恢复或 Surface 丢失时执行设备等待，正常帧不进入此路径。
 bool VKContext::restoreAndroidSurface(NativeWindow& window, int width,
@@ -793,11 +824,12 @@ bool VKContext::restoreAndroidSurface(NativeWindow& window, int width,
     m_swapchain->m_swapchain = nullptr;
     if ( m_vkSurface ) m_vkInstance.destroySurfaceKHR(m_vkSurface);
     m_vkSurface = nullptr;
-    // SDL 负责把当前 ANativeWindow 转换为 VkSurface，不直接缓存 Java Surface。
+    // Android 使用 SDL 当前的原生窗口，iOS 使用跟随窗口寿命的 Metal 层。
+    // 更换表面只影响呈现对象，设备和渲染图继续引用相同的队列。
+    // 禁止提前回收底层 Metal 视图，Vulkan 表面仍持有该层的引用。
     // 新句柄只在创建成功后发布给既有交换链构建流程。
     VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if ( !SDL_Vulkan_CreateSurface(
-             window.getWindowHandle(), m_vkInstance, nullptr, &surface) ) {
+    if ( createMobileSurface(window, m_vkInstance, &surface) != VK_SUCCESS ) {
         XERROR("Failed to restore Android Surface: {}", SDL_GetError());
         return false;
     }
@@ -956,7 +988,7 @@ void VKContext::drawCenterNotification()
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         ImVec2      minPos   = ImGui::GetWindowPos();
         ImVec2      maxPos   = ImVec2(minPos.x + ImGui::GetWindowWidth(),
-                               minPos.y + ImGui::GetWindowHeight());
+                                      minPos.y + ImGui::GetWindowHeight());
 
         // 背景和边框共享淡出 Alpha，但保留不同基准透明度以维持层次。
         ImU32 bgColor = ImGui::ColorConvertFloat4ToU32(

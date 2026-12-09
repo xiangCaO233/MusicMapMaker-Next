@@ -121,7 +121,7 @@ mmm_register_test_case(
   "${CMAKE_SOURCE_DIR}/docs/plugin/examples/theme-example.lua"
   "${CMAKE_SOURCE_DIR}/docs/plugin/examples/ivm.lua")
 
-if(APPLE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
   # Cocoa 窗框和系统主题查询需要 Objective-C++；这些源不能进入其他平台编译器。
   target_sources(
     Graphic
@@ -174,7 +174,7 @@ endif()
 # 窗口系统只在这一边界选择，业务模块继续消费 NativeWindow 与 Graphic。 窗口与平台 ImGui
 # 后端必须成对选择，不能让一个进程同时处理两套输入回调。 业务渲染和 Vulkan 资源封装共用原有实现，平台分支只替换窗口边界。 桌面的 frame
 # adapter、光标和窗口扩展不进入 APK。
-if(ANDROID)
+if(MMM_MOBILE)
   # Android 新版系统中文字体采用 CFF2，启动阶段不能依赖尚未下载的皮肤字体。 仅将上游 FreeType loader 编入 Android
   # Graphic，不改第三方源码或桌面预编译包。
   set(MMM_ANDROID_IMGUI_FREETYPE_SOURCE
@@ -189,7 +189,7 @@ if(ANDROID)
                "-fno-profile-instr-generate;-fno-profile-instr-use")
   # 可选上游文件虽然归入业务 Graphic 目标，也不属于本项目 PGO 覆盖范围。 源文件级禁用排在目标选项之后，确保采集和消费样本都只作用于业务实现。
   target_link_libraries(Graphic PRIVATE freetype::freetype)
-  target_sources(Graphic PRIVATE src/sdl/AndroidNativeWindow.cpp
+  target_sources(Graphic PRIVATE src/sdl/MobileNativeWindow.cpp
                                  src/sdl/VKContextSDL.cpp)
   target_link_libraries(Graphic PUBLIC 3rd_sdl3)
 else()

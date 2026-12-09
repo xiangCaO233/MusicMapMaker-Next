@@ -9,6 +9,10 @@ if(PROJECT_LINKAGE STREQUAL "shared" AND WIN32)
 endif()
 # 选择器公开 API 暴露 ImGui 类型，因此消费者也需要同一套包含目录。
 target_link_libraries(ImGuiFileDialog PUBLIC 3rd_imgui)
+if(IOS)
+  # iOS 禁止启动 shell。内部文件浏览仍可通过上游的标准文件系统后端工作。
+  target_compile_definitions(ImGuiFileDialog PUBLIC USE_STD_FILESYSTEM)
+endif()
 
 # 国际化翻译 (由于该库使用宏定义 UI 文本，我们通过编译定义进行注入)
 target_compile_definitions(

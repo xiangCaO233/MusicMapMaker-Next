@@ -338,7 +338,7 @@ private:
     /// 失效时允许后续事件重试。
     bool recreateSwapchain(PlatformWindowHandle* window_context, int width,
                            int height);
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     /// @brief Android 恢复后更换原生 Surface，保留 device 和已有 UI/GPU 资源。
     /// @warning 仅 Surface 失效低频调用，会等待设备空闲并重建交换链。
     bool restoreAndroidSurface(NativeWindow& window, int width, int height);

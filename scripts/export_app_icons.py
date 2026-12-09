@@ -2,7 +2,7 @@
 """从唯一 SVG 母版导出跨平台图标，不改动应用配置或安装目录。
 
 需要 ImageMagick 的 magick 和 Pillow；输出目录由调用方显式指定。
-PNG 供软件内部与网站使用，ICO 供 Windows 资源脚本使用，ICNS 供 macOS 应用束使用。
+PNG 供软件内部、网站与 iOS 资源目录使用，ICO 和 ICNS 分别供 Windows 与 macOS 使用。
 所有小尺寸都从同一份高分辨率透明母图降采样，避免不同平台轮廓漂移。
 """
 
@@ -49,6 +49,11 @@ def main() -> None:
     image.save(output / "logo.ico", sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
     # Pillow 写入从小图到 1024 Retina 图的 ICNS 条目，不依赖 macOS iconutil。
     image.save(output / "logo.icns")
+    # iOS 由系统裁切圆角。沿用 Android 启动图标的底色，导出无透明通道的方形母图，
+    # 由 Xcode 生成 iPhone 与 iPad 各尺寸，避免小图标重复维护。
+    ios_icon = Image.new("RGB", image.size, "#101A29")
+    ios_icon.paste(image, mask=image.getchannel("A"))
+    ios_icon.save(output / "AppIcon.png")
 
 
 if __name__ == "__main__":

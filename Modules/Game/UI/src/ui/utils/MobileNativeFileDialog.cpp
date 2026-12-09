@@ -4,7 +4,7 @@
 #include "config/AppConfig.h"
 #include "config/EditorSettings.h"
 
-/// @brief Android 异步 SAF 无需初始化桌面库，允许业务初始化继续。
+/// @brief 移动平台 异步 SAF 无需初始化桌面库，允许业务初始化继续。
 nfdresult_t NFD_Init()
 {
     return NFD_OKAY;
@@ -14,18 +14,28 @@ void NFD_Quit() {}
 /// @brief 返回固定的能力错误，供现有调用者显示失败原因。
 const char* NFD_GetError()
 {
-    return "Use the asynchronous Android document picker.";
+    return "Use the asynchronous mobile document picker.";
 }
 /// @brief 本后端不产生路径；空值释放仍遵循 NFD 接口契约。
 void NFD_FreePathU8(nfdu8char_t*) {}
 
 namespace MMM::UI::NativeFileDialog
 {
-/// @brief Android 文件选择器不依赖桌面窗口父子关系。
-void bindMainWindow(Graphic::PlatformWindowHandle*)
+/// @brief 移动平台 文件选择器不依赖桌面窗口父子关系。
+#ifdef MMM_IOS
+/// @brief 保存 SDL 的窗口观察句柄供 UIKit 展示选择器。
+void bindIOSDocumentWindow(Graphic::PlatformWindowHandle* window);
+#endif
+
+void bindMainWindow([[maybe_unused]] Graphic::PlatformWindowHandle* window)
 {
     // 初始化时准备持久化选择器偏好，避免第一次统一浏览从私有工作目录开始。
+#ifdef MMM_IOS
+    // 窗口更换或析构时也经过此入口，防止选择器后来访问旧的 SDL 属性。
+    bindIOSDocumentWindow(window);
+#else
     (void)requiresSystemPicker();
+#endif
 }
 
 /// @brief 仅用户选中统一样式且系统已授权时，启用普通文件路径的兼容访问。
@@ -33,6 +43,12 @@ void bindMainWindow(Graphic::PlatformWindowHandle*)
 /// @warning 用户触发低频路径：不把权限探测带入逐帧绘制或逻辑更新。
 bool requiresSystemPicker()
 {
+#ifdef MMM_IOS
+    // iOS 系统选择器负责沙盒之外的访问授权，业务总是走异步接口。
+    // 原生选择器允许访问 iCloud 和其他文件提供器，内部浏览器不持有这些授权。
+    // 同步 NFD 入口只保留 ABI，用于清晰报告尚未接入异步选择的功能。
+    return true;
+#else
     auto& settings = Config::AppConfig::instance().getEditorSettings();
     if ( settings.filePickerStyle != Config::FilePickerStyle::Unified )
         return true;
@@ -47,6 +63,7 @@ bool requiresSystemPicker()
         // 普通共享目录由内置选择器继续浏览，后续保存直接沿用原生文件系统。
         settings.lastFilePickerPath = *root;
     return false;
+#endif
 }
 /// @brief 旧同步入口不能阻塞 SDL 生命周期，未迁移调用明确返回能力错误。
 /// @details 输出路径不会分配内存，调用方不得把能力错误当作用户选中空路径。
@@ -57,7 +74,7 @@ nfdresult_t openFile(nfdu8char_t** outPath, const nfdu8filteritem_t*,
     if ( outPath ) *outPath = nullptr;
     return NFD_ERROR;
 }
-/// @brief 同步保存入口不能把 content URI 冒充路径，需使用 saveFileAsync。
+/// @brief 同步保存入口不能把 外部授权路径 冒充路径，需使用 saveFileAsync。
 /// @details 现阶段不会创建目标文件，也不会请求共享存储权限。
 /// 异步入口独立管理系统创建目标和原生 writer 完成后的发布。
 nfdresult_t saveFile(nfdu8char_t** outPath, const nfdu8filteritem_t*,

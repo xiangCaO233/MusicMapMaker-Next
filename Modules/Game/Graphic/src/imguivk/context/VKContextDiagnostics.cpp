@@ -186,7 +186,7 @@ void VKContext::StartupDiagnostics::collectGLFWDiagnostics()
     // Android 的启动错误必须来自本机 SDL 后端，不能把未链接的 GLFW
     // 错误当作证据。 此分支只在初始化诊断阶段运行，常态帧不查询平台错误文本。
     // 原有诊断接口保留，避免其他平台改变日志字段和错误收敛顺序。
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     addStartupDiagnostic("Window backend: SDL3 Android");
 #else
 
@@ -224,7 +224,7 @@ void VKContext::StartupDiagnostics::collectGLFWDiagnostics()
 void VKContext::StartupDiagnostics::collectLastGLFWErrorDiagnostic(
     const char* context)
 {
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     addStartupDiagnostic(
         fmt::format("{} SDL error: {}", context, SDL_GetError()));
 #else

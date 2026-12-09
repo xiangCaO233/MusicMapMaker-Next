@@ -4,7 +4,7 @@
 #include "logic/ProjectMediaService.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/ChartCreationAutomation.h"
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    include "ui/StemAutomation.h"
 #endif
 
@@ -214,7 +214,7 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
          });
     bind("audio_list_stems", Logic::readAudioStems);
     bind("audio_slice", Logic::readAudioSlice);
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     // 作业仍由插件用户动作提交；接受后的 jobId 可跨后续动作查询。
     bind("audio_list_separation_models", readStemModels);
     bind("audio_start_separation", startStemAutomation);

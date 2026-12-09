@@ -22,7 +22,7 @@
 
 namespace MMM::Graphic
 {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(MMM_IOS)
 /// @brief 通过 AppKit 查询 macOS 当前亮暗外观。
 /// @return macOS 当前系统主题。
 /// @note 实现在 Objective-C++ 翻译单元中，以隔离 AppKit 头文件。
@@ -419,7 +419,7 @@ SystemTheme getSystemTheme()
 #if defined(_WIN32)
     // Windows 查询成本较低但仍是注册表访问，由调用方保证低频使用。
     return queryWindowsSystemTheme();
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(MMM_IOS)
     // AppKit 查询被隔离在 Objective-C++ 实现中。
     return queryMacOSSystemTheme();
 #elif defined(__ANDROID__)
@@ -441,7 +441,7 @@ SystemTheme refreshSystemTheme()
 #if defined(_WIN32)
     // Windows 没有持久监听对象，刷新时重新读取当前用户注册表。
     return queryWindowsSystemTheme();
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(MMM_IOS)
     // macOS 直接读取应用当前有效外观。
     return queryMacOSSystemTheme();
 #elif defined(__ANDROID__)

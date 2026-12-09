@@ -111,14 +111,20 @@ bool VKSwapchain::createInternal(vk::PhysicalDevice& vkPhysicalDevice,
     }
     m_swapchainCreateInfo.setCompositeAlpha(alpha);
 
-    // 确定图像数量
-    // 推荐做法：min + 1。
+    // 确定图像数量。MoltenVK 的图像还要等待 Core Animation 释放，
+    // iOS 用第三张图像保持显示、合成和渲染可以重叠。
+    // 只增加交换链图像；命令缓冲仍受原有并发帧槽约束。
+    // 驱动若报告更小的上限，下方继续采用能力范围内的图像数。
+#ifdef MMM_IOS
+    uint32_t imageCount = caps.minImageCount + 1;
+#else
     // [优化] 如果是 FIFO (垂直同步) 模式，使用 minImageCount (通常是 2)
     // 以开启双重缓冲，减少 1 帧延迟。 如果是 Mailbox 或其他模式，使用
     // minImageCount + 1 (通常是 3) 以保证平滑。
     uint32_t imageCount = (s_globalPresentMode == vk::PresentModeKHR::eFifo)
                               ? caps.minImageCount
                               : caps.minImageCount + 1;
+#endif
 
     if ( caps.maxImageCount > 0 && imageCount > caps.maxImageCount ) {
         imageCount = caps.maxImageCount;
@@ -149,7 +155,7 @@ bool VKSwapchain::createInternal(vk::PhysicalDevice& vkPhysicalDevice,
     // identity 请求系统合成器补偿显示方向，避免横屏内容再次侧转和比例拉伸。
     // 桌面继续使用原有 currentTransform；后续移动端性能优化可另行接预旋转。
     auto surfaceTransform = caps.currentTransform;
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     if ( caps.supportedTransforms &
          vk::SurfaceTransformFlagBitsKHR::eIdentity ) {
         surfaceTransform = vk::SurfaceTransformFlagBitsKHR::eIdentity;

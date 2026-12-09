@@ -9,7 +9,7 @@
 #include "graphic/imguivk/VKRenderer.h"
 #include "graphic/imguivk/VKSwapchain.h"
 #include "imgui.h"
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 #    include "imgui_impl_sdl3.h"
 #else
 #    include "imgui_impl_glfw.h"
@@ -17,6 +17,9 @@
 #include "imgui_impl_vulkan.h"
 #include "log/colorful-log.h"
 #include "runtime/AppThreadPool.h"
+#ifdef MMM_IOS
+#    include <SDL3/SDL_video.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -285,7 +288,7 @@ bool isNativeResizeCursor(ImGuiMouseCursor cursor)
            cursor == ImGuiMouseCursor_ResizeNWSE;
 }
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 constexpr size_t IMGUI_MOUSE_CURSOR_COUNT =
     static_cast<size_t>(ImGuiMouseCursor_COUNT);
 /// @brief 按 ImGuiMouseCursor 枚举索引保存惰性创建的 GLFW 光标。
@@ -541,7 +544,7 @@ bool consumeMainWindowActivation(GLFWwindow* window)
 /// @warning 低频 GLFW 生命周期路径：只能在主线程且 GLFW 仍已初始化时调用。
 void VKRenderer::releaseGlfwCursorResources()
 {
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // SDL3 管理 Android 输入，本平台不拥有 GLFW 光标资源。
 #else
 
@@ -594,7 +597,7 @@ void VKRenderer::render(NativeWindow&                window,
         profileTimePoint(renderProfileLoggingEnabled);
 
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // Android 先推进生命周期，后台期间不等待 GPU 或取得已经失效的 Surface
     // 图像。
     const auto pollStart = profileTimePoint(renderProfileLoggingEnabled);
@@ -671,7 +674,7 @@ void VKRenderer::render(NativeWindow&                window,
             m_imageAvailableSems[m_currentFrameIndex]);
     const auto acquireEnd = profileTimePoint(renderProfileLoggingEnabled);
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // Surface 丢失时 acquire 没有提供有效图像，不能提交或访问 imageIndex。
     // 重建延迟到下一帧先消费平台事件后进行，避免在旧原生窗口上立即重试。
     if ( imageResult.result == vk::Result::eErrorSurfaceLostKHR ) {
@@ -702,7 +705,7 @@ void VKRenderer::render(NativeWindow&                window,
     }
 
     // acquire 阻塞解除后再轮询事件，使 UI 使用尽可能接近呈现时刻的输入状态。
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     const auto pollStart = profileTimePoint(renderProfileLoggingEnabled);
     // 桌面继续保留 acquire 后采样输入的时序，避免本次 Android 改动影响延迟。
     // Android 已在本帧开头轮询，不能重复把同一平台事件提交给 ImGui。
@@ -713,7 +716,7 @@ void VKRenderer::render(NativeWindow&                window,
     // 后端顺序先更新 Vulkan/GLFW 状态，再由 ImGui::NewFrame 建立当前 UI 帧。
     const auto newFrameStart = profileTimePoint(renderProfileLoggingEnabled);
     ImGui_ImplVulkan_NewFrame();
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // SDL 后端负责坐标、DPI、鼠标合成和标准输入，不增加编辑手势映射。
     // Vulkan 后端仍使用原有字体图集、纹理与渲染回调。
     ImGui_ImplSDL3_NewFrame();
@@ -721,6 +724,20 @@ void VKRenderer::render(NativeWindow&                window,
     ImGui_ImplGlfw_NewFrame();
 #endif
     ImGui::NewFrame();
+
+#ifdef MMM_IOS
+    // SDL 以逻辑点返回安全区，单位与 ImGui 一致。只调整工作区，
+    // Vulkan 的渲染目标仍覆盖整个屏幕。每帧在提交界面前读取窗口缓存，
+    // 系统旋转或分屏改变边界后，不把旧的缺口和手势边缘位置带进布局。
+    SDL_Rect safeArea{};
+    if ( SDL_GetWindowSafeArea(window.getWindowHandle(), &safeArea) &&
+         safeArea.w > 0 && safeArea.h > 0 ) {
+        auto* viewport = ImGui::GetMainViewport();
+        viewport->WorkPos =
+            ImVec2(viewport->Pos.x + safeArea.x, viewport->Pos.y + safeArea.y);
+        viewport->WorkSize = ImVec2(safeArea.w, safeArea.h);
+    }
+#endif
 
     // 每帧借用当前编辑器配置，不复制完整 DTO；软件光标还要求管理器已经初始化。
     auto&      editorCfg = Config::AppConfig::instance().getEditorConfig();
@@ -760,7 +777,7 @@ void VKRenderer::render(NativeWindow&                window,
     const bool             useNativeResizeCursor =
         softwareCursorAvailable && isNativeResizeCursor(currentMouseCursor);
 
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     if ( useNativeResizeCursor ) {
         // 原生缩放光标与平台非客户区 hit-test 对齐，避免皮肤光标方向滞后。
         applyNativeCursor(window.getWindowHandle(), currentMouseCursor);
@@ -976,7 +993,7 @@ void VKRenderer::render(NativeWindow&                window,
         m_LogicDevicePresentQueue.presentKHR(presentInfo);
     const auto presentEnd = profileTimePoint(renderProfileLoggingEnabled);
 
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
     // present 前已经提交的 GPU 工作仍受原 Fence 保护，恢复路径先等待设备。
     // 不重置帧索引或业务视图，下一轮只替换平台呈现资源。
     if ( presentResult == vk::Result::eErrorSurfaceLostKHR )
@@ -989,7 +1006,7 @@ void VKRenderer::render(NativeWindow&                window,
     // 仍会触发重建。 桌面保留既有 Suboptimal
     // 重建策略，不改变窗口缩放和多视口路径。
     if ( presentResult == vk::Result::eErrorOutOfDateKHR
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
          || presentResult == vk::Result::eSuboptimalKHR
 #endif
     ) {
@@ -1006,7 +1023,7 @@ void VKRenderer::render(NativeWindow&                window,
     // 平台窗口由 ImGui 后端拥有独立交换链；在主窗口提交后更新，激活边沿还会
     // 恢复整组原生窗口 Z 序。
     const auto platformStart = profileTimePoint(renderProfileLoggingEnabled);
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
     ImGuiIO&    io               = ImGui::GetIO();
     GLFWwindow* mainWindowHandle = window.getWindowHandle();
     const bool  mainWindowActivated =

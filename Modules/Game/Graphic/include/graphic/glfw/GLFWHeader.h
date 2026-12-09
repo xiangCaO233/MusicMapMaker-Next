@@ -2,7 +2,7 @@
 
 // 统一约束 GLFW 不引入任何客户端图形 API 头，Vulkan 类型由 GLFW 按需暴露。
 // 所有直接使用 GLFW 的图形模块实现都应包含此入口，避免各翻译单元的宏配置分歧。
-#ifndef __ANDROID__
+#ifndef MMM_MOBILE
 #    define GLFW_INCLUDE_NONE
 #    define GLFW_INCLUDE_VULKAN
 #    include <GLFW/glfw3.h>

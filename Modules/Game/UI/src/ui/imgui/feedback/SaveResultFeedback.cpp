@@ -23,6 +23,14 @@
 
 namespace MMM::UI
 {
+#ifdef MMM_IOS
+namespace NativeFileDialog
+{
+/// @brief 显式导出成功后将 iOS 工作副本交给系统文件界面。
+void presentIOSExportResult(const std::filesystem::path& path);
+}  // namespace NativeFileDialog
+#endif
+
 namespace
 {
 /// @brief 跨线程传递给 UI 帧内消费的保存反馈载荷。
@@ -187,6 +195,13 @@ void SaveResultFeedback::update(float               deltaSeconds,
             }
             continue;
         }
+#ifdef MMM_IOS
+        // UI 反馈消费结果时，后台 writer 已关闭文件，可以安全请求对外复制。
+        // 交给 UI 后端判断沙盒路径来源，原位保存与自动备份保留既有反馈行为。
+        if ( payload.success && payload.isExport )
+            NativeFileDialog::presentIOSExportResult(
+                Config::utf8ToPath(payload.path));
+#endif
         if ( payload.success && !m_impl->success &&
              m_impl->remainingSeconds > 0.0F ) {
             // 尚未读完的失败原因优先于随后到达的成功通知。

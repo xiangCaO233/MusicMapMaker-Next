@@ -1,7 +1,7 @@
 #pragma once
 
 // 平台句柄只用于窗口、Vulkan 与平台后端之间借用，不转移所有权。
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 struct SDL_Window;
 #else
 struct GLFWwindow;
@@ -9,7 +9,7 @@ struct GLFWwindow;
 
 namespace MMM::Graphic
 {
-#ifdef __ANDROID__
+#ifdef MMM_MOBILE
 /// @brief Android 的窗口由 SDLActivity 提供并由 SDL3 管理。
 using PlatformWindowHandle = SDL_Window;
 #else

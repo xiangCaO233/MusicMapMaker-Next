@@ -72,7 +72,7 @@ target_sources(
           # 安卓接入鼠标后复用经典与纯鼠标解释器，不复制右键菜单。
           src/presentation/desktop/DesktopCanvasInteractionPresentation.cpp)
 target_include_directories(Canvas PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-if(ANDROID)
+if(MMM_MOBILE)
   # 安卓工厂根据当前操作方案选择触控仲裁或共用的桌面指针解释器。
   target_sources(
     Canvas
@@ -420,7 +420,7 @@ target_include_directories(MobileCanvasGestureTest
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(MobileCanvasGestureTest PRIVATE Canvas Log 3rd_imgui)
 # 桌面回归编译同一触摸策略，防止安卓专用调用在本地验证中被遗漏。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   target_sources(
     MobileCanvasGestureTest
     PRIVATE src/presentation/mobile/MobileCanvasInteractionPresentation.cpp)
@@ -467,7 +467,7 @@ mmm_add_test_executable(Canvas MobileTimingInteractionTest
 target_include_directories(MobileTimingInteractionTest
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(MobileTimingInteractionTest PRIVATE Canvas Log 3rd_imgui)
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   target_sources(
     MobileTimingInteractionTest
     PRIVATE src/presentation/mobile/MobileTimelineInteractionPresentation.cpp)
@@ -509,7 +509,7 @@ target_compile_definitions(
   MobileAnnotationTableTest
   PRIVATE
     MMM_T08_TRANSLATION="${CMAKE_SOURCE_DIR}/assets/translations/en_us.lua")
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   target_sources(
     MobileAnnotationTableTest
     PRIVATE src/presentation/mobile/MobileAnnotationTablePresentation.cpp)
@@ -533,7 +533,7 @@ mmm_add_test_executable(Canvas MobilePreviewInteractionTest
 target_include_directories(MobilePreviewInteractionTest
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(MobilePreviewInteractionTest PRIVATE Canvas Log 3rd_imgui)
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   target_sources(
     MobilePreviewInteractionTest
     PRIVATE src/presentation/mobile/MobilePreviewInteractionPresentation.cpp)

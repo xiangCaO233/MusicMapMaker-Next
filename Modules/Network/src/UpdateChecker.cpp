@@ -27,6 +27,10 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#ifdef MMM_IOS
+// UIKit 浏览器由 SDL 封装，更新检查无需引入 Objective-C 头文件。
+#    include <SDL3/SDL_misc.h>
+#endif
 
 #if defined(_WIN32)
 #    ifndef WIN32_LEAN_AND_MEAN
@@ -490,6 +494,9 @@ void UpdateChecker::openUrlInBrowser(const std::string& url)
     // ShellExecute 使用系统关联，不需要应用知道具体浏览器路径。
     ShellExecuteA(
         nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(MMM_IOS)
+    // iOS 让 SDL 请求系统浏览器，应用无法启动桌面 shell。
+    if ( !SDL_OpenURL(url.c_str()) ) XWARN("Could not open update page");
 #else
 #    if defined(__APPLE__)
     // macOS open 命令同步启动系统 URL 处理器。
@@ -545,6 +552,15 @@ bool UpdateChecker::applyUpdateAndRestart(const std::string& downloadedFilePath,
                                           const std::string& updaterFilePath,
                                           std::string*       errorMessage)
 {
+#ifdef MMM_IOS
+    // iOS 安装状态归系统管理，不能在原地替换正在运行的签名应用束。
+    // 即使手动传入可读下载，也要保持当前会话和文件原状。
+    // 调用方仍收到同一诊断通道的失败结果，避免 UI 等待不会启动的进程。
+    (void)downloadedFilePath;
+    (void)updaterFilePath;
+    writeRestartError(errorMessage, "iOS updates are installed by the system");
+    return false;
+#else
     // 替换目标必须从当前进程解析，不能信任下载清单提供本机安装路径。
     std::string exePath = currentExecutablePath();
     if ( exePath.empty() ) {
@@ -563,53 +579,53 @@ bool UpdateChecker::applyUpdateAndRestart(const std::string& downloadedFilePath,
 
     const std::filesystem::path executablePath = Config::utf8ToPath(exePath);
     std::filesystem::path       updateTarget   = executablePath;
-#if defined(__APPLE__)
+#    if defined(__APPLE__)
     // macOS 签名和资源都属于 bundle，不能只覆盖 Contents/MacOS 下的二进制。
     updateTarget = applicationBundlePath(executablePath, errorMessage);
     if ( updateTarget.empty() ) return false;
-#endif
+#    endif
 
     // 优先使用下载阶段明确记录且已经过摘要验证的更新器。
     std::filesystem::path updaterPath;
     if ( !updaterFilePath.empty() ) {
         updaterPath = Config::utf8ToPath(updaterFilePath);
     } else {
-#if defined(__APPLE__)
+#    if defined(__APPLE__)
         // bundle 内旧更新器会随目标一起替换，必须使用 bundle 外独立文件。
         constexpr const char* message =
             "A downloaded updater is required for macOS app updates";
         writeRestartError(errorMessage, message);
         XERROR("UpdateChecker: {}", message);
         return false;
-#else
+#    else
         // 其他平台允许使用安装目录随程序分发的更新器作为兼容回退。
         updaterPath = executablePath.parent_path();
-#    if defined(_WIN32)
+#        if defined(_WIN32)
         updaterPath /= "MusicMapMaker-Updater.exe";
-#    else
+#        else
         updaterPath /= "MusicMapMaker-Updater";
+#        endif
 #    endif
-#endif
     }
 
     if ( !hasRegularFile(updaterPath, errorMessage, "Updater") ) {
         return false;
     }
 
-#if !defined(_WIN32)
+#    if !defined(_WIN32)
     // 新下载文件常缺少执行位，提交启动请求前先检查文件模式。
     if ( !ensureExecutablePermission(updaterPath, errorMessage) ) {
         return false;
     }
-#endif
+#    endif
 
     long pid = 0;
-#if defined(_WIN32)
+#    if defined(_WIN32)
     // 更新器通过 PID 等待主程序释放正在占用的目标文件。
     pid = static_cast<long>(GetCurrentProcessId());
-#else
+#    else
     pid = static_cast<long>(getpid());
-#endif
+#    endif
 
     XINFO("UpdateChecker: Launching updater: {} {} {} {}",
           Config::pathToUtf8(updaterPath),
@@ -617,7 +633,7 @@ bool UpdateChecker::applyUpdateAndRestart(const std::string& downloadedFilePath,
           Config::pathToUtf8(updateTarget),
           pid);
 
-#if defined(_WIN32)
+#    if defined(_WIN32)
     // Windows 使用宽字符串拼接，保留下载和安装路径中的非 ASCII 字符。
     std::filesystem::path dlPath = Config::utf8ToPath(downloadedFilePath);
     std::wstring          cmdLine =
@@ -646,7 +662,7 @@ bool UpdateChecker::applyUpdateAndRestart(const std::string& downloadedFilePath,
         XERROR("UpdateChecker: {}", message);
         return false;
     }
-#else
+#    else
     // 源和目标已解析为原生 POSIX 路径。所有参数先由主进程持有，
     // 不在 fork 后的子进程分配内存，也不经 shell 重新解释路径。
     auto      updaterArgument  = updaterPath.native();
@@ -670,16 +686,17 @@ bool UpdateChecker::applyUpdateAndRestart(const std::string& downloadedFilePath,
         XERROR("UpdateChecker: {}", message);
         return false;
     }
-#endif
+#    endif
 
     // 更新器映像成功启动后结束当前进程，让独立更新器继续等待文件释放。
     XINFO("UpdateChecker: Exiting for update...");
-#if defined(_WIN32)
+#    if defined(_WIN32)
     ExitProcess(0);
-#else
+#    else
     std::exit(0);
-#endif
+#    endif
     return true;
+#endif
 }
 
 /// @brief 检查并消费属于当前安装的更新成功标记。
@@ -1250,7 +1267,7 @@ void UpdateChecker::downloadAsync()
             std::max<std::int64_t>(0, result.downloadSize));
         mainRouting.m_timeoutSeconds = 3600;
         mainRouting.m_progress       = [this](std::int64_t downloaded,
-                                        std::int64_t total) {
+                                              std::int64_t total) {
             std::lock_guard<std::mutex> lock(m_infoMutex);
             m_info.downloadedBytes = downloaded;
             if ( total > 0 )

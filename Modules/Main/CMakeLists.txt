@@ -9,6 +9,91 @@ if(ANDROID)
   set_target_properties(MusicMapMaker-Next PROPERTIES OUTPUT_NAME main)
   # JNI 入口来自主目标对象，静态依赖无需导出符号供其他共享模块替换。 隐藏归档导出也保证 AArch64 汇编对内部表的直接寻址可在共享库内绑定。
   target_link_options(MusicMapMaker-Next PRIVATE "-Wl,--exclude-libs,ALL")
+elseif(IOS)
+  # SDL 启动 UIKit 事件循环；模拟器与真机使用同一应用标识和资源布局。 系统中文字体在真机上可能无法以文件形式读取，冷启动用随包字体补齐字形。
+  # iOS 应用束为扁平布局，CMake 将 Resources 中的字体与许可证复制到可执行文件旁。
+  set(MMM_IOS_BOOTSTRAP_FONT
+      "${CMAKE_SOURCE_DIR}/assets/skins/mmm-default/resources/font/NotoSansMonoCJKsc-Regular.otf"
+  )
+  set(MMM_IOS_BOOTSTRAP_FONT_LICENSE
+      "${CMAKE_SOURCE_DIR}/packaging/ios/licenses/NotoSansCJK-OFL.txt")
+  # 这里复用资源树中的原始 OpenType 文件。若 Git LFS 尚未下载字体，构建系统仍能复制
+  # 指针文本，但真机冷启动会失去中文字形；在生成应用束前校验文件头以阻止这种产物。
+  file(
+    READ "${MMM_IOS_BOOTSTRAP_FONT}" MMM_IOS_BOOTSTRAP_FONT_MAGIC
+    LIMIT 4
+    HEX)
+  if(NOT MMM_IOS_BOOTSTRAP_FONT_MAGIC STREQUAL "4f54544f")
+    message(FATAL_ERROR "The iOS startup font is missing. Run git lfs pull.")
+  endif()
+  # 字体与其许可证跟随应用束签名。启动字体由本地可执行文件位置定位，因此资源名 保持上游文件名，在首次下载或损坏资源包恢复阶段也能使用。
+  # 完整资源仍由启动同步恢复到用户沙盒；应用束只保存冷启动必需的字体， 运行时皮肤设定读取的还是普通资源目录，修改皮肤无需重新签署应用。
+  set_source_files_properties(
+    "${MMM_IOS_BOOTSTRAP_FONT}" "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}"
+    PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+
+  # iOS 使用同一张不透明的母图，交由 actool 生成资源目录和设备所需的图标变体。 CMake 的 Ninja 生成器不会自动编译
+  # xcassets，需按本次构建的 SDK 显式调用。 母图由 export_app_icons.py 从共用 SVG
+  # 导出，构建应用时无需额外的图片工具。
+  set(MMM_IOS_ASSET_CATALOG "${CMAKE_SOURCE_DIR}/packaging/ios/Assets.xcassets")
+
+  # 脚本传入 SDK 的绝对路径，直接调用 CMake 时也可以使用 SDK 名。 两种写法只匹配模拟器字样，避免绑定 Xcode 的安装目录或 SDK
+  # 版本号。
+  string(TOLOWER "${CMAKE_OSX_SYSROOT}" MMM_IOS_SYSROOT_LOWER)
+  set(MMM_IOS_ASSET_SDK iphoneos)
+  if(MMM_IOS_SYSROOT_LOWER MATCHES "iphonesimulator")
+    set(MMM_IOS_ASSET_SDK iphonesimulator)
+  endif()
+  set(MMM_IOS_ICON_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ios-icons")
+  # 先编译到目标自己的构建目录，由 CMake 复制，不直接写入可能已经签名的应用束。 两个 PNG 是系统在 Info.plist
+  # 中查找的主图标。Assets.car 同时保存其他尺寸和商店图标。 文件名需对应 iOS 模板的 CFBundleIconFiles，设备变体由
+  # UIKit 按后缀选择。
+  set(MMM_IOS_ICON_RESOURCES
+      "${MMM_IOS_ICON_OUTPUT}/Assets.car"
+      "${MMM_IOS_ICON_OUTPUT}/AppIcon60x60@2x.png"
+      "${MMM_IOS_ICON_OUTPUT}/AppIcon76x76@2x~ipad.png")
+  # 只依赖图标目录中的实际输入。产物留在构建树，由资源复制规则纳入应用束，再由外部签名。 actool 需要部分 plist 才能输出 AppIcon
+  # 的元数据，验证时可与应用束模板核对。 部分 plist 不随应用分发，主 plist 仍由 CMake 写入版本、标识和部署下限。
+  # 三个资源都声明为输出，缺失任一个变体都能触发重新编译。
+  add_custom_command(
+    OUTPUT ${MMM_IOS_ICON_RESOURCES}
+    BYPRODUCTS "${MMM_IOS_ICON_OUTPUT}/AppIcon.plist"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${MMM_IOS_ICON_OUTPUT}"
+    COMMAND
+      xcrun --sdk "${MMM_IOS_ASSET_SDK}" actool --compile
+      "${MMM_IOS_ICON_OUTPUT}" --platform "${MMM_IOS_ASSET_SDK}"
+      --minimum-deployment-target "${CMAKE_OSX_DEPLOYMENT_TARGET}"
+      --target-device iphone --target-device ipad --app-icon AppIcon
+      --output-partial-info-plist "${MMM_IOS_ICON_OUTPUT}/AppIcon.plist"
+      "${MMM_IOS_ASSET_CATALOG}"
+    DEPENDS "${MMM_IOS_ASSET_CATALOG}/Contents.json"
+            "${MMM_IOS_ASSET_CATALOG}/AppIcon.appiconset/Contents.json"
+            "${MMM_IOS_ASSET_CATALOG}/AppIcon.appiconset/AppIcon.png"
+    VERBATIM)
+  # iOS 的 Resources 映射到扁平应用束的根目录，UIKit 在这里读取主图标。 SDK
+  # 选择在生成时完成，真机与模拟器各用自己的编译目录与资源产物。
+  set_source_files_properties(${MMM_IOS_ICON_RESOURCES}
+                              PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+  # 资源列为目标输入，替换字体或图标母图后 Ninja 会更新应用束中的副本。
+  add_executable(
+    MusicMapMaker-Next MACOSX_BUNDLE
+    src/main.cpp "${MMM_IOS_BOOTSTRAP_FONT}"
+    "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}" ${MMM_IOS_ICON_RESOURCES})
+  # SDL 在 QuartzCore 视图上托管 Metal 图层，MoltenVK 需要 IOSurface 支持。 平台框架保持为应用私有依赖，避免把
+  # iOS 窗口规则传播到业务模块。
+  target_link_libraries(
+    MusicMapMaker-Next PRIVATE 3rd_sdl3 "-framework Metal"
+                               "-framework QuartzCore" "-framework IOSurface")
+  # 固定 App ID 以匹配开发描述文件，构建配置切换不会另建一个数据容器。 应用版本沿用主项目；系统部署下限和支持方向由 iOS 的
+  # Info.plist 模板声明。 CMake 的 Ninja 构建只产生应用束；安装前再针对模拟器或具体设备签名，
+  # 因此配置阶段可在没有开发者证书的机器上验证整个编译链。
+  set_target_properties(
+    MusicMapMaker-Next
+    PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER "top.xiang233.musicmapmaker-next"
+               MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+               MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+               MACOSX_BUNDLE_INFO_PLIST
+               "${CMAKE_SOURCE_DIR}/packaging/ios/Info.plist.in")
 elseif(APPLE)
   # macOS 使用标准 .app 应用束，供 CPack DragNDrop 生成可直接拖入 Applications 的 DMG。 图标作为
   # Resources 内容加入 Bundle，不能仅作为普通源文件链接。
@@ -145,7 +230,7 @@ target_include_directories(
 
 # 人工启动的桌面界面预览使用测试目录隔离配置，不登记为自动用例或安装目标。 Android 需由 SDLActivity
 # 提供窗口，不能直接从独立桌面入口启动。
-if(NOT ANDROID)
+if(NOT MMM_MOBILE)
   # 目标始终可显式构建，包括关闭 BUILD_TESTING 的开发构建树。
 
   # 共用生成的 SVG 头以保持两个入口的启动画面一致。
@@ -195,8 +280,8 @@ if(COMMAND prebuilt_copy_runtime_files)
   prebuilt_copy_runtime_files(MusicMapMaker-Next)
 endif()
 
-if(APPLE)
-  # 普通构建的 .app 需要与发布包一致的 Vulkan 运行时布局和完整签名。 平台脚本放在目标全部定义之后，便于收集最终依赖和 Bundle 属性。
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # macOS 开发应用束沿用发布包的 Vulkan 布局和签名。iOS 构建静态 MoltenVK，不解析桌面的动态 ICD 规则。
   include("${CMAKE_SOURCE_DIR}/cmake/macos-development-bundle.cmake")
 endif()
 

@@ -1,7 +1,7 @@
 #pragma once
 
-#ifdef __ANDROID__
-#    include "graphic/sdl/AndroidNativeWindow.h"
+#ifdef MMM_MOBILE
+#    include "graphic/sdl/MobileNativeWindow.h"
 #else
 
 #    include "event/core/SubscriptionID.h"
