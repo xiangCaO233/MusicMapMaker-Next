@@ -8,6 +8,8 @@ namespace
 {
 /// @brief Android 事件泵和 ImGui 共用 UI 线程，状态不通过其他线程发布。
 MobileTouchTracker tracker;
+/// @brief 独立流水保留事件边沿，普通编辑继续消费原有手势快照。
+MobileTouchHistory history;
 }  // namespace
 /// @brief 维护稳定身份、手势代际和取消门闩，坐标只接受有限输入。
 /// @param phase 平台阶段，取消独立于普通抬手。
@@ -119,15 +121,28 @@ const MobileTouchSnapshot& mobileTouchSnapshot()
 {
     return tracker.snapshot();
 }
+/// @brief 返回固定环形流水，只由 UI 线程读写。
+const MobileTouchHistory& mobileTouchHistory()
+{
+    return history;
+}
+
 /// @brief SDL 类型在调用方转换，本实现和公共头不引用平台 SDK。
 void publishMobileTouch(TouchPhase phase, std::uint64_t device,
-                        std::uint64_t finger, float x, float y, double seconds)
+                        std::uint64_t finger, float x, float y, double seconds,
+                        double steadySeconds)
 {
     tracker.update(phase, device, finger, x, y, seconds);
+    history.m_events[history.m_next++ % MobileTouchHistory::CAPACITY] = {
+        { device, finger, x, y, x, y }, phase, steadySeconds
+    };
 }
 /// @brief 失焦或旋转统一走取消路径，不能把中断解释为一次点击。
 void cancelMobileTouch()
 {
     tracker.cancel();
+    history.m_events[history.m_next++ % MobileTouchHistory::CAPACITY] = {
+        {}, TouchPhase::Cancel, 0.0
+    };
 }
 }  // namespace MMM::Graphic

@@ -85,5 +85,25 @@ int main()
         return 11;
     input.cancel();
     if ( input.snapshot().m_releaseY != .7f ) return 12;
+    // 一次事件泵内的短触摸不能在帧末仍然活跃，却必须独立保留按下与抬起。
+    // 平台原始时间用于原有导航；流水应保存已转换到快照时基的最后一个参数。
+    const auto firstSequence = mobileTouchHistory().m_next;
+    publishMobileTouch(TouchPhase::Down, 1, 20, .3f, .8f, 8.0, 108.0);
+    publishMobileTouch(TouchPhase::Up, 1, 20, .3f, .8f, 8.004, 108.004);
+    const auto& history = mobileTouchHistory();
+    const auto& down =
+        history.m_events[firstSequence % MobileTouchHistory::CAPACITY];
+    const auto& up =
+        history.m_events[(firstSequence + 1) % MobileTouchHistory::CAPACITY];
+    if ( history.m_next != firstSequence + 2 ||
+         down.m_phase != TouchPhase::Down || up.m_phase != TouchPhase::Up ||
+         down.m_contact.m_finger != 20 || down.m_steadySeconds != 108.0 ||
+         up.m_steadySeconds != 108.004 )
+        return 12;
+    // 平台失焦取消仍占一个流水序号，逻辑可可靠停止循环特效。
+    cancelMobileTouch();
+    if ( history.m_events[(firstSequence + 2) % MobileTouchHistory::CAPACITY]
+             .m_phase != TouchPhase::Cancel )
+        return 13;
     return 0;
 }

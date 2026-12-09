@@ -17,6 +17,22 @@ struct TouchContact {
     float m_startX{}, m_startY{};
     float m_x{}, m_y{};  ///< 窗口归一化坐标，由消费方转换为自身 UI 坐标。
 };
+/// @brief 原始边沿流水中的一条记录，保留同一帧内先按后抬。
+struct MobileTouchEvent {
+    /// @brief 触点身份及归一化位置。
+    TouchContact m_contact{};
+    /// @brief 失焦用 Cancel 且身份为零；先于后续手势消费。
+    TouchPhase m_phase{};
+    /// @brief 与画布快照同基准的单调时间（秒）。
+    double m_steadySeconds{};
+};
+/// @brief 对顺序有限环形缓冲的借用，仅在同一个 UI 事件循环内有效。
+struct MobileTouchHistory {
+    static constexpr std::size_t CAPACITY = 128;  ///< 空闲帧不复制事件数组。
+    std::array<MobileTouchEvent, CAPACITY> m_events{};  ///< 用序号取模定位。
+    std::uint64_t m_next{};  ///< 下一条事件的单调序号。
+};
+
 /// @brief 同一 UI 线程发布的定长多触点快照，不持有任何编辑对象。
 /// @details 已结束手势仍保留最高指头数和起点，避免快速多指轻点退化成单击。
 struct MobileTouchSnapshot {
@@ -63,10 +79,13 @@ private:
 /// @brief 借用本 UI 线程原始多触点状态；桌面没有生产者时始终为空。
 /// @warning 事件泵与 UI 在同一线程，不能在逻辑或音频线程读取该引用。
 const MobileTouchSnapshot& mobileTouchSnapshot();
+/// @brief 借用同线程的事件流水；同时检查序号以检测溢出。
+const MobileTouchHistory& mobileTouchHistory();
 /// @brief 平台边界发布一条原始触摸，UI 不能用此入口合成编辑命令。
 /// @warning 每条原生事件固定规模更新，无原子、互斥或动态分配。
 void publishMobileTouch(TouchPhase phase, std::uint64_t device,
-                        std::uint64_t finger, float x, float y, double seconds);
+                        std::uint64_t finger, float x, float y, double seconds,
+                        double steadySeconds = 0.0);
 /// @brief 窗口失焦、旋转或退后台时取消原始手势，不能伪造正常松手。
 void cancelMobileTouch();
 }  // namespace MMM::Graphic

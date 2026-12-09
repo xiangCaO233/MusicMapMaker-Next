@@ -11,6 +11,7 @@
 #    include <SDL3/SDL_metal.h>
 #endif
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
@@ -171,13 +172,23 @@ void NativeWindow::pollEvents() const
                 : event.type == SDL_EVENT_FINGER_MOTION ? TouchPhase::Move
                 : event.type == SDL_EVENT_FINGER_UP     ? TouchPhase::Up
                                                         : TouchPhase::Cancel;
+            // 去掉事件在 SDL 队列中的等待时间，再映射到画布快照的单调时钟。
+            const auto   ticks  = SDL_GetTicksNS();
+            const auto   queued = ticks > event.tfinger.timestamp
+                                      ? ticks - event.tfinger.timestamp
+                                      : 0;
+            const double steadySeconds =
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
             publishMobileTouch(
                 phase,
                 event.tfinger.touchID,
                 event.tfinger.fingerID,
                 event.tfinger.x,
                 event.tfinger.y,
-                static_cast<double>(event.tfinger.timestamp) * 1e-9);
+                static_cast<double>(event.tfinger.timestamp) * 1e-9,
+                steadySeconds - static_cast<double>(queued) * 1e-9);
         }
         // 多指快照仅由这个事件泵写入，UI 同线程借用，无需跨线程原子发布。
         // 平台输入与业务命令解耦，原生窗口不决定框选、绘制或撤销的含义。
