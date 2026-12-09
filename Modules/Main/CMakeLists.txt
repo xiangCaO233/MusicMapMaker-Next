@@ -31,10 +31,54 @@ elseif(IOS)
   set_source_files_properties(
     "${MMM_IOS_BOOTSTRAP_FONT}" "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}"
     PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
-  # 资源列为目标输入，替换字体后 Ninja 会更新应用束中的副本。
+
+  # iOS 使用同一张不透明的母图，交由 actool 生成资源目录和设备所需的图标变体。 CMake 的 Ninja 生成器不会自动编译
+  # xcassets，需按本次构建的 SDK 显式调用。 母图由 export_app_icons.py 从共用 SVG
+  # 导出，构建应用时无需额外的图片工具。
+  set(MMM_IOS_ASSET_CATALOG "${CMAKE_SOURCE_DIR}/packaging/ios/Assets.xcassets")
+
+  # 脚本传入 SDK 的绝对路径，直接调用 CMake 时也可以使用 SDK 名。 两种写法只匹配模拟器字样，避免绑定 Xcode 的安装目录或 SDK
+  # 版本号。
+  string(TOLOWER "${CMAKE_OSX_SYSROOT}" MMM_IOS_SYSROOT_LOWER)
+  set(MMM_IOS_ASSET_SDK iphoneos)
+  if(MMM_IOS_SYSROOT_LOWER MATCHES "iphonesimulator")
+    set(MMM_IOS_ASSET_SDK iphonesimulator)
+  endif()
+  set(MMM_IOS_ICON_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ios-icons")
+  # 先编译到目标自己的构建目录，由 CMake 复制，不直接写入可能已经签名的应用束。 两个 PNG 是系统在 Info.plist
+  # 中查找的主图标。Assets.car 同时保存其他尺寸和商店图标。 文件名需对应 iOS 模板的 CFBundleIconFiles，设备变体由
+  # UIKit 按后缀选择。
+  set(MMM_IOS_ICON_RESOURCES
+      "${MMM_IOS_ICON_OUTPUT}/Assets.car"
+      "${MMM_IOS_ICON_OUTPUT}/AppIcon60x60@2x.png"
+      "${MMM_IOS_ICON_OUTPUT}/AppIcon76x76@2x~ipad.png")
+  # 只依赖图标目录中的实际输入。产物留在构建树，由资源复制规则纳入应用束，再由外部签名。 actool 需要部分 plist 才能输出 AppIcon
+  # 的元数据，验证时可与应用束模板核对。 部分 plist 不随应用分发，主 plist 仍由 CMake 写入版本、标识和部署下限。
+  # 三个资源都声明为输出，缺失任一个变体都能触发重新编译。
+  add_custom_command(
+    OUTPUT ${MMM_IOS_ICON_RESOURCES}
+    BYPRODUCTS "${MMM_IOS_ICON_OUTPUT}/AppIcon.plist"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${MMM_IOS_ICON_OUTPUT}"
+    COMMAND
+      xcrun --sdk "${MMM_IOS_ASSET_SDK}" actool --compile
+      "${MMM_IOS_ICON_OUTPUT}" --platform "${MMM_IOS_ASSET_SDK}"
+      --minimum-deployment-target "${CMAKE_OSX_DEPLOYMENT_TARGET}"
+      --target-device iphone --target-device ipad --app-icon AppIcon
+      --output-partial-info-plist "${MMM_IOS_ICON_OUTPUT}/AppIcon.plist"
+      "${MMM_IOS_ASSET_CATALOG}"
+    DEPENDS "${MMM_IOS_ASSET_CATALOG}/Contents.json"
+            "${MMM_IOS_ASSET_CATALOG}/AppIcon.appiconset/Contents.json"
+            "${MMM_IOS_ASSET_CATALOG}/AppIcon.appiconset/AppIcon.png"
+    VERBATIM)
+  # iOS 的 Resources 映射到扁平应用束的根目录，UIKit 在这里读取主图标。 SDK
+  # 选择在生成时完成，真机与模拟器各用自己的编译目录与资源产物。
+  set_source_files_properties(${MMM_IOS_ICON_RESOURCES}
+                              PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+  # 资源列为目标输入，替换字体或图标母图后 Ninja 会更新应用束中的副本。
   add_executable(
-    MusicMapMaker-Next MACOSX_BUNDLE src/main.cpp "${MMM_IOS_BOOTSTRAP_FONT}"
-                                     "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}")
+    MusicMapMaker-Next MACOSX_BUNDLE
+    src/main.cpp "${MMM_IOS_BOOTSTRAP_FONT}"
+    "${MMM_IOS_BOOTSTRAP_FONT_LICENSE}" ${MMM_IOS_ICON_RESOURCES})
   # SDL 在 QuartzCore 视图上托管 Metal 图层，MoltenVK 需要 IOSurface 支持。 平台框架保持为应用私有依赖，避免把
   # iOS 窗口规则传播到业务模块。
   target_link_libraries(
