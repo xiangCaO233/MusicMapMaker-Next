@@ -3,6 +3,9 @@
 #include "log/colorful-log.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#ifdef MMM_IOS
+#    include <stdlib.h>
+#endif
 
 namespace MMM::Graphic
 {
@@ -11,6 +14,12 @@ namespace MMM::Graphic
 void VKContext::initGLFW()
 {
 #ifdef MMM_IOS
+    // 在首次查询 Vulkan 前设置 MoltenVK 的默认值，保留启动环境给出的覆盖值。
+    // 在 vkEndCommandBuffer 编码 Metal 命令可错开 ProMotion 合成器的取样窗口，
+    // 减少播放时重复显示旧帧。交换链仍按原有的 Fence 和信号量顺序提交。
+    if ( ::setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 0) != 0 ) {
+        XWARN("Failed to configure MoltenVK command buffer prefilling");
+    }
     // 启动画面和正式编辑器都是 SDL 窗口。初始化视频前限制两者的方向，
     // 与应用束声明保持一致，系统从竖屏桌面打开时也会切到横屏。
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
