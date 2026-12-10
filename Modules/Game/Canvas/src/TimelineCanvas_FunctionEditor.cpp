@@ -1,6 +1,7 @@
 #include "canvas/TimelineCanvas.h"
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
 #include "presentation/TimelineInteractionPresentation.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 
 #include "canvas/TimingFormula.h"
@@ -22,6 +23,9 @@
 
 namespace MMM::Canvas
 {
+/// @brief 时间线的编辑控件共享本机帧级统计入口。
+/// 公式输入即使尚未形成可应用的曲线也可判定为编辑。
+namespace Activity = ::MMM::UI::EditorActivity;
 namespace
 {
 /// @brief 旧数学结果保留稳定值语义，UI 边界只翻译已知固定提示与函数族。
@@ -149,13 +153,13 @@ bool mathSymbolButton(const MathInput& symbol, float touchHeight)
 {
     if ( !symbol.m_base )
         return touchHeight > 0
-                   ? UI::FeedbackButton(
+                   ? Activity::action(UI::FeedbackButton(
                          symbol.m_label,
                          { std::max(touchHeight,
                                     ImGui::CalcTextSize(symbol.m_label).x +
                                         2 * ImGui::GetStyle().FramePadding.x),
-                           touchHeight })
-                   : UI::FeedbackSmallButton(symbol.m_label);
+                           touchHeight }))
+                   : Activity::action(UI::FeedbackSmallButton(symbol.m_label));
     const auto size      = ImGui::GetFontSize();
     const auto small     = size * .65f;
     const auto baseWidth = ImGui::CalcTextSize(symbol.m_base).x;
@@ -164,10 +168,10 @@ bool mathSymbolButton(const MathInput& symbol, float touchHeight)
     const auto padding = ImGui::GetStyle().FramePadding;
     // 隐藏文本的按钮仍拥有完整反馈外观，字形按真实尺寸放在其内部。
     ImGui::PushID(symbol.m_input);
-    const bool clicked = UI::FeedbackButton(
+    const bool clicked = Activity::action(UI::FeedbackButton(
         "##mathSymbol",
         ImVec2(std::max(touchHeight, baseWidth + scriptWidth + 2 * padding.x),
-               std::max(touchHeight, size + 2 * padding.y)));
+               std::max(touchHeight, size + 2 * padding.y))));
     ImGui::PopID();
     const auto origin = ImGui::GetItemRectMin();
     const auto color  = ImGui::GetColorU32(ImGuiCol_Text);
@@ -412,14 +416,14 @@ void TimelineCanvas::renderTimingFunctionEditor()
                          .y) +
             2 * style.FramePadding.y;
         if ( !state.m_pendingInsertion.empty() ) ImGui::SetKeyboardFocusHere();
-        changed |= ImGui::InputTextMultiline(
+        changed |= Activity::editControl(ImGui::InputTextMultiline(
             "##TimingFunctionExpression",
             state.m_expression.data(),
             state.m_expression.size(),
             ImVec2(-1, inputHeight),
             ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_WordWrap,
             mathInputCallback,
-            &state);
+            &state));
         ImGui::TextWrapped(TR("ui.timing.curve.expression_help").data(),
                            curve.m_variable == TimingVariable::Beat
                                ? TR("ui.timing.curve.beats").data()
@@ -632,8 +636,8 @@ void TimelineCanvas::renderTimingFunctionEditor()
                                                 2)
                                  : 0,
                              touchHeight };
-    if ( UI::FeedbackButton(TR("ui.timing.curve.clear_drawing").data(),
-                            actionSize) ) {
+    if ( Activity::action(UI::FeedbackButton(
+             TR("ui.timing.curve.clear_drawing").data(), actionSize)) ) {
         state.m_drawn.fill(false);
         state.m_fit.reset();
         state.m_fitFunction.reset();
@@ -643,7 +647,8 @@ void TimelineCanvas::renderTimingFunctionEditor()
     // 每次求解先丢弃旧候选与错误，失败不会显示上次成功的解。
     // 输入固定 129 点，覆盖起终时刻且按时间递增。
     // 模型负责比较多种函数族并返回完整秒域表达式。
-    if ( UI::FeedbackButton(TR("ui.timing.curve.fit").data(), actionSize) ) {
+    if ( Activity::action(UI::FeedbackButton(TR("ui.timing.curve.fit").data(),
+                                             actionSize)) ) {
         state.m_fit.reset();
         state.m_fitFunction.reset();
         state.m_fitError.clear();
@@ -711,7 +716,8 @@ void TimelineCanvas::renderTimingFunctionEditor()
             ImGui::TextWrapped("%s", TR("ui.timing.curve.fit_applied").data());
         else {
             ImGui::BeginDisabled(!state.m_fitError.empty() || invalidBpm);
-            if ( UI::FeedbackButton(TR("ui.timing.curve.use_fit").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.timing.curve.use_fit").data())) )
                 state.applyFit(curve, edit.effect, edit.value);
             ImGui::EndDisabled();
         }

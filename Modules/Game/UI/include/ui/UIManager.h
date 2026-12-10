@@ -75,13 +75,6 @@ public:
     /// @brief 在已有设置区域绘制账号页，并复用写谱统计的会话。
     /// @warning 设置页每帧调用；账号状态只在第一次进入时建立。
     void drawEditorAccountSettings();
-    /// @brief 返回当前登录用户是否允许采集编辑活动。
-    /// @warning 画布每帧调用，仅检查 UI 线程内存。
-    [[nodiscard]] bool isEditorActivityTracking() const;
-    /// @brief 提交前台有效画布观察，传输层不接收身份或修订号。
-    /// @warning 画布热路径，仅在允许统计时更新轻量计时状态。
-    void observeEditorActivity(std::uintptr_t identity, std::uint64_t revision,
-                               bool input);
     /// @brief 取得不依赖视图开关的演练服务。
     Walkthrough::Service& walkthroughService();
     /// @brief 取得用于任意控件上报屏幕矩形的突出引导层。

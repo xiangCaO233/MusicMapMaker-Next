@@ -1,6 +1,7 @@
 #include "canvas/TimelineCanvas.h"
 #include "config/EditorSettings.h"
 #include "ui/imgui/ShortcutUtils.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 
 #include "common/LogicCommands.h"
@@ -37,6 +38,10 @@
 
 namespace MMM::Canvas
 {
+/// @brief 时间线的编辑控件共享本机帧级统计入口。
+/// 模板草稿先于批量放置命令存在，因此需要从控件取样。
+/// 编辑模板的输入和实际放置共用同一 UI 帧，重叠报告不会重复累计。
+namespace Activity = ::MMM::UI::EditorActivity;
 namespace
 {
 /// @brief 模板库是个人配置，随 MMM_CONFIG_ROOT 隔离第二客户端。
@@ -523,7 +528,7 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
                 ImGui::Text("★ %zu", i + 1);
             else if ( !editable )
                 ImGui::Text("%zu", i + 1);
-            else if ( UI::FeedbackSmallButton("设为基准") ) {
+            else if ( Activity::action(UI::FeedbackSmallButton("设为基准")) ) {
                 // 保留原物理落点，让后续切换秒/拍轴仍以同一来源定位。
                 auto placed = placeTimingTemplate(draft,
                                                   state.m_anchorSeconds,
@@ -570,7 +575,8 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
                 ImGui::BeginDisabled(i == draft.m_anchor);
                 // 同量平移段尾保持原段长，单独编辑段尾才改变持续范围。
                 // 输入不量化至网格，用户可以精确表达分拍之间的偏移。
-                if ( ImGui::InputDouble("##Offset", &offset, 0, 0, "%.9f") ) {
+                if ( Activity::editControl(ImGui::InputDouble(
+                         "##Offset", &offset, 0, 0, "%.9f")) ) {
                     const double change = offset / scale - point.m_offset;
                     point.m_offset      = offset / scale;
                     point.m_endOffset += change;
@@ -579,7 +585,8 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
                 ImGui::EndDisabled();
                 if ( timing.m_interpolation ) {
                     double end = point.m_endOffset * scale;
-                    if ( ImGui::InputDouble("段尾", &end, 0, 0, "%.9f") ) {
+                    if ( Activity::editControl(
+                             ImGui::InputDouble("段尾", &end, 0, 0, "%.9f")) ) {
                         point.m_endOffset = end / scale;
                         state.m_dirty     = true;
                     }
@@ -592,11 +599,12 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
             ImGui::TableSetColumnIndex(3);
             if ( editable ) {
                 ImGui::BeginDisabled(timing.m_interpolation.has_value());
-                if ( ImGui::InputDouble("##Value",
-                                        &timing.m_timingEffectParameter,
-                                        0,
-                                        0,
-                                        "%.9g") )
+                if ( Activity::editControl(
+                         ImGui::InputDouble("##Value",
+                                            &timing.m_timingEffectParameter,
+                                            0,
+                                            0,
+                                            "%.9g")) )
                     state.m_dirty = true;
                 ImGui::EndDisabled();
             } else
@@ -605,7 +613,7 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
             if ( timing.m_interpolation ) ImGui::TextUnformatted("插值段落");
             if ( editable ) {
                 ImGui::TableSetColumnIndex(4);
-                if ( UI::FeedbackSmallButton("删除") )
+                if ( Activity::action(UI::FeedbackSmallButton("删除")) )
                     remove = static_cast<int>(i);
                 // 放置时间列只读缓存；用户改目标基准时整体重建一次。
                 // 换算失败用缺省符号，不能把前一预览的旧时间当作当前结果。
@@ -638,12 +646,12 @@ void renderTemplatePoints(TimingTemplateEditorState& state, bool editable,
     }
     if ( editable ) {
         ImGui::BeginDisabled(draft.m_points.size() >= 4096);
-        if ( UI::FeedbackButton("添加时间点") ) {
+        if ( Activity::action(UI::FeedbackButton("添加时间点")) ) {
             TimingTemplatePoint point;
             // 新点相距一个显示单位，空草稿第一条自然成为基准。
-            point.m_offset                         = draft.m_points.empty()
-                                                         ? 0
-                                                         : draft.m_points.back().m_offset + 1.0 / scale;
+            point.m_offset = draft.m_points.empty()
+                                 ? 0
+                                 : draft.m_points.back().m_offset + 1.0 / scale;
             point.m_timing.m_timingEffect          = TimingEffect::SCROLL;
             point.m_timing.m_timingEffectParameter = 1;
             draft.m_points.push_back(std::move(point));
@@ -859,9 +867,9 @@ void TimelineCanvas::renderTimingTemplateEditor()
                              phase == TimingTemplateEditorPhase::FromSelection;
         // selected 是已存库选项；FromSelection 草稿不视作已存模板。
         // 即使模板名称与库中相同，也不能在保存前假装加入了个人库。
-        const bool selected = state.m_libraryIndex >= 0 &&
-                              static_cast<std::size_t>(state.m_libraryIndex) <
-                                  state.m_library.size();
+        const bool  selected = state.m_libraryIndex >= 0 &&
+                               static_cast<std::size_t>(state.m_libraryIndex) <
+                                   state.m_library.size();
         const char* headings[] = {
             "模板查看", "模板添加", "模板创建", "从选中创建", "模板放置"
         };
@@ -878,9 +886,9 @@ void TimelineCanvas::renderTimingTemplateEditor()
                      selected ? draft.m_name.c_str() : "暂无模板") ) {
                 for ( std::size_t i = 0; i < state.m_library.size(); ++i ) {
                     ImGui::PushID(static_cast<int>(i));
-                    if ( UI::FeedbackSelectable(
+                    if ( Activity::action(UI::FeedbackSelectable(
                              state.m_library[i].m_name.c_str(),
-                             state.m_libraryIndex == static_cast<int>(i)) ) {
+                             state.m_libraryIndex == static_cast<int>(i))) ) {
                         // 显式选择时复制值；常态帧不复制整组或读取磁盘。
                         state.m_libraryIndex = static_cast<int>(i);
                         showTemplateLibrary(state);
@@ -908,7 +916,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::TextWrapped(
                     "删除个人库中的“%s”？谱面中的时间点不会改变。",
                     draft.m_name.c_str());
-                if ( UI::FeedbackButton("确认删除") ) {
+                if ( Activity::action(UI::FeedbackButton("确认删除")) ) {
                     auto library = state.m_library;
                     // 删除针对当前查看项，取消删除不会改变任何库条目。
                     // 候选库与磁盘都成功更新后才修复查看页索引。
@@ -922,10 +930,10 @@ void TimelineCanvas::renderTimingTemplateEditor()
                         state.m_storageMessage = error;
                 }
                 ImGui::SameLine();
-                if ( UI::FeedbackButton("取消删除") )
+                if ( Activity::action(UI::FeedbackButton("取消删除")) )
                     state.m_confirmDelete = false;
             } else {
-                if ( UI::FeedbackButton("添加模板") ) {
+                if ( Activity::action(UI::FeedbackButton("添加模板")) ) {
                     state.m_phase = TimingTemplateEditorPhase::Add;
                     state.m_storageMessage.clear();
                 }
@@ -933,14 +941,14 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::BeginDisabled(!selected);
                 // 既有库条目仍保留原值，编辑页改动可以完整取消。
                 // 取消修改返回查看；从添加页新建则返回来源选择。
-                if ( UI::FeedbackButton("编辑模板") ) {
+                if ( Activity::action(UI::FeedbackButton("编辑模板")) ) {
                     state.m_phase           = TimingTemplateEditorPhase::Create;
                     state.m_editReturnPhase = TimingTemplateEditorPhase::View;
                     state.m_storageMessage.clear();
                 }
                 ImGui::SameLine();
                 ImGui::BeginDisabled(!sameMap);
-                if ( UI::FeedbackButton("放置模板") &&
+                if ( Activity::action(UI::FeedbackButton("放置模板")) &&
                      captureTimingTemplateContext(nullptr) ) {
                     // 每次进入放置使用最新目标，不沿用创建时的来源基准。
                     state.m_phase         = TimingTemplateEditorPhase::Place;
@@ -951,7 +959,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::EndDisabled();
                 ImGui::SameLine();
                 ImGui::BeginDisabled(!state.m_libraryWritable);
-                if ( UI::FeedbackButton("删除模板") )
+                if ( Activity::action(UI::FeedbackButton("删除模板")) )
                     state.m_confirmDelete = true;
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
@@ -963,7 +971,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::TextWrapped(
                     "选择模板来源。创建或导入后还需确认保存，才会加入个人模板库"
                     "。");
-                if ( UI::FeedbackButton("从文件导入") )
+                if ( Activity::action(UI::FeedbackButton("从文件导入")) )
                     openTemplateImportPicker(state);
                 ImGui::TextWrapped(
                     "支持单个模板 JSON 和模板库 "
@@ -971,7 +979,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::Separator();
                 // 空白创建从普通 Scroll 开始，避免用户面对无法编辑的空表格。
                 // 取消之后恢复个人库查看项，不把默认点存进个人库。
-                if ( UI::FeedbackButton("空白创建") ) {
+                if ( Activity::action(UI::FeedbackButton("空白创建")) ) {
                     draft = TimingTemplate{};
                     TimingTemplatePoint point;
                     point.m_timing.m_timingEffect = TimingEffect::SCROLL;
@@ -992,7 +1000,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 // 非空查询是常量操作，完整复制只发生在点击之后。
                 ImGui::BeginDisabled(!sameMap ||
                                      m_selectedTimingEntities.empty());
-                if ( UI::FeedbackButton("从选中创建") &&
+                if ( Activity::action(UI::FeedbackButton("从选中创建")) &&
                      captureSelectedTimingTemplate() ) {
                     state.m_phase = TimingTemplateEditorPhase::FromSelection;
                     state.m_editReturnPhase = TimingTemplateEditorPhase::Add;
@@ -1015,9 +1023,10 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 if ( ImGui::BeginCombo("查看文件内容", draft.m_name.c_str()) ) {
                     for ( std::size_t i = 0; i < state.m_imports.size(); ++i ) {
                         ImGui::PushID(static_cast<int>(i));
-                        if ( UI::FeedbackSelectable(
+                        if ( Activity::action(UI::FeedbackSelectable(
                                  state.m_imports[i].m_name.c_str(),
-                                 state.m_importIndex == static_cast<int>(i)) ) {
+                                 state.m_importIndex ==
+                                     static_cast<int>(i))) ) {
                             state.m_importIndex = static_cast<int>(i);
                             draft               = state.m_imports[i];
                         }
@@ -1030,16 +1039,17 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 // 没勾选时合并整体失败，先前有效候选也不会部分写入。
                 ImGui::Checkbox("允许替换个人库中的同名模板",
                                 &state.m_replaceExisting);
-                if ( UI::FeedbackButton("确认添加文件中的模板") )
+                if ( Activity::action(
+                         UI::FeedbackButton("确认添加文件中的模板")) )
                     commitTemplateCandidates(
                         state, state.m_imports, state.m_replaceExisting);
                 ImGui::SameLine();
-                if ( UI::FeedbackButton("重新选择文件") )
+                if ( Activity::action(UI::FeedbackButton("重新选择文件")) )
                     openTemplateImportPicker(state);
             }
             if ( !state.m_error.empty() )
                 ImGui::TextWrapped("%s", state.m_error.c_str());
-            if ( UI::FeedbackButton("返回模板查看") )
+            if ( Activity::action(UI::FeedbackButton("返回模板查看")) )
                 showTemplateLibrary(state);
             // 手工创建与选区创建共享定义编辑，但保持独立状态标题与返回方向。
             // 这里不显示目标基准输入，避免保存预设被误认为已经放入谱面。
@@ -1049,8 +1059,8 @@ void TimelineCanvas::renderTimingTemplateEditor()
                     ? "已捕获选中的时间点。检查组内基准和偏移，保存后即可重复使"
                       "用。"
                     : "设置模板定义并保存到个人库。目标时间在放置步骤设置。");
-            if ( ImGui::InputText(
-                     "模板名称", state.m_name.data(), state.m_name.size()) ) {
+            if ( Activity::editControl(ImGui::InputText(
+                     "模板名称", state.m_name.data(), state.m_name.size())) ) {
                 draft.m_name  = state.m_name.data();
                 state.m_dirty = true;
             }
@@ -1106,7 +1116,8 @@ void TimelineCanvas::renderTimingTemplateEditor()
             // 1/192 可直接填写 -1，用户无需手算秒数。
             // 实际时间依完整红线决定，不把整组显示成恒定 Hz。
             if ( draft.m_variable == TimingVariable::Beat ) {
-                if ( ImGui::InputInt("分拍分母 N", &state.m_division) ) {
+                if ( Activity::editControl(
+                         ImGui::InputInt("分拍分母 N", &state.m_division)) ) {
                     // 显示单位只改变输入刻度，不改变已经保存的相对拍数。
                     state.m_division = std::clamp(state.m_division, 1, 65536);
                 }
@@ -1149,14 +1160,14 @@ void TimelineCanvas::renderTimingTemplateEditor()
                                 &state.m_replaceExisting);
             ImGui::BeginDisabled(!state.m_libraryWritable ||
                                  draft.m_points.empty());
-            if ( UI::FeedbackButton("保存模板并返回查看") )
+            if ( Activity::action(UI::FeedbackButton("保存模板并返回查看")) )
                 commitTemplateCandidates(
                     state, { draft }, ownName || state.m_replaceExisting);
             ImGui::EndDisabled();
             ImGui::SameLine();
             // 保存之前全部改变都在草稿内，取消只恢复页面和展示副本。
             // 不发送谱面命令，不创建撤销项，也不写个人库文件。
-            if ( UI::FeedbackButton("取消创建 / 编辑") ) {
+            if ( Activity::action(UI::FeedbackButton("取消创建 / 编辑")) ) {
                 const auto destination = state.m_editReturnPhase;
                 showTemplateLibrary(state);
                 state.m_phase = destination;
@@ -1168,19 +1179,19 @@ void TimelineCanvas::renderTimingTemplateEditor()
             ImGui::TextWrapped(
                 "放置模板：%s。这里只调整目标时间，模板定义保持不变。",
                 draft.m_name.c_str());
-            if ( ImGui::InputDouble(
-                     "放置基准（秒）", &state.m_anchorSeconds, 0, 0, "%.9f") )
+            if ( Activity::editControl(ImGui::InputDouble(
+                     "放置基准（秒）", &state.m_anchorSeconds, 0, 0, "%.9f")) )
                 state.m_dirty = true;
             ImGui::BeginDisabled(!sameMap);
             // 手动选取当前时间才更新基准，播放过程中不会每帧追着播放位置走。
             // 本次同时刷新红线与占用范围，时间和换算上下文属于同次捕获。
-            if ( UI::FeedbackButton("使用当前播放时间") &&
+            if ( Activity::action(UI::FeedbackButton("使用当前播放时间")) &&
                  captureTimingTemplateContext(nullptr) ) {
                 state.m_anchorSeconds = m_currentSnapshot->currentTime;
                 state.m_dirty         = true;
             }
             ImGui::SameLine();
-            if ( UI::FeedbackButton("刷新目标 BPM / 范围") &&
+            if ( Activity::action(UI::FeedbackButton("刷新目标 BPM / 范围")) &&
                  captureTimingTemplateContext(nullptr) )
                 state.m_dirty = true;
             ImGui::EndDisabled();
@@ -1195,7 +1206,7 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::TextWrapped("%s", state.m_error.c_str());
             ImGui::BeginDisabled(!sameMap || !state.m_error.empty() ||
                                  state.m_preview.empty());
-            if ( UI::FeedbackButton("确认放置整组") ) {
+            if ( Activity::action(UI::FeedbackButton("确认放置整组")) ) {
                 // 逻辑线程复核最新红线、权限与范围，整组只有一次撤销动作。
                 Logic::CmdCreateTimelineEvents command;
                 command.requireAllValid           = true;
@@ -1211,14 +1222,15 @@ void TimelineCanvas::renderTimingTemplateEditor()
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if ( UI::FeedbackButton("取消放置") ) showTemplateLibrary(state);
+            if ( Activity::action(UI::FeedbackButton("取消放置")) )
+                showTemplateLibrary(state);
         }
         // 文件提示与目标预览错误分开，避免保存失败被落点重建清掉。
         // 查看页可以保留上一步成功提示，其他页保持当前操作上下文。
         if ( !state.m_storageMessage.empty() )
             ImGui::TextWrapped("%s", state.m_storageMessage.c_str());
         if ( phase == TimingTemplateEditorPhase::View ) {
-            if ( UI::FeedbackButton("关闭工具") ) {
+            if ( Activity::action(UI::FeedbackButton("关闭工具")) ) {
                 state.m_open = false;
                 ImGui::CloseCurrentPopup();
             }

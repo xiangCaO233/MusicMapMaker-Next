@@ -1,4 +1,5 @@
 #include "ui/interaction/EditorInteraction.h"
+#include "common/LogicCommands.h"
 #include "common/SelectionOperation.h"
 #include "config/EditorSettings.h"
 #include "config/skin/translation/Translation.h"
@@ -6,12 +7,14 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/interfaces/IMainMenuItemActionHandler.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include <algorithm>
 #include <imgui.h>
 #include <memory>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace MMM::UI::Interaction
@@ -694,13 +697,75 @@ bool keyReleased(int key)
     const auto mapped = mappedKey(key);
     return mapped != ImGuiKey_None && ImGui::IsKeyReleased(mapped);
 }
+/// @brief 区分本机用户的编辑或定位与被动画面同步。
+/// @warning 仅在统计开启且本帧尚未标记时分析命令，不复制命令载荷。
+static bool isChartingOperation(const Logic::LogicCommand& command)
+{
+    using namespace Logic;
+    // 指针位置和视口映射在空闲帧也会同步；快速排除这些比编辑更常见的命令。
+    if ( std::holds_alternative<CmdSetMousePosition>(command) ||
+         std::holds_alternative<CmdSetHoveredEntity>(command) ||
+         std::holds_alternative<CmdUpdateViewport>(command) )
+        return false;
+    // 普通滚动改变播放头；仅调整缩放、速度或跟随播放不构成寻时。
+    if ( const auto* scroll = std::get_if<CmdScroll>(&command) )
+        return scroll->intent == ScrollCommandIntent::MoveTimeline &&
+               scroll->wheel != 0.0F;
+
+    // 只有 UI 出口接入分类；远端同步、MCP 和逻辑线程不会在此提交。
+    return std::holds_alternative<CmdSeek>(command) ||
+           std::holds_alternative<CmdChangeTool>(command) ||
+           std::holds_alternative<CmdCreateBeatmap>(command) ||
+           std::holds_alternative<CmdUpdateBeatmapMetadata>(command) ||
+           std::holds_alternative<CmdMarkBeatmapMetadataDirty>(command) ||
+           std::holds_alternative<CmdReplaceBeatmapTimings>(command) ||
+           std::holds_alternative<CmdCreateTimelineEvent>(command) ||
+           std::holds_alternative<CmdCreateTimelineEvents>(command) ||
+           std::holds_alternative<CmdUpdateTimelineEvent>(command) ||
+           std::holds_alternative<CmdUpdateTimelineEvents>(command) ||
+           std::holds_alternative<CmdUpdateBpmWithKeepSpeedSv>(command) ||
+           std::holds_alternative<CmdKeepSpeedForBpmEvents>(command) ||
+           std::holds_alternative<CmdDeleteTimelineEvent>(command) ||
+           std::holds_alternative<CmdDeleteTimelineEvents>(command) ||
+           std::holds_alternative<CmdCreateAudioSample>(command) ||
+           std::holds_alternative<CmdUpdateAudioSampleProperties>(command) ||
+           std::holds_alternative<CmdUpdateObjectTimestamp>(command) ||
+           std::holds_alternative<CmdUpdateObjectSampleVolume>(command) ||
+           std::holds_alternative<CmdUpdateSelectedObjectSampleVolume>(
+               command) ||
+           std::holds_alternative<CmdInsertChartNote>(command) ||
+           std::holds_alternative<CmdSetNoteAnnotation>(command) ||
+           std::holds_alternative<CmdUpsertBeatmapAnnotation>(command) ||
+           std::holds_alternative<CmdRemoveBeatmapAnnotation>(command) ||
+           std::holds_alternative<CmdStartDrag>(command) ||
+           std::holds_alternative<CmdStartBrush>(command) ||
+           std::holds_alternative<CmdStartErase>(command) ||
+           std::holds_alternative<CmdApplyBrushPaletteToEntity>(command) ||
+           std::holds_alternative<CmdDeletePolylineNode>(command) ||
+           std::holds_alternative<CmdApplyNotePaletteToSelection>(command) ||
+           std::holds_alternative<CmdApplyNoteColorToSelection>(command) ||
+           std::holds_alternative<CmdClearNoteColorOverrides>(command) ||
+           std::holds_alternative<CmdMirrorSelected>(command) ||
+           std::holds_alternative<CmdAlignSelectedToCommonBeats>(command) ||
+           std::holds_alternative<CmdDeleteSelected>(command) ||
+           std::holds_alternative<CmdCut>(command) ||
+           std::holds_alternative<CmdPaste>(command) ||
+           std::holds_alternative<CmdUndo>(command) ||
+           std::holds_alternative<CmdRedo>(command);
+}
+
 /// @brief 编辑命令的单一出口，方案只接管来自本机 UI 的请求。
 /// @param event 事件和负载由调用栈拥有，方案消费结束后立即失效。
+/// @param origin 同步仍走方案和事件总线，但不产生本机写谱时间。
 /// @warning 连续编辑热路径不复制命令集合，也不等待逻辑执行完成。
-void dispatchCommand(const Event::LogicCommandEvent& event)
+void dispatchCommand(const Event::LogicCommandEvent& event,
+                     CommandOrigin                   origin)
 {
-    if ( !activeProfile().handleCommand(event) )
-        Event::EventBus::instance().publish(event);
+    if ( activeProfile().handleCommand(event) ) return;
+    if ( origin == CommandOrigin::EditorInput &&
+         EditorActivity::isCollecting() && isChartingOperation(event.command) )
+        EditorActivity::record();
+    Event::EventBus::instance().publish(event);
 }
 /// @brief 已存在同名动作时保留最早登记，避免第二个菜单覆盖借用生命周期。
 /// @param action 由菜单拥有的稳定对象，必须在析构前撤销登记。

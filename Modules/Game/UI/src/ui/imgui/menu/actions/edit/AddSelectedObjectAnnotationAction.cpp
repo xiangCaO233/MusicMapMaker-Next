@@ -14,6 +14,7 @@
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/AnnotationTextInput.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -287,6 +288,8 @@ public:
         ImGui::EndDisabled();
         // 键盘和按钮共用有效性门禁，禁用按钮不能被回车绕过。
         if ( canSubmit && (addClicked || submitFromKeyboard) ) {
+            // 用户提交此命令直达引擎，不经过通用 UI 命令出口。
+            EditorActivity::record();
             // 命令按值复制所有字段，离开弹窗与会话锁后不依赖 UI 缓冲区。
             engine.pushCommand(Logic::CmdUpsertBeatmapAnnotation{
                 .targetKind =

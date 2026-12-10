@@ -847,8 +847,8 @@ bool Basic2DCanvas::updateComposeLessonHints(
                                          : ImTextureID{};
     const TextureID   headTexture =
         uvMap.contains(static_cast<std::uint32_t>(TextureID::HoldHead))
-              ? TextureID::HoldHead
-              : TextureID::Note;
+            ? TextureID::HoldHead
+            : TextureID::Note;
     // 头部可选是皮肤协议的一部分，普通 Note 是旧皮肤的兼容回退。
     // 必须在求尺寸之前确定最终纹理，否则头部与真实物件宽高不同。
     // Hold、Flick 和 Polyline 均共享这个选择；Tap 始终使用 Note。
@@ -2825,9 +2825,9 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
 
     // 会话结构重置先于新渲染快照发布，占位身份必须立即压过旧谱名。
     // 不等待逻辑线程生成下一份画面，也不能让旧 dirty 标志留在标签上。
-    const bool titleHasBeatmap = !isLogoPlaceholder && m_currentSnapshot &&
-                                 m_currentSnapshot->hasBeatmap;
-    std::string title = makeCanvasTabTitle(
+    const bool  titleHasBeatmap = !isLogoPlaceholder && m_currentSnapshot &&
+                                  m_currentSnapshot->hasBeatmap;
+    std::string title           = makeCanvasTabTitle(
         TR("canvas.editor").data(),
         titleHasBeatmap,
         m_currentSnapshot ? m_currentSnapshot->beatmapName : std::string_view{},
@@ -3084,34 +3084,6 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
             mouse.y >= canvasScreenPosition.y &&
             mouse.x < canvasScreenPosition.x + canvasSize.x &&
             mouse.y < canvasScreenPosition.y + canvasSize.y;
-        // 已聚焦的谱面是采样的唯一来源，不按打开窗口的数量计时。
-        // 布局工具拥有指针时，它修改的是画面配置而非当前谱面。
-        // 采样关闭时不用查询原生窗口，避免给普通会话增加平台调用。
-        if ( focused && isActiveCanvas && !layoutEditing &&
-             !layoutInputConsumed && !isLogoPlaceholder && m_currentSnapshot &&
-             sourceManager->isEditorActivityTracking() ) {
-            // ImGui 窗口焦点可能在应用后台仍被保留，有平台窗口时复核原生焦点。
-            auto*      viewport = ImGui::GetWindowViewport();
-            const auto nativeFocus =
-                ImGui::GetPlatformIO().Platform_GetWindowFocus;
-            if ( !ImGui::GetIO().AppFocusLost &&
-                 (!viewport || !nativeFocus ||
-                  !viewport->PlatformWindowCreated || nativeFocus(viewport)) ) {
-                // 被动播放不生成输入心跳。键盘提交的物件编辑由逻辑快照修订补充。
-                const bool input =
-                    !m_currentSnapshot->isPlaying && pointerOnSurface &&
-                    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
-                     ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
-                     isWheelOverCurrentWindowContent());
-                // 上报身份只供本机识别切谱，从不进入网络协议。
-                // 使用本帧已有的不可变快照，不读取可变会话或争用逻辑锁。
-                // 焦点丢失过后需要新基线，旧修订不作为首次活动。
-                sourceManager->observeEditorActivity(
-                    m_currentSnapshot->beatmapInstanceId,
-                    m_currentSnapshot->composeNoteRevision,
-                    input);
-            }
-        }
         if ( !isActiveCanvas && myIndex != -1 && pointerOnSurface &&
              (isWheelOverCurrentWindowContent() ||
               (hasComparison &&
@@ -3368,9 +3340,9 @@ void Basic2DCanvas::updateCollaborationViewports(
     const auto& visual = canvasVisualConfig();
     // 渲染模式是本地显示偏好，不写入 ParticipantViewport；不同用户
     // 可独立选择填充、轮廓或轨道边缘而不影响网络协议。
-    const auto viewportRenderMode = Config::AppConfig::instance()
-                                        .getEditorSettings()
-                                        .collaborationViewportRenderMode;
+    const auto  viewportRenderMode = Config::AppConfig::instance()
+                                         .getEditorSettings()
+                                         .collaborationViewportRenderMode;
     const auto& layout =
         visual.trackLayoutForKeyCount(m_currentSnapshot->trackCount);
     // 使用当前轨道数对应布局，使动态扩轨后的协作范围立即跟随
@@ -3488,8 +3460,10 @@ void Basic2DCanvas::updateCollaborationViewports(
             const Network::Collaboration::ParticipantViewport& viewport,
             bool                                               seek = true) {
             if ( seek )
-                UI::Interaction::dispatchCommand(Event::LogicCommandEvent(
-                    Logic::CmdSeek{ viewport.playbackTime }));
+                UI::Interaction::dispatchCommand(
+                    Event::LogicCommandEvent(
+                        Logic::CmdSeek{ viewport.playbackTime }),
+                    UI::Interaction::CommandOrigin::Synchronization);
             const float desiredHorizontalOffset =
                 static_cast<float>(viewport.horizontalOffsetRatio *
                                    static_cast<double>(canvasSize.x));
@@ -3577,7 +3551,8 @@ void Basic2DCanvas::updateCollaborationViewports(
                     queuedPlaybackRate = action->rate;
                 }
                 UI::Interaction::dispatchCommand(
-                    Event::LogicCommandEvent(Logic::CmdSeek{ action->time }));
+                    Event::LogicCommandEvent(Logic::CmdSeek{ action->time }),
+                    UI::Interaction::CommandOrigin::Synchronization);
             }
             if ( action->playing )
                 UI::Interaction::dispatchCommand(

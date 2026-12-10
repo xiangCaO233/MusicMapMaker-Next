@@ -9,6 +9,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "presentation/AnnotationTablePresentation.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -315,14 +316,14 @@ private:
                     ImGui::TextWrapped(
                         "%s", TR("ui.mobile.annotation.changed").data());
                 // 不使用 Enter 即保存，移动输入法的换行与确认按钮职责明确。
-                ImGui::InputTextMultiline(
+                UI::EditorActivity::editControl(ImGui::InputTextMultiline(
                     "##Content",
                     m_text.data(),
                     m_text.size(),
                     { -1,
                       std::max(ImGui::GetFrameHeight() * 2,
                                std::min(area.m_size.y * .3f,
-                                        ImGui::GetFontSize() * 10)) });
+                                        ImGui::GetFontSize() * 10)) }));
                 // 收起键盘只改变高度，正文 ID 与草稿保持；提交仍需明确按钮。
                 // 只让活动正文保持可见，保存与取消继续固定在父窗。
                 UI::keepMobileInputItemVisible();

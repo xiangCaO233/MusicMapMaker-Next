@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/interaction/EditorActivityInput.h"
+
 #include <imgui.h>
 
 #include <cstddef>
@@ -42,14 +44,15 @@ inline bool annotationTextInput(const char* label, char* buffer,
                    ? 1
                    : 0;
     };
-    // 多行控件的普通返回值代表正文变更，不能拿来当作“添加批注”。
-    ImGui::InputTextMultiline(label,
-                              buffer,
-                              capacity,
-                              size,
-                              ImGuiInputTextFlags_CallbackCharFilter,
-                              filter,
-                              &filterNewline);
+    // 正文变更和光标移动本身计入活动，提交意图仍由独立的确认键逻辑判定。
+    EditorActivity::editControl(
+        ImGui::InputTextMultiline(label,
+                                  buffer,
+                                  capacity,
+                                  size,
+                                  ImGuiInputTextFlags_CallbackCharFilter,
+                                  filter,
+                                  &filterNewline));
     // 确认键在其他控件或窗口按下时，不能提交这份未聚焦的批注草稿。
     return submitPressed && ImGui::IsItemActive();
 }

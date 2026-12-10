@@ -48,6 +48,7 @@
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/layout/CLayWrapperCore.h"
 #include "ui/plugin/ToolPluginView.h"
@@ -1834,6 +1835,10 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
 /// 遍历或完整排序。
 void UIManager::onUpdateUI()
 {
+    // 只采集本次 UI 帧的显式编辑。窗口之间切换不会主动补时或重置时间锚点。
+    EditorActivity::beginFrame(m_impl->m_editorActivity &&
+                               m_impl->m_editorActivity->isTracking() &&
+                               !ImGui::GetIO().AppFocusLost);
     auto& views = m_impl->m_views;
     // 平台策略只在帧边界绑定；触摸归属必须先于画布原始事件转换确定。
     const WorkspaceFrameScope workspaceFrame(
@@ -2088,8 +2093,12 @@ void UIManager::onUpdateUI()
         TR("ui.walkthrough.previous_step").data(),
         getView<MarkdownImageCache>("WalkthroughImages"));
 
-    // 所有画布已提交这帧的前台观察，统计面板现在结算焦点边界并绘制。
-    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->update(*this);
+    // 先封闭本帧输入，避免周报、登录与异步网络应答被当作谱面操作。
+    const bool editorOperation = EditorActivity::finishFrame();
+    if ( m_impl->m_editorActivity ) {
+        if ( editorOperation ) m_impl->m_editorActivity->recordOperation();
+        m_impl->m_editorActivity->update(*this);
+    }
     // 帧末跟踪根窗口焦点并同步平台标题栏命中区域。
     trackImGuiFocusForAutoSave();
     syncNativeWindowDragAreas();
@@ -2111,19 +2120,6 @@ void UIManager::drawEditorAccountSettings()
     if ( !m_impl->m_editorActivity )
         m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
     m_impl->m_editorActivity->drawAccountSettings();
-}
-
-bool UIManager::isEditorActivityTracking() const
-{
-    return m_impl->m_editorActivity && m_impl->m_editorActivity->isTracking();
-}
-
-void UIManager::observeEditorActivity(std::uintptr_t identity,
-                                      std::uint64_t revision, bool input)
-{
-    if ( isEditorActivityTracking() && identity != 0 ) {
-        m_impl->m_editorActivity->observeChart(identity, revision, input);
-    }
 }
 
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。

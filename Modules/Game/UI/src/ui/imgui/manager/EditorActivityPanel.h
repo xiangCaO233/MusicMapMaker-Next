@@ -21,10 +21,9 @@ public:
     /// @brief 判断当前进程已登录并允许记录活动。
     /// @warning 画布每帧调用，只读取 UI 线程独占的内存。
     [[nodiscard]] bool isTracking() const;
-    /// @brief 为取得原生焦点的真实谱面画布上报一次观察。
-    /// @warning 每帧至多一个画布调用；无输入或修订边沿时不读时钟、不访问后台。
-    void observeChart(std::uintptr_t identity, std::uint64_t revision,
-                      bool input);
+    /// @brief 结算收到有效写谱操作的帧。
+    /// @warning UI 操作帧调用，读取时钟并更新轻量区间队列。
+    void recordOperation();
     /// @brief 非阻塞接收后台结果并绘制账户和写谱报告。
     /// @warning UI 每帧调用；后台任务必须只捕获值且不引用 UI 或会话。
     void update(UIManager& manager);

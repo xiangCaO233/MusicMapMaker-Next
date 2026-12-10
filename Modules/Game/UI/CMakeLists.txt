@@ -85,6 +85,8 @@ configure_file(
 add_library(
   UI STATIC
   # 操作方案拥有输入解释与动作路由，不进入底层渲染模块。
+  # 本机编辑输入的帧级标记与控件观察由画布和编辑窗口共用。
+  src/ui/interaction/EditorActivityInput.cpp
   src/ui/interaction/EditorInteraction.cpp
   # 主界面动作桥独立编译，纯输入映射不拉入主窗口生命周期。
   src/ui/interaction/EditorInteractionActions.cpp
@@ -898,6 +900,14 @@ mmm_add_test_executable(UI MobileAudioNavigationTest
 target_link_libraries(MobileAudioNavigationTest PRIVATE UI Logic Log)
 mmm_register_test_case(NAME MobileAudioNavigationTest COMMAND
                        MobileAudioNavigationTest)
+
+# 写谱时长回归使用模拟操作时刻，覆盖阈值、空闲切段和连续拖动。
+mmm_add_test_executable(UI EditorActivityClockTest
+                        tests/EditorActivityClockTest.cpp)
+# 复用正式 UI 命令出口和输入帧标记，验证同步和手动定位的来源差异。
+target_link_libraries(EditorActivityClockTest PRIVATE UI Log)
+mmm_register_test_case(NAME EditorActivityClockTest COMMAND
+                       EditorActivityClockTest)
 
 # 参数输入回归使用真实 ImGui、原始触点与平台键盘快照，禁止创建系统音频设备。
 mmm_add_test_executable(UI MobileInputEditorTest

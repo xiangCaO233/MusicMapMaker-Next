@@ -24,6 +24,7 @@
 #include "runtime/AppThreadPool.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/utils/MobileFileDialog.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/ProjectMediaTask.h"
@@ -812,6 +813,8 @@ void NewBeatmapWizard::submitCreateRequest()
     } else {
         engine.pushCommand(std::move(cmd));
     }
+    // 两种创建入口确认并入队后才记录，模板校验失败只保留原有向导。
+    EditorActivity::record();
     // 清理事件绑定和临时交互状态，保留下一次 open 可重新 reset。
     close();
 }
@@ -847,9 +850,9 @@ void NewBeatmapWizard::renderTemplatePickerPopup(
             for ( const auto& option : templateOptions ) {
                 // 可见标签包含显示名和内部名，## 后使用唯一 cameraId。
                 std::string label    = fmt::format("{} ({})##{}",
-                                                option.displayName,
-                                                option.internalName,
-                                                option.cameraId);
+                                                   option.displayName,
+                                                   option.internalName,
+                                                   option.cameraId);
                 bool        selected = option.cameraId == m_templateCameraId;
                 if ( ::MMM::UI::FeedbackSelectable(label.c_str(), selected) &&
                      selectTemplate(option) ) {
@@ -1195,8 +1198,8 @@ void NewBeatmapWizard::openResourcePicker(ResourceTarget target)
     config.path              = settings.lastFilePickerPath;
     config.countSelectionMax = 1;
     config.flags             = ImGuiFileDialogFlags_Modal |
-                   ImGuiFileDialogFlags_HideColumnType |
-                   ImGuiFileDialogFlags_ReadOnlyFileNameField;
+                               ImGuiFileDialogFlags_HideColumnType |
+                               ImGuiFileDialogFlags_ReadOnlyFileNameField;
     // 稳定 key 供 renderResourcePicker 在后续帧查询同一实例。
     ImGuiFileDialog::Instance()->OpenDialog(
         "NewBeatmapResourcePicker",
@@ -1501,7 +1504,7 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
     // 容量包含可写字符数，另给终止符一个位置。此处不预分配每帧缓冲。
     // 回调只迁移当前控件对应的字符串，不修改其它字段或谱面对象。
     const auto drawInput = [](const char* label, std::string& value) {
-        ImGui::InputText(
+        EditorActivity::editControl(ImGui::InputText(
             label,
             value.data(),
             value.capacity() + 1,
@@ -1514,7 +1517,7 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
                 data->Buf = text.data();
                 return 0;
             },
-            &value);
+            &value));
     };
 
     // 基础信息到视觉资源共同组成教程的“补充谱面信息”目标区域。
@@ -1551,14 +1554,15 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
 
     // 偏好区保存双精度 BPM，但 ImGui 控件临时使用 float。
     ImGui::SeparatorText(TR("ui.settings.beatmap.preference").data());
-    float      bpm        = (float)m_bpm;
-    const bool bpmChanged = ::MMM::UI::FeedbackDragFloat(
-        TR("ui.settings.beatmap.bpm").data(),
-        &bpm,
-        0.1f,
-        static_cast<float>(::MMM::MIN_NORMALIZED_BPM),
-        static_cast<float>(::MMM::MAX_NORMALIZED_BPM),
-        "%.2f");
+    float      bpm = (float)m_bpm;
+    const bool bpmChanged =
+        EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
+            TR("ui.settings.beatmap.bpm").data(),
+            &bpm,
+            0.1f,
+            static_cast<float>(::MMM::MIN_NORMALIZED_BPM),
+            static_cast<float>(::MMM::MAX_NORMALIZED_BPM),
+            "%.2f"));
     if ( bpmChanged ) {
         // 使用领域 helper 统一限制项目支持的 BPM 范围。
         m_bpm = ::MMM::normalizeBpmValue(bpm);
@@ -1588,8 +1592,8 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
         ImGui::TextDisabled("%s", timingSummary.c_str());
     }
 
-    if ( ImGui::InputInt(TR("ui.settings.beatmap.tracks").data(),
-                         &m_trackCount) ) {
+    if ( EditorActivity::editControl(ImGui::InputInt(
+             TR("ui.settings.beatmap.tracks").data(), &m_trackCount)) ) {
         // 谱面至少需要一个逻辑轨道。
         if ( m_trackCount < 1 ) m_trackCount = 1;
     }
@@ -1647,8 +1651,8 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
         ImGui::GetStyle().FramePadding.x * 2.0f;
     const float measureBpmWidth = ImGui::CalcTextSize(measureBpmLabel).x +
                                   ImGui::GetStyle().FramePadding.x * 2.0f;
-    const float autoBpmWidth = ImGui::CalcTextSize(autoBpmLabel).x +
-                               ImGui::GetStyle().FramePadding.x * 2.0f;
+    const float autoBpmWidth    = ImGui::CalcTextSize(autoBpmLabel).x +
+                                  ImGui::GetStyle().FramePadding.x * 2.0f;
     const auto  renameLabel = TR("ui.file_manager.context.rename").toString();
     const float renameButtonWidth = ImGui::CalcTextSize(renameLabel.c_str()).x +
                                     ImGui::GetStyle().FramePadding.x * 2.0F;

@@ -1,5 +1,7 @@
 #include "EditorActivityPanel.h"
 
+#include "EditorActivityClock.h"
+
 #include "EditorAccountAvatar.h"
 #include "EditorAccountForm.h"
 
@@ -33,12 +35,8 @@ namespace MMM::UI
 {
 namespace
 {
-/// @brief 用单调时钟检测离开和空闲，绝对 UTC 秒仅用于传输与归档。
-/// @details 两种时钟独立取值，墙钟校正不应延长正在累计的活动。
-using Clock = std::chrono::steady_clock;
-/// @brief 只累计相邻活动之间至多两分钟的前台工作时间。
-/// @details 同一上限也约束上报区间长度，使离线合并后的单段仍可由服务端接受。
-constexpr auto MAX_IDLE = std::chrono::seconds{ 120 };
+/// @brief 单笔上传接受的最大跨度，与连续操作的计时阈值彼此独立。
+constexpr std::int64_t MAX_UPLOAD_SECONDS = 120;
 /// @brief 暂时离线期间保留已采集的区间，直到进程结束或主动停用。
 /// @details 上限按区间数计，间隔较久的离散交互也不会让缓冲持续增长。
 constexpr std::size_t MAX_QUEUED_INTERVALS = 512;
@@ -274,7 +272,10 @@ const char* errorText(std::string_view error, bool chinese)
 }  // namespace
 
 /// @brief 将 UI 状态、在途网络任务及尚未确认的短区间绑定到当前账户服务。
-/// @details 前台画布只产生样本，UI 帧统一推进队列和界面状态。
+/// @details 前台编辑入口在确认输入后只产生帧标记。
+/// UI 帧结算两次操作之间已经发生的时间，账号处理与上传不参与判定。
+/// 跨窗口编辑仍沿用同一账号锚点，是否连续由操作时间决定。
+/// 没有操作的帧只处理已入队记录，避免把空闲尾部自动算入报告。
 /// 网络任务持有独立的请求副本，任务线程不读写本对象。
 /// @note 窗口可以关闭后继续记录；统计授权和登录状态均限于本次应用进程。
 class EditorActivityPanel::Impl
@@ -293,77 +294,46 @@ public:
         Logout
     };
 
-    /// @brief 尚未确认的 UTC 半开区间。
-    /// @details 采用整数秒和开区间上界，连续采样可在上传前合并而不漏算边界秒。
-    struct Interval {
-        /// @brief 首个计入区间的 UTC 秒。
-        std::int64_t m_start;
-        /// @brief 区间终点，包含前一秒。
-        std::int64_t m_end;
-    };
-
-    /// @brief 记录地图的本地编辑修订或指针操作。
-    /// @param identity 应用内的谱面实例标识，仅用于识别画布切换。
-    /// @param revision 已提交到快照的本地物件修订。
-    /// @param input 本帧是否收到主动的点击或滚轮操作。
-    /// @pre 由 UI 线程调用，调用方已确认启用记录及画布处于前台。
-    /// @warning 常态只比较几个值；发生交互时才按需生成合并后的短区间。
-    void observe(std::uintptr_t identity, std::uint64_t revision, bool input)
+    /// @brief 只在已确认的写谱操作后创建上传区间。
+    /// @details 用一对单调和墙钟时刻分离阈值判断与日期归档。
+    /// 已确认的区间再进入上传队列，上传成功与否不反向影响活动时钟。
+    /// @warning UI 操作帧调用，不访问会话锁或网络。
+    void observe()
     {
-        // 即使没有新输入，也要向帧末说明当前画布仍保持前台焦点。
-        // 同一实例的修订推进可捕获没有点击的编辑；不同实例的修订号不可比较。
-        m_sawChart = true;
-        const bool edited =
-            identity == m_lastChart && revision > m_lastRevision;
-        // 换谱后切断时间锚点，即使切换发生于空闲阈值内也不连接两份谱面的输入。
-        if ( identity != m_lastChart ) m_lastInput = {};
-        m_lastChart    = identity;
-        m_lastRevision = revision;
-        // 画面持续呈现时不按帧数累计；未观察到交互的帧也无需读取两个时钟。
-        if ( !input && !edited ) return;
-        const auto now = Clock::now();
+        const auto now = EditorActivityClock::Clock::now();
         const auto utc =
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
-        // 初次活动或超过空闲阈值的活动仅保留当前秒，从新锚点开始下一段。
-        auto       start = utc;
-        const auto gap   = now - m_lastInput;
-        if ( m_lastInput != Clock::time_point{} && gap <= MAX_IDLE ) {
-            // 通过单调时间推导间隔。遇到系统时间跳变，放弃相邻匹配。
-            const auto elapsed =
-                std::chrono::duration_cast<std::chrono::seconds>(gap).count();
-            // 两个时钟量化到秒时允许一秒误差；回拨时直接切断连续段。
-            // 当前秒用 utc+1
-            // 作排除端点，合并后的跨度也不能超过服务端接受的上限。
-            if ( utc >= m_lastUtc &&
-                 std::abs((utc - m_lastUtc) - elapsed) <= 1 ) {
-                start = std::max(m_lastUtc, utc + 1 - MAX_IDLE.count());
-            }
-        }
-        // 锚点跟踪实际输入，离线缓冲写满时也继续更新，以免下一次上传后补算丢弃时段。
-        m_lastInput = now;
-        m_lastUtc   = utc;
-        // 保护在途的队首，其请求已复制区间端点，不能向后延伸。
+        const auto interval = m_activityClock.observe(now, utc);
+        // 亚秒操作即使没有可上传的端点，计时器也已推进相邻间隔的锚点。
+        // 超时后首次恢复编辑也没有区间，避免生成孤立的一秒。
+        if ( !interval ) return;
+
+        // 队首在途时已冻结请求端点，最多只能延长尚未提交的队尾。
+        // 如果队首同时也是队尾，新区间必须排在它之后。
+        // 请求失败会重试冻结区间，故不能提前扩大它的结束时间。
         if ( !m_intervals.empty() &&
              !(m_intervals.size() == 1 && m_job.valid() &&
                m_operation == Operation::Upload) ) {
             auto& tail = m_intervals.back();
-            // 只扩充相交或相邻、方向未回退的尾段。
-            // 一旦达到最大区间长度，后续活动另排为一条请求等待确认。
-            if ( start >= tail.m_start && start <= tail.m_end &&
-                 utc + 1 - tail.m_start <= MAX_IDLE.count() ) {
-                tail.m_end = std::max(tail.m_end, utc + 1);
+            // 只拼接相邻或相交的区间。空闲产生的缺口必须保留，即使可用空间足够。
+            // 120 秒是既有协议的单条请求跨度上限，独立于 45 秒操作阈值。
+            // 墙钟回拨恢复后，新段也可能出现在队尾之前，此时应各自补传。
+            if ( interval->m_start >= tail.m_start &&
+                 interval->m_start <= tail.m_end &&
+                 interval->m_end - tail.m_start <= MAX_UPLOAD_SECONDS ) {
+                tail.m_end = std::max(tail.m_end, interval->m_end);
                 return;
             }
         }
-        // 离线队列满时优先保留已经累计的历史，新增丢失通过面板提示。
-        // 将可合并分支放在容量检查之前，同一段仍可增长到协议允许的终点。
-        if ( m_intervals.size() < MAX_QUEUED_INTERVALS ) {
-            m_intervals.push_back({ start, utc + 1 });
-        } else {
+        // 队列满也不保留未上传的锚点差值；下一次操作只结算自己的相邻间隔。
+        // 容量检查排在合并之后，避免连续区间本可以复用队尾却被丢弃。
+        // 满额告警保持可见；后续有空位只记录新的两次操作，不补算旧缺口。
+        if ( m_intervals.size() < MAX_QUEUED_INTERVALS )
+            m_intervals.push_back(*interval);
+        else
             m_bufferFull = true;
-        }
     }
 
     /// @brief 提交串行请求，仅值捕获服务器快照、请求和会话凭据。
@@ -421,11 +391,10 @@ public:
         // 待传记录对本会话有效；即使之后以同一邮箱登录，也不能转交旧会话的队列。
         m_token.clear();
         m_discardInFlight = false;
-        m_lastChart       = 0;
         m_track           = false;
         m_intervals.clear();
         // 重置活动时钟与报告，重新登录后不会显示旧账户数据或延续其计时。
-        m_lastInput  = {};
+        m_activityClock.reset();
         m_report     = {};
         m_bufferFull = false;
     }
@@ -528,16 +497,11 @@ public:
 
     /// @brief 只在 UI 帧接管完成的 future，每轮至多提交一个区间。
     /// @details 即使窗口关闭也推进上传，自动查询报告只在窗口开启时执行。
+    /// @note 本轮可以没有活动输入；已经确认的时段仍按正常节流补传。
+    /// 此处既不读活动时钟，也不会将定时唤醒作为连续性的依据。
     /// @warning 热路径不等待网络；工作线程不会访问画布和 UI 表单。
     void tick()
     {
-        if ( !m_sawChart ) {
-            // 重新聚焦只建立修订基线，切到后台时接收的修订不能在回来后补算时间。
-            m_lastChart = 0;
-            m_lastInput = {};
-        }
-        // 每帧重置观察标志。只有下一帧仍然收到前台画布上报才保持区间连续。
-        m_sawChart = false;
         // 请求调度使用 ImGui 时间，和记录上传所需的 UTC 端点互不依赖。
         const auto now = ImGui::GetTime();
         // 零时限探测避免在渲染线程等待网络，准备完成的任务应先释放槽位再调度。
@@ -549,6 +513,8 @@ public:
         if ( !m_job.valid() && !m_avatarPath.empty() && !m_token.empty() )
             uploadSelectedAvatar();
         // 队首保持到明确应答才移除。这里只复制时间和平台，谱面标识与修订不参与传输。
+        // 请求使用队首的端点副本，网络线程不会借用可变队列。
+        // 拖动期间仍按上传节流处理，操作帧数不等于请求数。
         if ( m_track && !m_token.empty() && !m_job.valid() &&
              !m_intervals.empty() && now >= m_uploadAt ) {
             const auto interval = m_intervals.front();
@@ -770,8 +736,7 @@ public:
                          &m_track) &&
                      !m_track ) {
                     // 再次开启时从首次新活动起算，不把已停用期间夹在两个采样点之间。
-                    m_lastInput = {};
-                    m_lastChart = 0;
+                    m_activityClock.reset();
                     // 保留队首直到应答，以便重开统计后不会将旧应答用于新队首。
                     if ( m_job.valid() && m_operation == Operation::Upload &&
                          !m_intervals.empty() ) {
@@ -786,12 +751,17 @@ public:
                     }
                     m_bufferFull = false;
                 }
-                // 告知用户本地画布身份只参与切换识别，授权范围仅含时长与平台。
+                // 授权范围仅含已确认的时段与平台。
                 ImGui::TextWrapped(
                     "%s",
                     zh ? "同步时段和平台。谱面内容与项目路径保留在本机。"
                        : "Syncs active intervals and platform. Chart contents "
                          "and paths stay local.");
+                // 提示报告使用哪种相邻操作间隔，开关本身不会生成统计。
+                ImGui::TextWrapped("%s",
+                                   zh ? "只累计间隔不超过 45 秒的相邻编辑操作。"
+                                      : "Counts time between editing actions "
+                                        "up to 45 seconds apart.");
                 // 刷新和登出都复用任务槽；它们等待现有上传完成，停用采样仍可立即操作。
                 ImGui::BeginDisabled(m_job.valid());
                 if ( FeedbackButton(zh ? "刷新本周" : "Refresh week") )
@@ -832,18 +802,11 @@ public:
     bool m_bufferFull = false;
     /// @brief 停止采集后，未确认的请求即使失败也不再重试。
     bool m_discardInFlight = false;
-    /// @brief 本帧收到前台画布上报，帧末复位。
-    bool m_sawChart = false;
-    /// @brief 最近观察的画布身份及本地物件修订。
-    /// @details 零表示没有连续前台样本，后续正值需要建立自己的修订基线。
-    std::uintptr_t m_lastChart = 0;
-    /// @brief 与画布身份配对，切换画布不得误作编辑边沿。
-    std::uint64_t m_lastRevision = 0;
-    /// @brief 上一次真实输入的独占时钟锚点。
-    Clock::time_point m_lastInput{};
-    /// @brief 最近一次交互时读到的 UTC 秒。
-    /// @details 只在单调锚点有效时用于对照墙钟跳变，可以随输入直接覆盖。
-    std::int64_t m_lastUtc = 0;
+    /// @brief 有效操作的前一时刻，仅保留到退出账户或停止采集。
+    /// @details 在前一次和当前操作都有效时判定是否产生区间。
+    /// 它只保存时间值，不持有窗口或谱面对象。
+    /// 客户端只上传已经结算的区间，不上传最后一次操作的时刻。
+    EditorActivityClock m_activityClock;
     /// @brief 下一次允许上传的 ImGui 单调时钟值。
     double m_uploadAt = 0.0;
     /// @brief 已打开报告的下次刷新时间，确认上传后可以提前。
@@ -880,7 +843,7 @@ public:
     Config::CollaborationServerSettings m_server;
     /// @brief 当前账户等待确认的有限区间。
     /// @details 以采集顺序补传，允许服务端按时间并集处理重叠和重试。
-    std::deque<Interval> m_intervals;
+    std::deque<EditorActivityClock::Interval> m_intervals;
     /// @brief 最新确认的统计汇总。
     /// @details 没有成功报告时保持空值，绘制层据此区分未加载与全零有效报告。
     nlohmann::json m_report;
@@ -905,7 +868,7 @@ void EditorActivityPanel::open()
     if ( !m_impl->m_token.empty() ) m_impl->refresh();
 }
 
-/// @brief 供画布判断本进程是否正在经用户同意记录写谱。
+/// @brief 供帧循环判断本账号是否授权收集本机编辑活动。
 /// @return 同时有会话且已显式开启采样时为真。
 /// @warning 每帧调用，只读取 UI 线程独占的字段。
 bool EditorActivityPanel::isTracking() const
@@ -913,15 +876,11 @@ bool EditorActivityPanel::isTracking() const
     return m_impl->m_track && !m_impl->m_token.empty();
 }
 
-/// @brief 接收已确认处于前台的真实谱面画布样本。
-/// @param identity 本机谱面实例标识。
-/// @param revision 当前样本的本地物件修订。
-/// @param input 本帧是否发生谱面区域内的主动输入。
-/// @warning 画布每帧会调用。保持纯内存路径，由帧末负责网络调度。
-void EditorActivityPanel::observeChart(std::uintptr_t identity,
-                                       std::uint64_t revision, bool input)
+/// @brief 由主界面结算本帧来自用户的有效操作。
+/// @warning 仅操作帧读时钟；跨编辑窗口仍使用同一个时间锚点。
+void EditorActivityPanel::recordOperation()
 {
-    m_impl->observe(identity, revision, input);
+    if ( isTracking() ) m_impl->observe();
 }
 
 /// @brief 推进统计状态，并用本帧已经确认的结果绘制面板。
