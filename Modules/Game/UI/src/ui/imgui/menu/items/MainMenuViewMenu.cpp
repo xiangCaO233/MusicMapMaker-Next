@@ -1,10 +1,14 @@
 #include "ui/imgui/menu/items/MainMenuViewMenu.h"
+#include "config/AppConfig.h"
+#include "config/EditorSettings.h"
 #include "config/skin/translation/Translation.h"
+#include "ui/UIManager.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuViewActions.h"
 #include "ui/imgui/menu/items/MainMenuSeparatorItem.h"
 #include "ui/imgui/menu/items/MainMenuToggleItem.h"
 #include "ui/imgui/menu/items/MainMenuToolbarVisibilityItem.h"
+#include "ui/utils/UIWidgetUtils.h"
 #include <memory>
 #include <utility>
 
@@ -86,6 +90,15 @@ void MainMenuViewMenu::render(MainMenuContext& context)
     // 各菜单项自行决定启用状态与当前勾选值。
     for ( auto& item : m_items ) {
         if ( item ) item->render(context);
+    }
+    // 面板拥有自己的账户和统计状态，菜单只发出打开请求。
+    if ( context.sourceManager ) {
+        const bool chinese =
+            Config::AppConfig::instance().getEditorSettings().language ==
+            "zh_cn";
+        if ( FeedbackMenuItem(chinese ? "写谱统计" : "Charting activity") ) {
+            context.sourceManager->openEditorActivity();
+        }
     }
 }
 

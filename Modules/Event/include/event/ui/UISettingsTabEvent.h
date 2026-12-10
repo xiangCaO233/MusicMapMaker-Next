@@ -14,7 +14,8 @@ enum class SettingsTab {
     Beatmap,        ///< 谱面配置。
     Editor,         ///< 编辑器配置。
     Shortcut,       ///< 快捷键配置。
-    Debug           ///< 调试配置。
+    Debug,          ///< 调试配置。
+    Account         ///< 谱师账号概况与登录。
 };
 
 /// @brief 请求设置窗口切换到指定配置页签。

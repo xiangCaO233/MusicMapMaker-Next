@@ -136,6 +136,11 @@ add_library(
   src/ui/imgui/audio/AudioPresetControls.cpp
   # 布局预设与文件对话框独立于相机模式，关闭布局面板仍能结束导入。
   src/ui/imgui/manager/LayoutPresetControls.cpp
+  # 账号头像的图像解码与纹理准备独立于统计窗口。
+  # 表单只产生动作，账号设置和统计窗口由同一个认证会话处理。
+  src/ui/imgui/manager/EditorAccountAvatar.cpp
+  src/ui/imgui/manager/EditorAccountForm.cpp
+  src/ui/imgui/manager/EditorActivityPanel.cpp
   # 主窗口固定区域、停靠布局和浮动管理器。
   src/ui/imgui/MainDockSpaceUI.cpp
   src/ui/imgui/MainDockSpaceUI_MenuBar.cpp
@@ -344,7 +349,8 @@ target_link_libraries(
          3rd_lunasvg
          3rd_concurrentqueue
          3rd_entt
-         Network)
+         Network
+  PRIVATE 3rd_mbedtls)
 # 桌面分离在后台启动独立进程；脚本随 UI 编译，安装包也能直接使用。 configure 阶段只读脚本源码，不寻找解释器或下载模型。 用户选定的
 # Python 和 MSST 入口由运行时加载，构建机无需安装推理依赖。 显式跟踪 Python 源文件，改动入口时由 Ninja 重配并更新内嵌内容。
 # Android 当前没有多文件桌面选择器，也不链接桌面进程启动入口。 SDL 传递参数向量，平台转义集中在该库。

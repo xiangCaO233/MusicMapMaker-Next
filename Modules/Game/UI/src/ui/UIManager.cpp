@@ -20,6 +20,7 @@
 #include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/VKContext.h"
 #include "graphic/imguivk/VKRenderer.h"
+#include "imgui/manager/EditorActivityPanel.h"
 #include "imgui_internal.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
@@ -196,6 +197,9 @@ struct UIManager::Impl {
     ViewRegistry m_views;
     /// @brief 队列与恢复状态在管理器整个生命周期内保持稳定。
     ProjectWorkspaceCoordinator m_workspace;
+
+    /// @brief 账号设置和统计窗口的单一 UI 会话；注销视图时释放头像纹理。
+    std::unique_ptr<EditorActivityPanel> m_editorActivity;
 
     /// @brief 原生窗口焦点状态事件订阅 ID。
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
@@ -1705,6 +1709,8 @@ void UIManager::unregisterView(const std::string& name)
 /// 用于应用整体关闭；当前实现只清空所有权 map，管理器随后整体销毁其他序列。
 void UIManager::clearAllViews()
 {
+    // 退出阶段 Vulkan 仍有效，帐号头像和视图纹理按同一生命周期释放。
+    m_impl->m_editorActivity.reset();
     /// @brief 当前仍注册在 UIManager 内的视图条目。
     for ( auto& entry : m_impl->m_views.m_uiviews ) {
         waitForGpuBeforeDestroyView(*entry.second);
@@ -1728,6 +1734,11 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
                                    Graphic::VKSwapchain& swapchain,
                                    vk::CommandPool& cmdPool, vk::Queue& queue)
 {
+    // 头像状态只来自已完成任务。旧图清理与新图上传都集中到资源准备边界。
+    if ( m_impl->m_editorActivity &&
+         m_impl->m_editorActivity->needsAvatarUpload() )
+        m_impl->m_editorActivity->uploadAvatar(
+            physicalDevice, logicalDevice, cmdPool, queue);
     // exchange 消费一次皮肤重载请求。
     bool forceSkinResourceReload =
         std::exchange(m_skinResourceReloadRequested, false);
@@ -2077,9 +2088,42 @@ void UIManager::onUpdateUI()
         TR("ui.walkthrough.previous_step").data(),
         getView<MarkdownImageCache>("WalkthroughImages"));
 
+    // 所有画布已提交这帧的前台观察，统计面板现在结算焦点边界并绘制。
+    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->update(*this);
     // 帧末跟踪根窗口焦点并同步平台标题栏命中区域。
     trackImGuiFocusForAutoSave();
     syncNativeWindowDragAreas();
+}
+
+/// @brief 独立统计入口复用账号状态，窗口关闭不影响登录。
+void UIManager::openEditorActivity()
+{
+    if ( !m_impl->m_editorActivity ) {
+        m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+    }
+    m_impl->m_editorActivity->open();
+}
+
+/// @brief 只在绘制账号页时初始化单一会话；设置预览不打开统计窗口。
+/// @warning 每帧绘制不等待网络，第一次访问会创建短期表单状态。
+void UIManager::drawEditorAccountSettings()
+{
+    if ( !m_impl->m_editorActivity )
+        m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+    m_impl->m_editorActivity->drawAccountSettings();
+}
+
+bool UIManager::isEditorActivityTracking() const
+{
+    return m_impl->m_editorActivity && m_impl->m_editorActivity->isTracking();
+}
+
+void UIManager::observeEditorActivity(std::uintptr_t identity,
+                                      std::uint64_t revision, bool input)
+{
+    if ( isEditorActivityTracking() && identity != 0 ) {
+        m_impl->m_editorActivity->observeChart(identity, revision, input);
+    }
 }
 
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。

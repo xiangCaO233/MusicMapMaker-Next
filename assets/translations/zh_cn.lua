@@ -484,6 +484,8 @@ return {
 	["title.collaboration_log"] = "协作日志",
 	["title.settings_manager"] = "设置",
 	["ui.settings.debug"] = "调试配置",
+	["ui.settings.account"] = "谱师",
+	["ui.settings.account.short"] = "谱师",
 	["ui.settings.debug.short"] = "调试",
 	["ui.settings.debug.rendering"] = "渲染调试",
 	["ui.settings.debug.canvas_camera_angle"] = "画布摄像机俯仰角",

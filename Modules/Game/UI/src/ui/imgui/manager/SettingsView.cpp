@@ -27,6 +27,9 @@ namespace MMM::UI
 {
 namespace
 {
+/// @brief 账号分类使用图标字体中的单人字形 U+F007，协作仍使用多人图标。
+constexpr char ACCOUNT_ICON[] = "\uF007";
+
 /// @brief 设置窗口布局测量辅助函数集合。
 ///
 /// 这些函数把当前 UI 状态压缩为可比较的快照，再根据当前标签页计算稳定的最小
@@ -71,6 +74,8 @@ const char* getCategoryShortLabel(Event::SettingsTab tab)
         return TR_CACHE("ui.settings.shortcut.short").data();
     case Event::SettingsTab::Debug:
         return TR_CACHE("ui.settings.debug.short").data();
+    case Event::SettingsTab::Account:
+        return TR_CACHE("ui.settings.account.short").data();
     }
     // 为未来未知枚举保留安全回退，测量结果自然为零宽。
     return "";
@@ -389,6 +394,8 @@ float measureSettingsTabLabelWidth(Event::SettingsTab     tab,
         };
         return measureSettingsTextList(labels, font, snapshot.fontSize);
     }
+    // 账户页的窄屏表单采用纵向标签，无固定宽度的设置项。
+    case Event::SettingsTab::Account: break;
     case Event::SettingsTab::Debug: {
         /// 调试页仅测量保留的渲染和网络诊断开关。
         // 调试日志运行态输出不属于设置标签，不在此列表中出现。
@@ -530,7 +537,8 @@ float measureSettingsTabWidgetWidth(Event::SettingsTab     tab,
         break;
     }
     case Event::SettingsTab::Project: break;
-    case Event::SettingsTab::Debug: break;
+    case Event::SettingsTab::Debug:
+    case Event::SettingsTab::Account: break;  // 账户表单自己处理窄屏排版。
     }
 
     // 没有专用离散选项的页面沿用基础数值控件宽度。
@@ -718,8 +726,8 @@ SettingsView::LayoutMetricsCache SettingsView::buildLayoutMetrics(
     const float btnSize = std::floor(sidebarBaseW * scale);
     // 像素尺寸向下取整，让按钮边界在高 DPI 下保持清晰。
 
-    // 全部八个分类共同决定侧栏短标签的最大宽度。
-    const std::array<const char*, 8> labels{
+    // 全部九个分类共同决定侧栏短标签的最大宽度。
+    const std::array<const char*, 9> labels{
         getCategoryShortLabel(Event::SettingsTab::Software),
         getCategoryShortLabel(Event::SettingsTab::Collaboration),
         getCategoryShortLabel(Event::SettingsTab::Visual),
@@ -727,7 +735,8 @@ SettingsView::LayoutMetricsCache SettingsView::buildLayoutMetrics(
         getCategoryShortLabel(Event::SettingsTab::Beatmap),
         getCategoryShortLabel(Event::SettingsTab::Editor),
         getCategoryShortLabel(Event::SettingsTab::Shortcut),
-        getCategoryShortLabel(Event::SettingsTab::Debug)
+        getCategoryShortLabel(Event::SettingsTab::Debug),
+        getCategoryShortLabel(Event::SettingsTab::Account)
     };
     // 侧栏总宽度由图标、分隔区、最长标签和两侧 padding 组成。
     const float maxLabelWidth =
@@ -1203,7 +1212,7 @@ void SettingsView::drawContent()
                 Utils::UIThemeUtils::popTransparentButtonStyles();
         };
 
-        // VBox 按固定高度纵向排列全部八个分类按钮。
+        // VBox 按固定高度纵向排列全部九个分类按钮。
         CLayVBox vbox;
         // 上下 padding 与按钮间距按 DPI 和外观配置缩放。
         vbox.setPadding(std::floor(6.0f * dpiScale),
@@ -1311,6 +1320,22 @@ void SettingsView::drawContent()
                                 rect);
                         });
 
+        // 账号入口固定在调试下方，使用同一皮肤方块和文本列。
+        // 此入口不打开新的顶层窗口，用户可返回同一设置 Tab 检查 Creator。
+        // 独立账号界面随系统翻译刷新侧栏长度，减少英文皮肤裁剪。
+        // 账号不会依赖已打开谱面，未新建项目时仍可进入。
+        // 这也是统计面板的登录入口，数据与浮动窗口共享同一会话。
+        vbox.addElement("AccountTab",
+                        Sizing::Grow(),
+                        Sizing::Fixed(btnSize),
+                        [&](Clay_BoundingBox rect, bool) {
+                            DrawCategoryButton(Event::SettingsTab::Account,
+                                               ACCOUNT_ICON,
+                                               getCategoryShortLabel(
+                                                   Event::SettingsTab::Account),
+                                               rect);
+                        });
+
         // 所有分类登记完毕后，以 Child 可用高度统一执行 Clay 布局。
         ImVec2 startPos = ImGui::GetCursorScreenPos();
         vbox.renderInCurrent(
@@ -1385,6 +1410,11 @@ void SettingsView::drawContent()
                     drawShortcutSettings();
                     break;
                 case Event::SettingsTab::Debug: drawDebugSettings(); break;
+                case Event::SettingsTab::Account:
+                    // 借用窗口管理器的单一认证会话，账号设置和统计随同一会话变化。
+                    if ( m_sourceManager )
+                        m_sourceManager->drawEditorAccountSettings();
+                    break;
                 }
                 // 必须等整页 Clay 回调完成，才能区分目标行和分组回退位置。
                 finishSettingsSearchNavigation();

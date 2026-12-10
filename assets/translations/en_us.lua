@@ -485,6 +485,8 @@ return {
 	["title.collaboration_log"] = "Collaboration Log",
 	["title.settings_manager"] = "Settings",
 	["ui.settings.debug"] = "Debug Config",
+	["ui.settings.account"] = "Account",
+	["ui.settings.account.short"] = "Account",
 	["ui.settings.debug.short"] = "Debug",
 	["ui.settings.debug.rendering"] = "Render Debug",
 	["ui.settings.debug.canvas_camera_angle"] = "Canvas Camera Pitch",

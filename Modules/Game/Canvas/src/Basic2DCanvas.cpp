@@ -3084,6 +3084,34 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
             mouse.y >= canvasScreenPosition.y &&
             mouse.x < canvasScreenPosition.x + canvasSize.x &&
             mouse.y < canvasScreenPosition.y + canvasSize.y;
+        // 已聚焦的谱面是采样的唯一来源，不按打开窗口的数量计时。
+        // 布局工具拥有指针时，它修改的是画面配置而非当前谱面。
+        // 采样关闭时不用查询原生窗口，避免给普通会话增加平台调用。
+        if ( focused && isActiveCanvas && !layoutEditing &&
+             !layoutInputConsumed && !isLogoPlaceholder && m_currentSnapshot &&
+             sourceManager->isEditorActivityTracking() ) {
+            // ImGui 窗口焦点可能在应用后台仍被保留，有平台窗口时复核原生焦点。
+            auto*      viewport = ImGui::GetWindowViewport();
+            const auto nativeFocus =
+                ImGui::GetPlatformIO().Platform_GetWindowFocus;
+            if ( !ImGui::GetIO().AppFocusLost &&
+                 (!viewport || !nativeFocus ||
+                  !viewport->PlatformWindowCreated || nativeFocus(viewport)) ) {
+                // 被动播放不生成输入心跳。键盘提交的物件编辑由逻辑快照修订补充。
+                const bool input =
+                    !m_currentSnapshot->isPlaying && pointerOnSurface &&
+                    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                     ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                     isWheelOverCurrentWindowContent());
+                // 上报身份只供本机识别切谱，从不进入网络协议。
+                // 使用本帧已有的不可变快照，不读取可变会话或争用逻辑锁。
+                // 焦点丢失过后需要新基线，旧修订不作为首次活动。
+                sourceManager->observeEditorActivity(
+                    m_currentSnapshot->beatmapInstanceId,
+                    m_currentSnapshot->composeNoteRevision,
+                    input);
+            }
+        }
         if ( !isActiveCanvas && myIndex != -1 && pointerOnSurface &&
              (isWheelOverCurrentWindowContent() ||
               (hasComparison &&
