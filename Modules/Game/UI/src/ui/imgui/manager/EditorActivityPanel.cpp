@@ -288,6 +288,8 @@ public:
     enum class Operation {
         Challenge,
         Authenticate,
+        /// @brief 处理重置确认，成功后只返回登录页。
+        PasswordReset,
         Profile,
         Avatar,
         Week,
@@ -389,6 +391,7 @@ public:
         // 关闭账户后恢复默认登录页面，并擦除密码和验证码输入。
         m_form.reset();
         m_challenge.clear();
+        m_passwordResetCompleted = false;
         // 待传记录对本会话有效；即使之后以同一邮箱登录，也不能转交旧会话的队列。
         m_token.clear();
         m_discardInFlight = false;
@@ -436,6 +439,21 @@ public:
             m_challenge = stringField(reply, "challenge");
             m_form.noteCodeSent(!m_challenge.empty());
             break;
+        case Operation::PasswordReset: {
+            // 找回应答只确认密码更新。会话和默认署名必须等用户正常登录后才发布。
+            // 只采用服务端根据已验证邮箱返回的名称，不从编辑中的表单推断。
+            // 缺少标识或用户名时保留原页，使未知响应无法启用账号会话。
+            const auto username = stringField(reply, "username");
+            if ( reply.value("passwordReset", nlohmann::json{}) != true ||
+                 username.empty() ) {
+                m_error = "invalid_response";
+                break;
+            }
+            m_form.reset(username);
+            m_challenge.clear();
+            m_passwordResetCompleted = true;
+            break;
+        }
         case Operation::Authenticate:
             // 只采用服务端在验证密码或邮件后返回的规范用户名，不以表单文本署名。
             // 新会话的统计主动关闭，在资料到齐前使用已确认的规范用户名。
@@ -557,9 +575,17 @@ public:
     /// 新账号不用先创建未验证身份，挑战由服务端绑定到当前用户名和邮箱。
     void sendChallenge()
     {
-        if ( !prepareAccountRequest() ) return;
+        // 有待兑换的挑战时重发不能改变认证目的地；切换页面后可以重新选择。
+        // 登录、注册和找回页面互换时会丢弃前一个挑战。
+        // 同页发送的新请求保留已选地址，不把挑战传给中途更改的服务器。
+        if ( m_challenge.empty() && !prepareAccountRequest() ) return;
+        if ( m_form.page() == EditorAccountForm::Page::ResetPassword ) {
+            send(Operation::Challenge,
+                 { { "type", "reset_password" }, { "email", m_form.email() } });
+            return;
+        }
         send(Operation::Challenge,
-             { { "type", m_form.isRegistering() ? "register" : "login" },
+             { { "type", "register" },
                { "username", m_form.username() },
                { "email", m_form.email() },
                { "passwordRequired", true } });
@@ -647,13 +673,17 @@ public:
         using Action    = EditorAccountForm::Action;
         const bool busy = m_job.valid() || m_choosingAvatar;
         // 进度与错误共用卡片内的状态行。网络执行时显示当前动作，结束后再显示结果。
-        const char* status =
-            busy ? (zh ? "正在处理…" : "Working…")
-                 : (m_error.empty() ? nullptr : errorText(m_error, zh));
+        const char* status = nullptr;
+        if ( busy )
+            status = zh ? "正在处理…" : "Working…";
+        else if ( !m_error.empty() )
+            status = errorText(m_error, zh);
+        // 错误和在途状态优先；成功提示仅在等待用户以新密码登录时可见。
+        else if ( m_passwordResetCompleted )
+            status = TR_CACHE("ui.creator.reset.completed").data();
         const auto action =
             m_form.draw(zh,
                         busy,
-                        m_error == "invalid_credentials",
                         { m_profileName, m_profileEmail, m_hasAvatar },
                         m_avatar,
                         status);
@@ -662,30 +692,37 @@ public:
         case Action::ChangedPage:
             m_challenge.clear();
             m_error.clear();
+            m_passwordResetCompleted = false;
             break;
         case Action::RequestCode:
-            // 新邮件的验证码只能使用它自己的挑战；先清除旧请求记录。
-            m_challenge.clear();
+            // 成功应答才替换前一个挑战，冷却时短码仍可使用。
             sendChallenge();
             break;
         // 正常密码登录只需要用户名和密码，不会提交之前用于注册的邮箱。
         // 首次认证重新读取地址，提交后的账号数据和网络配置才绑定起来。
         case Action::Login:
+            // 正常登录从空认证状态开始，成功后才接管运行时默认署名。
+            m_passwordResetCompleted = false;
             if ( prepareAccountRequest() )
                 send(Operation::Authenticate,
                      { { "type", "login" },
                        { "username", m_form.username() },
                        { "password", m_form.password() } });
             break;
-        case Action::Verify:
-            // 挑战已绑定邮箱和用户名，核验只发送验证码及新密码。
+        case Action::Verify: {
+            // 确认密码不离开表单；只有经过本地比对的第一个输入进入请求。
+            // 两种用途分别兑换。重置成功后回到登录表单，不取得账户会话。
+            const bool recovering =
+                m_form.page() == EditorAccountForm::Page::ResetPassword;
             m_error.clear();
-            send(Operation::Authenticate,
-                 { { "type", "verify" },
-                   { "challenge", m_challenge },
-                   { "code", m_form.code() },
-                   { "password", m_form.password() } });
+            send(
+                recovering ? Operation::PasswordReset : Operation::Authenticate,
+                { { "type", recovering ? "verify_password_reset" : "verify" },
+                  { "challenge", m_challenge },
+                  { "code", m_form.code() },
+                  { "password", m_form.password() } });
             break;
+        }
         case Action::ChooseAvatar: chooseAvatar(); break;
         // 持久化空头像由同一端点授权。清除后的呈现依赖服务器成功回包。
         case Action::RemoveAvatar:
@@ -835,13 +872,16 @@ public:
     EditorAccountAvatar m_avatar;
     /// @brief 邮件挑战随机 ID，验证完成后清除。
     std::string m_challenge;
+    /// @brief 找回成功后在登录页提示用户使用新密码，下一次登录或换页时清除。
+    /// @details 与登录令牌无关，密码重置不会触发资料获取、周报或统计授权。
+    bool m_passwordResetCompleted = false;
     /// @brief 会话仅保存在内存，不序列化到项目或设置文件。
     std::string m_token;
     /// @brief 最近一次失败原因，转成本地化文本显示。
     std::string m_error;
     /// @brief 账户使用的服务器快照，生命周期与会话绑定。
     /// @details
-    /// 新的发码请求可以更新快照；验证码验证、上传和登出均继续使用原目的地。
+    /// 换页后首次发码冻结地址；重发、兑换、上传和登出均继续使用原目的地。
     Config::CollaborationServerSettings m_server;
     /// @brief 当前账户等待确认的有限区间。
     /// @details 以采集顺序补传，允许服务端按时间并集处理重叠和重试。

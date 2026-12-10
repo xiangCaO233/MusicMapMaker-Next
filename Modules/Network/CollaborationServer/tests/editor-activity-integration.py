@@ -333,6 +333,7 @@ def run(service):
             ALTER TABLE account DROP COLUMN password_hash;
             ALTER TABLE account DROP COLUMN avatar_base64;
             ALTER TABLE challenge DROP COLUMN password_required;
+            ALTER TABLE challenge DROP COLUMN password_reset;
             DROP INDEX session_expires;
             PRAGMA user_version=1;
         """)
@@ -505,6 +506,102 @@ def run_passwords(service):
                            password="0000")["error"] == "login_rate_limited"
 
 
+def run_password_recovery(service):
+    """使用真实 SMTP 邮件验证找回，区分短码用途、过期及授权边界。"""
+    # 使用独立账户，避免既有登录限流用例影响旧密码和新密码的比较。
+    # 第二个账户用于验证找回只影响目标账户的设备会话。
+    name = "recovery_writer"
+    address = "recovery@example.test"
+    signup = service.request("register", username=name, email=address)
+    # 上一轮密码回归已冷加载新主题，此处仍从同一个真实收件箱取注册短码。
+    signup_code = service.mailbox.code("密码重启测试")
+    # 注册验证码不能改作密码重置，即使客户端知道其完整明文。
+    assert service.request("verify_password_reset", challenge=signup["challenge"],
+                           code=signup_code, password="4521")["error"] == "invalid_code"
+    signed_up = service.request("verify", challenge=signup["challenge"],
+                                code=signup_code, password="1200")
+    assert signed_up["username"] == name
+    # 注册和普通登录各产生一份独立设备会话，重置需要同时吊销两份。
+    one_token = signed_up["token"]
+    two_token = service.request("login", username=name, password="1200")["token"]
+    other_token = service.request("login", username="writer_1", password="1111")["token"]
+
+    # 在独立的夹具数据库上模拟已过冷却时间，并从实际 v2 布局升级。
+    # 停止服务后修改表定义，保留被重置账户的两个 session 和另一个账户。
+    service.stop()
+    database = service.root / "accounts.sqlite3"
+    with sqlite3.connect(database) as preparation:
+        preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+        preparation.executescript("""
+            ALTER TABLE challenge DROP COLUMN password_reset;
+            PRAGMA user_version=2;
+        """)
+    service.start("密码恢复夹具")
+    # 迁移只增加挑战用途列，重启后的旧令牌仍应解析为原账户。
+    assert service.request("profile", token=one_token)["username"] == name
+    assert service.request("profile", token=two_token)["username"] == name
+    with sqlite3.connect(database) as check:
+        assert check.execute("PRAGMA user_version").fetchone() == (3,)
+
+    # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
+    missing = "not-registered@example.test"
+    unknown = service.request("reset_password", email=missing)
+    requested = service.request("reset_password", email=address)
+    # 若未知回复缺少字段，调用方就能直接辨别邮箱是否绑定。
+    assert set(unknown) == set(requested) == {"version", "challenge", "expiresInSeconds"}
+    assert unknown["expiresInSeconds"] == requested["expiresInSeconds"] == 600
+    assert len(unknown["challenge"]) == len(requested["challenge"]) == 32
+    assert service.request("reset_password", email=missing)["error"] == "mail_rate_limited"
+    assert service.request("reset_password", email=address)["error"] == "mail_rate_limited"
+    # 收件箱下一封应属于可验证账号。若错误投递了未知地址，则下面的兑换会失败。
+    code = service.mailbox.code("密码恢复夹具")
+    # 核验通过前先验证公开请求不会自行改变旧密码或授权状态。
+    # 将实际邮件与独立随机挑战配对，短码单独无法完成写入。
+    challenge = requested["challenge"]
+    assert service.request("verify_password_reset", challenge=unknown["challenge"],
+                           code=code, password="4321")["error"] == "invalid_code"
+    # 即使真实短码和挑战都齐备，重置挑战也不能兑换正常登录令牌。
+    assert service.request("verify", challenge=challenge, code=code,
+                           password="4321")["error"] == "invalid_code"
+    # 密码格式错误后仍可兑换同一挑战，无需重新发信。
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=code, password="123")["error"] == "invalid_password"
+    wrong_code = ("0" if code[0] != "0" else "1") + code[1:]
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=wrong_code, password="4321")["error"] == "invalid_code"
+    # 在验证成功前保持正常账户和旧会话有效，发码请求本身不会锁定账号。
+    assert service.request("profile", token=one_token)["username"] == name
+    # 确认成功响应的完整字段集合，避免意外发出可登录的令牌。
+    result = service.request("verify_password_reset", challenge=challenge,
+                             code=code, password="4321")
+    assert result == {"version": 1, "passwordReset": True, "username": name}
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=code, password="4123")["error"] == "invalid_code"
+    for obsolete in (one_token, two_token):
+        assert service.request("profile", token=obsolete)["error"] == "unauthorized"
+    # 全局清空会话会使其它账户失去授权，这里使用另一账号的真实令牌确认作用域。
+    assert service.request("profile", token=other_token)["username"] == "writer_1"
+    # 只通过正常密码登录获得新令牌，同时拒绝旧密码。
+    assert service.request("login", username=name, password="1200")["error"] == "invalid_credentials"
+    signed_in = service.request("login", username=name, password="4321")
+    assert service.request("profile", token=signed_in["token"])["username"] == name
+
+    # 用独立夹具数据库验证到期行为，无需实际等待十分钟。
+    # 取得另一封真实邮件，防止上一个已兑换挑战掩盖有效期判定。
+    with sqlite3.connect(database) as expiry:
+        expiry.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+    expired = service.request("reset_password", email=address)
+    expired_code = service.mailbox.code("密码恢复夹具")
+    with sqlite3.connect(database) as expiry:
+        # SMTP 收件后的服务端挑战已持久化，测试只移动该挑战的有效期。
+        expiry.execute("UPDATE challenge SET expires=0 WHERE email=? AND password_reset=1", (address,))
+    assert service.request("verify_password_reset", challenge=expired["challenge"],
+                           code=expired_code, password="1024")["error"] == "invalid_code"
+    # 即使邮箱确实收到过短码，过期失败也不能注销此前成功登录的设备。
+    assert service.request("profile", token=signed_in["token"])["username"] == name
+
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -532,6 +629,7 @@ def main():
                 # 异常继续由 CTest 报告，这里只负责保证夹具清理。
                 run(service)
                 run_passwords(service)
+                run_password_recovery(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()

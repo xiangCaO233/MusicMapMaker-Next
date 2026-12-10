@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS challenge (
     signup INTEGER NOT NULL,
     expires INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    password_required INTEGER NOT NULL DEFAULT 0
+    password_required INTEGER NOT NULL DEFAULT 0,
+    password_reset INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS mail_attempt (
     email TEXT NOT NULL COLLATE NOCASE,
@@ -78,7 +79,7 @@ CREATE TABLE IF NOT EXISTS activity_milestones (
     first_second INTEGER NOT NULL,
     platform_mask INTEGER NOT NULL CHECK(platform_mask BETWEEN 1 AND 31)
 );
-PRAGMA user_version=2;
+PRAGMA user_version=3;
 )sql";
 
 /// @brief 扩展已有库；空密码保留旧账户一次邮箱认证升级的能力。
@@ -91,6 +92,14 @@ ALTER TABLE account ADD COLUMN avatar_base64 TEXT NOT NULL DEFAULT '';
 ALTER TABLE challenge ADD COLUMN password_required INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS session_expires ON session(expires);
 PRAGMA user_version=2;
+)sql";
+
+/// @brief 将已有验证码保留为原用途，独立标记此后签发的重置挑战。
+/// @details 缺省零保证升级前签发的注册和旧登录验证码仍能按原流程兑换。
+/// 模式只增加一个挑战列，账号、会话和已聚合写谱数据仍使用原主键。
+constexpr auto MIGRATE_PASSWORD_RESET = R"sql(
+ALTER TABLE challenge ADD COLUMN password_reset INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version=3;
 )sql";
 
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
@@ -377,34 +386,54 @@ bool ActivityStore::open(const char* path)
     }
     // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
     // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
-    if ( version == 2 ) return true;
-    if ( version != 0 && version != 1 ) return false;
+    if ( version == 3 ) return true;
+    if ( version != 0 && version != 1 && version != 2 ) return false;
     Transaction txn(db);
-    // 新文件直接建立最新模式，已有文件只执行对应版本的增量语句。
-    const auto* sql = version == 0 ? SCHEMA : MIGRATE_PASSWORDS_AND_AVATARS;
-    return txn && execute(db, sql) && txn.commit();
+    if ( !txn ) return false;
+    // 从版本一依次加列，但必须统一提交，备份恢复不会暴露中间版本。
+    if ( version == 0 ) return execute(db, SCHEMA) && txn.commit();
+    if ( version == 1 && !execute(db, MIGRATE_PASSWORDS_AND_AVATARS) )
+        return false;
+    return execute(db, MIGRATE_PASSWORD_RESET) && txn.commit();
 }
 
-/// @brief 为一个注册或登录请求检查资格，预扣邮件额度并保存新挑战。
+/// @brief 为注册、旧登录或密码重置预扣邮件额度并保存合格挑战。
 /// @param username 协议层已规范化的用户名。
 /// @param email 域名已规范化、本地部分保持原始大小写的投递地址。
-/// @param signup 真表示申请新账户，假表示验证已有用户名和邮箱的组合。
-/// @param passwordRequired 新注册或旧账户升级完成时必须提交密码。
+/// @param purpose 由协议入口指定用途，决定查询身份及后续认证权限。
+/// @param passwordRequired 注册、密码重置或旧账户显式设密时必须提交密码。
 /// @param challenge 随机挑战标识的摘要，用于后续定位记录。
 /// @param digest 绑定该挑战的验证码摘要。
 /// @param now 当前服务端 UTC 秒，用于限流和确定过期时间。
 /// @details 资格检查、发送额度和挑战保存必须原子执行。SMTP 在事务外投递。
-/// @return 成功返回空视图，失败返回稳定服务错误码，避免泄漏数据库诊断和邮箱。
+/// @return 可投递时返回空视图，重置邮箱未知时返回内部哨兵 no_recovery_email。
+/// 该哨兵由协议层转换为同形应答，不向未验证的客户端公开邮箱注册状态。
 std::string_view ActivityStore::beginChallenge(
-    std::string_view username, std::string_view email, bool signup,
-    bool passwordRequired, std::string_view challenge, std::string_view digest,
-    std::int64_t now)
+    std::string_view username, std::string_view email,
+    AccountChallengePurpose purpose, bool passwordRequired,
+    std::string_view challenge, std::string_view digest, std::int64_t now)
 {
     auto*       db = m_db.get();
     Transaction txn(db);
     if ( !txn ) return "storage_error";
-    // 注册阶段不预留用户名。只有取得邮件后才能占用名字，减少未验证注册抢占。
-    {
+    const bool signup = purpose == AccountChallengePurpose::Register;
+    const bool resetPassword =
+        purpose == AccountChallengePurpose::ResetPassword;
+    std::string recoveryName;
+    if ( resetPassword ) {
+        // 仅用已验证邮箱查询，恢复流程允许用户忘记账号名。
+        // SQLite 的 NOCASE
+        // 用于唯一性；投递时仍须和已验证的邮箱本地部分精确匹配。
+        Statement account(db,
+                          "SELECT username,email FROM account WHERE email=?");
+        if ( !account.bind(email) ) return "storage_error";
+        const auto result = account.step();
+        if ( result != SQLITE_ROW && result != SQLITE_DONE )
+            return "storage_error";
+        if ( result == SQLITE_ROW && account.string(1) == email )
+            recoveryName = account.string(0);
+    } else {
+        // 注册阶段不预留用户名。只有取得邮件后才能占用名字，减少未验证注册抢占。
         // 注册时任一字段冲突即可拒绝，因此 OR 能利用两列各自的唯一约束。
         Statement account(db,
                           "SELECT username,email,password_hash FROM account "
@@ -438,31 +467,39 @@ std::string_view ActivityStore::beginChallenge(
              now - rate.number(2) < 60 )
             return "mail_rate_limited";
     }
+    // 未匹配邮箱也消费同一限流额度，但不保存可兑换的挑战、不发送邮件。
+    // 将两种情况统一计数，避免重复请求从冷却响应差异推断邮箱注册状态。
+    if ( !write(db, "DELETE FROM mail_attempt WHERE sent_at<=?", now - 3600) ||
+         !write(db,
+                "INSERT INTO mail_attempt(email,sent_at) VALUES(?,?)",
+                email,
+                now) )
+        return "storage_error";
+    // 对未知邮箱只保留一次请求额度。没有挑战行就不能用短码兑换。
+    if ( resetPassword && recoveryName.empty() )
+        return txn.commit() ? "no_recovery_email" : "storage_error";
+
     // 额度与挑战先提交再投递。SMTP 失败也保留额度，避免故障期间反复重试。
     // 同邮箱新挑战替换此前生成的验证码，避免先后两封邮件交叉使用。
     // 数据库写入失败时不发邮件，用户不会收到服务端无法验证的验证码。
     // 挑战和会话读操作本身检查到期时间。这里顺带清理过期数据，无需独立扫描线程。
     const bool persisted =
-        write(db, "DELETE FROM mail_attempt WHERE sent_at<=?", now - 3600) &&
         write(db,
               "DELETE FROM challenge WHERE expires<=? OR email=?",
               now,
               email) &&
         write(db, "DELETE FROM session WHERE expires<=?", now) &&
         write(db,
-              "INSERT INTO mail_attempt(email,sent_at) VALUES(?,?)",
-              email,
-              now) &&
-        write(db,
               "INSERT INTO challenge(id,digest,email,username,signup,expires,"
-              "password_required) VALUES(?,?,?,?,?,?,?)",
+              "password_required,password_reset) VALUES(?,?,?,?,?,?,?,?)",
               challenge,
               digest,
               email,
-              username,
+              resetPassword ? std::string_view(recoveryName) : username,
               signup,
               now + 600,
-              passwordRequired);
+              passwordRequired,
+              resetPassword);
     return persisted && txn.commit() ? "" : "storage_error";
 }
 
@@ -474,30 +511,31 @@ void ActivityStore::discardChallenge(std::string_view challenge)
     write(m_db.get(), "DELETE FROM challenge WHERE id=?", challenge);
 }
 
-/// @brief 校验邮箱挑战，根据申请类型创建账户，并提交新的设备会话。
+/// @brief 校验邮箱挑战，根据用途认证账户或仅更新密码并吊销会话。
 /// @param challenge 协议层对客户端挑战标识计算的摘要。
 /// @param digest 协议层对该挑战与用户所填验证码计算的摘要。
 /// @param sessionDigest 新生成的设备凭据摘要，原始凭据只由协议层发给客户端。
-/// @param password 允许为空的旧版流程密码，校验验证码后才执行昂贵的派生。
+/// @param password 校验验证码后才派生密码；仅旧版登录允许为空。
+/// @param resetPassword 请求只能兑换对应的重置挑战，不可兑换注册或登录挑战。
 /// @param now 用于验证挑战和建立会话期限的服务端 UTC 秒。
 /// @param username 成功时回填本次认证账户的规范用户名。
 /// @return 成功返回空视图，业务拒绝和底层写入失败使用不同的稳定错误码。
-std::string_view ActivityStore::verifyChallenge(std::string_view challenge,
-                                                std::string_view digest,
-                                                std::string_view sessionDigest,
-                                                std::string_view password,
-                                                std::int64_t     now,
-                                                std::string&     username)
+std::string_view ActivityStore::verifyChallenge(
+    std::string_view challenge, std::string_view digest,
+    std::string_view sessionDigest, std::string_view password,
+    bool resetPassword, std::int64_t now, std::string& username)
 {
     auto*       db = m_db.get();
     Transaction txn(db);
     if ( !txn ) return "storage_error";
     // 只用随机挑战摘要定位有效记录。过期、猜错过多和无记录共享返回码。
-    Statement row(db,
-                  "SELECT email,username,signup,digest,password_required "
-                  "FROM challenge "
-                  "WHERE id=? AND expires>? AND attempts<5");
-    if ( !row.bind(challenge, now) ) return "storage_error";
+    Statement row(
+        db,
+        "SELECT email,username,signup,digest,password_required "
+        "FROM challenge "
+        "WHERE id=? AND expires>? AND attempts<5 AND password_reset=?");
+    // 其他用途的挑战不可以交换，也不增加另一路径的错误计数。
+    if ( !row.bind(challenge, now, resetPassword) ) return "storage_error";
     const auto result = row.step();
     // 查询没有符合条件的行时是正常的校验拒绝，其余非 ROW 状态视作故障。
     if ( result == SQLITE_DONE ) return "invalid_code";
@@ -519,14 +557,32 @@ std::string_view ActivityStore::verifyChallenge(std::string_view challenge,
     // 先核对有效短码才派生密码，拒绝请求不会持有 SQLite 写权限执行大量计算。
     // 正确短码的派生保持在事务内，注册与消费仍一次提交，备份可从 WAL 并发读取。
     // 从旧库迁移的注册挑战也必须设置密码；只允许已存在的旧账户进行无密码登录。
-    if ( (row.number(2) || row.number(4)) && password.empty() )
+    if ( (resetPassword || row.number(2) || row.number(4)) && password.empty() )
         return "invalid_password";
     // 每次合法验证最多派生一次。空值只用于保持旧账户的原有登录能力。
     const auto passwordHash =
         password.empty() ? std::string{} : hashPassword(password);
     if ( !password.empty() && passwordHash.empty() )
         return "service_unavailable";
-    if ( row.number(2) != 0 ) {
+    if ( resetPassword ) {
+        // 绑定到签发时验证的账号和邮箱，不能把短码用于任意用户名。
+        if ( !write(db,
+                    "UPDATE account SET password_hash=? WHERE username=? AND "
+                    "email=?",
+                    passwordHash,
+                    row.string(1),
+                    row.string(0)) )
+            return "storage_error";
+        if ( sqlite3_changes(db) != 1 ) return "account_unavailable";
+        // 密码变化、设备吊销和短码消费都受同一事务保护；失败不产生半完成状态。
+        // 协作信令连接使用独立协议，账号会话失效不会关闭房间连接。
+        if ( !write(db,
+                    "DELETE FROM session WHERE account_id IN "
+                    "(SELECT id FROM account WHERE username=? AND email=?)",
+                    row.string(1),
+                    row.string(0)) )
+            return "storage_error";
+    } else if ( row.number(2) != 0 ) {
         // UNIQUE 是最终裁决；两个待验证邮箱可能选择了相同用户名。
         if ( !write(db,
                     "INSERT INTO account(username,email,password_hash) "
@@ -553,17 +609,20 @@ std::string_view ActivityStore::verifyChallenge(std::string_view challenge,
     // INSERT SELECT 找不到匹配账户时不会触发 SQLite
     // 错误，所以还需核对写入行数。
     // 会话写入与挑战消费同事务提交，成功后同一验证码不能再次签发设备会话。
-    if ( !write(db,
-                "INSERT INTO session(digest,account_id,expires) "
-                "SELECT ?,id,? FROM account WHERE username=? AND email=?",
-                sessionDigest,
-                now + 30 * 86400,
-                row.string(1),
-                row.string(0)) ||
-         sqlite3_changes(db) != 1 ||
-         !write(db, "DELETE FROM challenge WHERE id=?", challenge) ) {
+    if ( !resetPassword &&
+         (!write(db,
+                 "INSERT INTO session(digest,account_id,expires) "
+                 "SELECT ?,id,? FROM account WHERE username=? AND email=?",
+                 sessionDigest,
+                 now + 30 * 86400,
+                 row.string(1),
+                 row.string(0)) ||
+          sqlite3_changes(db) != 1) )
         return "storage_error";
-    }
+    // 消费失败会回滚密码与会话变更，让客户端能够一致地重试。
+    // 重置也必须消费挑战；成功应答只回填用户名，不签发设备令牌。
+    if ( !write(db, "DELETE FROM challenge WHERE id=?", challenge) )
+        return "storage_error";
     // 成功姓名由挑战中的规范值提供，不能用本次 verify 附带的任意显示名覆盖。
     // 提交后输出不再依赖 SQLite 当前行的借用指针。
     const std::string verifiedUsername(row.string(1));

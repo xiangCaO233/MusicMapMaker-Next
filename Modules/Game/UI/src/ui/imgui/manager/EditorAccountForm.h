@@ -22,13 +22,13 @@ class EditorAccountForm
 {
 public:
     /// @brief 未登录账号页的可见流程，清除会话后回到 Login。
-    enum class Page { Login, Register, SetPassword };
+    enum class Page { Login, Register, ResetPassword };
     /// @brief 一帧内可提交的单一用户意图。
     enum class Action {
         None,          ///< 继续绘制，无需修改会话。
         ChangedPage,   ///< 释放上一页在调用方保存的验证码挑战和错误。
-        RequestCode,   ///< 依据当前页面提交注册或旧账号升级的发码请求。
-        Login,         ///< 使用谱师名和密码提交登录。
+        RequestCode,   ///< 依据当前页面提交注册或密码重置的发码请求。
+        Login,         ///< 使用创作者名称和密码提交登录。
         Verify,        ///< 使用已发的验证码和新密码提交当前流程。
         ChooseAvatar,  ///< 请求打开文件选择器，确认后才上传。
         RemoveAvatar,  ///< 请求删除服务端保存的头像。
@@ -37,21 +37,22 @@ public:
 
     /// @brief 绘制账号状态或凭据表单，返回请求信息仍保存在本对象中。
     /// @param status 当前请求的本地化状态，空指针表示没有待显示的信息。
-    /// @details 设置的大内容区只用于定位卡片，表单列不会随内容区无限增长。
+    /// @details 账号卡片使用设置内容区的可用宽度，并由外层处理滚动。
     /// @warning 设置页每帧入口。只做排版和改写表单，不读取文件或请求网络。
-    [[nodiscard]] Action draw(bool chinese, bool busy, bool offerPasswordSetup,
+    [[nodiscard]] Action draw(bool chinese, bool busy,
                               EditorAccountProfileView profile,
                               EditorAccountAvatar& avatar, const char* status);
 
     /// @brief 服务端发码后才开放验证码提交；新代码不能沿用旧输入。
     void noteCodeSent(bool sent);
-    /// @brief 登录或退出后清除私密字段，保留谱师名以便再次登录。
-    void reset();
-    /// @brief 用于区分新注册验证码和旧账号迁移验证码。
-    [[nodiscard]] bool isRegistering() const;
+    /// @brief 清除私密字段并返回登录页；重置密码后可预填邮箱验证得到的名称。
+    /// @param verifiedUsername 服务端确认的账号名，空值保留已有名称。
+    void reset(std::string_view verifiedUsername = {});
+    /// @brief 当前页面决定验证码的业务用途，必须与服务端挑战一致。
+    [[nodiscard]] Page page() const;
     /// @brief 借用表单用户名，调用者在派发后台任务前应复制。
     [[nodiscard]] const char* username() const;
-    /// @brief 借用表单邮箱，旧账号迁移时也必须验证该地址。
+    /// @brief 借用表单邮箱，找回密码使用已绑定的地址。
     [[nodiscard]] const char* email() const;
     /// @brief 借用验证码数字文本，保留前导零。
     [[nodiscard]] const char* code() const;
@@ -61,8 +62,8 @@ public:
 private:
     /// @brief 绘制三种未登录状态共用的输入，修改发码身份使验证码失效。
     /// @warning 每帧只处理表单状态，无阻塞任务。
-    [[nodiscard]] Action drawCredentials(bool chinese, bool offerPasswordSetup);
-    /// @brief 切换页面后清除邮箱、验证码和密码，只保留谱师名。
+    [[nodiscard]] Action drawCredentials(bool chinese);
+    /// @brief 切换页面后清除邮箱、验证码和密码，只保留创作者名称。
     void openPage(Page page);
 
     /// @brief 32 个 Unicode 字符预留最多 128 个 UTF-8 字节和终止符。
@@ -73,6 +74,8 @@ private:
     std::array<char, 7> m_code{};
     /// @brief 密码最多 256 个 UTF-8 字节，切换页面时清空。
     std::array<char, 257> m_password{};
+    /// @brief 密码找回时的确认输入，仅在本地比较，独立于上传的密码字段。
+    std::array<char, 257> m_passwordConfirmation{};
     /// @brief 界面启动时只显示用户名和密码。
     Page m_page = Page::Login;
     /// @brief 当前身份与后台已确认的验证码挑战匹配。

@@ -16,6 +16,8 @@ MusicMapMaker-Server --config /path/to/config.json
 
 客户端从「设置 → 创作者」用创作者名称与密码登录，或验证邮箱后注册。邮件验证码有效期 10 分钟，单次使用，最多尝试 5 次。认证后客户端取得可由服务端吊销的单设备会话。在进程内保存会话和待补传活动，应用重启后重新登录。
 
+忘记密码可在创作者登录页选择「找回密码」。填写已绑定的邮箱，输入收到的六位验证码并设置新密码。恢复邮件复用账户 SMTP 配置、模板和发送冷却，验证码十分钟内有效且只可使用一次。重置完成后回到登录页，使用新密码重新登录；此前该账号的设备会话会被注销。
+
 登录后可开启「记录写谱时长」。每次有效操作更新计时锚点。仅当与前一次有效操作相隔不超过 45 秒时，累计这两次之间的实际时长。第一次操作只建立锚点；相隔 46 秒时中间整段为零，从第二次操作重新起算。最后一次操作之后不补记任何时间。
 
 有效操作包括新建谱面、自动或手动测量 BPM、编辑谱面或 Note 元数据、编写谱面或物件批注（均包含输入框光标移动）、新建或编辑时间线及其属性和按钮、切换编辑工具、主动定位播放头、在项目音频工具选择或取消绑定音效与主音轨，以及在谱面、草稿区或 BGM 区放置和编辑物件。拖动对象时每帧更新锚点，包含因吸附导致位置不变的帧。播放自行推进、远端跟随和后台分析结果不产生操作。
@@ -31,6 +33,8 @@ MusicMapMaker-Server --config /path/to/config.json
 | `register` | `username`、`email` | `challenge`、`expiresInSeconds` |
 | `login` | `username`、`password` | `token`、`expiresInSeconds`、`username` |
 | `verify` | `challenge`、`code`、`password` | `token`、`expiresInSeconds`、`username` |
+| `reset_password` | `email` | `challenge`、`expiresInSeconds` |
+| `verify_password_reset` | `challenge`、`code`、新 `password` | `passwordReset`、`username` |
 | `profile` | `token` | `username`、`email`、`avatarBase64`、`avatarLength`、`avatarDigest` |
 | `set_avatar` | `token`、`avatarBase64`，分片上传另提供 `offset`、`total` | `nextOffset` 或完整资料的第一页 |
 | `get_avatar` | `token`、`offset`、`avatarDigest` | `avatarBase64`、`avatarLength`、`avatarDigest` |

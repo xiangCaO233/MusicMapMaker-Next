@@ -38,6 +38,13 @@ struct AccountProfile {
     std::string m_avatarBase64;
 };
 
+/// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
+enum class AccountChallengePurpose {
+    LegacyLogin,    ///< @brief 邮箱登录与旧账户首次设密。
+    Register,       ///< @brief 创建新的已验证账户。
+    ResetPassword,  ///< @brief 重置已验证邮箱绑定账户的密码。
+};
+
 /// @brief 保存已验证账户、邮件挑战、会话及写谱区间。
 /// @note 实例由服务工作线程独占，SQLite 连接无需额外互斥量。
 class ActivityStore
@@ -48,16 +55,17 @@ public:
 
     /// @brief 保存一次邮件发送额度和挑战，或返回可公开的业务原因。
     [[nodiscard]] std::string_view beginChallenge(
-        std::string_view username, std::string_view email, bool signup,
-        bool passwordRequired, std::string_view challenge,
-        std::string_view digest, std::int64_t now);
+        std::string_view username, std::string_view email,
+        AccountChallengePurpose purpose, bool passwordRequired,
+        std::string_view challenge, std::string_view digest, std::int64_t now);
     /// @brief 删除投递失败的挑战，同时保留其发送额度。
     void discardChallenge(std::string_view challenge);
-    /// @brief 验证邮件挑战并原子地创建账户和会话。
+    /// @brief 验证并消费邮件挑战。密码重置撤销会话，其他认证流程建立会话。
+    /// @param resetPassword 请求是否只能兑换密码重置挑战，与签发用途核对。
     [[nodiscard]] std::string_view verifyChallenge(
         std::string_view challenge, std::string_view digest,
         std::string_view sessionDigest, std::string_view password,
-        std::int64_t now, std::string& username);
+        bool resetPassword, std::int64_t now, std::string& username);
     /// @brief 验证用户名和密码并创建会话，成功后回填规范用户名。
     [[nodiscard]] std::string_view loginWithPassword(
         std::string_view username, std::string_view password,

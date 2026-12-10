@@ -403,6 +403,15 @@ public:
     }
 
 private:
+    /// @brief 已持久化且需异步投递的密码重置邮件。
+    /// @details 发送通过现有账户工作线程，客户端应答先交给独立的信令线程。
+    struct RecoveryDelivery {
+        std::string m_challengeDigest;  ///< @brief 失败时撤销已签发的挑战。
+        std::string m_email;            ///< @brief 账号已验证的收件地址。
+        std::string
+            m_code;  ///< @brief 仅供 SMTP 渲染，不能附到协议应答或日志。
+    };
+
     /// @brief 等待请求，不持有队列锁执行磁盘操作或投递邮件。
     /// @param stop 由析构请求的停止标记，可中断空闲队列等待。
     /// @details 同一工作线程串行处理所有账户请求，使 SQLite
@@ -423,28 +432,46 @@ private:
             }
             // 数据库、邮件与 JSON 序列化都可慢于信令周期。退出临界区后才处理。
             // 用原帧承载应答，保留路由回原连接所需的编号和代次。
-            auto result       = request(frame);
-            result["version"] = VERSION;
-            frame.m_body      = result.dump();
-            std::scoped_lock lock(m_mutex);
-            // 回复加入队列前已完全序列化，信令线程取得后可直接发送。
-            m_ready.push_back(std::move(frame));
+            // 投递计划只在一次请求中有效，不与后续入队帧共享短码。
+            std::optional<RecoveryDelivery> recovery;
+            auto                            result = request(frame, recovery);
+            result["version"]                      = VERSION;
+            frame.m_body                           = result.dump();
+            {
+                std::scoped_lock lock(m_mutex);
+                // 回复完成序列化后再交给信令线程，不持锁投递邮件。
+                m_ready.push_back(std::move(frame));
+            }
+            // 重置请求的公开应答不等待 SMTP，已绑定和未知邮箱返回同形对象。
+            // SMTP 失败时令短码失效，不向未验证的客户端暴露投递状态。
+            // 工作线程仍独占数据库，SMTP 失败撤销挑战前不会并行兑换。
+            // 信令线程已经可以下发应答，邮箱存在与否不经 SMTP 结果决定。
+            if ( recovery &&
+                 !m_mailer.send(recovery->m_email, recovery->m_code) )
+                m_store.discardChallenge(recovery->m_challengeDigest);
         }
     }
 
-    /// @brief 发送注册或登录邮件。数据库先预留投递额度，邮件失败则注销挑战。
-    /// @param input 含用户名和邮件地址的注册或登录对象。
-    /// @param signup 真表示建立待注册挑战，假表示给既有账户建立登录挑战。
+    /// @brief 准备账户邮件挑战，数据库先预留投递额度，再根据用途选择投递时机。
+    /// @param input 注册及旧登录传用户名和邮箱；重置只接受邮箱。
+    /// @param purpose 由协议入口指定，客户端字段不能覆盖挑战用途。
     /// @param now 一次请求共用的服务端 UTC 秒数，用于限流和有效期。
-    /// @return 邮件送交 SMTP
-    /// 后才返回挑战明文；邮箱归属要在后续验证码校验中确认。
-    nlohmann::json challenge(const nlohmann::json& input, bool signup,
-                             std::int64_t now)
+    /// @param recovery 存放待投递计划，重置应答发送前不会开始 SMTP。
+    /// @return 注册和旧登录沿用已投递语义；合法的重置请求隐藏邮箱是否已注册。
+    nlohmann::json challenge(const nlohmann::json&   input,
+                             AccountChallengePurpose purpose, std::int64_t now,
+                             std::optional<RecoveryDelivery>& recovery)
     {
-        const auto username = asciiLower(field(input, "username"));
+        const bool resetPassword =
+            purpose == AccountChallengePurpose::ResetPassword;
+        // 规范身份由已验证邮箱决定。找回时忽略请求中的可选用户名输入。
+        const auto username = resetPassword
+                                  ? std::string{}
+                                  : asciiLower(field(input, "username"));
         const auto address  = field(input, "email");
         // 不合约束的标识无需查询账户，也不能消耗 SMTP 投递额度。
-        if ( !validUsername(username) || !validAccountEmail(address) ) {
+        if ( (!resetPassword && !validUsername(username)) ||
+             !validAccountEmail(address) ) {
             return error("invalid_account");
         }
         // 新注册始终要求密码。既有旧账户的客户端可以标记此次邮件用于升级密码。
@@ -455,7 +482,7 @@ private:
             return error("invalid_account");
         // false 只适用于旧版邮件登录，不能关闭新用户的注册密码要求。
         const bool requiresPassword =
-            signup ||
+            purpose != AccountChallengePurpose::LegacyLogin ||
             (passwordRequired != input.end() && passwordRequired->get<bool>());
         // SMTP 允许区分本地部分的大小写。登录必须匹配已验证的本地部分，
         // 避免另一种大小写的真实邮箱接收验证码。域名始终不区分大小写。
@@ -475,14 +502,22 @@ private:
         // 账户资格、频率限制与待验证记录由持久化层统一裁决，发送前必须成功。
         const auto result = m_store.beginChallenge(username,
                                                    email,
-                                                   signup,
+                                                   purpose,
                                                    requiresPassword,
                                                    idDigest,
                                                    codeDigest,
                                                    now);
-        if ( !result.empty() ) return error(result);
-        // 投递与持久化使用同一已验证目标；限流和账号查重另由 NOCASE 约束。
-        if ( !m_mailer.send(email, code) ) {
+        // 未绑定邮箱也返回同形随机编号，但没有可兑换记录。
+        // 使用共同的应答出口保证不额外暴露邮件是否实际投递。
+        if ( !result.empty() &&
+             !(resetPassword && result == "no_recovery_email") )
+            return error(result);
+        if ( resetPassword ) {
+            // 投递计划拥有副本，工作循环不借用已经释放的请求 JSON。
+            if ( result.empty() )
+                recovery.emplace(RecoveryDelivery{ idDigest, email, code });
+        } else if ( !m_mailer.send(email, code) ) {
+            // 注册与旧登录沿用同步确认语义，只有投递成功才发出可用挑战。
             // SMTP 失败时撤销本次挑战，客户端下一次只能用新挑战继续。
             m_store.discardChallenge(idDigest);
             return error("delivery_failed");
@@ -490,11 +525,13 @@ private:
         return { { "challenge", id }, { "expiresInSeconds", 600 } };
     }
 
-    /// @brief 验证短验证码并签发独立于 WebSocket 的可吊销设备会话。
+    /// @brief 验证短码并完成签发时指定的账户动作。
     /// @param input 客户端持有的挑战和用户从邮箱读出的六位验证码。
     /// @param now 服务端时间，供存储层判断挑战和会话有效期。
-    /// @return 仅在存储层接受尝试并写入会话后返回令牌明文。
-    nlohmann::json verify(const nlohmann::json& input, std::int64_t now)
+    /// @param resetPassword 重置操作只提交新密码，在正常登录入口验证新凭据。
+    /// @return 按用途返回新会话或密码重置确认，旧会话在重置时原子注销。
+    nlohmann::json verify(const nlohmann::json& input, std::int64_t now,
+                          bool resetPassword)
     {
         const auto id   = field(input, "challenge");
         const auto code = field(input, "code");
@@ -506,23 +543,38 @@ private:
         }
         const auto password = field(input, "password");
         // 新注册或升级必填约束由存储层应用，明确传入的密码必须遵守字符数约定。
-        if ( input.contains("password") && !validPassword(password) )
+        if ( (resetPassword || input.contains("password")) &&
+             !validPassword(password) )
             return error("invalid_password");
-        const auto bytes = randomBytes<32>();
-        if ( !bytes ) return error("service_unavailable");
-        // 会话使用独立的随机材料，不从可在邮箱中看到的验证码推导。
-        const auto token       = hex(*bytes);
-        const auto tokenDigest = digest(token);
-        const auto codeDigest  = digest(std::string(id) + std::string(code));
-        const auto idDigest    = digest(id);
-        if ( tokenDigest.empty() || idDigest.empty() || codeDigest.empty() ) {
-            return error("service_unavailable");
+        // 两种兑换都执行密码策略，但只有登录或注册允许生成会话凭据。
+        std::string token;
+        std::string tokenDigest;
+        if ( !resetPassword ) {
+            // 登录会话使用独立随机材料；密码重置没有建立会话的权限。
+            const auto bytes = randomBytes<32>();
+            if ( !bytes ) return error("service_unavailable");
+            token       = hex(*bytes);
+            tokenDigest = digest(token);
+            if ( tokenDigest.empty() ) return error("service_unavailable");
         }
-        // 存储层同时校验验证码并写入会话，避免二者分开造成重复签发。
+        const auto codeDigest = digest(std::string(id) + std::string(code));
+        const auto idDigest   = digest(id);
+        if ( idDigest.empty() || codeDigest.empty() )
+            return error("service_unavailable");
+        // 用途和验证码在同一事务内校验；重置只回填已绑定的规范用户名。
         std::string username;
-        const auto  result = m_store.verifyChallenge(
-            idDigest, codeDigest, tokenDigest, password, now, username);
+        const auto  result = m_store.verifyChallenge(idDigest,
+                                                     codeDigest,
+                                                     tokenDigest,
+                                                     password,
+                                                     resetPassword,
+                                                     now,
+                                                     username);
         if ( !result.empty() ) return error(result);
+        // 明文短码、邮箱和密码记录都不出现在成功回复中。
+        // 客户端只能预填用户名，仍需走正常密码登录。
+        if ( resetPassword )
+            return { { "passwordReset", true }, { "username", username } };
         return sessionResponse(token, username);
     }
 
@@ -743,8 +795,10 @@ private:
 
     /// @brief 解析协议并将认证与持久化分派给不同操作，客户端不能指定账户 ID。
     /// @param frame 携带信令层限制过的正文及 WebSocket 连接代次。
+    /// @param recovery 可选重置邮件，供线程在公布应答后投递。
     /// @return 所有路径均返回可序列化的业务对象，非法帧也会收到稳定错误。
-    nlohmann::json request(const AccountFrame& frame)
+    nlohmann::json request(const AccountFrame&              frame,
+                           std::optional<RecoveryDelivery>& recovery)
     {
         const auto input = nlohmann::json::parse(frame.m_body, nullptr, false);
         // 语法错误、非对象或版本不匹配都在访问数据库之前拒绝。
@@ -757,7 +811,7 @@ private:
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
-        // 只有注册、登录与验证可在没有账户会话时执行。
+        // 注册、登录和邮件挑战兑换不要求已有会话；密码重置不会产生新会话。
         const auto action = field(input, "type");
         // 物理帧上限扩大只为上传头像，认证和统计仍沿用小消息限制。
         if ( frame.m_body.size() > MAX_ACCOUNT_CONTROL_BYTES &&
@@ -765,10 +819,18 @@ private:
             return error("request_too_large");
         if ( action == "login" && input.contains("password") )
             return login(input, now);
-        if ( action == "register" || action == "login" ) {
-            return challenge(input, action == "register", now);
-        }
-        if ( action == "verify" ) return verify(input, now);
+        if ( action == "register" )
+            return challenge(
+                input, AccountChallengePurpose::Register, now, recovery);
+        if ( action == "login" )
+            return challenge(
+                input, AccountChallengePurpose::LegacyLogin, now, recovery);
+        // 既有 register、login 和 verify 客户端继续使用原来的协议类型。
+        if ( action == "reset_password" )
+            return challenge(
+                input, AccountChallengePurpose::ResetPassword, now, recovery);
+        if ( action == "verify" || action == "verify_password_reset" )
+            return verify(input, now, action == "verify_password_reset");
 
         // 会话通过显式随机凭据传递；不会从房间身份或浏览器 Cookie 推导。
         const auto token = field(input, "token");
