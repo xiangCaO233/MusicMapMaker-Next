@@ -15,6 +15,7 @@ struct VisualConfig;
 struct AudioPresets;
 struct LayoutPresets;
 struct MobileWorkspaceSettings;
+enum class CreatorAvatarPlacement;
 
 /// @brief 全局应用配置管理器
 class AppConfig
@@ -42,6 +43,13 @@ public:
     /// @warning 只在切换、手势结束或返回边沿调用；后台执行磁盘写入。
     void saveMobileWorkspaceSettings(const MobileWorkspaceSettings& value,
                                      const std::filesystem::path&   path = "");
+
+    /// @brief 从 UI 线程读取本机头像位置。
+    /// @warning 每帧调用，只读取稳定标量。
+    [[nodiscard]] CreatorAvatarPlacement creatorAvatarPlacement() const;
+    /// @brief 立即应用所选位置，异步保存至本机配置。
+    /// @warning 仅在用户点击时调用；重复选择不生成保存请求。
+    void setCreatorAvatarPlacement(CreatorAvatarPlacement placement);
 
     /// @brief 获取视觉配置
     VisualConfig&       getVisualConfig();

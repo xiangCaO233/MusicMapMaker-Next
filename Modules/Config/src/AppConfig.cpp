@@ -2,6 +2,7 @@
 #include "ConfigSnapshotWriter.h"
 #include "config/AppPaths.h"
 #include "config/AudioPresets.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/CreatorIdentity.h"
 #include "config/EditorConfig.h"
 #include "config/LayoutPresets.h"
@@ -51,6 +52,9 @@ struct AppConfig::State {
     mutable LayoutPresets m_layoutPresets;
     /// @brief 与桌面布局、项目快照分离的移动客户端标量状态。
     MobileWorkspaceSettings m_mobileWorkspace;
+    /// @brief 独立保存个人头像位置，不随谱面或预设切换。
+    CreatorAvatarPlacement m_creatorAvatarPlacement =
+        CreatorAvatarPlacement::Hidden;
     /// @brief 仅由 UI 线程更新的账号名。后台借用前必须通过锁复制快照。
     std::string m_accountCreator;
     /// @brief 串行化账号状态变化与后台复制；与文件持久化锁独立。
@@ -234,16 +238,37 @@ void AppConfig::saveMobileWorkspaceSettings(
                         snapshotForSave());
 }
 
+/// @brief 返回可供两侧工作区控件共享的头像位置。
+/// @warning 只在配置加载与界面交互所属的 UI 线程读取，不等待后台保存。
+CreatorAvatarPlacement AppConfig::creatorAvatarPlacement() const
+{
+    return m_state->m_creatorAvatarPlacement;
+}
+
+/// @brief 在 UI 选择边沿更新位置并排队保存不可变配置。
+/// @warning 无磁盘等待；只在确实切换位置时生成一次保存快照。
+void AppConfig::setCreatorAvatarPlacement(CreatorAvatarPlacement placement)
+{
+    {
+        // 位置与完整配置快照在同一锁下更新，后台不借用 UI 成员。
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if ( m_state->m_creatorAvatarPlacement == placement ) return;
+        m_state->m_creatorAvatarPlacement = placement;
+    }
+    queueConfigSnapshot(getDefaultConfigPath(), snapshotForSave());
+}
+
 /// @brief 将编辑器设置恢复到类型定义的默认值。
 /// @warning 低频配置路径：获取互斥锁，只能在初始化或显式重置时调用。
 void AppConfig::reset()
 {
     // 整体替换保证新增字段自动采用 EditorConfig 的成员默认值。
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_state->m_editorConfig    = EditorConfig();
-    m_state->m_audioPresets    = AudioPresets();
-    m_state->m_layoutPresets   = LayoutPresets();
-    m_state->m_mobileWorkspace = {};
+    m_state->m_editorConfig           = EditorConfig();
+    m_state->m_audioPresets           = AudioPresets();
+    m_state->m_layoutPresets          = LayoutPresets();
+    m_state->m_mobileWorkspace        = {};
+    m_state->m_creatorAvatarPlacement = CreatorAvatarPlacement::Hidden;
     setMcpEnabled(false);
 }
 
@@ -334,6 +359,15 @@ bool AppConfig::load(const std::filesystem::path& path)
         m_state->m_mobileWorkspace = {};
         if ( const auto mobile = j.find("mobileWorkspace"); mobile != j.end() )
             from_json(*mobile, m_state->m_mobileWorkspace);
+        // 缺失或越界的旧配置采用隐藏。先比较范围再取整数，避免截断无效值。
+        m_state->m_creatorAvatarPlacement = CreatorAvatarPlacement::Hidden;
+        if ( const auto placement = j.find("creatorAvatarPlacement");
+             placement != j.end() && placement->is_number_integer() &&
+             *placement >= static_cast<int>(CreatorAvatarPlacement::Hidden) &&
+             *placement <=
+                 static_cast<int>(CreatorAvatarPlacement::ToolbarBottom) )
+            m_state->m_creatorAvatarPlacement =
+                static_cast<CreatorAvatarPlacement>(placement->get<int>());
         // 升级时把现有全部键数布局收为默认项，不覆盖用户已有编辑结果。
         m_state->m_layoutPresets = LayoutPresets();
 
@@ -433,8 +467,11 @@ nlohmann::json AppConfig::snapshotForSave() const
         j["layoutPresets"] = m_state->m_layoutPresets;
         auto presets       = m_state->m_audioPresets;
         captureAudioPreset(presets.current(), m_state->m_editorConfig.settings);
-        j["audioPresets"]               = presets;
-        j["mobileWorkspace"]            = m_state->m_mobileWorkspace;
+        j["audioPresets"]    = presets;
+        j["mobileWorkspace"] = m_state->m_mobileWorkspace;
+        // 只保存本机位置；头像纹理和账号资料不进入配置。
+        j["creatorAvatarPlacement"] =
+            static_cast<int>(m_state->m_creatorAvatarPlacement);
         j["collaborationParticipantId"] = m_collaborationParticipantId;
         // 只保存开关。实际绑定端口由运行时发布。
         j["mcpEnabled"] = mcpEnabled();

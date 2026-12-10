@@ -75,6 +75,9 @@ public:
     /// @brief 在已有设置区域绘制账号页，并复用写谱统计的会话。
     /// @warning 设置页每帧调用；账号状态只在第一次进入时建立。
     void drawEditorAccountSettings();
+    /// @brief 在已登录账号的工作区栏位内绘制头像。
+    /// @warning 每帧只借用当前头像资源，不读取文件、创建纹理或发起请求。
+    void drawEditorAccountAvatar(float side);
     /// @brief 取得不依赖视图开关的演练服务。
     Walkthrough::Service& walkthroughService();
     /// @brief 取得用于任意控件上报屏幕矩形的突出引导层。

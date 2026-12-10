@@ -30,6 +30,9 @@ public:
     /// @brief 在设置内容区域绘制当前会话或未登录表单。
     /// @warning 每帧只绘制内存状态，选择器和网络只由用户动作派发。
     void drawAccountSettings();
+    /// @brief 在工作区绘制与设置页共用的头像。
+    /// @warning 每帧只提交已有预览，不改变头像状态。
+    void drawAvatar(float side);
     /// @brief 查询待上传或待清除的预览。
     /// @warning 资源准备每帧仅检查脏位，不读取文件。
     [[nodiscard]] bool needsAvatarUpload() const;

@@ -1,12 +1,16 @@
 #include "EditorAccountForm.h"
 
 #include "EditorAccountAvatar.h"
+#include "config/AppConfig.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/skin/translation/Translation.h"
 #include "ui/utils/UIWidgetUtils.h"
 
 #include <imgui.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 
 namespace MMM::UI
 {
@@ -86,6 +90,63 @@ float buttonWidth(const char* label)
     return ImGui::CalcTextSize(label).x +
            ImGui::GetStyle().FramePadding.x * 2.0F;
 }
+
+/// @brief 在头像说明下方绘制本机互斥位置选项。
+/// @details 只保存枚举值，所有按钮共享唯一选中项。切换位置不需要重新上传头像。
+/// 隐藏仅影响工作区两侧，账号页仍显示同一份可上传的预览。
+/// 左侧和右侧栏位读取此客户端配置，账号退出时不清除位置偏好。
+/// 使用本地化宽度决定布局，文字缩放后也能到达最后的隐藏选项。
+/// @warning 热路径只测量五个短标签，实际点击边沿才请求配置写盘。
+void drawAvatarPlacement()
+{
+    using Placement    = Config::CreatorAvatarPlacement;
+    auto&      config  = Config::AppConfig::instance();
+    const auto current = config.creatorAvatarPlacement();
+    // 每帧只借用已加载的翻译。不缓存显示宽度，以适应重新停靠和字体缩放。
+    // 文案依语言变化，按钮与持久设置的绑定使用固定的枚举次序。
+    static constexpr std::array placements{ Placement::SidebarTop,
+                                            Placement::SidebarBottom,
+                                            Placement::ToolbarTop,
+                                            Placement::ToolbarBottom,
+                                            Placement::Hidden };
+    const std::array labels{ TR_CACHE("ui.creator.avatar.top_left").data(),
+                             TR_CACHE("ui.creator.avatar.bottom_left").data(),
+                             TR_CACHE("ui.creator.avatar.top_right").data(),
+                             TR_CACHE("ui.creator.avatar.bottom_right").data(),
+                             TR_CACHE("ui.creator.avatar.hidden").data() };
+    const auto*      heading = TR_CACHE("ui.creator.avatar.display").data();
+    // 标题单独置于选项上方，纵向降级时不与任一方位按钮配成一项。
+    centerItem(ImGui::CalcTextSize(heading).x);
+    ImGui::TextUnformatted(heading);
+
+    // 同一行采用等宽按钮；窄栏整体切为纵排，保持顺序和选中样式。
+    const auto available = ImGui::GetContentRegionAvail().x;
+    // 必须以最长标签作为统一宽度下限，其中隐藏项常比方位短标签更宽。
+    float maxWidth = 0.0F;
+    for ( const auto* label : labels )
+        maxWidth = std::max(maxWidth, buttonWidth(label));
+    const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+    // 只累加实际的四段间距，末尾没有间距，才能让整行几何居中。
+    const auto rowWidth =
+        maxWidth * labels.size() + spacing * (labels.size() - 1);
+    const bool fitsRow   = rowWidth <= available;
+    const auto itemWidth = std::min(available, maxWidth);
+    // 宽栏只移动整行开头，同行控件继续由 ImGui 自动推进。
+    if ( fitsRow ) centerItem(rowWidth);
+    for ( std::size_t index = 0; index < labels.size(); ++index ) {
+        // 竖排的起点按每行重算，不继承上一项所在位置。
+        if ( !fitsRow ) centerItem(itemWidth);
+        // 选中状态由同一帧快照判定；切换后下一帧最多显示一个活动外观。
+        // 统一按钮内部保持同样的键盘导航与主题反馈，选中只改变配色。
+        if ( FeedbackSelectableButton(labels[index],
+                                      current == placements[index],
+                                      { itemWidth, 0.0F }) )
+            config.setCreatorAvatarPlacement(placements[index]);
+        // 重复点击也调用配置入口，但相同值不会排入后台保存队列。
+        if ( fitsRow && index + 1 < labels.size() ) ImGui::SameLine();
+    }
+    // 最后一项后保留正常换行，后续资料字段仍使用卡片原左边距。
+}
 }  // namespace
 
 /// @brief 绘制服务器已确认的账号资料和头像操作。
@@ -131,6 +192,9 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
                            (width - hintWidth) * 0.5F);
     ImGui::TextDisabled("%s", hint);
     ImGui::PopTextWrapPos();
+    // 位置选择紧随上传说明；移除图片的入口属于已有头像的可选动作。
+    ImGui::Spacing();
+    drawAvatarPlacement();
     if ( profile.m_hasAvatar ) {
         // 远端状态决定能否删除，GPU 预览延迟不影响已存在图片的操作。
         centerItem(avatarButtonWidth);

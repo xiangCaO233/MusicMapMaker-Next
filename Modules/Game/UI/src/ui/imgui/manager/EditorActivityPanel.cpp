@@ -1002,6 +1002,14 @@ void EditorActivityPanel::drawAccountSettings()
         Config::AppConfig::instance().getEditorSettings().language == "zh_cn");
 }
 
+/// @brief 把已登录会话的头像绘制到调用者分配的位置。
+/// @param side 工作区栏位计算的正方形边长。
+/// @warning UI 每帧入口，只使用当前纹理或占位图；退出后不显示过期预览。
+void EditorActivityPanel::drawAvatar(float side)
+{
+    if ( !m_impl->m_token.empty() ) m_impl->m_avatar.draw(side);
+}
+
 /// @brief 由渲染准备阶段检查头像是否待替换。
 /// @warning 每帧只读取已发布到 UI 状态的标志。
 /// @details 头像变化与状态更新同在 UI 线程，资源准备可用普通布尔位。

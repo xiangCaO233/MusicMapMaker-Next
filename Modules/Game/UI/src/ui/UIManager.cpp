@@ -2126,6 +2126,15 @@ void UIManager::drawEditorAccountSettings()
     m_impl->m_editorActivity->drawAccountSettings();
 }
 
+/// @brief 供工作区复用现有账号头像预览，绘制前由栏位检查登录和位置。
+/// @param side 本次布局分配给头像的边长。
+/// @warning 只访问 UI 线程独占的现有面板，工作区绘制不会初始化账号会话。
+void UIManager::drawEditorAccountAvatar(float side)
+{
+    // 账号设置页与工作区共用上传后的纹理，不建立另一份 GPU 资源。
+    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->drawAvatar(side);
+}
+
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。
 ///
 /// 只记录导航窗口的 RootWindow ID，使同一停靠树内子窗口切换不会被误判成离开
