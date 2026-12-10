@@ -8,6 +8,7 @@
 #include "graphic/imguivk/VKRenderPass.h"
 #include "graphic/imguivk/VKRenderer.h"
 #include "graphic/imguivk/VKSwapchain.h"
+#include "graphic/window/WindowPlatform.h"
 #include "imgui.h"
 #ifdef MMM_MOBILE
 #    include "imgui_impl_sdl3.h"
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <ice/thread/ThreadPool.hpp>
 #include <latch>
+#include <limits>
 #include <vector>
 
 namespace MMM::Graphic
@@ -38,6 +40,14 @@ using RenderProfileClock = std::chrono::steady_clock;
 
 /// @brief 渲染性能统计日志输出间隔。
 constexpr auto RENDER_PROFILE_LOG_INTERVAL = std::chrono::seconds(2);
+
+#ifdef _WIN32
+/// @brief 限制主线程两次处理窗口消息之间的 Fence 等待预算。
+/// 预算覆盖一次典型显示周期，未达到预算便完成的 Fence 会立即放行。
+/// 超时只让出事件处理机会，帧槽仍由此前的提交保护。
+/// 此值不参与判定设备是否丢失，也不作为丢弃已提交 GPU 工作的依据。
+constexpr auto WINDOWS_FRAME_FENCE_TIMEOUT = std::chrono::milliseconds(16);
+#endif
 
 /// @brief 单个渲染阶段在统计窗口内的累计耗时。
 ///
@@ -534,6 +544,23 @@ bool consumeMainWindowActivation(GLFWwindow* window)
 #endif
 }  // namespace
 
+/// @brief 图形队列失败后交由现有主循环退出和释放资源。
+/// @param window 拥有当前交换链的窗口，主循环读取其关闭标志。
+/// @param operation 失败的 Vulkan 操作，保留操作名以区分等待、重置和提交。
+/// @param result 驱动返回的原始 VkResult，供区分设备丢失与资源不足。
+/// @details 失败帧的图像或信号量可能仍与交换链绑定。调用方须立即退出该帧，
+/// 由统一退出流程处理工作区保存和 Vulkan 资源释放。
+/// @warning 低频错误路径：只记录首个失败结果并设置关闭标志，不再提交或呈现。
+void VKRenderer::stopRendering(NativeWindow& window, const char* operation,
+                               vk::Result result)
+{
+    m_renderFailed = true;
+    XERROR("Vulkan frame {} failed (VkResult {}); closing the renderer.",
+           operation,
+           static_cast<int>(result));
+    setPlatformWindowShouldClose(window.getWindowHandle(), true);
+}
+
 /// @brief 在 GLFW 终止前销毁并清空进程级原生光标缓存。
 ///
 /// 标准光标句柄属于 GLFW 生命周期而非某个 VKRenderer 实例；统一释放后还要清空
@@ -575,12 +602,17 @@ void VKRenderer::releaseGlfwCursorResources()
  * @param graphicUserHooks 本帧按给定顺序准备资源、更新 UI 和录制离屏任务的观察
  * 指针列表；调用方保证整个函数期间对象存活。
  */
-/// @warning 热路径：主线程每帧执行；Fence/Acquire/Present 不可中断。
+/// @warning 热路径：主线程每帧执行。Windows 的 Fence 超时后先派发窗口消息；
+/// Acquire、Present 和其他平台的 Fence 保留既有 Vulkan 同步行为。
 /// 禁止在此加入文件系统访问、完整 ECS 遍历、完整排序、异常处理或常态堆分配。
 // clang-format on
 void VKRenderer::render(NativeWindow&                window,
                         std::span<IGraphicUserHook*> graphicUserHooks)
 {
+    // 同一渲染器也供启动和退出界面使用。失败后任何调用都不得复用
+    // 未消费的 acquire 信号量，或再次等候未绑定 GPU 提交的 Fence。
+    if ( m_renderFailed ) return;
+
     // 统计器跨帧保存固定标量；配置关闭时 profileTimePoint 不读取时钟，所有 add
     // 分支也在帧尾跳过。
     static RenderProfileAccumulator profile;
@@ -629,40 +661,64 @@ void VKRenderer::render(NativeWindow&                window,
         m_vkSwapChain.markDirty();
     }
 
-    // 重建优先于任何 fence/acquire
-    // 操作，避免继续从已经与窗口不匹配的交换链取图。
-    if ( m_vkSwapChain.needsRecreate() ) {
-        // 最小化返回零 framebuffer，保持脏位并跳过本帧，等待恢复后的有效尺寸。
-        int w, h;
+    // 本帧只使用这份脏位快照选择等待范围。超时路径派发的尺寸事件
+    // 在下一轮重新读取，不能在尚未等到 GPU 退役时直接执行重建。
+    const bool needsRecreate = m_vkSwapChain.needsRecreate();
+    const auto fenceStart    = profileTimePoint(renderProfileLoggingEnabled);
+#ifdef _WIN32
+    // 重建最终会等待设备空闲。尺寸变化时先按同一预算检查所有帧槽，
+    // 避免一次超时派发了 resize 后，下一轮进入不可中断的重建等待。
+    // 正常帧仍只等待将要复用的槽，保留其他槽与 GPU 的并行度。
+    const auto fenceCount =
+        needsRecreate ? static_cast<uint32_t>(m_cmdAvailableFences.size()) : 1u;
+    const auto* fences = needsRecreate
+                             ? m_cmdAvailableFences.data()
+                             : &m_cmdAvailableFences[m_currentFrameIndex];
+    constexpr uint64_t timeout =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            WINDOWS_FRAME_FENCE_TIMEOUT)
+            .count();
+#else
+    // 其他平台保留先重建交换链、再等待当前帧槽的顺序。
+    const auto     fenceCount = needsRecreate ? 0u : 1u;
+    const auto*    fences     = &m_cmdAvailableFences[m_currentFrameIndex];
+    constexpr auto timeout    = std::numeric_limits<uint64_t>::max();
+#endif
+    if ( fenceCount != 0 ) {
+        const auto waitResult =
+            m_vkLogicalDevice.waitForFences(fenceCount, fences, true, timeout);
+#ifdef _WIN32
+        if ( waitResult == vk::Result::eTimeout ) {
+            // 此时尚未 acquire 或重置 Fence。只推进原生输入和窗口生命周期，
+            // 下轮仍检查同一帧槽，不能把尚在执行的 GPU 工作当作已完成。
+            // 超时是可再次等待的状态，不能按驱动错误每帧写日志。
+            window.pollEvents();
+            if ( window.shouldClose() ) {
+                // 编辑器需要一帧来显示未保存确认。记下原生关闭请求，
+                // 以免超时提前结束主循环，跳过现有确认逻辑。
+                m_closePendingAfterFenceTimeout = true;
+                setPlatformWindowShouldClose(window.getWindowHandle(), false);
+            }
+            return;
+        }
+#endif
+        if ( waitResult != vk::Result::eSuccess ) {
+            stopRendering(window, "vkWaitForFences", waitResult);
+            return;
+        }
+    }
+    const auto fenceEnd = profileTimePoint(renderProfileLoggingEnabled);
+
+    // 等待结束后仍应在取图前替换与窗口不匹配的交换链。
+    if ( needsRecreate ) {
+        int w = 0, h = 0;
         window.getFramebufferSize(w, h);
+        // 最小化返回零 framebuffer，保留脏位以便窗口恢复后重建。
         if ( w == 0 || h == 0 ) return;
 
-        // triggerRecreate 内部等待设备并在 VKSwapchain 成功后清除脏位，本帧不再
-        // acquire 新交换链图像。
         triggerRecreate(window);
         return;
     }
-
-    // 当前 in-flight 槽的 fence 由上次使用该槽的 queue submit 发出；无限等待是
-    // 复用其主命令缓冲和 image-available semaphore 前的必需同步点。
-    const auto fenceStart = profileTimePoint(renderProfileLoggingEnabled);
-    auto       waitResult = m_vkLogicalDevice.waitForFences(
-        m_cmdAvailableFences[m_currentFrameIndex],
-        true,
-        std::numeric_limits<uint64_t>::max());
-    if ( waitResult != vk::Result::eSuccess ) {
-        // 等待失败时不能证明已退役，主命令缓冲和离屏槽缓冲均不可复用。
-        // 在 acquire 之前退出，避免遗留尚未消费的图像获取信号量。
-        XWARN("VK Device WaitForFences failed: {}",
-              static_cast<int>(waitResult));
-        return;
-    }
-
-    // acquire 可能因窗口生命周期提前结束本帧，Fence 必须保持可再次等待。
-    // 重置操作移到实际 queue submit 前，覆盖桌面 out-of-date 的同类早退。
-    // 提交前把 fence 恢复未触发状态，本帧 queue submit 将再次绑定并最终触发它。
-    // Fence 保持已触发直到确认本帧能提交，acquire 失败时不能留下永久等待。
-    const auto fenceEnd = profileTimePoint(renderProfileLoggingEnabled);
 
     // 在 UI 更新前 acquire 可把 FIFO 垂直同步等待放在帧首；返回时
     // image-available semaphore 会在目标图像真正可写后触发。
@@ -711,6 +767,13 @@ void VKRenderer::render(NativeWindow&                window,
     // Android 已在本帧开头轮询，不能重复把同一平台事件提交给 ImGui。
     window.pollEvents();
     const auto pollEnd = profileTimePoint(renderProfileLoggingEnabled);
+#    ifdef _WIN32
+    if ( m_closePendingAfterFenceTimeout ) {
+        // 已取得图像，接下来的正常 UI 更新可以接管关闭确认。
+        m_closePendingAfterFenceTimeout = false;
+        setPlatformWindowShouldClose(window.getWindowHandle(), true);
+    }
+#    endif
 #endif
 
     // 后端顺序先更新 Vulkan/GLFW 状态，再由 ImGui::NewFrame 建立当前 UI 帧。
@@ -975,10 +1038,22 @@ void VKRenderer::render(NativeWindow&                window,
         .setSignalSemaphores(m_renderFinishedSems[imageIndex]);
     const auto submitStart = profileTimePoint(renderProfileLoggingEnabled);
     // 仅在即将绑定实际提交时重置 Fence，Surface 失效早退不会造成下一帧死锁。
-    (void)m_vkLogicalDevice.resetFences(
-        m_cmdAvailableFences[m_currentFrameIndex]);
-    (void)m_LogicDeviceGraphicsQueue.submit(
-        submitInfo, m_cmdAvailableFences[m_currentFrameIndex]);
+    // 只有完成命令录制且已取得图像，才能把这次提交与当前帧槽绑定。
+    const auto fence       = m_cmdAvailableFences[m_currentFrameIndex];
+    const auto resetResult = m_vkLogicalDevice.resetFences(fence);
+    if ( resetResult != vk::Result::eSuccess ) {
+        stopRendering(window, "vkResetFences", resetResult);
+        return;
+    }
+    const auto submitResult =
+        m_LogicDeviceGraphicsQueue.submit(submitInfo, fence);
+    if ( submitResult != vk::Result::eSuccess ) {
+        // 失败的提交可能从未绑定 Fence，也不会发出呈现要等的信号。
+        // 已取得的图像和信号量随交换链一起释放，不能直接重试本帧。
+        // 保持帧索引不变，使错误日志仍对应实际失败的那次提交。
+        stopRendering(window, "vkQueueSubmit", submitResult);
+        return;
+    }
     const auto submitEnd = profileTimePoint(renderProfileLoggingEnabled);
 
     // present 绑定本次 acquire 的同一交换链与图像索引，并等待渲染完成

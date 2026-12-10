@@ -393,8 +393,11 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         // 保存配置
         Config::AppConfig::instance().save();
 
-        if ( shutdownUiTask ) {
-            // 调用方收尾仍可访问有效 Vulkan 上下文和原生窗口。
+        // 设备释放会销毁渲染器，退出码使用释放前取得的失败状态。
+        const bool renderFailed = context.getRenderer().hasFailed();
+        if ( shutdownUiTask && !renderFailed ) {
+            // 调用方收尾可以绘制进度，因此只在 Vulkan 帧同步仍可用时执行。
+            // 图形失败时，非图形收尾仍由现有退出路径处理。
             shutdownUiTask(context, window);
         }
 
@@ -414,7 +417,7 @@ int GameLoop::start(Graphic::NativeWindow& window, int argc, char* argv[],
         context.release();
         appThreadPool.shutdown();
         appThreadPool.completeApplicationShutdownWatchdog();
-        return EXIT_NORMAL;
+        return renderFailed ? EXIT_WINDOW_EXEPTION : EXIT_NORMAL;
     } else {
         return EXIT_WINDOW_EXEPTION;
     }
