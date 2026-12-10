@@ -201,7 +201,7 @@ void drawTodayCreationTime(std::optional<int> confirmedSeconds, float leftEnd,
 ///
 /// 显示优先级从高到低为工程加载进度、活动画布统计和普通就绪状态。
 /// 工程切换期间不会读取旧画布快照；无活动画布或快照尚未发布时仅跳过画布
-/// 指标，今日时长仍可显示。所有画布派生值均来自同一份
+/// 指标，已登录创作者的今日时长仍可显示。所有画布派生值均来自同一份
 /// RenderSnapshot，保证时间、BPM、 SV、物件数量和操作提示在一帧内彼此一致。
 ///
 /// 状态栏数据契约：
@@ -456,14 +456,15 @@ void MainDockSpaceUI::renderStatusBar(UIManager* sourceManager,
                 }
             }
         }
-        // 今日值独立于项目和谱面可见性，更换项目时可继续展示。
-        drawTodayCreationTime(sourceManager
-                                  ? sourceManager->todayCreationSeconds()
-                                  : std::nullopt,
-                              leftEnd,
-                              rightStart,
-                              offsetY,
-                              8.0F * dpiScale);
+        // 今日值独立于项目和谱面，只在持有创作者会话时参与布局。
+        // 已登录但尚在等待周报时保留占位，退出后移除标题和占位。
+        if ( sourceManager && sourceManager->isCreatorSignedIn() ) {
+            drawTodayCreationTime(sourceManager->todayCreationSeconds(),
+                                  leftEnd,
+                                  rightStart,
+                                  offsetY,
+                                  8.0F * dpiScale);
+        }
     }
     // 即使 Begin 被裁剪也必须结束固定状态栏窗口。
     ImGui::End();
