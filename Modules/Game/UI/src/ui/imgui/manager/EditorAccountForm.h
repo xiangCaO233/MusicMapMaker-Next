@@ -25,14 +25,16 @@ public:
     enum class Page { Login, Register, ResetPassword, ChangePassword };
     /// @brief 一帧内可提交的单一用户意图。
     enum class Action {
-        None,          ///< 继续绘制，无需修改会话。
-        ChangedPage,   ///< 释放上一页在调用方保存的验证码挑战和错误。
-        RequestCode,   ///< 依据当前页面提交注册或密码重置的发码请求。
-        Login,         ///< 使用创作者名称和密码提交登录。
-        Verify,        ///< 使用验证码或旧密码提交当前流程。
-        ChooseAvatar,  ///< 请求打开文件选择器，确认后才上传。
-        RemoveAvatar,  ///< 请求删除服务端保存的头像。
-        Logout         ///< 清除会话并恢复本地 Creator。
+        None,             ///< 继续绘制，无需修改会话。
+        ChangedPage,      ///< 释放上一页在调用方保存的验证码挑战和错误。
+        RequestCode,      ///< 依据当前页面提交注册或密码重置的发码请求。
+        Login,            ///< 使用创作者名称和密码提交登录。
+        Verify,           ///< 使用验证码或旧密码提交当前流程。
+        ChooseAvatar,     ///< 请求打开文件选择器，确认后才上传。
+        RemoveAvatar,     ///< 请求删除服务端保存的头像。
+        AvatarPlacement,  ///< 请求保存新的头像所在位置。
+        AvatarShape,      ///< 请求保存新的头像轮廓。
+        Logout            ///< 清除会话并恢复本地 Creator。
     };
 
     /// @brief 绘制账号状态或凭据表单，返回请求信息仍保存在本对象中。
@@ -60,8 +62,16 @@ public:
     [[nodiscard]] const char* password() const;
     /// @brief 借用当前密码，只用于已登录的改密请求。
     [[nodiscard]] const char* currentPassword() const;
+    /// @brief 借用此次选择的位置值，只在 AvatarPlacement 动作后读取。
+    [[nodiscard]] int avatarPlacement() const { return m_avatarPlacement; }
+    /// @brief 借用此次选择的形状，只在 AvatarShape 动作后读取。
+    [[nodiscard]] bool avatarCircular() const { return m_avatarCircular; }
 
 private:
+    /// @brief 暂存本帧选择，UI 仍以服务端确认的配置绘制。
+    int m_avatarPlacement = 0;
+    /// @brief 形状选择与位置独立上报，避免覆盖其他设备的修改。
+    bool m_avatarCircular = false;
     /// @brief 绘制资料与头像操作，打开密码重置时锁定绑定邮箱。
     /// @warning 设置页每帧绘制，只使用已有纹理并返回用户操作。
     [[nodiscard]] Action drawProfile(bool                     chinese,

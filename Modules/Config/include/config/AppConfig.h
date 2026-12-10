@@ -47,14 +47,13 @@ public:
     /// @brief 从 UI 线程读取本机头像位置。
     /// @warning 每帧调用，只读取稳定标量。
     [[nodiscard]] CreatorAvatarPlacement creatorAvatarPlacement() const;
-    /// @brief 立即应用所选位置，异步保存至本机配置。
-    /// @warning 仅在用户点击时调用；重复选择不生成保存请求。
-    void setCreatorAvatarPlacement(CreatorAvatarPlacement placement);
     /// @brief 头像预览是否使用圆形裁剪，默认矩形。
     /// @warning 只在 UI 线程读取，不产生新的纹理。
     [[nodiscard]] bool creatorAvatarCircular() const;
-    /// @brief 更新本机头像形状，实际变化时异步保存。
-    void setCreatorAvatarCircular(bool circular);
+    /// @brief 发布服务端确认的当前账号头像位置和形状。
+    /// @warning 只在 UI 线程更新，不写本机全局设置。
+    void setCreatorAvatarDisplay(CreatorAvatarPlacement placement,
+                                 bool                   circular);
 
     /// @brief 获取视觉配置
     VisualConfig&       getVisualConfig();

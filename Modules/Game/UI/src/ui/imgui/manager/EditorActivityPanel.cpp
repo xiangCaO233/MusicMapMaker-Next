@@ -5,13 +5,16 @@
 
 #include "EditorAccountAvatar.h"
 #include "EditorAccountForm.h"
+#include "EditorAccountSessionStore.h"
 
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
 #include "event/ui/UISettingsTabEvent.h"
+#include "log/colorful-log.h"
 #include "network/EditorActivityClient.h"
 #include "ui/UIManager.h"
 #include "ui/utils/NativeFileDialog.h"
@@ -27,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <ctime>
+#include <filesystem>
 #include <future>
 #include <iterator>
 #include <memory>
@@ -42,6 +46,8 @@ namespace
 /// @details 队列积压且上一笔成功时另用短间隔补传，失败时恢复正常间隔。
 /// @details 连接失败不能妨碍本地写盘，网络和磁盘分别由独立任务处理。
 constexpr double UPLOAD_INTERVAL = 15.0;
+/// @brief 即使不编辑也用常规周报维持账号会话，周期与服务端续期节流对应。
+constexpr double SIGNED_IN_REFRESH_INTERVAL = 60.0;
 
 /// @brief 各终端与服务端协议使用相同名称，移动端先于宿主兼容宏判定。
 /// @return 服务端分组使用的固定拼写，用户界面语言不会改变它。
@@ -302,13 +308,28 @@ const char* errorText(std::string_view error, bool chinese)
 /// 跨窗口编辑仍沿用同一账号锚点，是否连续由操作时间决定。
 /// 没有操作的帧只处理已入队记录，避免把空闲尾部自动算入报告。
 /// 网络任务持有独立的请求副本，任务线程不读写本对象。
-/// @note 窗口可以关闭后继续记录；统计授权和登录状态均限于本次应用进程。
+/// @note 关闭周报仍会运行；设备会话可恢复，统计授权仍按已有本机设置处理。
 class EditorActivityPanel::Impl
 {
 public:
+    /// @brief 从设备凭据恢复已有身份，首帧再异步联系原服务器。
+    /// @details 构造阶段只加载一次签发信息，网络请求由会话统一调度。
+    /// 未保存凭据时保持登录表单，首次对账号服务发送的请求仍需用户操作。
+    Impl()
+    {
+        if ( auto saved = loadEditorAccountSession(m_sessionDirectory) ) {
+            // 绑定签发者；当前协作地址的改动不能改发旧令牌。
+            m_server.address       = std::move(saved->m_host);
+            m_server.signalingPort = saved->m_port;
+            m_server.useTls        = saved->m_tls;
+            startSession(
+                std::move(saved->m_token), std::move(saved->m_username), 0.0);
+        }
+    }
+
     /// @brief 当前独占的请求用途，回复根据此值更新 UI 或出队。
     /// @details 与唯一 future 一同由 UI 线程更新。完成前不能以另一种操作覆盖。
-    /// @note 统计上传是唯一有重试时间表的操作，登录和头像更新只响应显式请求。
+    /// @note 统计和初始资料离线后重试；登录和更改头像只响应显式请求。
     enum class Operation {
         Challenge,
         Authenticate,
@@ -316,6 +337,7 @@ public:
         PasswordReset,
         Profile,
         Avatar,
+        AvatarDisplay,
         Week,
         Upload,
         Logout
@@ -358,12 +380,78 @@ public:
         m_operation = operation;
         m_job       = std::async(
             std::launch::async,
-            [server = m_server, request = std::move(request)]() mutable {
-                return Network::requestEditorActivity(server.address,
-                                                      server.signalingPort,
-                                                      server.useTls,
-                                                      std::move(request));
+            [server        = m_server,
+             request       = std::move(request),
+             saveDirectory = operation == Operation::Authenticate
+                                 ? m_sessionDirectory
+                                 : std::filesystem::path{}]() mutable {
+                auto reply =
+                    Network::requestEditorActivity(server.address,
+                                                   server.signalingPort,
+                                                   server.useTls,
+                                                   std::move(request));
+                // 令牌只在登录时落盘。后台续期不改令牌，也不必频繁写本机磁盘。
+                if ( !saveDirectory.empty() && !reply.contains("error") ) {
+                    // HTTP 传输成功仍可能只有错误应答。只有规范账号和令牌一并
+                    // 返回才有恢复所需的身份，当次会话的内存接纳也遵守同一约束。
+                    EditorAccountSession session{ server.address,
+                                                  server.signalingPort,
+                                                  server.useTls,
+                                                  stringField(reply,
+                                                              "username"),
+                                                  stringField(reply, "token") };
+                    if ( !session.m_token.empty() &&
+                         !session.m_username.empty() &&
+                         !saveEditorAccountSession(saveDirectory, session) )
+                        XWARN("Could not persist the creator session");
+                }
+                return reply;
             });
+    }
+
+    /// @brief 登录或启动恢复共用的设备身份。只在登录边沿重置活动归属。
+    /// @param token 服务端生成的不透明令牌，不参与创作时间所有者标识。
+    /// @param username 认证时确认的规范名称，显示和出站箱使用同一名称。
+    /// @param now 调度基准。构造阶段尚没有 ImGui 时钟，用零即可在首帧触发。
+    /// @details 本地身份使离线采集连续；所有远端操作仍需通过服务端校验。
+    void startSession(std::string token, std::string username, double now)
+    {
+        m_token       = std::move(token);
+        m_profileName = std::move(username);
+        // 离线数据仍归原服务端账号。文件中的身份来自前一次成功登录。
+        m_outbox.bind(EditorActivityOutbox::ownerKey(m_server.address,
+                                                     m_server.signalingPort,
+                                                     m_server.useTls,
+                                                     m_profileName));
+        // 登录及启动恢复是新编辑进程的操作锚点。不能把重启之前的空闲算作创作。
+        m_activityClock.reset();
+        m_serverNow    = -1;
+        m_refreshAt    = now;
+        m_uploadAt     = now;
+        m_profileAt    = now;
+        m_fetchProfile = true;
+        ++m_sessionGeneration;
+        Config::AppConfig::instance().setAccountCreator(m_profileName);
+        m_form.reset(m_profileName);
+        m_challenge.clear();
+    }
+
+    /// @brief 应用服务端确认的账号外观，旧服务缺少字段时保留当前值。
+    /// @details 资料、局部更改确认和周报均提供同一对字段。请求槽串行处理，
+    /// 旧周报不能在新的外观更改确认之后覆盖界面状态。
+    void acceptAvatarDisplay(const nlohmann::json& reply)
+    {
+        using Placement     = Config::CreatorAvatarPlacement;
+        const auto position = reply.find("avatarPlacement");
+        const auto circular = reply.find("avatarCircular");
+        // 只有完整且合法的快照才能同时替换预览和工作区外观。
+        if ( position != reply.end() && position->is_number_integer() &&
+             *position >= static_cast<int>(Placement::Hidden) &&
+             *position <= static_cast<int>(Placement::ToolbarBottom) &&
+             circular != reply.end() && circular->is_boolean() )
+            Config::AppConfig::instance().setCreatorAvatarDisplay(
+                static_cast<Placement>(position->get<int>()),
+                circular->get<bool>());
     }
 
     /// @brief 按当前日历边界查询服务端周报。
@@ -380,7 +468,7 @@ public:
                { "dayBoundaries", m_requestedWeek.m_boundaries } });
     }
 
-    /// @brief 清除凭据及其未发送的本地队列，避免跨账户归属。
+    /// @brief 清除登录凭据与内存中的账号视图，隔离不同账号的出站队列。
     /// @note
     /// 用户退出、密码重置或服务端拒绝会话后调用，后续需要重新登录。
     /// @param keepActivityOwner 会话失效时传入真，继续为原账号归档本机操作。
@@ -390,6 +478,8 @@ public:
         // 登录身份只覆盖运行时默认署名，离线设置值始终由 AppConfig 保存。
         if ( !m_profileName.empty() )
             Config::AppConfig::instance().setAccountCreator({});
+        Config::AppConfig::instance().setCreatorAvatarDisplay(
+            Config::CreatorAvatarPlacement::Hidden, false);
         // 清除的内容只属于当前账户，未保存的上传不能留到下一次登录。
         m_profileName.clear();
         m_profileEmail.clear();
@@ -406,7 +496,14 @@ public:
         // 显式退出后才开始新的匿名记录；以前的账号文件留在原目录。
         // 在线令牌和远端视图都属于会话；本机已确认待删除的副作用可以之后完成。
         // 只有账户归属仍存在时，后续离线记录才继续写入该账号。
+        // 退出必须撤掉原凭据文件，不能在下次启动时从旧文件自动登录。
+        // 正常关闭应用不会走此入口；只有账户退出、改密或失效才删除设备凭据。
+        // 原账号的出站数据与令牌分开维护，因此恢复原账号后还能重传。
+        if ( !m_token.empty() &&
+             !forgetEditorAccountSession(m_sessionDirectory) )
+            XWARN("Could not remove the stored creator session");
         m_token.clear();
+        m_fetchProfile = false;
         if ( !keepActivityOwner ) m_outbox.bind({});
         m_activityClock.reset();
         m_report    = {};
@@ -418,7 +515,7 @@ public:
     /// @brief 消费已完成的网络结果；错误上传保留队首供重试。
     /// @param reply 已完成任务移交的应答，在 UI 线程解析和接纳。
     /// @param now 当前 ImGui 单调时间，用于设置重试或重新查询的截止点。
-    /// @pre 当前 future 已 get，首次验证成功时可立即发起资料请求。
+    /// @pre 当前 future 的值已取出，低频的账号边沿允许移除失效凭据。
     void accept(nlohmann::json reply, double now)
     {
         m_error = stringField(reply, "error");
@@ -436,6 +533,9 @@ public:
                 // 保留最后成功周报，未建立或重建基线前不会发送新批次。
                 m_serverNow = -1;
                 m_refreshAt = now + UPLOAD_INTERVAL;
+            } else if ( m_operation == Operation::Profile ) {
+                // 只在服务器明确拒绝令牌时退出；断网继续等原服务器恢复。
+                m_profileAt = now + UPLOAD_INTERVAL;
             }
             return;
         }
@@ -462,44 +562,32 @@ public:
             m_passwordResetCompleted = true;
             break;
         }
-        case Operation::Authenticate:
+        case Operation::Authenticate: {
             // 只采用服务端在验证密码或邮件后返回的规范用户名，不以表单文本署名。
             // 新会话的统计主动关闭，在资料到齐前使用已确认的规范用户名。
             // 无法取得用户名的应答不具备发布 Creator 的前置条件。
-            m_token       = stringField(reply, "token");
-            m_profileName = stringField(reply, "username");
-            if ( m_token.empty() || m_profileName.empty() ) {
-                clearSession();
+            auto token    = stringField(reply, "token");
+            auto username = stringField(reply, "username");
+            if ( token.empty() || username.empty() ) {
                 m_error = "invalid_response";
                 break;
             }
-            // 本机用服务端返回的规范身份认领匿名时段；旧账号的文件无法转给新账号。
-            m_outbox.bind(EditorActivityOutbox::ownerKey(m_server.address,
-                                                         m_server.signalingPort,
-                                                         m_server.useTls,
-                                                         m_profileName));
-            // 重新认证建立新的操作锚点，不能把切换身份的间隔归入任一账号。
-            m_activityClock.reset();
-            m_serverNow = -1;
-            m_refreshAt = now;
-            m_uploadAt  = now;
-            ++m_sessionGeneration;
-            Config::AppConfig::instance().setAccountCreator(m_profileName);
-            m_form.reset();
-            m_challenge.clear();
-            // 首次资料请求借用同一专用会话，对旧服务器的周报调用顺序没有影响。
-            // 头像资料失败时仍可以上传替换；统计是否启动仍由用户决定。
-            // 资料从此只在登录或主动更新时读取，不给编辑器运行增加轮询。
-            send(Operation::Profile, { { "type", "profile" } });
+            startSession(std::move(token), std::move(username), now);
             break;
+        }
         case Operation::Profile:
         case Operation::Avatar: {
             // 服务端只给当前会话返回自己的资料。保持与已发布的署名相同，
             // 防止不一致响应把别的账号头像覆盖到当前用户。
+            // 磁盘里的名称可支持离线展示，服务器产生的规范名称仍是最终校验。
+            // 如果结果对应另一用户，关联的离线队列也不能转移给该用户。
             if ( stringField(reply, "username") != m_profileName ) {
+                if ( m_operation == Operation::Profile ) clearSession(true);
                 m_error = "invalid_response";
                 break;
             }
+            m_fetchProfile = false;
+            acceptAvatarDisplay(reply);
             // 邮箱只供当前用户查看。服务端允许空头像，解码端在准备阶段清理旧资源。
             // 签名状态不依赖头像文件格式或 GPU 是否成功创建预览。
             m_profileEmail    = stringField(reply, "email");
@@ -510,6 +598,8 @@ public:
                 m_error = "invalid_avatar";
             break;
         }
+        // 更新只改样式。保留原图的页和 GPU 资源，避免为两个标量重复上传。
+        case Operation::AvatarDisplay: acceptAvatarDisplay(reply); break;
         case Operation::Week: {
             // 业务响应还要有整周的各日时间，成功发送请求并不等于读取到统计。
             // 需要真实周报结构作为基线，一般成功消息不足以准许上传。
@@ -532,8 +622,10 @@ public:
                     : -1;
             // 采用请求时间的星期索引，日界线已由服务端用于切分区间。
             const auto today = m_requestedWeek.m_today;
-            m_todayStart     = m_requestedWeek.m_boundaries[today];
-            m_todayEnd       = m_requestedWeek.m_boundaries[today + 1];
+            // 用周期周报更新跨设备的头像选项，无需反复传输图像。
+            acceptAvatarDisplay(reply);
+            m_todayStart = m_requestedWeek.m_boundaries[today];
+            m_todayEnd   = m_requestedWeek.m_boundaries[today + 1];
             // 解析一次供状态栏使用。有效的零秒与尚未加载须能区分。
             const auto& value = (*days)[today];
             m_todaySeconds.reset();
@@ -546,7 +638,7 @@ public:
             m_dayCheckAt = now;
             m_reportAt   = now;
             m_report     = std::move(reply);
-            m_refreshAt  = now + 60.0;
+            m_refreshAt  = now + SIGNED_IN_REFRESH_INTERVAL;
             break;
         }
         case Operation::Upload:
@@ -602,11 +694,15 @@ public:
                                     std::max(0.0, now - m_reportAt));
         // 文件任务不共用邮件、头像与认证槽，任一网络请求超时仍可在本机保存。
         m_outbox.tick(now, latestEnd);
-        // 两种改密表单都优先使用网络请求槽，本机统计仍在上方落盘。
-        // 退出表单后沿用原调度点，不跳过已经持久化的区间。
-        if ( m_job.valid() || m_token.empty() ||
-             m_form.page() != EditorAccountForm::Page::Login )
+        // 登录状态与统计采集开关、周报显示和当前表单无关。
+        // 长期停在改密页也要维持账号会话，实际改密请求在途时仍独占请求槽。
+        if ( m_job.valid() || m_token.empty() ) return;
+        // 自动恢复不调用登录接口，也不会保存新的密码或向用户发验证邮件。
+        // 首次资料请求会验证身份并续期。未到重试时间仍允许正常周报检查。
+        if ( m_fetchProfile && now >= m_profileAt ) {
+            send(Operation::Profile, { { "type", "profile" } });
             return;
+        }
         // 头像仍是显式操作，优先取得网络槽，避免后台补传影响用户交互。
         if ( !m_avatarPath.empty() ) {
             uploadSelectedAvatar();
@@ -618,6 +714,8 @@ public:
             refresh();
             return;
         }
+        // 改密期间不争抢槽位进行补传，持久化队列会在返回后继续推进。
+        if ( m_form.page() != EditorAccountForm::Page::Login ) return;
         // 首次、重连或上传失败时只有最新的远端基线能授权补传。
         if ( m_serverNow < 0 ) return;
         // 数据落盘后才能发包，应用退出或重启不影响待传文件。
@@ -649,8 +747,7 @@ public:
                                .collaborationServer;
         const auto& host = m_server.address;
         // 本机调试仍可用回环端口。任何远程密码或邮箱请求必须由 TLS 保护。
-        if ( !m_server.useTls && host != "127.0.0.1" && host != "::1" &&
-             host != "localhost" ) {
+        if ( !allowsEditorAccountServer(host, m_server.useTls) ) {
             m_error = "tls_required";
             return false;
         }
@@ -829,6 +926,18 @@ public:
             send(Operation::Avatar,
                  { { "type", "set_avatar" }, { "avatarBase64", "" } });
             break;
+        // 两种点击是独立的更新意图；只发送变更的字段。
+        // 完整快照由服务器返回，使两台设备分别改位置与形状时都能保留。
+        case Action::AvatarPlacement:
+            send(Operation::AvatarDisplay,
+                 { { "type", "set_avatar_display" },
+                   { "avatarPlacement", m_form.avatarPlacement() } });
+            break;
+        case Action::AvatarShape:
+            send(Operation::AvatarDisplay,
+                 { { "type", "set_avatar_display" },
+                   { "avatarCircular", m_form.avatarCircular() } });
+            break;
         case Action::Logout: logout(); break;
         case Action::None: break;
         }
@@ -977,8 +1086,20 @@ public:
     /// @brief 找回成功后在登录页提示用户使用新密码，下一次登录或换页时清除。
     /// @details 与登录令牌无关，密码重置不会触发资料获取、周报或统计授权。
     bool m_passwordResetCompleted = false;
-    /// @brief 会话仅保存在内存，不序列化到项目或设置文件。
+    /// @brief 活动设备令牌，私有持久化与通用配置隔离。
     std::string m_token;
+    /// @brief 本机凭据的专用目录，只在启动、登录和退出时访问。
+    /// 登录资料保存完毕后才接纳后台任务结果；通用配置快照不会包含此记录。
+    /// 原服务器不可达时保持原归属，不能改连用户新配置的协作服务器。
+    /// @details 凭据不属于通用编辑器配置快照。文件只保存原签发服务的认证状态。
+    /// 该目录首次没有记录时，构造会直接进入普通登录状态。
+    const std::filesystem::path m_sessionDirectory =
+        Config::AppPaths::configRootPath() / "creator-session";
+    /// @brief 恢复或登录后等待服务器核对头像和已验证邮箱。
+    bool m_fetchProfile = false;
+    /// @brief 资料请求失败后的下次重试时刻。
+    /// @details 存在远端故障时只调整此期限，既不重置令牌也不误关本地采集。
+    double m_profileAt = 0.0;
     /// @brief 最近一次失败原因，转成本地化文本显示。
     std::string m_error;
     /// @brief 账户使用的服务器快照，生命周期与会话绑定。
@@ -1033,7 +1154,7 @@ void EditorActivityPanel::recordOperation()
 }
 
 /// @brief 推进统计状态，并用本帧已经确认的结果绘制面板。
-/// @warning 帧末调用。不得阻塞等待请求或读取磁盘。
+/// @warning 帧末调用。正常帧不得阻塞等待请求或读取磁盘。
 void EditorActivityPanel::update(UIManager& manager)
 {
     // 先消费已完成的应答，使状态跳转与报告数据在同一帧反映到窗口。

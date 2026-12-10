@@ -337,6 +337,8 @@ def run(service):
         preparation.executescript("""
             ALTER TABLE account DROP COLUMN password_hash;
             ALTER TABLE account DROP COLUMN avatar_base64;
+            ALTER TABLE account DROP COLUMN avatar_placement;
+            ALTER TABLE account DROP COLUMN avatar_circular;
             ALTER TABLE challenge DROP COLUMN password_required;
             ALTER TABLE challenge DROP COLUMN password_reset;
             ALTER TABLE activity_milestones DROP COLUMN total_seconds;
@@ -461,7 +463,8 @@ def run_passwords(service):
     avatar_hash = hashlib.sha256(avatar.encode("ascii")).hexdigest()
     assert uploaded == {"version": 1, "username": name, "email": address,
                         "avatarBase64": avatar[:page_size], "avatarLength": len(avatar),
-                        "avatarDigest": avatar_hash}
+                        "avatarDigest": avatar_hash, "avatarPlacement": 0,
+                        "avatarCircular": False}
     # 校验数据库内容。口令只保存可版本化哈希，头像按协议所发的 Base64 文本保存。
     with sqlite3.connect(service.root / "accounts.sqlite3") as connection:
         # 外部查询连接和服务并行，验证字段已提交而不是只更新了内存对象。
@@ -542,16 +545,18 @@ def run_password_recovery(service):
     with sqlite3.connect(database) as preparation:
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
         preparation.executescript("""
+            ALTER TABLE account DROP COLUMN avatar_placement;
+            ALTER TABLE account DROP COLUMN avatar_circular;
             ALTER TABLE challenge DROP COLUMN password_reset;
             ALTER TABLE activity_milestones DROP COLUMN total_seconds;
             PRAGMA user_version=2;
         """)
     service.start("密码恢复夹具")
-    # 迁移只增加挑战用途列，重启后的旧令牌仍应解析为原账户。
+    # 增列和历史统计回填都不能破坏旧令牌。重启后仍应解析为同一账户。
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (4,)
+        assert check.execute("PRAGMA user_version").fetchone() == (5,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -700,6 +705,80 @@ def run_offline_creation(service):
     assert merged["milestones"]["firstActiveAt"] == old
 
 
+def run_sliding_session_and_avatar_display(service):
+    """不改操作系统时钟，以数据库到期点模拟续期、到期和跨设备外观。"""
+    username, password = "recovery_writer", "4321"
+    # 重用之前完整注册并找回过密码的账户，覆盖旧库迁移后的会话路径。
+    # 两个令牌来自独立登录，不能用一个令牌模拟另一设备的设置保留。
+    first, second = (service.request("login", username=username, password=password)["token"]
+                     for _ in range(2))
+    database = service.root / "accounts.sqlite3"
+    # 存储层只保留摘要，从令牌算出同一标识，才能准确修改单一设备的夹具行。
+    first_digest = hashlib.sha256(first.encode()).hexdigest()
+    now = int(time.time())
+    idle_limit = 30 * 86400
+    days = [now - 6 * 86400 + offset * 86400 for offset in range(8)]
+
+    # 只修改第一个设备的过期时间；第二个设备留作独立会话和持久化验证。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (now + 30, first_digest))
+    # 新进程恢复时实际调用 profile，隐含参数不应要求改用新版请求名。
+    profile = service.request("profile", token=first)
+    # 未设置过外观的账号在任一设备上都应采用隐藏、矩形。
+    assert profile["avatarPlacement"] == 0 and profile["avatarCircular"] is False
+    with sqlite3.connect(database) as connection:
+        expires, = connection.execute("SELECT expires FROM session WHERE digest=?",
+                                      (first_digest,)).fetchone()
+        assert now + idle_limit <= expires <= int(time.time()) + idle_limit
+        # 在下一个认证请求前移回临近到期，避免启动续期掩盖运行期续期的回归。
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (now + 30, first_digest))
+    # 常规创作统计请求代表运行期后台心跳，不依赖用户再次输入密码。
+    week = service.request("activity_week", token=first, dayBoundaries=days)
+    with sqlite3.connect(database) as connection:
+        expires, = connection.execute("SELECT expires FROM session WHERE digest=?",
+                                      (first_digest,)).fetchone()
+        # 使用和续期同一请求回传的服务端时钟，避免在整秒边界产生偶发差异。
+        assert week["serverNow"] + idle_limit == expires
+
+    # 匿名不能写偏好。合法会话也不能持久化空变更或非协议值。
+    assert service.request("set_avatar_display", avatarPlacement=4)["error"] == "unauthorized"
+    for invalid in ({}, {"avatarPlacement": 5}, {"avatarCircular": "false"}):
+        assert service.request("set_avatar_display", token=first, **invalid)["error"] == "invalid_avatar"
+    # 变化确认和远程读取都用同一个位置编号，避免枚举序号在协议中漂移。
+    assert service.request("set_avatar_display", token=first, avatarPlacement=4)["avatarPlacement"] == 4
+    # 另一设备仅修改形状，必须保留先前的布局；轮询也应返回完整外观。
+    updated = service.request("set_avatar_display", token=second, avatarCircular=True)
+    assert updated["avatarPlacement"] == 4 and updated["avatarCircular"] is True
+    week = service.request("activity_week", token=first, dayBoundaries=days)
+    assert week["avatarPlacement"] == 4 and week["avatarCircular"] is True
+    # 客户端可主动保存隐藏和矩形；零与 false 都是有效值。
+    hidden = service.request("set_avatar_display", token=first, avatarPlacement=0, avatarCircular=False)
+    assert hidden["avatarPlacement"] == 0 and hidden["avatarCircular"] is False
+    service.request("set_avatar_display", token=first, avatarPlacement=2, avatarCircular=True)
+    other = service.request("login", username="writer_1", password="1111")["token"]
+    # 同一服务上的另一个创作者看不到前者选择的形状及位置。
+    other_profile = service.request("profile", token=other)
+    assert other_profile["avatarPlacement"] == 0 and other_profile["avatarCircular"] is False
+
+    # 正好到期时拒绝续期。在服务重启后，未过期的另一个令牌仍可使用。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (int(time.time()), first_digest))
+    assert service.request("profile", token=first)["error"] == "unauthorized"
+    service.stop()
+    service.start("创作者会话回归")
+    profile = service.request("profile", token=second)
+    assert profile["username"] == username and profile["avatarPlacement"] == 2
+    assert profile["avatarCircular"] is True
+    assert service.request("profile", token=first)["error"] == "unauthorized"
+    # 显式退出撤销设备凭据，与正常关闭客户端后继续有效的语义不同。
+    # 旧协作测试保持独立，账户请求只能在专用路径上使用。
+    service.request("logout", token=second)
+    assert service.request("profile", token=second)["error"] == "unauthorized"
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -730,6 +809,7 @@ def main():
                 run_password_recovery(service)
                 run_password_change(service)
                 run_offline_creation(service)
+                run_sliding_session_and_avatar_display(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()

@@ -292,6 +292,10 @@ nlohmann::json profileResponse(const AccountProfile& profile)
     auto result        = avatarPage(profile.m_avatarBase64, 0, hash);
     result["username"] = profile.m_username;
     result["email"]    = profile.m_email;
+    // 两个小字段随资料和头像提交回执返回，后续图像续页沿用原协议。
+    // 缺省外观储存在账户行，不由客户端推断服务端是否曾设置过。
+    result["avatarPlacement"] = profile.m_avatarDisplay.m_placement;
+    result["avatarCircular"]  = profile.m_avatarDisplay.m_circular;
     return result;
 }
 
@@ -303,7 +307,7 @@ nlohmann::json sessionResponse(std::string_view token,
                                std::string_view username)
 {
     return { { "token", token },
-             { "expiresInSeconds", 30 * 86400 },
+             { "expiresInSeconds", SESSION_IDLE_SECONDS },
              { "username", username } };
 }
 
@@ -655,6 +659,37 @@ private:
         return { { "passwordReset", true }, { "username", username } };
     }
 
+    /// @brief 保存当前账号的一项或多项外观偏好，并返回服务端的最终值。
+    /// @details 严格限制取值，不允许用客户端提供的身份选择写入行。
+    /// @param input 写入报文，只提交实际点击的属性。
+    /// @param user 会话解析出的账户主键。
+    /// @return 保存成功后的完整显示快照，或统一的账户协议错误。
+    nlohmann::json updateAvatarDisplay(const nlohmann::json& input,
+                                       std::int64_t          user)
+    {
+        // 使用 optional 区分禁用和未传，关闭头像显示也是持久化变更。
+        std::optional<int>  placement;
+        std::optional<bool> circular;
+        if ( const auto it = input.find("avatarPlacement");
+             it != input.end() ) {
+            const auto value = nonnegative(*it);
+            if ( value < 0 || value > 4 ) return error("invalid_avatar");
+            placement = static_cast<int>(value);
+        }
+        if ( const auto it = input.find("avatarCircular"); it != input.end() ) {
+            if ( !it->is_boolean() ) return error("invalid_avatar");
+            circular = it->get<bool>();
+        }
+        // 仅把实际提交的属性覆盖到当前账号，另一设备的其他属性不丢失。
+        if ( !placement && !circular ) return error("invalid_avatar");
+        if ( !m_store.setAvatarDisplay(user, placement, circular) )
+            return error("storage_error");
+        const auto display = m_store.avatarDisplay(user);
+        if ( !display ) return error("storage_error");
+        return { { "avatarPlacement", display->m_placement },
+                 { "avatarCircular", display->m_circular } };
+    }
+
     /// @brief 读取账户资料或续读同一快照的头像页。
     /// @param input 账号业务帧；续读要求明确的偏移和之前页的摘要。
     /// @param user 已认证会话解析出的实际账户，不能从消息提供其它账户。
@@ -854,6 +889,11 @@ private:
         // 给客户端一个服务端时钟锚点，离线电脑时钟过快的批次保留至可接纳时。
         // 补传基线使用 UTC，用户当前时区仅影响周报日期范围。
         response["serverNow"] = now;
+        // 已登录客户端本就周期获取统计，附带两个标量即可跟随其他设备修改。
+        if ( const auto display = m_store.avatarDisplay(user) ) {
+            response["avatarPlacement"] = display->m_placement;
+            response["avatarCircular"]  = display->m_circular;
+        }
         return response;
     }
 
@@ -901,8 +941,14 @@ private:
         if ( token.size() != 64 ) return error("unauthorized");
         // 用摘要尝试解析账户标识，令牌不进入存储层也不附在错误应答上。
         const auto tokenDigest = digest(token);
-        const auto user        = m_store.sessionUser(tokenDigest, now);
-        if ( !user ) return error("unauthorized");
+        // 资料读取立即续期。日常周报、补传和头像分片由存储层节流。
+        // 创建挑战与密码登录先于此处分派，未认证的报文不能刷新别人的会话。
+        const auto user =
+            m_store.sessionUser(tokenDigest, now, action == "profile");
+        // 数据库不可用与凭据已失效使用不同错误码，供客户端决定是否退出。
+        if ( !user ) return error(user.error());
+        if ( action == "set_avatar_display" )
+            return updateAvatarDisplay(input, *user);
         // 旧密码只允许修改当前已登录账号，邮件找回保留独立入口。
         if ( action == "change_password" )
             return changePassword(input, *user, now);

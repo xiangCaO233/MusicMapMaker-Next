@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,6 +13,14 @@ struct sqlite3;
 
 namespace MMM::Network::CollaborationServer
 {
+/// @brief 连续未使用会话的有效期限，账号请求会滚动延长此期限。
+inline constexpr std::int64_t SESSION_IDLE_SECONDS = 30 * 86400;
+
+/// @brief 已认证账户的头像展示偏好，默认隐藏工作区头像并采用矩形。
+struct AvatarDisplay {
+    int  m_placement = 0;      ///< @brief 0 表示隐藏，1 至 4 对应客户端四角。
+    bool m_circular  = false;  ///< @brief 真值表示圆形裁剪。
+};
 /// @brief 声明客户端平台的协议顺序；数据库保存该顺序对应的整数。
 inline constexpr std::array<std::string_view, 5> ACTIVITY_PLATFORMS{
     "Windows", "Linux", "macOS", "Android", "iOS"
@@ -46,6 +55,8 @@ struct AccountProfile {
     std::string m_email;
     /// @brief 有界的 PNG Base64 文本，空值表示使用占位头像。
     std::string m_avatarBase64;
+    /// @brief 布局与头像图像独立保存，供账号在各设备恢复。
+    AvatarDisplay m_avatarDisplay;
 };
 
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
@@ -87,9 +98,9 @@ public:
     [[nodiscard]] std::string_view changePassword(std::int64_t     user,
                                                   std::string_view current,
                                                   std::string_view replacement);
-    /// @brief 解析尚未过期的会话对应账户。
-    [[nodiscard]] std::optional<std::int64_t> sessionUser(
-        std::string_view digest, std::int64_t now) const;
+    /// @brief 验证会话，按使用时间续期并返回归属账号。
+    [[nodiscard]] std::expected<std::int64_t, std::string_view> sessionUser(
+        std::string_view digest, std::int64_t now, bool resume);
     /// @brief 吊销当前设备的会话。
     [[nodiscard]] bool revoke(std::string_view digest);
     /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
@@ -97,6 +108,13 @@ public:
         std::int64_t user) const;
     /// @brief 将服务端已校验的 Base64 PNG 按账户主键写入；空值删除头像。
     [[nodiscard]] bool setAvatar(std::int64_t user, std::string_view avatar);
+    /// @brief 只更新请求涉及的外观属性，保留其他设备已修改的字段。
+    [[nodiscard]] bool setAvatarDisplay(std::int64_t        user,
+                                        std::optional<int>  placement,
+                                        std::optional<bool> circular);
+    /// @brief 读取头像外观，周期同步无需加载图片。
+    [[nodiscard]] std::optional<AvatarDisplay> avatarDisplay(
+        std::int64_t user) const;
 
     /// @brief 在同一事务合并本批时段，并增量更新历史累计时间。
     /// @details 传输重试或同一个时段在多个平台出现不会抬高历史总量。

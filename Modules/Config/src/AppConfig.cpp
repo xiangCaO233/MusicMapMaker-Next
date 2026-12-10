@@ -52,10 +52,10 @@ struct AppConfig::State {
     mutable LayoutPresets m_layoutPresets;
     /// @brief 与桌面布局、项目快照分离的移动客户端标量状态。
     MobileWorkspaceSettings m_mobileWorkspace;
-    /// @brief 独立保存个人头像位置，不随谱面或预设切换。
+    /// @brief 当前账号确认的头像位置，只有 UI 线程读取。
     CreatorAvatarPlacement m_creatorAvatarPlacement =
         CreatorAvatarPlacement::Hidden;
-    /// @brief 只影响客户端裁剪样式，无需改变服务端保存的头像。
+    /// @brief 当前账号确认的裁剪样式，由会话发布。
     bool m_creatorAvatarCircular = false;
     /// @brief 仅由 UI 线程更新的账号名。后台借用前必须通过锁复制快照。
     std::string m_accountCreator;
@@ -247,19 +247,6 @@ CreatorAvatarPlacement AppConfig::creatorAvatarPlacement() const
     return m_state->m_creatorAvatarPlacement;
 }
 
-/// @brief 在 UI 选择边沿更新位置并排队保存不可变配置。
-/// @warning 无磁盘等待；只在确实切换位置时生成一次保存快照。
-void AppConfig::setCreatorAvatarPlacement(CreatorAvatarPlacement placement)
-{
-    {
-        // 位置与完整配置快照在同一锁下更新，后台不借用 UI 成员。
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if ( m_state->m_creatorAvatarPlacement == placement ) return;
-        m_state->m_creatorAvatarPlacement = placement;
-    }
-    queueConfigSnapshot(getDefaultConfigPath(), snapshotForSave());
-}
-
 /// @brief 读取账号页与独立头像窗共用的形状偏好。
 /// @warning 仅 UI 热路径读取，不与后台保存共用可变引用。
 bool AppConfig::creatorAvatarCircular() const
@@ -267,16 +254,13 @@ bool AppConfig::creatorAvatarCircular() const
     return m_state->m_creatorAvatarCircular;
 }
 
-/// @brief 更新显示形状，不改动当前账号或图片数据。
-/// @warning 用户点击边沿使用，与位置偏好共享后台快照队列。
-void AppConfig::setCreatorAvatarCircular(bool circular)
+/// @brief 同时应用一个账号的完整外观快照，退出时恢复初始显示。
+/// @warning 只在 UI 线程发布，两个字段不参与跨线程的全局配置保存。
+void AppConfig::setCreatorAvatarDisplay(CreatorAvatarPlacement placement,
+                                        bool                   circular)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if ( m_state->m_creatorAvatarCircular == circular ) return;
-        m_state->m_creatorAvatarCircular = circular;
-    }
-    queueConfigSnapshot(getDefaultConfigPath(), snapshotForSave());
+    m_state->m_creatorAvatarPlacement = placement;
+    m_state->m_creatorAvatarCircular  = circular;
 }
 
 /// @brief 将编辑器设置恢复到类型定义的默认值。
@@ -285,12 +269,11 @@ void AppConfig::reset()
 {
     // 整体替换保证新增字段自动采用 EditorConfig 的成员默认值。
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_state->m_editorConfig           = EditorConfig();
-    m_state->m_audioPresets           = AudioPresets();
-    m_state->m_layoutPresets          = LayoutPresets();
-    m_state->m_mobileWorkspace        = {};
-    m_state->m_creatorAvatarPlacement = CreatorAvatarPlacement::Hidden;
-    m_state->m_creatorAvatarCircular  = false;
+    m_state->m_editorConfig    = EditorConfig();
+    m_state->m_audioPresets    = AudioPresets();
+    m_state->m_layoutPresets   = LayoutPresets();
+    m_state->m_mobileWorkspace = {};
+    // 账号外观的生命周期由会话管理，不参与本机编辑器配置重置。
     setMcpEnabled(false);
 }
 
@@ -381,20 +364,6 @@ bool AppConfig::load(const std::filesystem::path& path)
         m_state->m_mobileWorkspace = {};
         if ( const auto mobile = j.find("mobileWorkspace"); mobile != j.end() )
             from_json(*mobile, m_state->m_mobileWorkspace);
-        // 缺失或越界的旧配置采用隐藏。先比较范围再取整数，避免截断无效值。
-        m_state->m_creatorAvatarPlacement = CreatorAvatarPlacement::Hidden;
-        if ( const auto placement = j.find("creatorAvatarPlacement");
-             placement != j.end() && placement->is_number_integer() &&
-             *placement >= static_cast<int>(CreatorAvatarPlacement::Hidden) &&
-             *placement <=
-                 static_cast<int>(CreatorAvatarPlacement::ToolbarBottom) )
-            m_state->m_creatorAvatarPlacement =
-                static_cast<CreatorAvatarPlacement>(placement->get<int>());
-        // 旧版本没有形状选择，只有显式布尔真值才启用圆形。
-        const auto circular              = j.find("creatorAvatarCircular");
-        m_state->m_creatorAvatarCircular = circular != j.end() &&
-                                           circular->is_boolean() &&
-                                           circular->get<bool>();
         // 升级时把现有全部键数布局收为默认项，不覆盖用户已有编辑结果。
         m_state->m_layoutPresets = LayoutPresets();
 
@@ -494,12 +463,8 @@ nlohmann::json AppConfig::snapshotForSave() const
         j["layoutPresets"] = m_state->m_layoutPresets;
         auto presets       = m_state->m_audioPresets;
         captureAudioPreset(presets.current(), m_state->m_editorConfig.settings);
-        j["audioPresets"]    = presets;
-        j["mobileWorkspace"] = m_state->m_mobileWorkspace;
-        // 只保存本机位置；头像纹理和账号资料不进入配置。
-        j["creatorAvatarPlacement"] =
-            static_cast<int>(m_state->m_creatorAvatarPlacement);
-        j["creatorAvatarCircular"]      = m_state->m_creatorAvatarCircular;
+        j["audioPresets"]               = presets;
+        j["mobileWorkspace"]            = m_state->m_mobileWorkspace;
         j["collaborationParticipantId"] = m_collaborationParticipantId;
         // 只保存开关。实际绑定端口由运行时发布。
         j["mcpEnabled"] = mcpEnabled();

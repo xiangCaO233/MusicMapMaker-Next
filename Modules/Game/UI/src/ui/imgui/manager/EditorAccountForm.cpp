@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <optional>
 
 namespace MMM::UI
 {
@@ -91,13 +92,13 @@ float buttonWidth(const char* label)
            ImGui::GetStyle().FramePadding.x * 2.0F;
 }
 
-/// @brief 在头像说明下方绘制本机互斥位置选项。
-/// @details 只保存枚举值，所有按钮共享唯一选中项。切换位置不需要重新上传头像。
+/// @brief 在头像说明下方绘制账号互斥位置选项。
+/// @details 配置由账号拥有。单击仅返回新选择，待网络确认后才改变选中项。
 /// 隐藏仅影响工作区两侧，账号页仍显示同一份可上传的预览。
-/// 左侧和右侧栏位读取此客户端配置，账号退出时不清除位置偏好。
+/// 工作区只使用当前账号的确认值，退出后不会显示其他账号的偏好。
 /// 使用本地化宽度决定布局，文字缩放后也能到达最后的隐藏选项。
-/// @warning 热路径只测量五个短标签，实际点击边沿才请求配置写盘。
-void drawAvatarPlacement()
+/// @warning 热路径只测量五个短标签，只在点击不同项时返回操作。
+std::optional<Config::CreatorAvatarPlacement> drawAvatarPlacement()
 {
     using Placement    = Config::CreatorAvatarPlacement;
     auto&      config  = Config::AppConfig::instance();
@@ -133,6 +134,9 @@ void drawAvatarPlacement()
     const auto itemWidth = std::min(available, maxWidth);
     // 宽栏只移动整行开头，同行控件继续由 ImGui 自动推进。
     if ( fitsRow ) centerItem(rowWidth);
+    // 只有绘制完成才能返回动作，行内按钮无需知道账号地址或令牌。
+    // 使用单个可选值描述点击，不改变尚未获服务端确认的选中样式。
+    std::optional<Placement> selected;
     for ( std::size_t index = 0; index < labels.size(); ++index ) {
         // 竖排的起点按每行重算，不继承上一项所在位置。
         if ( !fitsRow ) centerItem(itemWidth);
@@ -140,19 +144,21 @@ void drawAvatarPlacement()
         // 统一按钮内部保持同样的键盘导航与主题反馈，选中只改变配色。
         if ( FeedbackSelectableButton(labels[index],
                                       current == placements[index],
-                                      { itemWidth, 0.0F }) )
-            config.setCreatorAvatarPlacement(placements[index]);
-        // 重复点击也调用配置入口，但相同值不会排入后台保存队列。
+                                      { itemWidth, 0.0F }) &&
+             current != placements[index] )
+            selected = placements[index];
+        // 重复点击当前选项无需请求服务端。
         if ( fitsRow && index + 1 < labels.size() ) ImGui::SameLine();
     }
     // 最后一项后保留正常换行，后续资料字段仍使用卡片原左边距。
+    return selected;
 }
 
 /// @brief 绘制两个互斥的头像形状，详情预览和独立头像窗共用此偏好。
 /// @details 形状与展示位置互相独立，即使隐藏工作区头像也可预览。
 /// 上传决定图片裁切范围，此处仅控制最终绘制所用的轮廓。
-/// @warning 每帧只测量固定标签，点击才会更新配置。
-void drawAvatarShape()
+/// @warning 每帧只测量固定标签，选择变更时才交给会话处理。
+std::optional<bool> drawAvatarShape()
 {
     const auto* heading = TR_CACHE("ui.creator.avatar.shape").data();
     centerItem(ImGui::CalcTextSize(heading).x);
@@ -167,18 +173,22 @@ void drawAvatarShape()
     const float rowWidth   = 2.0F * width + ImGui::GetStyle().ItemSpacing.x;
     const bool  horizontal = rowWidth <= available;
     auto&       config     = Config::AppConfig::instance();
-    // 直接借用本机偏好，旧配置默认矩形，重开设置保留已保存的选项。
+    // 直接借用当前账号确认值，旧账号默认矩形。
     const auto circular = config.creatorAvatarCircular();
     if ( horizontal ) centerItem(rowWidth);
+    // 可选类型区分选择矩形与没有选择，两个状态不可用同一个假值表达。
+    std::optional<bool> selected;
     // 固定顺序使矩形在前，单一布尔值保证两种选中外观互斥。
     for ( bool circle : { false, true } ) {
         if ( !horizontal ) centerItem(width);
         if ( FeedbackSelectableButton(
-                 labels[circle], circular == circle, { width, 0.0F }) )
-            config.setCreatorAvatarCircular(circle);
-        // 用户点击只更新选中值，相同选择由配置层短路，不重复保存。
+                 labels[circle], circular == circle, { width, 0.0F }) &&
+             circular != circle )
+            selected = circle;
+        // 只提交新选择，确认后的外观还会供其他设备读取。
         if ( horizontal && !circle ) ImGui::SameLine();
     }
+    return selected;
 }
 }  // namespace
 
@@ -227,10 +237,19 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     ImGui::PopTextWrapPos();
     // 位置选择紧随上传说明；移除图片的入口属于已有头像的可选动作。
     ImGui::Spacing();
-    drawAvatarPlacement();
+    if ( const auto selected = drawAvatarPlacement() ) {
+        // 布局使用固定协议编号，翻译变化不会写入其他位置。
+        m_avatarPlacement = static_cast<int>(*selected);
+        action            = Action::AvatarPlacement;
+    }
     // 两组操作分行，隐藏选项仍只负责头像出现在哪一处。
     ImGui::Spacing();
-    drawAvatarShape();
+    if ( const auto selected = drawAvatarShape() ) {
+        // 只提交形状字段，另一个客户端保存的位置由服务端保留。
+        // 未选中旧值时没有动作，保持请求槽可供其他账号命令使用。
+        m_avatarCircular = *selected;
+        action           = Action::AvatarShape;
+    }
     if ( profile.m_hasAvatar ) {
         // 远端状态决定能否删除，GPU 预览延迟不影响已存在图片的操作。
         centerItem(avatarButtonWidth);

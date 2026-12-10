@@ -142,6 +142,8 @@ add_library(
   # 表单只产生动作，账号设置和统计窗口由同一个认证会话处理。
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
+  # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
+  src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
   # 本地持久化出站箱与账号表单分开，网络会话结束后仍保留待传区间。
   src/ui/imgui/manager/EditorActivityOutbox.cpp
@@ -393,8 +395,8 @@ target_link_libraries(UI PRIVATE 3rd_miniz)
 
 # Windows 系统文件管理器调用 ShellExecuteW，需要显式链接 Shell32。
 if(WIN32)
-  # 分离期间通过 WDDM 性能计数器观察 GPU，引擎支持由系统动态判断。
-  target_link_libraries(UI PRIVATE shell32 pdh)
+  # 分离期间通过 WDDM 性能计数器观察 GPU，引擎支持由系统动态判断。 Windows 上用 DPAPI 将持久会话绑定到当前系统用户。
+  target_link_libraries(UI PRIVATE shell32 pdh crypt32)
 endif()
 
 # cmake-format: off

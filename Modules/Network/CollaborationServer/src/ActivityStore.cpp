@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS account (
     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
     email TEXT NOT NULL COLLATE NOCASE UNIQUE,
     password_hash TEXT NOT NULL DEFAULT '',
-    avatar_base64 TEXT NOT NULL DEFAULT ''
+    avatar_base64 TEXT NOT NULL DEFAULT '',
+    avatar_placement INTEGER NOT NULL DEFAULT 0 CHECK(avatar_placement BETWEEN 0 AND 4),
+    avatar_circular INTEGER NOT NULL DEFAULT 0 CHECK(avatar_circular IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS challenge (
     id TEXT PRIMARY KEY NOT NULL,
@@ -80,7 +82,7 @@ CREATE TABLE IF NOT EXISTS activity_milestones (
     platform_mask INTEGER NOT NULL CHECK(platform_mask BETWEEN 1 AND 31),
     total_seconds INTEGER NOT NULL DEFAULT 0
 );
-PRAGMA user_version=4;
+PRAGMA user_version=5;
 )sql";
 
 /// @brief 扩展已有库；空密码保留旧账户一次邮箱认证升级的能力。
@@ -108,6 +110,14 @@ PRAGMA user_version=3;
 constexpr auto MIGRATE_LIFETIME_ACTIVITY =
     "ALTER TABLE activity_milestones ADD COLUMN total_seconds INTEGER NOT NULL "
     "DEFAULT 0";
+
+/// @brief 模式五只新增用户外观，不重建账号、会话和活动表。
+/// @details 保持原会话的到期值；仍有效的令牌由下一次认证按新的闲置规则续期。
+constexpr auto MIGRATE_AVATAR_DISPLAY = R"sql(
+ALTER TABLE account ADD COLUMN avatar_placement INTEGER NOT NULL DEFAULT 0 CHECK(avatar_placement BETWEEN 0 AND 4);
+ALTER TABLE account ADD COLUMN avatar_circular INTEGER NOT NULL DEFAULT 0 CHECK(avatar_circular IN (0, 1));
+PRAGMA user_version=5;
+)sql";
 
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
 constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
@@ -445,8 +455,8 @@ bool ActivityStore::open(const char* path)
     }
     // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
     // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
-    if ( version == 4 ) return true;
-    if ( version < 0 || version > 4 ) return false;
+    if ( version == 5 ) return true;
+    if ( version < 0 || version > 5 ) return false;
     Transaction txn(db);
     if ( !txn ) return false;
     // 从版本一依次加列，但必须统一提交，备份恢复不会暴露中间版本。
@@ -457,8 +467,12 @@ bool ActivityStore::open(const char* path)
     // 历史分钟聚合只在迁移做一次，以后同一事务增量维护总量。
     // 新列从既有分钟桶聚合，不依赖旧客户端是否上传过缓存合计。
     // 版本标记和回填事务一并提交，恢复时不存在部分账号漏计的中间状态。
-    return execute(db, MIGRATE_LIFETIME_ACTIVITY) && backfillLifetime(db) &&
-           execute(db, "PRAGMA user_version=4") && txn.commit();
+    if ( version <= 3 &&
+         (!execute(db, MIGRATE_LIFETIME_ACTIVITY) || !backfillLifetime(db)) )
+        return false;
+    // v4 已维护历史总量，只附加账号外观。重算总量会扩大启动时的 SQLite 写事务。
+    // 新字段使用隐藏和矩形确保已存在账户的首次升级不意外改变工作区布局。
+    return execute(db, MIGRATE_AVATAR_DISPLAY) && txn.commit();
 }
 
 /// @brief 为注册、旧登录或密码重置预扣邮件额度并保存合格挑战。
@@ -678,7 +692,7 @@ std::string_view ActivityStore::verifyChallenge(
                  "INSERT INTO session(digest,account_id,expires) "
                  "SELECT ?,id,? FROM account WHERE username=? AND email=?",
                  sessionDigest,
-                 now + 30 * 86400,
+                 now + SESSION_IDLE_SECONDS,
                  row.string(1),
                  row.string(0)) ||
           sqlite3_changes(db) != 1) )
@@ -731,7 +745,7 @@ std::string_view ActivityStore::loginWithPassword(
                 "INSERT INTO session(digest,account_id,expires) VALUES(?,?,?)",
                 sessionDigest,
                 user,
-                now + 30 * 86400) ||
+                now + SESSION_IDLE_SECONDS) ||
          !txn.commit() )
         return "storage_error";
     // 认证和资料请求共用持久化姓名，客户端可以安全锁定署名。
@@ -796,20 +810,46 @@ std::string_view ActivityStore::changePassword(std::int64_t     user,
     return revoked && txn.commit() ? "" : "storage_error";
 }
 
-/// @details 客户端只能提交会话凭据；服务器从会话取实际统计归属。
+/// @brief 校验发来的凭据并在合理的粒度下延长闲置期限。
 /// @param digest 客户端会话凭据的摘要。
 /// @param now 服务端 UTC 秒，用于拒绝到期会话。
-/// @return 有效会话关联的账户主键；无法确认会话时返回空。
-std::optional<std::int64_t> ActivityStore::sessionUser(std::string_view digest,
-                                                       std::int64_t now) const
+/// @param resume 启动时的资料请求可立即续期，无需等到常规节流边界。
+/// @return 只有过期或已撤销的令牌返回 unauthorized，存储故障不要求重新登录。
+std::expected<std::int64_t, std::string_view> ActivityStore::sessionUser(
+    std::string_view digest, std::int64_t now, bool resume)
 {
-    Statement stmt(m_db.get(),
-                   "SELECT account_id FROM session "
-                   "WHERE digest=? AND expires>?");
-    // 即使过期行尚未被邮件请求清理，它也不能用于读取或写入活动。
-    if ( !stmt.bind(digest, now) || stmt.step() != SQLITE_ROW )
-        return std::nullopt;
-    return stmt.number(0);
+    auto*        db      = m_db.get();
+    std::int64_t user    = 0;
+    std::int64_t expires = 0;
+    {
+        // 读取语句在续期写入前释放。该连接由账户工作线程串行调用，
+        // 无其它处理帧能在读写两条语句之间插入退出或改密。
+        Statement stmt(db,
+                       "SELECT account_id,expires FROM session WHERE digest=? "
+                       "AND expires>?");
+        if ( !stmt.bind(digest, now) ) return std::unexpected("storage_error");
+        // 无匹配行的正常结束和 SQLite 执行失败必须区分。
+        // 客户端收到执行失败仍保留凭据，以便稍后重试。
+        const auto result = stmt.step();
+        if ( result == SQLITE_DONE ) return std::unexpected("unauthorized");
+        if ( result != SQLITE_ROW ) return std::unexpected("storage_error");
+        user    = stmt.number(0);
+        expires = stmt.number(1);
+    }
+    // 正常在线周报约一分钟一次；同一分钟内的头像分片和补传不重复写库。
+    // 不更新已过期行，避免从检查到写入期间被撤销的会话重新生效。
+    if ( expires < now + SESSION_IDLE_SECONDS &&
+         (resume || expires <= now + SESSION_IDLE_SECONDS - 60) ) {
+        if ( !write(db,
+                    "UPDATE session SET expires=? WHERE digest=? AND expires>?",
+                    now + SESSION_IDLE_SECONDS,
+                    digest,
+                    now) )
+            return std::unexpected("storage_error");
+        // 写入由摘要和仍有效的到期条件共同限定，无法续期即不允许本次访问。
+        if ( sqlite3_changes(db) != 1 ) return std::unexpected("unauthorized");
+    }
+    return user;
 }
 
 /// @brief 按摘要撤销指定设备会话。
@@ -828,13 +868,16 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
 {
     Statement row(
         m_db.get(),
-        "SELECT username,email,avatar_base64 FROM account WHERE id=?");
+        "SELECT username,email,avatar_base64,avatar_placement,avatar_circular "
+        "FROM account WHERE id=?");
     if ( !row.bind(user) || row.step() != SQLITE_ROW ) return std::nullopt;
     // 返回独立文本，确保 SQLite 释放本语句后仍可序列化应答。
     // 用户资料体积由上传上限限定。复制三个字段后即可释放本次查询。
     return AccountProfile{ std::string(row.string(0)),
                            std::string(row.string(1)),
-                           std::string(row.string(2)) };
+                           std::string(row.string(2)),
+                           { static_cast<int>(row.number(3)),
+                             row.number(4) != 0 } };
 }
 
 /// @brief 更新会话对应账户的头像文本，在单语句中完成替换。
@@ -849,6 +892,47 @@ bool ActivityStore::setAvatar(std::int64_t user, std::string_view avatar)
     return write(db,
                  "UPDATE account SET avatar_base64=? WHERE id=?",
                  avatar,
+                 user) &&
+           sqlite3_changes(db) == 1;
+}
+
+/// @brief 只读取外观标量，周期查询时不复制 Base64 图像。
+/// @param user 由有效会话解析的账户编号，不接受客户端自由指定。
+/// @return 查询不到账户，或 SQLite 错误时为空。
+/// @details 与完整资料查询采用同一字段顺序，不携带邮箱、头像或其他身份。
+std::optional<AvatarDisplay> ActivityStore::avatarDisplay(
+    std::int64_t user) const
+{
+    Statement row(
+        m_db.get(),
+        "SELECT avatar_placement,avatar_circular FROM account WHERE id=?");
+    if ( !row.bind(user) || row.step() != SQLITE_ROW ) return std::nullopt;
+    return AvatarDisplay{ static_cast<int>(row.number(0)), row.number(1) != 0 };
+}
+
+/// @brief 原子保存请求涉及的属性，未提交的字段由数据库保留。
+/// @param user 已认证账户。
+/// @param placement 0 为隐藏，1 到 4 为四个靠边位置。空值保留旧位置。
+/// @param circular 有值时改变形状，假值表示矩形。空值保留旧形状。
+/// @return 只有目标账户的行存在且更新成功时为真。
+/// @details 只保留部分变更的意图，避免两个设备先读完整设置再覆盖对方。
+bool ActivityStore::setAvatarDisplay(std::int64_t        user,
+                                     std::optional<int>  placement,
+                                     std::optional<bool> circular)
+{
+    auto* db = m_db.get();
+    // 参数顺序在一次写中分别描述缺失、禁用和有效位置三个状态。
+    // 枚举范围和布尔取值也由表约束保护，迁移后的表具有相同约束。
+    // 分开携带是否提供和值，零位置和矩形都不会被当成字段缺失。
+    return write(db,
+                 "UPDATE account SET avatar_placement=CASE WHEN ? THEN ? ELSE "
+                 "avatar_placement END,"
+                 "avatar_circular=CASE WHEN ? THEN ? ELSE avatar_circular END "
+                 "WHERE id=?",
+                 placement.has_value(),
+                 placement.value_or(0),
+                 circular.has_value(),
+                 circular.value_or(false),
                  user) &&
            sqlite3_changes(db) == 1;
 }
