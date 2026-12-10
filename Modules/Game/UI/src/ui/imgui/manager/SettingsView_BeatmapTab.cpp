@@ -437,7 +437,7 @@ void SettingsView::drawBeatmapSettings()
 
     if ( auto* sec =
              addHeader(TR_CACHE("ui.settings.beatmap.info").data(), true) ) {
-        // 基本信息组编辑标题、艺术家、谱师、难度版本，并展示只读文件路径。
+        // 基本信息组编辑标题、艺术家、创作者、难度版本，并展示只读文件路径。
         // 各字符串保持原始用户文本，不在 UI 层进行裁剪、转义或大小写归一化。
         // 采用统一标签宽度，使所有文本输入和值展示共享对齐基线。
 
@@ -501,8 +501,9 @@ void SettingsView::drawBeatmapSettings()
         // 原生谱面保存专辑；不支持该字段的 IMD 保留展示而禁止编辑。
         DrawInput(
             TR_CACHE("ui.settings.beatmap.album").data(), meta.album, !isImd);
-        DrawInput(
-            TR_CACHE("ui.settings.beatmap.mapper").data(), meta.author, !isImd);
+        DrawInput(TR_CACHE("ui.settings.beatmap.creator").data(),
+                  meta.author,
+                  !isImd);
         DrawInput(
             TR_CACHE("ui.settings.beatmap.version").data(), meta.version, true);
         // 难度版本在 IMD 中仍允许编辑，因此显式传入 true。

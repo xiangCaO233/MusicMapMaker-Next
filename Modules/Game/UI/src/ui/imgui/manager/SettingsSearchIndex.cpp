@@ -25,7 +25,7 @@ constexpr std::array CATEGORY_KEYS{
     std::pair{ Event::SettingsTab::Editor, "ui.settings.editor" },
     std::pair{ Event::SettingsTab::Shortcut, "ui.settings.shortcut" },
     std::pair{ Event::SettingsTab::Debug, "ui.settings.debug" },
-    std::pair{ Event::SettingsTab::Account, "ui.settings.account" }
+    std::pair{ Event::SettingsTab::Account, "ui.settings.creator" }
 };
 /// @brief 目录中分类名与枚举的显式映射，与可见文本无关。
 constexpr std::array CATEGORY_NAMES{ "Software", "Collaboration", "Visual",

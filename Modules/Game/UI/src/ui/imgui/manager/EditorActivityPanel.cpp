@@ -8,6 +8,7 @@
 #include "config/AppConfig.h"
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
+#include "config/skin/translation/Translation.h"
 #include "event/ui/UISettingsTabEvent.h"
 #include "network/EditorActivityClient.h"
 #include "ui/UIManager.h"
@@ -234,18 +235,18 @@ const char* errorText(std::string_view error, bool chinese)
     if ( error == "mail_rate_limited" )
         return chinese ? "邮件请求过于频繁。" : "Too many email requests.";
     if ( error == "account_unavailable" )
-        return chinese ? "谱师名或邮箱不可用，请检查或登录。"
-                       : "Username or email unavailable.";
+        return chinese ? "创作者名称或邮箱不可用，请检查或登录。"
+                       : "Creator name or email unavailable.";
     if ( error == "invalid_account" )
-        return chinese ? "请检查谱师名和邮箱格式。"
-                       : "Check the username and email format.";
+        return chinese ? "请检查创作者名称和邮箱格式。"
+                       : "Check the creator name and email format.";
     // 密码和头像分别走认证与资料更新流程，失败时提示应修正的具体字段。
     if ( error == "invalid_password" )
         return chinese ? "密码至少需要 4 个字符。"
                        : "Use at least 4 characters.";
     if ( error == "invalid_credentials" )
-        return chinese ? "谱师名或密码不正确。"
-                       : "Incorrect mapper name or password.";
+        return chinese ? "创作者名称或密码不正确。"
+                       : "Incorrect creator name or password.";
     if ( error == "login_rate_limited" )
         return chinese ? "登录尝试过多，请稍后重试。"
                        : "Too many attempts. Please try again later.";
@@ -725,8 +726,9 @@ public:
                           &m_open,
                           ImGuiWindowFlags_NoDocking) ) {
             if ( m_token.empty() ) {
-                if ( FeedbackButton(zh ? "前往账号设置"
-                                       : "Open account settings") )
+                // 与设置分类共用创作者用语；本地化文本不参与路由身份判断。
+                if ( FeedbackButton(
+                         TR_CACHE("ui.creator.open_settings").data()) )
                     // 认证入口始终从账户设置处理；不会再走独立统计登录状态。
                     manager.openSettingsWindow(Event::SettingsTab::Account);
             } else {

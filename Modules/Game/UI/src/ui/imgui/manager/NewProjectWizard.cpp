@@ -420,7 +420,7 @@ void NewProjectWizard::renderStepHeader() const
     ImGui::Separator();
 }
 
-/// @brief 绘制项目标题、艺术家和谱师信息步骤。
+/// @brief 绘制项目标题、艺术家和创作者信息步骤。
 ///
 /// 标题变化会更新尚未手动编辑的目录名建议；其余元数据只写入本地表单缓冲，直到
 /// 最后一步提交才发布创建事件。
@@ -435,12 +435,12 @@ void NewProjectWizard::renderProjectInfoStep()
                                 sizeof(m_titleBuf)) ) {
         refreshFolderNameFromTitle();
     }
-    // 艺术家和谱师允许保留默认值或由用户覆盖。
+    // 艺术家和创作者允许保留默认值或由用户覆盖。
     renderLabeledInputText(TR("ui.settings.project.artist").data(),
                            "##NewProjectArtist",
                            m_artistBuf,
                            sizeof(m_artistBuf));
-    renderLabeledInputText(TR("ui.settings.project.mapper").data(),
+    renderLabeledInputText(TR("ui.settings.project.creator").data(),
                            "##NewProjectMapper",
                            m_mapperBuf,
                            sizeof(m_mapperBuf));
@@ -1033,7 +1033,7 @@ void NewProjectWizard::update(UIManager* sourceManager)
 /// @brief 重新初始化表单并请求下一帧打开向导模态。
 /// @param origin 唤出向导的用户入口，提交后随项目创建流程传递。
 ///
-/// 每次打开都丢弃上次未提交内容，使用最新软件设置生成默认谱师和父目录。
+/// 每次打开都丢弃上次未提交内容，使用最新软件设置生成默认创作者和父目录。
 void NewProjectWizard::open(Event::ProjectOpenOrigin origin)
 {
     // 入口必须先于 opened 事件冻结，后续表单提交不能按当前焦点重新猜测来源。
@@ -1088,7 +1088,7 @@ void NewProjectWizard::reset()
     copyToBuffer(m_mapperBuf,
                  sizeof(m_mapperBuf),
                  defaultCreator.empty() ? "Unknown" : defaultCreator);
-    // 标题、艺术家、谱师准备完成后派生初始目录名。
+    // 标题、艺术家、创作者准备完成后派生初始目录名。
     refreshFolderNameFromTitle();
     // 清除上一轮可恢复错误和弹窗防穿透状态。
     m_locationErrorText.clear();

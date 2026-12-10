@@ -75,7 +75,7 @@ const char* getCategoryShortLabel(Event::SettingsTab tab)
     case Event::SettingsTab::Debug:
         return TR_CACHE("ui.settings.debug.short").data();
     case Event::SettingsTab::Account:
-        return TR_CACHE("ui.settings.account.short").data();
+        return TR_CACHE("ui.settings.creator.short").data();
     }
     // 为未来未知枚举保留安全回退，测量结果自然为零宽。
     return "";
@@ -311,7 +311,7 @@ float measureSettingsTabLabelWidth(Event::SettingsTab     tab,
             TR_CACHE("ui.settings.beatmap.artist").data(),
             TR_CACHE("ui.settings.beatmap.artist_unicode").data(),
             TR_CACHE("ui.settings.beatmap.album").data(),
-            TR_CACHE("ui.settings.beatmap.mapper").data(),
+            TR_CACHE("ui.settings.beatmap.creator").data(),
             TR_CACHE("ui.settings.beatmap.version").data(),
             TR_CACHE("ui.settings.beatmap.path").data(),
             TR_CACHE("ui.settings.beatmap.cover_type").data(),

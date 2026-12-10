@@ -556,8 +556,8 @@ private:
         changed |=
             FeedbackCheckbox(TR("ui.long_screenshot.mmm").data(), &m_showMmm);
         ImGui::BeginDisabled(m_author.empty());
-        // 没有谱师名时不生成空白页眉行；只保留可用于以后谱面的开关状态。
-        changed |= FeedbackCheckbox(TR("ui.long_screenshot.author").data(),
+        // 没有创作者名称时不生成空白页眉行；只保留可用于以后谱面的开关状态。
+        changed |= FeedbackCheckbox(TR("ui.long_screenshot.creator").data(),
                                     &m_showAuthor);
         ImGui::EndDisabled();
         return changed;

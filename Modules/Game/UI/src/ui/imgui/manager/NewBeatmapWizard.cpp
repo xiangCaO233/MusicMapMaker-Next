@@ -1549,7 +1549,7 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
     drawInput(TR("ui.settings.beatmap.artist_unicode").data(),
               m_artistUnicodeInput);
     drawInput(TR("ui.settings.beatmap.album").data(), m_albumInput);
-    drawInput(TR("ui.settings.beatmap.mapper").data(), m_authorInput);
+    drawInput(TR("ui.settings.beatmap.creator").data(), m_authorInput);
     drawInput(TR("ui.settings.beatmap.version").data(), m_versionInput);
 
     // 偏好区保存双精度 BPM，但 ImGui 控件临时使用 float。

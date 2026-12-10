@@ -1,6 +1,7 @@
 #include "EditorAccountForm.h"
 
 #include "EditorAccountAvatar.h"
+#include "config/skin/translation/Translation.h"
 #include "ui/utils/UIWidgetUtils.h"
 
 #include <imgui.h>
@@ -67,7 +68,7 @@ void drawHeading(const char* title)
 }
 
 /// @brief 绘制服务器已确认的账号资料和头像操作。
-/// @details 此区域不保存认证凭据；在资料请求期间允许使用已知谱师名绘制。
+/// @details 此区域不保存认证凭据；在资料请求期间允许使用已知创作者名称绘制。
 /// @param zh 是否显示简体中文。
 /// @param profile 当前会话的资料视图；头像状态由服务端成功响应确认。
 /// @param avatar 仅借用已经准备好的头像预览资源。
@@ -77,11 +78,11 @@ EditorAccountForm::Action drawProfile(bool zh, EditorAccountProfileView profile,
                                       EditorAccountAvatar& avatar)
 {
     using Action = EditorAccountForm::Action;
-    drawHeading(text(zh, "谱师账号", "Mapper account"));
+    drawHeading(TR_CACHE("ui.creator.account").data());
     // 头像尺寸取当前字体行高的倍数，使放大皮肤和窄屏保留同样的相对密度。
     avatar.draw(ImGui::GetFrameHeightWithSpacing() * 3.0F);
     ImGui::SameLine();
-    // 谱师名和邮箱用 TextUnformatted，避免将用户提供的百分号解释为格式串。
+    // 创作者名称和邮箱用 TextUnformatted，避免将用户提供的百分号解释为格式串。
     ImGui::BeginGroup();
     // 资料列只占头像右侧的剩余空间，长用户名和邮箱在窄设置页也能完整阅读。
     ImGui::PushTextWrapPos();
@@ -206,11 +207,12 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(
     // 每套表单有独立 ImGui 输入状态，切换后不沿用上一页选区或活动输入控件。
     // 输入框仍使用原字段标识，调整尺寸不改变键盘导航或掩码行为。
     ImGui::PushID(static_cast<int>(m_page));
-    drawHeading(login ? text(zh, "谱师登录", "Sign in")
+    // 账户状态的标题与字段都从目录读取，设置页和自定义语言可统一身份用语。
+    drawHeading(login ? TR_CACHE("ui.creator.login").data()
                       : (registering
-                             ? text(zh, "注册谱师", "Create mapper account")
+                             ? TR_CACHE("ui.creator.register").data()
                              : text(zh, "为旧账号设置密码", "Set password")));
-    ImGui::TextUnformatted(text(zh, "谱师", "Mapper name"));
+    ImGui::TextUnformatted(TR_CACHE("ui.creator.name").data());
     ImGui::SetNextItemWidth(-1.0F);
     // 服务端挑战绑定了发送时的账号，名字有修改就不能提交此前的邮件。
     if ( ImGui::InputText(
@@ -219,7 +221,7 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(
     ImGui::Spacing();
 
     auto action = Action::None;
-    // 已有密码的账号只凭谱师名和密码登录，避免把邮箱作为常规登录条件。
+    // 已有密码的账号只凭创作者名称和密码登录，避免把邮箱作为常规登录条件。
     if ( !login ) {
         ImGui::TextUnformatted(text(zh, "邮箱", "Email"));
         const auto* button = text(zh, "发送验证码", "Send code");
@@ -285,9 +287,13 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(
         m_password.size(),
         ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue |
             ImGuiInputTextFlags_NoUndoRedo);
-    if ( !login )
+    if ( login ) {
+        // 说明账号身份仅提供新建草稿的默认署名，创建者仍可编辑该字段。
+        ImGui::TextWrapped("%s", TR_CACHE("ui.creator.login.hint").data());
+    } else {
         ImGui::TextDisabled("%s",
                             text(zh, "至少 4 个字符", "At least 4 characters"));
+    }
     // 控件限制数字和长度，提交时检查是否已经填满六位，保留开头的零。
     const std::string_view codeText(m_code.data());
     const bool ready = m_username.front() != '\0' &&
@@ -387,7 +393,7 @@ bool EditorAccountForm::isRegistering() const
     return m_page == Page::Register;
 }
 
-/// @brief 返回本帧可提交的谱师名；表单字段始终以零字符结尾。
+/// @brief 返回本帧可提交的创作者名称；表单字段始终以零字符结尾。
 /// @return 借用成员缓冲，只可在 UI 线程同步使用。
 const char* EditorAccountForm::username() const
 {

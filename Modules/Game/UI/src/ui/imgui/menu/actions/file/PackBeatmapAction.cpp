@@ -794,7 +794,7 @@ PackageBeatmapInfo collectPackageBeatmapInfo(
     const bool preferProjectRoot = packageExtensionEquals(mapExtension, ".mmm");
     const auto& meta             = beatMap.m_baseMapMetadata;
     const auto  bank = allowMyO2Archive ? Bms::bmsProperty(beatMap.m_metadata,
-                                                          Bms::MYO2_KEYSOUND)
+                                                           Bms::MYO2_KEYSOUND)
                                         : std::string_view{};
     if ( !bank.empty() ) {
         // 音包只按谱面位置解释；包外路径无法加入本项目归档。
@@ -1639,8 +1639,8 @@ void PackBeatmapAction::renderPackageFileSelectionWindow(float dpiScale)
     // 移动外壳是否允许鼠标反馈是呈现能力，不用编译宏猜测当前设备。
     const bool touchBms = !workspaceAllowsHoverFeedback() &&
                           m_package.selectedFileType == PackageFileType::BmsZip;
-    bool requestOutputPicker = false;
-    bool closePopup          = false;
+    bool       requestOutputPicker = false;
+    bool       closePopup          = false;
     {
         ExportTouchLayout              touchLayout(dpiScale, touchBms);
         Utils::CenteredModalPopupScope popupStyle(dpiScale);
@@ -2318,7 +2318,7 @@ bool PackBeatmapAction::preparePackageBeatmapMetadataEdits(
             edit.baseMeta.artist_unicode = edit.baseMeta.artist;
         }
         if ( edit.baseMeta.author.empty() ) {
-            // 制谱者回退项目 mapper，保持包列表可辨识。
+            // 创作者回退项目 mapper，保持包列表可辨识。
             edit.baseMeta.author = project->m_metadata.m_mapper;
         }
         if ( edit.baseMeta.version.empty() ||
@@ -2389,7 +2389,7 @@ PackBeatmapAction::collectPackageMetadataOverridesFromEdits()
 /// @warning UI 热路径：窗口可见时遍历待编辑谱面并绘制固定字段表。
 /// @note 确认只生成本次打包覆盖项，不直接修改源谱面文件。
 /// @details 每张谱面以相对路径作为折叠标题，并提供目标格式常用的标题、
-/// 艺术家、制谱者和版本字段；滚动区域始终为底部操作按钮保留空间。
+/// 艺术家、创作者和版本字段；滚动区域始终为底部操作按钮保留空间。
 void PackBeatmapAction::renderPackageBeatmapMetadataWindow(float dpiScale)
 {
     // 固定内部 ID 使标题调整不影响模态状态。
@@ -2489,8 +2489,11 @@ void PackBeatmapAction::renderPackageBeatmapMetadataWindow(float dpiScale)
                                 inputRow("ArtistOrg",
                                          "##ArtistUnicode",
                                          edit.artistUnicodeBuffer);
-                                inputRow(
-                                    "Creator", "##Creator", edit.creatorBuffer);
+                                // 标签沿用谱面设置，提交仍写入目标文件格式的作者字段。
+                                inputRow(TR_CACHE("ui.settings.beatmap.creator")
+                                             .data(),
+                                         "##Creator",
+                                         edit.creatorBuffer);
                                 inputRow(
                                     "Version", "##Version", edit.versionBuffer);
 
@@ -2582,10 +2585,10 @@ void PackBeatmapAction::rebuildPackageCandidateFiles()
     // 每轮使用独立令牌。下一次开启不能影响当前已取消任务对令牌的观察。
     m_candidateScanStop = std::stop_source{};
     m_candidateScan     = files->enqueue(scanPackageCandidates,
-                                     snapshot->m_details,
-                                     m_package.selectedFileType,
-                                     std::move(openBeatmaps),
-                                     m_candidateScanStop.get_token());
+                                         snapshot->m_details,
+                                         m_package.selectedFileType,
+                                         std::move(openBeatmaps),
+                                         m_candidateScanStop.get_token());
     // 文件池未接受提交时保留可关闭的空窗口，不等待不会完成的结果。
     if ( !m_candidateScan.valid() ) showStatusMessage("扫描项目文件失败");
 }
