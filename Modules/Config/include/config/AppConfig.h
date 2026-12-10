@@ -15,6 +15,7 @@ struct VisualConfig;
 struct AudioPresets;
 struct LayoutPresets;
 struct MobileWorkspaceSettings;
+enum class CreatorAvatarPlacement;
 
 /// @brief 全局应用配置管理器
 class AppConfig
@@ -43,6 +44,17 @@ public:
     void saveMobileWorkspaceSettings(const MobileWorkspaceSettings& value,
                                      const std::filesystem::path&   path = "");
 
+    /// @brief 从 UI 线程读取本机头像位置。
+    /// @warning 每帧调用，只读取稳定标量。
+    [[nodiscard]] CreatorAvatarPlacement creatorAvatarPlacement() const;
+    /// @brief 头像预览是否使用圆形裁剪，默认矩形。
+    /// @warning 只在 UI 线程读取，不产生新的纹理。
+    [[nodiscard]] bool creatorAvatarCircular() const;
+    /// @brief 发布服务端确认的当前账号头像位置和形状。
+    /// @warning 只在 UI 线程更新，不写本机全局设置。
+    void setCreatorAvatarDisplay(CreatorAvatarPlacement placement,
+                                 bool                   circular);
+
     /// @brief 获取视觉配置
     VisualConfig&       getVisualConfig();
     const VisualConfig& getVisualConfig() const;
@@ -50,6 +62,23 @@ public:
     /// @brief 获取编辑器设置
     EditorSettings&       getEditorSettings();
     const EditorSettings& getEditorSettings() const;
+
+    /// @brief 发布已登录谱师的账号名；传入空字符串恢复本地默认值。
+    /// @warning 仅由 UI 线程在登录状态变化时调用；不修改持久化设置。
+    void setAccountCreator(std::string username);
+
+    /// @brief 复制已登录的账号名，供后台创建项目或谱面时使用。
+    /// @warning 低频命令路径：获取独立身份锁，不在逐帧路径调用。
+    [[nodiscard]] std::string getAccountCreator() const;
+
+    /// @brief 借用已登录账号名，未登录时返回空字符串引用。
+    /// @warning 仅 UI 线程调用，不加锁；使用期限限于当前同步调用。
+    [[nodiscard]] const std::string& getAccountCreatorForUi() const noexcept;
+
+    /// @brief 借用 UI 当前生效的默认 Creator，已登录时优先使用账号名。
+    /// @warning UI 热路径：只借用已有字符串，不分配或等待后台线程。
+    [[nodiscard]] const std::string&
+    getEffectiveDefaultCreatorForUi() const noexcept;
 
     /// @brief 获取当前应用配置持久化的协作者稳定标识。
     /// @return 不随房间 PeerId 或重连变化的 128 位十六进制标识。

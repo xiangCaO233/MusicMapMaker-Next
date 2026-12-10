@@ -1050,7 +1050,15 @@ void SettingsView::drawSoftwareSettings()
             TR_CACHE("ui.settings.software.default_creator").data(),
             maxLabelW,
             [&](Clay_BoundingBox r, bool) {
-                // 固定缓冲在打开窗口时由持久化 Creator 初始化。
+                // 账号身份不进入本地编辑缓冲。退出后原有值仍可直接恢复编辑。
+                const auto& username =
+                    Config::AppConfig::instance().getAccountCreatorForUi();
+                if ( !username.empty() ) {
+                    // 账号名只作为展示文本。点击和焦点切换都不会触发设置保存。
+                    ImGui::TextUnformatted(username.c_str());
+                    return;
+                }
+                // 未登录时固定缓冲仍从持久化的本地 Creator 初始化。
                 ImGui::SetNextItemWidth(r.width);
                 if ( ImGui::InputTextWithHint(
                          "##DefaultCreator",

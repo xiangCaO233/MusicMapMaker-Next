@@ -15,6 +15,7 @@ namespace
 /// @details 软件光标行使用 editor 前缀，项目备份行使用 software 前缀。
 /// 因此行的所属分类必须来自目录身份，不能从标签翻译键推断。
 /// 这里的顺序仅用于读取目录分类名，不参与用户配置序列化。
+/// 账号页使用自己的分类名，查找时不会回落到软件设置的 Creator 条目。
 constexpr std::array CATEGORY_KEYS{
     std::pair{ Event::SettingsTab::Software, "ui.settings.software" },
     std::pair{ Event::SettingsTab::Collaboration, "ui.settings.collaboration" },
@@ -23,12 +24,13 @@ constexpr std::array CATEGORY_KEYS{
     std::pair{ Event::SettingsTab::Beatmap, "ui.settings.beatmap" },
     std::pair{ Event::SettingsTab::Editor, "ui.settings.editor" },
     std::pair{ Event::SettingsTab::Shortcut, "ui.settings.shortcut" },
-    std::pair{ Event::SettingsTab::Debug, "ui.settings.debug" }
+    std::pair{ Event::SettingsTab::Debug, "ui.settings.debug" },
+    std::pair{ Event::SettingsTab::Account, "ui.settings.creator" }
 };
 /// @brief 目录中分类名与枚举的显式映射，与可见文本无关。
 constexpr std::array CATEGORY_NAMES{ "Software", "Collaboration", "Visual",
                                      "Project",  "Beatmap",       "Editor",
-                                     "Shortcut", "Debug" };
+                                     "Shortcut", "Debug",         "Account" };
 
 /// @brief 只判断 ASCII 空白，避免逐字节 locale 转换破坏中文 UTF-8。
 /// @details 输入来自 UTF-8 文本框，非 ASCII 字节必须作为原文保留。

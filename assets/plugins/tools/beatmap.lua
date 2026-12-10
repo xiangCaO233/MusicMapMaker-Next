@@ -28,7 +28,7 @@ local editable = {
     { key = "artist", label = "艺术家" },
     { key = "artist_unicode", label = "Unicode 艺术家" },
     { key = "album", label = "专辑" },
-    { key = "author", label = "谱师/作者" },
+    { key = "author", label = "创作者" },
     { key = "version", label = "难度版本" },
 }
 

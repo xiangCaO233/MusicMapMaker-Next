@@ -2,6 +2,7 @@
 #include "common/LogicCommands.h"
 #include "config/EditorSettings.h"
 #include "ui/imgui/ShortcutUtils.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/layout/LayoutContext.h"
 // 音频结果导航属于独立输入域，不改变文本输入框自身的编辑行为。
 #include "ui/interaction/EditorInteraction.h"
@@ -1040,6 +1041,9 @@ std::optional<std::size_t> ProjectAudioToolView::activateItem(
     auto& item = m_items[activeIndex];
     // 提升到最高层后活动项暂时不受其他方块遮挡。
     if ( raiseToFront ) item.labelRect = item.rect;
+    // 统计选中绑定对象的真实改变，不采集倍率更新或项目重载时的刷新。
+    if ( m_selectedAudioResourceId != item.audioResourceId )
+        EditorActivity::record();
     m_selectedAudioResourceId = item.audioResourceId;
     m_selectedAudioLabel      = item.label;
     m_selectedAudioTrackType  = item.type;
@@ -2640,6 +2644,9 @@ void ProjectAudioToolView::update(UIManager* sourceManager)
         } else {
             // 点击空白先清除活动画笔资源，并立即保存选择变化。
             if ( !m_selectedAudioResourceId.empty() ) {
+                // 这是指针主动取消绑定的路径；专业模式切换自动清除时不采样。
+                if ( !m_selectedAudioResourceId.empty() )
+                    EditorActivity::record();
                 clearActiveItem();
                 persistWorkspace();
             }

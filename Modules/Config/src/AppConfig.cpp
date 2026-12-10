@@ -2,6 +2,7 @@
 #include "ConfigSnapshotWriter.h"
 #include "config/AppPaths.h"
 #include "config/AudioPresets.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/CreatorIdentity.h"
 #include "config/EditorConfig.h"
 #include "config/LayoutPresets.h"
@@ -51,6 +52,15 @@ struct AppConfig::State {
     mutable LayoutPresets m_layoutPresets;
     /// @brief 与桌面布局、项目快照分离的移动客户端标量状态。
     MobileWorkspaceSettings m_mobileWorkspace;
+    /// @brief 当前账号确认的头像位置，只有 UI 线程读取。
+    CreatorAvatarPlacement m_creatorAvatarPlacement =
+        CreatorAvatarPlacement::Hidden;
+    /// @brief 当前账号确认的裁剪样式，由会话发布。
+    bool m_creatorAvatarCircular = false;
+    /// @brief 仅由 UI 线程更新的账号名。后台借用前必须通过锁复制快照。
+    std::string m_accountCreator;
+    /// @brief 串行化账号状态变化与后台复制；与文件持久化锁独立。
+    mutable std::mutex m_accountCreatorMutex;
 };
 
 
@@ -124,6 +134,42 @@ const EditorSettings& AppConfig::getEditorSettings() const
     return m_state->m_editorConfig.settings;
 }
 
+/// @brief 发布服务端确认的完整谱师名，或在退出时清空运行时身份。
+/// @details 不跟随用户配置加载、项目恢复或配置保存。
+void AppConfig::setAccountCreator(std::string username)
+{
+    // 只有账号状态变化才触碰身份锁，后台保存配置不参与此同步关系。
+    const std::lock_guard lock(m_state->m_accountCreatorMutex);
+    m_state->m_accountCreator.swap(username);
+    // 旧字符串由入参在锁释放后销毁。
+}
+
+/// @brief 为工作线程提供独立的身份值，随后的登录状态切换不会改变它。
+/// @warning 低频复制入口。不可用于绘制或逐帧轮询。
+std::string AppConfig::getAccountCreator() const
+{
+    // 身份锁只保护内存字符串，调用者不会持锁执行后续磁盘或网络操作。
+    const std::lock_guard lock(m_state->m_accountCreatorMutex);
+    return m_state->m_accountCreator;
+}
+
+/// @brief UI 线程读取自己发布的运行时账号名。
+/// @warning 仅在 UI 线程同步借用，不转交给异步任务。
+const std::string& AppConfig::getAccountCreatorForUi() const noexcept
+{
+    return m_state->m_accountCreator;
+}
+
+/// @brief 选择当前账号名或持久化的本地 Creator。
+/// @warning UI 热路径：不加锁、复制或分配。
+const std::string& AppConfig::getEffectiveDefaultCreatorForUi() const noexcept
+{
+    const auto& account = getAccountCreatorForUi();
+    // 本地设置不被账号覆盖，因此退出无需恢复备份或写配置。
+    return account.empty() ? m_state->m_editorConfig.settings.defaultCreator
+                           : account;
+}
+
 /// @brief 读取包含用户倍率的界面缩放，隐藏完整配置定义。
 /// @warning UI 热路径：只进行稳定状态读取与标量乘法，不触发锁或所有权复制。
 float AppConfig::getUIScale() const
@@ -194,6 +240,29 @@ void AppConfig::saveMobileWorkspaceSettings(
                         snapshotForSave());
 }
 
+/// @brief 返回可供两侧工作区控件共享的头像位置。
+/// @warning 只在配置加载与界面交互所属的 UI 线程读取，不等待后台保存。
+CreatorAvatarPlacement AppConfig::creatorAvatarPlacement() const
+{
+    return m_state->m_creatorAvatarPlacement;
+}
+
+/// @brief 读取账号页与独立头像窗共用的形状偏好。
+/// @warning 仅 UI 热路径读取，不与后台保存共用可变引用。
+bool AppConfig::creatorAvatarCircular() const
+{
+    return m_state->m_creatorAvatarCircular;
+}
+
+/// @brief 同时应用一个账号的完整外观快照，退出时恢复初始显示。
+/// @warning 只在 UI 线程发布，两个字段不参与跨线程的全局配置保存。
+void AppConfig::setCreatorAvatarDisplay(CreatorAvatarPlacement placement,
+                                        bool                   circular)
+{
+    m_state->m_creatorAvatarPlacement = placement;
+    m_state->m_creatorAvatarCircular  = circular;
+}
+
 /// @brief 将编辑器设置恢复到类型定义的默认值。
 /// @warning 低频配置路径：获取互斥锁，只能在初始化或显式重置时调用。
 void AppConfig::reset()
@@ -204,6 +273,7 @@ void AppConfig::reset()
     m_state->m_audioPresets    = AudioPresets();
     m_state->m_layoutPresets   = LayoutPresets();
     m_state->m_mobileWorkspace = {};
+    // 账号外观的生命周期由会话管理，不参与本机编辑器配置重置。
     setMcpEnabled(false);
 }
 

@@ -18,6 +18,7 @@
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/Note.h"
 #include "mmm/project/Project.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -1021,10 +1022,11 @@ void renderOsuMetadataTextEditorPopup(float dpiScale)
 
         ImGui::SetNextItemWidth(-1.0f);
         // 允许 Tab 输入以便用户整理较长事件或自定义字段。
-        dynamicInputTextMultiline("##OsuMetadataTextBuffer",
-                                  state.textBuffer,
-                                  ImVec2(0.0f, 430.0f * dpiScale),
-                                  ImGuiInputTextFlags_AllowTabInput);
+        EditorActivity::editControl(
+            dynamicInputTextMultiline("##OsuMetadataTextBuffer",
+                                      state.textBuffer,
+                                      ImVec2(0.0f, 430.0f * dpiScale),
+                                      ImGuiInputTextFlags_AllowTabInput));
 
         if ( ::MMM::UI::FeedbackButton("完成##ApplyOsuMetadataText") ) {
             // 先解析到局部表，失败时弹窗和原属性都保持不变。
@@ -1305,10 +1307,13 @@ void renderMetadataJsonEditorPopup(float dpiScale)
 
         ImGui::SetNextItemWidth(-1.0f);
         // 允许 Tab 输入方便手工维护嵌套 JSON 缩进。
-        if ( dynamicInputTextMultiline("##MetadataJsonRawEditor",
-                                       state.m_document.text(),
-                                       ImVec2(0.0f, 220.0f * dpiScale),
-                                       ImGuiInputTextFlags_AllowTabInput) ) {
+        // 原始元数据可能暂时无法解析。文本修改先计为编辑，校验独立执行。
+        // 光标移动属于活跃的原始文本框，不需要先通过词法检查。
+        if ( EditorActivity::editControl(dynamicInputTextMultiline(
+                 "##MetadataJsonRawEditor",
+                 state.m_document.text(),
+                 ImVec2(0.0f, 220.0f * dpiScale),
+                 ImGuiInputTextFlags_AllowTabInput)) ) {
             // 文本编辑与后续完成按钮可能发生在同一帧，须先同步校验。
             state.m_document.acceptTextEdit();
             refreshMetadataJsonValidation(state);
@@ -1394,16 +1399,20 @@ void renderMetadataJsonEditorPopup(float dpiScale)
         ImGui::TextUnformatted("键:");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(130.0f * dpiScale);
-        ImGui::InputText("##MetadataJsonChildKey",
-                         state.childKeyBuffer.data(),
-                         state.childKeyBuffer.size());
+        // 键和值的草稿可跨帧编辑；确认之前不需要写入 JSON 才能计时。
+        // 两个字段分别读取自己的控件状态，避免把下一行输入归给键。
+        EditorActivity::editControl(
+            ImGui::InputText("##MetadataJsonChildKey",
+                             state.childKeyBuffer.data(),
+                             state.childKeyBuffer.size()));
         ImGui::SameLine();
         ImGui::TextUnformatted("值:");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(210.0f * dpiScale);
-        ImGui::InputText("##MetadataJsonChildValue",
-                         state.childValueBuffer.data(),
-                         state.childValueBuffer.size());
+        EditorActivity::editControl(
+            ImGui::InputText("##MetadataJsonChildValue",
+                             state.childValueBuffer.data(),
+                             state.childValueBuffer.size()));
         ImGui::SameLine();
         if ( ::MMM::UI::FeedbackButton("添加/覆盖##MetadataJsonChildAdd") ) {
             // 键名按原文使用，允许格式协议定义含空格或符号的键。
@@ -1467,6 +1476,8 @@ void renderMetadataJsonEditorPopup(float dpiScale)
 /// @param showWindow 窗口可见状态，标题栏关闭时写回 false。
 /// @warning UI 热路径：窗口可见时每帧执行，并持有会话递归互斥锁。
 /// @details 窗口按 OSU、Malody 和 RM 三种格式展示扩展元数据。文本或表格
+/// 编写草稿时的光标和有效字符输入从控件采集，而非根据快照变更推断。
+/// 后台导入与自动补默认值不制造操作记录。
 /// 修改通过逻辑命令标脏；共享基础字段另以 CmdUpdateBeatmapMetadata 更新。
 /// @note 文件系统保存由逻辑线程尾随处理，本函数不直接写谱面文件。
 /// @details 会话锁覆盖当前谱面共享指针和所有属性表引用，防止切换会话时
@@ -1812,11 +1823,12 @@ void renderMetadataEditorWindow(bool& showWindow)
                                 }
 
                                 ImGui::SetNextItemWidth(-1.0f);
-                                if ( ImGui::InputText(
-                                         (std::string("##val_osu_") + key)
-                                             .c_str(),
-                                         valBuf,
-                                         sizeof(valBuf)) ) {
+                                if ( EditorActivity::editControl(
+                                         ImGui::InputText(
+                                             (std::string("##val_osu_") + key)
+                                                 .c_str(),
+                                             valBuf,
+                                             sizeof(valBuf))) ) {
                                     // 文本变化立即写回属性表，保存由页签尾部统一请求。
                                     props[key]      = valBuf;
                                     osuPropsChanged = true;
@@ -1912,12 +1924,13 @@ void renderMetadataEditorWindow(bool& showWindow)
                                           valBuf);
 
                                 ImGui::SetNextItemWidth(-1.0f);
-                                if ( ImGui::InputText(
-                                         (std::string("##val_osu_custom_") +
-                                          key)
-                                             .c_str(),
-                                         valBuf,
-                                         sizeof(valBuf)) ) {
+                                if ( EditorActivity::editControl(
+                                         ImGui::InputText(
+                                             (std::string("##val_osu_custom_") +
+                                              key)
+                                                 .c_str(),
+                                             valBuf,
+                                             sizeof(valBuf))) ) {
                                     // 输入变化写回当前键并合并到本帧变更标志。
                                     props[key]      = valBuf;
                                     osuPropsChanged = true;
@@ -1947,8 +1960,8 @@ void renderMetadataEditorWindow(bool& showWindow)
                         static char newOsuKey[128] = "";
                         // 新键限制为 128 字节缓存，显示宽度按 DPI 缩放。
                         ImGui::SetNextItemWidth(200.0f * dpiScale);
-                        ImGui::InputText(
-                            "##new_osu_key", newOsuKey, sizeof(newOsuKey));
+                        EditorActivity::editControl(ImGui::InputText(
+                            "##new_osu_key", newOsuKey, sizeof(newOsuKey)));
 
                         ImGui::SameLine();
                         ImGui::Text("数值:");
@@ -1957,8 +1970,8 @@ void renderMetadataEditorWindow(bool& showWindow)
                         static char newOsuVal[256] = "";
                         // 新值提供稍宽输入区域，容量仍由固定数组约束。
                         ImGui::SetNextItemWidth(250.0f * dpiScale);
-                        ImGui::InputText(
-                            "##new_osu_val", newOsuVal, sizeof(newOsuVal));
+                        EditorActivity::editControl(ImGui::InputText(
+                            "##new_osu_val", newOsuVal, sizeof(newOsuVal)));
 
                         ImGui::SameLine();
                         if ( ::MMM::UI::FeedbackButton(
@@ -2150,11 +2163,12 @@ void renderMetadataEditorWindow(bool& showWindow)
                                 }
 
                                 ImGui::SetNextItemWidth(-1.0f);
-                                if ( ImGui::InputText(
-                                         (std::string("##val_mld_") + key)
-                                             .c_str(),
-                                         valBuf,
-                                         sizeof(valBuf)) ) {
+                                if ( EditorActivity::editControl(
+                                         ImGui::InputText(
+                                             (std::string("##val_mld_") + key)
+                                                 .c_str(),
+                                             valBuf,
+                                             sizeof(valBuf))) ) {
                                     // 文本变化立即写回当前属性表。
                                     props[key]         = valBuf;
                                     malodyPropsChanged = true;
@@ -2254,12 +2268,13 @@ void renderMetadataEditorWindow(bool& showWindow)
                                           valBuf);
 
                                 ImGui::SetNextItemWidth(-1.0f);
-                                if ( ImGui::InputText(
-                                         (std::string("##val_mld_custom_") +
-                                          key)
-                                             .c_str(),
-                                         valBuf,
-                                         sizeof(valBuf)) ) {
+                                if ( EditorActivity::editControl(
+                                         ImGui::InputText(
+                                             (std::string("##val_mld_custom_") +
+                                              key)
+                                                 .c_str(),
+                                             valBuf,
+                                             sizeof(valBuf))) ) {
                                     // 输入变化应用到当前格式属性表。
                                     props[key]         = valBuf;
                                     malodyPropsChanged = true;
@@ -2303,8 +2318,8 @@ void renderMetadataEditorWindow(bool& showWindow)
                         static char newMldKey[128] = "";
                         // 键名输入使用固定显示宽度和 128 字节容量。
                         ImGui::SetNextItemWidth(200.0f * dpiScale);
-                        ImGui::InputText(
-                            "##new_mld_key", newMldKey, sizeof(newMldKey));
+                        EditorActivity::editControl(ImGui::InputText(
+                            "##new_mld_key", newMldKey, sizeof(newMldKey)));
 
                         ImGui::SameLine();
                         ImGui::Text("数值:");
@@ -2313,8 +2328,8 @@ void renderMetadataEditorWindow(bool& showWindow)
                         static char newMldVal[256] = "";
                         // 初始值输入宽于键名，并保持在同一行。
                         ImGui::SetNextItemWidth(250.0f * dpiScale);
-                        ImGui::InputText(
-                            "##new_mld_val", newMldVal, sizeof(newMldVal));
+                        EditorActivity::editControl(ImGui::InputText(
+                            "##new_mld_val", newMldVal, sizeof(newMldVal)));
 
                         ImGui::SameLine();
                         if ( ::MMM::UI::FeedbackButton(
@@ -2460,12 +2475,13 @@ void renderMetadataEditorWindow(bool& showWindow)
                                 // 对齐。
                                 int valueInput = value;
                                 ImGui::SetNextItemWidth(-1.0f);
-                                if ( ImGui::InputInt(
-                                         (std::string("##val_rm_") + key)
-                                             .c_str(),
-                                         &valueInput,
-                                         1,
-                                         100) ) {
+                                if ( EditorActivity::editControl(
+                                         ImGui::InputInt(
+                                             (std::string("##val_rm_") + key)
+                                                 .c_str(),
+                                             &valueInput,
+                                             1,
+                                             100)) ) {
                                     // 任何编辑都将合法 int32 文本写回属性表。
                                     props[key] = std::to_string(
                                         static_cast<int32_t>(valueInput));
@@ -2714,13 +2730,15 @@ void renderSelectedSampleProperties(
 
     // 三个数值字段使用一致逻辑宽度并按 DPI 缩放。
     ImGui::SetNextItemWidth(180.0F * dpiScale);
-    ImGui::InputScalar(TR("ui.edit.sample_properties.bgm_lane").data(),
-                       ImGuiDataType_S32,
-                       &state.bgmLaneOneBased);
+    EditorActivity::editControl(
+        ImGui::InputScalar(TR("ui.edit.sample_properties.bgm_lane").data(),
+                           ImGuiDataType_S32,
+                           &state.bgmLaneOneBased));
     ImGui::SetNextItemWidth(180.0F * dpiScale);
-    ImGui::InputScalar(TR("ui.edit.sample_properties.offset_ms").data(),
-                       ImGuiDataType_S64,
-                       &state.offsetMs);
+    EditorActivity::editControl(
+        ImGui::InputScalar(TR("ui.edit.sample_properties.offset_ms").data(),
+                           ImGuiDataType_S64,
+                           &state.offsetMs));
     ImGui::SetNextItemWidth(180.0F * dpiScale);
     ::MMM::UI::FeedbackVolumeSlider(
         TR("ui.edit.sample_properties.volume").data(), &state.volume, 200);
@@ -2756,6 +2774,8 @@ void renderSelectedSampleProperties(
     ImGui::BeginDisabled(!editResult.m_sample || context.isPlaying);
     if ( FeedbackButton(TR("ui.edit.sample_properties.apply").data()) ) {
         // 命令按值携带用户表单，逻辑线程负责组件更新和撤销语义。
+        // 确认按钮提交已编辑过的草稿；这次操作直达引擎。
+        EditorActivity::record();
         engine.pushCommand(Logic::CmdUpdateAudioSampleProperties{
             .entity          = entity,
             .audioResourceId = state.audioResourceId,
@@ -2839,12 +2859,13 @@ void renderSelectedObjectTimestamp(
 
     // 双精度输入保留九位小数，步进仅用于按钮，不改变直接键入的任意有限值。
     ImGui::SetNextItemWidth(220.0F * dpiScale);
-    if ( ImGui::InputDouble(TR("ui.edit.object_timestamp.value").data(),
-                            &state.timestamp,
-                            0.001,
-                            0.1,
-                            "%.9f",
-                            ImGuiInputTextFlags_CharsScientific) ) {
+    if ( EditorActivity::editControl(
+             ImGui::InputDouble(TR("ui.edit.object_timestamp.value").data(),
+                                &state.timestamp,
+                                0.001,
+                                0.1,
+                                "%.9f",
+                                ImGuiInputTextFlags_CharsScientific)) ) {
         state.dirty = true;
     }
 
@@ -2862,6 +2883,9 @@ void renderSelectedObjectTimestamp(
     // 应用只排队稳定身份与数值，实际写入、派生缓存和撤销由逻辑线程处理。
     ImGui::BeginDisabled(!valid || context.isPlaying);
     if ( FeedbackButton(TR("ui.edit.sample_properties.apply").data()) ) {
+        // 手工时间戳和其他物件编辑共享同一活动时钟。
+        EditorActivity::record();
+        // 草稿填写与最终改变物件时间是两次独立操作，均复用本帧统计入口。
         engine.pushCommand(Logic::CmdUpdateObjectTimestamp{
             .entity    = state.entity,
             .kind      = state.kind,
@@ -3314,13 +3338,15 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                                   valBuf);
 
                                         ImGui::SetNextItemWidth(-1.0f);
-                                        if ( ImGui::InputText(
-                                                 fmt::format("##nm_osu_{}_{}",
-                                                             groupIdx,
-                                                             key)
-                                                     .c_str(),
-                                                 valBuf,
-                                                 sizeof(valBuf)) ) {
+                                        if ( EditorActivity::editControl(
+                                                 ImGui::InputText(
+                                                     fmt::format(
+                                                         "##nm_osu_{}_{}",
+                                                         groupIdx,
+                                                         key)
+                                                         .c_str(),
+                                                     valBuf,
+                                                     sizeof(valBuf))) ) {
                                             // 输入变化同步写回所有同指纹组实体。
                                             for ( auto e : group.entities ) {
                                                 // 实体来自当前锁内有效选择列表。
@@ -3384,11 +3410,11 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 auto& buf = inputBuffers[bufKey];
                                 // 键输入较窄，容量由 InputBuffer::key 决定。
                                 ImGui::SetNextItemWidth(150.0f * dpiScale);
-                                ImGui::InputText(
+                                EditorActivity::editControl(ImGui::InputText(
                                     fmt::format("##nmk_osu_{}", groupIdx)
                                         .c_str(),
                                     buf.key,
-                                    sizeof(buf.key));
+                                    sizeof(buf.key)));
                                 ImGui::SameLine();
                                 ImGui::TextUnformatted(
                                     TR("ui.edit.note_metadata.add_value")
@@ -3396,11 +3422,11 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 ImGui::SameLine();
                                 // 值输入提供更宽区域并保持同排布局。
                                 ImGui::SetNextItemWidth(200.0f * dpiScale);
-                                ImGui::InputText(
+                                EditorActivity::editControl(ImGui::InputText(
                                     fmt::format("##nmv_osu_{}", groupIdx)
                                         .c_str(),
                                     buf.val,
-                                    sizeof(buf.val));
+                                    sizeof(buf.val)));
                                 ImGui::SameLine();
                                 if ( ::MMM::UI::FeedbackButton(
                                          fmt::format("{}##nma_osu_{}",
@@ -3464,8 +3490,8 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 const auto&     refProps =
                                     (it !=
                                      firstNc.m_metadata.note_properties.end())
-                                            ? it->second
-                                            : emptyMap;
+                                        ? it->second
+                                        : emptyMap;
 
                                 // 操作列更宽，以容纳 JSON 与清除两个按钮。
                                 ImGuiTableFlags tableFlags =
@@ -3533,13 +3559,15 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                                   valBuf);
 
                                         ImGui::SetNextItemWidth(-1.0f);
-                                        if ( ImGui::InputText(
-                                                 fmt::format("##nm_mld_{}_{}",
-                                                             groupIdx,
-                                                             key)
-                                                     .c_str(),
-                                                 valBuf,
-                                                 sizeof(valBuf)) ) {
+                                        if ( EditorActivity::editControl(
+                                                 ImGui::InputText(
+                                                     fmt::format(
+                                                         "##nm_mld_{}_{}",
+                                                         groupIdx,
+                                                         key)
+                                                         .c_str(),
+                                                     valBuf,
+                                                     sizeof(valBuf))) ) {
                                             // 直接文本编辑不做 JSON
                                             // 校验，保留格式自由度。
                                             for ( auto e : group.entities ) {
@@ -3610,11 +3638,11 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 auto& buf = inputBuffers[bufKey];
                                 // 键名显示宽度按 DPI 缩放。
                                 ImGui::SetNextItemWidth(150.0f * dpiScale);
-                                ImGui::InputText(
+                                EditorActivity::editControl(ImGui::InputText(
                                     fmt::format("##nmk_mld_{}", groupIdx)
                                         .c_str(),
                                     buf.key,
-                                    sizeof(buf.key));
+                                    sizeof(buf.key)));
                                 ImGui::SameLine();
                                 ImGui::TextUnformatted(
                                     TR("ui.edit.note_metadata.add_value")
@@ -3622,11 +3650,11 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 ImGui::SameLine();
                                 // 初始值输入使用当前组独立缓存。
                                 ImGui::SetNextItemWidth(200.0f * dpiScale);
-                                ImGui::InputText(
+                                EditorActivity::editControl(ImGui::InputText(
                                     fmt::format("##nmv_mld_{}", groupIdx)
                                         .c_str(),
                                     buf.val,
-                                    sizeof(buf.val));
+                                    sizeof(buf.val)));
                                 ImGui::SameLine();
                                 if ( ::MMM::UI::FeedbackButton(
                                          fmt::format("{}##nma_mld_{}",
@@ -3687,8 +3715,8 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                 const auto&     refProps =
                                     (it !=
                                      firstNc.m_metadata.note_properties.end())
-                                            ? it->second
-                                            : emptyMap;
+                                        ? it->second
+                                        : emptyMap;
 
                                 // 单字段仍使用标准三列表格保持页面一致。
                                 ImGuiTableFlags tableFlags =
@@ -3761,13 +3789,15 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                     // 文本。
                                     int valueInput = value;
                                     ImGui::SetNextItemWidth(-1.0f);
-                                    if ( ImGui::InputInt(
-                                             fmt::format(
-                                                 "##nm_rm_{}_{}", groupIdx, key)
-                                                 .c_str(),
-                                             &valueInput,
-                                             1,
-                                             100) ) {
+                                    if ( EditorActivity::editControl(
+                                             ImGui::InputInt(
+                                                 fmt::format("##nm_rm_{}_{}",
+                                                             groupIdx,
+                                                             key)
+                                                     .c_str(),
+                                                 &valueInput,
+                                                 1,
+                                                 100)) ) {
                                         // 修改批量覆盖组内全部音符的
                                         // Parameter。
                                         for ( auto e : group.entities ) {

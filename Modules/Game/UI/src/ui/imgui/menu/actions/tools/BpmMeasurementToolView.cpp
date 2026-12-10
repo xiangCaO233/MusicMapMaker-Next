@@ -28,6 +28,7 @@
 #include "ui/imgui/audio/SpectrumTimeMapping.h"
 #include "ui/imgui/manager/NewBeatmapWizard.h"
 #include "ui/imgui/menu/actions/tools/BpmAutomaticMeasurementPolicy.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/layout/LayoutContext.h"
 #include "ui/utils/TimeFormatUtils.h"
@@ -1902,13 +1903,13 @@ void BpmMeasurementToolView::renderControlPanel(UIManager* sourceManager)
     ImGui::SeparatorText(TR("ui.tools.bpm_measure.params").data());
 
     float bpm = static_cast<float>(m_bpm);
-    if ( ::MMM::UI::FeedbackDragFloat(
+    if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
              TR("ui.tools.bpm_measure.bpm").data(),
              &bpm,
              0.01f,
              static_cast<float>(::MMM::MIN_NORMALIZED_BPM),
              static_cast<float>(::MMM::MAX_NORMALIZED_BPM),
-             "%.3f") ) {
+             "%.3f")) ) {
         // BPM 是主编辑量；拍长和允许的首拍负偏移需同步重算。
         m_bpm               = ::MMM::normalizeBpmValue(bpm);
         m_beatLengthSeconds = 60.0 / m_bpm;
@@ -1921,13 +1922,13 @@ void BpmMeasurementToolView::renderControlPanel(UIManager* sourceManager)
     constexpr double minBeatLength = 60.0 / ::MMM::MAX_NORMALIZED_BPM;
     constexpr double maxBeatLength = 60.0 / ::MMM::MIN_NORMALIZED_BPM;
     float            beatLength    = static_cast<float>(m_beatLengthSeconds);
-    if ( ::MMM::UI::FeedbackDragFloat(
+    if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
              TR("ui.tools.bpm_measure.beat_length").data(),
              &beatLength,
              0.0001f,
              static_cast<float>(minBeatLength),
              static_cast<float>(maxBeatLength),
-             "%.6f") ) {
+             "%.6f")) ) {
         // 编辑拍长时反向计算 BPM，最终仍写回统一的首段模型。
         m_beatLengthSeconds =
             std::clamp<double>(beatLength, minBeatLength, maxBeatLength);
@@ -1940,13 +1941,13 @@ void BpmMeasurementToolView::renderControlPanel(UIManager* sourceManager)
     // 允许首拍位于音频零点前一拍，支持带前导空白的节拍网格对齐。
     const double minFirstBeat = firstBeatMinSeconds(m_beatLengthSeconds);
     float        firstBeat    = static_cast<float>(m_firstBeatTime);
-    if ( ::MMM::UI::FeedbackDragFloat(
+    if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
              TR("ui.tools.bpm_measure.first_beat").data(),
              &firstBeat,
              0.001f,
              static_cast<float>(minFirstBeat),
              static_cast<float>(std::max(0.001, playbackCanvasDuration())),
-             "%.6f") ) {
+             "%.6f")) ) {
         // 首拍变化不改变 BPM，只更新段起点并重新规范化列表。
         m_firstBeatTime = clampFirstBeatTime(
             firstBeat, m_beatLengthSeconds, playbackCanvasDuration());
@@ -1954,13 +1955,13 @@ void BpmMeasurementToolView::renderControlPanel(UIManager* sourceManager)
     }
 
     float markerWidth = static_cast<float>(m_markerWidthMs);
-    if ( ::MMM::UI::FeedbackDragFloat(
+    if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
              TR("ui.tools.bpm_measure.marker_width").data(),
              &markerWidth,
              0.1f,
              4.0f,
              1000.0f,
-             "%.1f") ) {
+             "%.1f")) ) {
         // 标记宽度只影响视觉显示，走显示偏好的持久化分组。
         m_markerWidthMs = std::clamp<double>(markerWidth, 4.0, 1000.0);
         markUserPreferencesChanged(true, false);
@@ -2149,7 +2150,7 @@ void BpmMeasurementToolView::renderTimingSegmentsPanel(UIManager* sourceManager)
                 // 输入占满本列；单位留在表头，不挤占数字显示空间。
                 ImGui::SetNextItemWidth(-1.0f);
                 float time = static_cast<float>(segment.timestampSeconds);
-                if ( ::MMM::UI::FeedbackDragFloat(
+                if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
                          "##SegmentTime",
                          &time,
                          0.001f,
@@ -2157,7 +2158,7 @@ void BpmMeasurementToolView::renderTimingSegmentsPanel(UIManager* sourceManager)
                              60.0 / ::MMM::normalizeBpmValue(segment.bpm))),
                          static_cast<float>(
                              std::max(0.001, playbackCanvasDuration())),
-                         "%.4f") ) {
+                         "%.4f")) ) {
                     // 统一入口按开关决定独立暂存或校验完整联动后缀。
                     changed |= applyTimingSegmentEdit(i, time, segment.bpm);
                 }
@@ -2168,13 +2169,13 @@ void BpmMeasurementToolView::renderTimingSegmentsPanel(UIManager* sourceManager)
                 ImGui::TableSetColumnIndex(2);
                 ImGui::SetNextItemWidth(-1.0f);
                 float bpm = static_cast<float>(segment.bpm);
-                if ( ::MMM::UI::FeedbackDragFloat(
+                if ( EditorActivity::editControl(::MMM::UI::FeedbackDragFloat(
                          "##SegmentBpm",
                          &bpm,
                          0.01f,
                          static_cast<float>(::MMM::MIN_NORMALIZED_BPM),
                          static_cast<float>(::MMM::MAX_NORMALIZED_BPM),
-                         "%.3f") ) {
+                         "%.3f")) ) {
                     // 统一入口施加公共 BPM 范围，联动候选失败则保持原值。
                     changed |= applyTimingSegmentEdit(
                         i, segment.timestampSeconds, bpm);
@@ -2194,6 +2195,8 @@ void BpmMeasurementToolView::renderTimingSegmentsPanel(UIManager* sourceManager)
                     TR("ui.common.delete").data());
                 popBpmCompactTextButtonStyleVars();
                 if ( deleteClicked ) {
+                    // 工具内测量删除只改本地草稿，暂时没有逻辑层命令。
+                    EditorActivity::record();
                     // erase 会使当前引用及后续索引失效，因此立即结束循环。
                     m_timingSegments.erase(m_timingSegments.begin() +
                                            static_cast<std::ptrdiff_t>(i));
@@ -2468,12 +2471,13 @@ void BpmMeasurementToolView::renderApplyTimingPopup(UIManager* sourceManager)
             ImGui::TextWrapped(
                 "%s", TR("ui.tools.bpm_measure.reference_required").data());
             ImGui::SetNextItemWidth(240.0f * scale);
-            FeedbackDragFloat(TR("ui.tools.bpm_measure.reference_bpm").data(),
-                              &m_applyReferenceBpm,
-                              0.1f,
-                              1.0f,
-                              1000.0f,
-                              "%.3f");
+            EditorActivity::editControl(FeedbackDragFloat(
+                TR("ui.tools.bpm_measure.reference_bpm").data(),
+                &m_applyReferenceBpm,
+                0.1f,
+                1.0f,
+                1000.0f,
+                "%.3f"));
             const bool valid = std::isfinite(m_applyReferenceBpm) &&
                                m_applyReferenceBpm > 0.0f;
             // 手动输入可能突破拖动控件的上下限，确认前独立检查有限正数。
@@ -2595,6 +2599,8 @@ void BpmMeasurementToolView::renderPlaybackControls()
         // 滑块使用画布时间，路由偏移由 seekPlaybackToCanvasTime 统一转换。
         const double seekTime =
             std::clamp<double>(position, 0.0, std::max(0.0, totalTime));
+        // 主谱面和独立试听都由直接 seek 入口处理，此处记录明确的滑块输入。
+        EditorActivity::record();
         seekPlaybackToCanvasTime(seekTime);
         markUserPreferencesChanged(false, true);
     }
@@ -2923,6 +2929,7 @@ void BpmMeasurementToolView::handleMobilePlot(const ImVec2& minimum,
                                    std::max(1.0f, maximum.x - minimum.x),
                                0.0,
                                1.0);
+        EditorActivity::record();
         seekPlaybackToCanvasTime(start + ratio * (end - start));
         markUserPreferencesChanged(false, true);
     }
@@ -3125,6 +3132,7 @@ void BpmMeasurementToolView::renderOverviewTimelineScrollbar(const ImVec2& size)
         if ( isSelectedTrackLoadedForPlayback() &&
              (dragStarted || targetChanged) ) {
             // 已加载时拖动既导航视野也控制播放，保持指针不脱离中心。
+            EditorActivity::record();
             seekPlaybackToCanvasTime(targetCanvasTime);
         }
     } else if ( !Interaction::mouseDown(ImGuiMouseButton_Left) ) {
@@ -4318,6 +4326,8 @@ void BpmMeasurementToolView::handleBeatMarkerDrag(
         return;
     }
 
+    // 标记仍被持有就记录本帧，捕捉对齐到同一拍的拖动。
+    EditorActivity::record();
     if ( m_draggedBeatSegmentIndex >= m_timingSegments.size() ||
          m_beatMarkerDragMode == BeatMarkerDragMode::None ) {
         // 段列表在拖动期间变化时放弃本帧更新，避免越界引用。
@@ -4639,6 +4649,8 @@ void BpmMeasurementToolView::handlePlaybackCursorDrag(
     // 拖动期间只更新预览值，不向音频线程发送连续 seek。
     m_pendingPlaybackSeekCanvasTime = targetCanvasTime;
     m_hasPendingPlaybackSeek        = true;
+    // 这是已捕获的用户拖动；播放线程生成的游标跟随不经过本分支。
+    EditorActivity::record();
 
     if ( !mouseDown ) {
         // 松手是提交点，只执行一次最终 seek，避免播放线程反复重置。
@@ -4748,6 +4760,7 @@ void BpmMeasurementToolView::handleTimelineNavigation(const ImVec2& rectMin,
                                                           : m_viewCenter,
                        0.0,
                        canvasDuration);
+        EditorActivity::record();
         seekPlaybackToCanvasTime(
             wheelSeekTarget(currentTime, Interaction::mouseWheel()));
         markUserPreferencesChanged(false, true);
@@ -5356,6 +5369,8 @@ void BpmMeasurementToolView::requestAnalyzeSelectedTrack(bool autoMeasure)
         return;
     }
 
+    // 请求是有效操作，后台解码和自动测量结果回填不会再次生成活动。
+    if ( autoMeasure ) EditorActivity::record();
     m_statusText = autoMeasure
                        ? TR("ui.tools.bpm_measure.auto_analyzing").data()
                        : TR("ui.tools.bpm_measure.analyzing").data();

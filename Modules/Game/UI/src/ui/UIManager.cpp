@@ -20,6 +20,7 @@
 #include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/VKContext.h"
 #include "graphic/imguivk/VKRenderer.h"
+#include "imgui/manager/EditorActivityPanel.h"
 #include "imgui_internal.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
@@ -47,6 +48,7 @@
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/layout/CLayWrapperCore.h"
 #include "ui/plugin/ToolPluginView.h"
@@ -196,6 +198,9 @@ struct UIManager::Impl {
     ViewRegistry m_views;
     /// @brief 队列与恢复状态在管理器整个生命周期内保持稳定。
     ProjectWorkspaceCoordinator m_workspace;
+
+    /// @brief 账号设置和统计窗口的单一 UI 会话；注销视图时释放头像纹理。
+    std::unique_ptr<EditorActivityPanel> m_editorActivity;
 
     /// @brief 原生窗口焦点状态事件订阅 ID。
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
@@ -569,6 +574,10 @@ IWorkspacePresentation& UIManager::workspacePresentation()
 UIManager::UIManager() : m_impl(std::make_unique<Impl>())
 {
     (void)Interaction::profiles();
+    // 已开启创作统计的设备须在首次 UI
+    // 帧前恢复采集许可，不依赖用户打开设置或周报。
+    m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+
 
     // 引导进度与页面定义均位于当前配置根，测试可通过隔离配置根保护个人设置。
     m_walkthrough = std::make_unique<Walkthrough::Service>(
@@ -1705,6 +1714,8 @@ void UIManager::unregisterView(const std::string& name)
 /// 用于应用整体关闭；当前实现只清空所有权 map，管理器随后整体销毁其他序列。
 void UIManager::clearAllViews()
 {
+    // 退出阶段 Vulkan 仍有效，帐号头像和视图纹理按同一生命周期释放。
+    m_impl->m_editorActivity.reset();
     /// @brief 当前仍注册在 UIManager 内的视图条目。
     for ( auto& entry : m_impl->m_views.m_uiviews ) {
         waitForGpuBeforeDestroyView(*entry.second);
@@ -1728,6 +1739,11 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
                                    Graphic::VKSwapchain& swapchain,
                                    vk::CommandPool& cmdPool, vk::Queue& queue)
 {
+    // 头像状态只来自已完成任务。旧图清理与新图上传都集中到资源准备边界。
+    if ( m_impl->m_editorActivity &&
+         m_impl->m_editorActivity->needsAvatarUpload() )
+        m_impl->m_editorActivity->uploadAvatar(
+            physicalDevice, logicalDevice, cmdPool, queue);
     // exchange 消费一次皮肤重载请求。
     bool forceSkinResourceReload =
         std::exchange(m_skinResourceReloadRequested, false);
@@ -1823,6 +1839,10 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
 /// 遍历或完整排序。
 void UIManager::onUpdateUI()
 {
+    // 只采集本次 UI 帧的显式编辑。窗口之间切换不会主动补时或重置时间锚点。
+    EditorActivity::beginFrame(m_impl->m_editorActivity &&
+                               m_impl->m_editorActivity->isTracking() &&
+                               !ImGui::GetIO().AppFocusLost);
     auto& views = m_impl->m_views;
     // 平台策略只在帧边界绑定；触摸归属必须先于画布原始事件转换确定。
     const WorkspaceFrameScope workspaceFrame(
@@ -2077,9 +2097,50 @@ void UIManager::onUpdateUI()
         TR("ui.walkthrough.previous_step").data(),
         getView<MarkdownImageCache>("WalkthroughImages"));
 
+    // 先封闭本帧输入，避免周报、登录与异步网络应答被当作谱面操作。
+    const bool editorOperation = EditorActivity::finishFrame();
+    if ( m_impl->m_editorActivity ) {
+        if ( editorOperation ) m_impl->m_editorActivity->recordOperation();
+        m_impl->m_editorActivity->update(*this);
+    }
     // 帧末跟踪根窗口焦点并同步平台标题栏命中区域。
     trackImGuiFocusForAutoSave();
     syncNativeWindowDragAreas();
+}
+
+/// @brief 独立统计入口复用账号状态，窗口关闭不影响登录。
+void UIManager::openEditorActivity()
+{
+    if ( !m_impl->m_editorActivity ) {
+        m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+    }
+    m_impl->m_editorActivity->open();
+}
+
+/// @brief 向状态栏提供当前账号本地当天的已确认创作时长。
+/// @warning 只借用已创建的面板状态，不初始化会话或请求数据。
+std::optional<int> UIManager::todayCreationSeconds() const
+{
+    return m_impl->m_editorActivity ? m_impl->m_editorActivity->todaySeconds()
+                                    : std::nullopt;
+}
+
+/// @brief 只在绘制账号页时初始化单一会话；设置预览不打开统计窗口。
+/// @warning 每帧绘制不等待网络，第一次访问会创建短期表单状态。
+void UIManager::drawEditorAccountSettings()
+{
+    if ( !m_impl->m_editorActivity )
+        m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+    m_impl->m_editorActivity->drawAccountSettings();
+}
+
+/// @brief 供工作区复用现有账号头像预览，绘制前由栏位检查登录和位置。
+/// @param side 本次布局分配给头像的边长。
+/// @warning 只访问 UI 线程独占的现有面板，工作区绘制不会初始化账号会话。
+void UIManager::drawEditorAccountAvatar(float side)
+{
+    // 账号设置页与工作区共用上传后的纹理，不建立另一份 GPU 资源。
+    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->drawAvatar(side);
 }
 
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。

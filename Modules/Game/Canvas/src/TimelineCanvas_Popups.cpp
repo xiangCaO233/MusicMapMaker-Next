@@ -18,6 +18,7 @@
 #include "presentation/TimelineInteractionPresentation.h"
 #include "ui/Icons.h"
 #include "ui/imgui/ShortcutUtils.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/workspace/IWorkspacePresentation.h"
 #include "ui/workspace/MobileInputEditor.h"
@@ -70,6 +71,8 @@
 
 namespace MMM::Canvas
 {
+/// @brief 时间线的编辑控件共享本机帧级统计入口。
+namespace Activity = ::MMM::UI::EditorActivity;
 namespace
 {
 /// @brief 新建 Timing 行的高亮持续时间（秒）
@@ -551,8 +554,10 @@ bool drawTimingTableFractionInput(const char*                   id,
     }
 
     ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputText(
-        id, buffer.data(), buffer.size(), ImGuiInputTextFlags_CharsNoBlank);
+    // 文本光标移动早于分数解析，未改变既有参数时也保留该帧的操作时刻。
+    // 不使用后来绘制的错误提示推断活跃控件，归属必须在输入绘制后立即读取。
+    Activity::editControl(ImGui::InputText(
+        id, buffer.data(), buffer.size(), ImGuiInputTextFlags_CharsNoBlank));
     if ( !ImGui::IsItemDeactivatedAfterEdit() ) {
         // 只在结束编辑时解析，中间非法状态不会触发逻辑命令。
         return false;
@@ -733,27 +738,27 @@ void renderTimingTableHeaderContextMenu()
             ? table->ContextPopupColumn
             : -1;
     if ( contextColumn >= 0 && isTableColumnEnabled(table, contextColumn) &&
-         ::MMM::UI::FeedbackMenuItem(
-             TR("ui.resource_table.size_column_fit").data()) ) {
+         Activity::action(::MMM::UI::FeedbackMenuItem(
+             TR("ui.resource_table.size_column_fit").data())) ) {
         ImGui::TableSetColumnWidthAutoSingle(table, contextColumn);
     }
 
-    if ( ::MMM::UI::FeedbackMenuItem(
-             TR("ui.resource_table.size_all_default").data()) ) {
+    if ( Activity::action(::MMM::UI::FeedbackMenuItem(
+             TR("ui.resource_table.size_all_default").data())) ) {
         ImGui::TableSetColumnWidthAutoAll(table);
     }
 
     if ( ::MMM::UI::FeedbackBeginMenu(TR("ui.resource_table.reset").data()) ) {
-        if ( ::MMM::UI::FeedbackMenuItem(
-                 TR("ui.resource_table.reset_all").data()) ) {
+        if ( Activity::action(::MMM::UI::FeedbackMenuItem(
+                 TR("ui.resource_table.reset_all").data())) ) {
             ImGui::TableResetSettings(table);
         }
-        if ( ::MMM::UI::FeedbackMenuItem(
-                 TR("ui.resource_table.reset_columns").data()) ) {
+        if ( Activity::action(::MMM::UI::FeedbackMenuItem(
+                 TR("ui.resource_table.reset_columns").data())) ) {
             ImGui::TableSetColumnWidthAutoAll(table);
         }
-        if ( ::MMM::UI::FeedbackMenuItem(
-                 TR("ui.resource_table.show_all_columns").data()) ) {
+        if ( Activity::action(::MMM::UI::FeedbackMenuItem(
+                 TR("ui.resource_table.show_all_columns").data())) ) {
             for ( int column = 0; column < table->ColumnsCount; ++column ) {
                 queueTableColumnEnabled(table, column, true);
             }
@@ -777,8 +782,8 @@ void renderTimingTableHeaderContextMenu()
           ++column ) {
         const bool enabled   = isTableColumnUserEnabled(table, column);
         const bool canToggle = !enabled || enabledColumnCount > 1;
-        if ( ::MMM::UI::FeedbackMenuItem(
-                 columnLabels[column], nullptr, enabled, canToggle) ) {
+        if ( Activity::action(::MMM::UI::FeedbackMenuItem(
+                 columnLabels[column], nullptr, enabled, canToggle)) ) {
             queueTableColumnEnabled(table, column, !enabled);
         }
     }
@@ -1175,15 +1180,16 @@ bool drawTimeEditor(const char* id, double& value,
         Config::AppConfig::instance().getEditorSettings().timeFormatPreference;
     if ( preference == Config::TimeFormatPreference::Seconds ) {
         ImGui::SetNextItemWidth(-FLT_MIN);
-        const bool changed =
-            ImGui::InputDouble(id, &value, 0.001, 0.01, "%.4f");
+        const bool changed = Activity::editControl(
+            ImGui::InputDouble(id, &value, 0.001, 0.01, "%.4f"));
         UI::keepMobileInputItemVisible();
         return changed;
     }
 
     std::string label =
         MMM::UI::Utils::formatCanvasTime(value, snapshot) + "##" + id;
-    if ( ::MMM::UI::FeedbackButton(label.c_str(), ImVec2(-FLT_MIN, 0.0f)) ) {
+    if ( Activity::action(::MMM::UI::FeedbackButton(label.c_str(),
+                                                    ImVec2(-FLT_MIN, 0.0f))) ) {
         ImGui::OpenPopup(id);
     }
     if ( ImGui::IsItemHovered() ) {
@@ -1194,7 +1200,10 @@ bool drawTimeEditor(const char* id, double& value,
     bool changed = false;
     if ( ImGui::BeginPopup(id) ) {
         ImGui::SetNextItemWidth(180.0f);
-        changed = ImGui::InputDouble("##Seconds", &value, 0.001, 0.01, "%.4f");
+        // 秒制输入和换算成拍位的文本输入使用同一个相邻操作时钟。
+        // 中间字符串还不能转换时，原有值保持，表单交互仍然有效。
+        changed = Activity::editControl(
+            ImGui::InputDouble("##Seconds", &value, 0.001, 0.01, "%.4f"));
         UI::keepMobileInputItemVisible();
         ImGui::EndPopup();
     }
@@ -1255,7 +1264,8 @@ double drawPopupBeatPositionEditor(
     double fraction  = fit.fraction;
     ImGui::TextUnformatted("拍号");
     ImGui::SetNextItemWidth(-FLT_MIN);
-    const bool beatChanged = ImGui::InputInt("##PopupBeat", &beatIndex, 1, 4);
+    const bool beatChanged =
+        Activity::editControl(ImGui::InputInt("##PopupBeat", &beatIndex, 1, 4));
     UI::keepMobileInputItemVisible();
     ImGui::TextUnformatted("分拍位");
     const bool fractionChanged =
@@ -1299,17 +1309,20 @@ double drawPopupBeatPositionEditor(
 /// @warning UI 热路径：只换算本地草稿，Apply/Create 才发布命令。
 void drawStopDurationEditor(double& seconds, double bpm, bool& bmsUnits)
 {
-    ::MMM::UI::FeedbackCheckbox("老 BMS 单位（iBMSC）", &bmsUnits);
+    // 单位开关影响后续 Duration 输入的解释，切换时单独记入操作。
+    // 预览随默认配置自动刷新时不会触发该开关的返回值。
+    Activity::action(
+        ::MMM::UI::FeedbackCheckbox("老 BMS 单位（iBMSC）", &bmsUnits));
     ImGui::TextUnformatted(bmsUnits ? "停顿时长（1/48 拍）" : "停顿时长（秒）");
     // 不同单位使用不同输入 ID，避免切换时复用旧单位的活动文本缓冲。
     ImGui::PushID(bmsUnits ? 1 : 0);
     double display = stopDurationDisplayValue(seconds, bpm, bmsUnits);
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if ( ImGui::InputDouble("##StopDuration",
-                            &display,
-                            bmsUnits ? 1.0 : 0.01,
-                            bmsUnits ? 48.0 : 0.1,
-                            "%.6f") )
+    if ( Activity::editControl(ImGui::InputDouble("##StopDuration",
+                                                  &display,
+                                                  bmsUnits ? 1.0 : 0.01,
+                                                  bmsUnits ? 48.0 : 0.1,
+                                                  "%.6f")) )
         seconds = stopDurationSeconds(display, bpm, bmsUnits);
     UI::keepMobileInputItemVisible();
     ImGui::PopID();
@@ -1328,7 +1341,10 @@ bool drawFullWidthInputDouble(const char* id, double& value, double step,
                               double stepFast, const char* format)
 {
     ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputDouble(id, &value, step, stepFast, format);
+    // 各效果点共用此入口，秒制、参数和步进加减都记到相同的帧。
+    // 采集读取输入结果之后才能绘制提示，否则 LastItem 已换成提示控件。
+    Activity::editControl(
+        ImGui::InputDouble(id, &value, step, stepFast, format));
     // 读取复合输入的真实矩形，不能在后续提示项覆盖 LastItem 后才定位。
     UI::keepMobileInputItemVisible();
     return ImGui::IsItemDeactivatedAfterEdit();
@@ -1540,10 +1556,10 @@ void TimelineCanvas::renderEventEditorPopup()
             ImGui::TextUnformatted(TR("ui.timeline.event_editor.bpm").data());
             drawFullWidthInputDouble("##Value", m_editValue, 0.1, 1.0, "%.4f");
             ImGui::Spacing();
-            ::MMM::UI::FeedbackCheckbox(
+            Activity::action(::MMM::UI::FeedbackCheckbox(
                 TR("ui.timeline.event_editor.keep_preferred_bpm_speed_sv")
                     .data(),
-                &m_keepSpeedOnBpmEdit);
+                &m_keepSpeedOnBpmEdit));
             if ( ImGui::IsItemHovered() ) {
                 // tooltip 解释保持速度会联动同时间 Scroll，而不是改变音频速度。
                 ImGui::SetTooltip(
@@ -1756,8 +1772,8 @@ void TimelineCanvas::renderEventCreationPopup()
         std::string posCurrentLabel =
             TR("ui.timeline.event_creator.pos_current").data();
 
-        if ( ::MMM::UI::FeedbackRadioButton(
-                 posClickLabel.c_str(), &m_createPosType, 0) ) {
+        if ( Activity::action(::MMM::UI::FeedbackRadioButton(
+                 posClickLabel.c_str(), &m_createPosType, 0)) ) {
             // 选择点击来源时恢复最初捕获的原始或吸附候选。
             m_createTimeManual =
                 m_isTimeSnapped ? m_createTimeSnapped : m_createTimeRaw;
@@ -1765,8 +1781,8 @@ void TimelineCanvas::renderEventCreationPopup()
 
         wrapToNextLineIfNoSpace(getRadioButtonWidth(posCurrentLabel.c_str()));
 
-        if ( ::MMM::UI::FeedbackRadioButton(
-                 posCurrentLabel.c_str(), &m_createPosType, 1) ) {
+        if ( Activity::action(::MMM::UI::FeedbackRadioButton(
+                 posCurrentLabel.c_str(), &m_createPosType, 1)) ) {
             // 当前时间在切换时取快照值，之后允许用户手动继续编辑。
             m_createTimeManual = m_currentSnapshot->currentTime;
         }
@@ -1785,31 +1801,36 @@ void TimelineCanvas::renderEventCreationPopup()
         if ( !professionalMode ) {
             // 专业模式类型由泳道决定，避免弹窗类型与点击泳道不一致。
             ImGui::TextUnformatted(TR("ui.timeline.event_creator.type").data());
-            if ( ::MMM::UI::FeedbackRadioButton("BPM", &m_createType, 0) ) {
+            if ( Activity::action(::MMM::UI::FeedbackRadioButton(
+                     "BPM", &m_createType, 0)) ) {
                 m_createValue =
                     getDefaultCreateValue(getCreateEffect(m_createType));
             }
 
             wrapToNextLineIfNoSpace(getRadioButtonWidth("Scroll"));
 
-            if ( ::MMM::UI::FeedbackRadioButton("Scroll", &m_createType, 1) ) {
+            if ( Activity::action(::MMM::UI::FeedbackRadioButton(
+                     "Scroll", &m_createType, 1)) ) {
                 m_createValue =
                     getDefaultCreateValue(getCreateEffect(m_createType));
             }
 
             wrapToNextLineIfNoSpace(getRadioButtonWidth("Jump"));
 
-            if ( ::MMM::UI::FeedbackRadioButton("Jump", &m_createType, 2) ) {
+            if ( Activity::action(::MMM::UI::FeedbackRadioButton(
+                     "Jump", &m_createType, 2)) ) {
                 m_createValue =
                     getDefaultCreateValue(getCreateEffect(m_createType));
             }
 
             wrapToNextLineIfNoSpace(getRadioButtonWidth("STOP"));
-            if ( ::MMM::UI::FeedbackRadioButton("STOP", &m_createType, 4) )
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackRadioButton("STOP", &m_createType, 4)) )
                 m_createValue = 0.5;
             wrapToNextLineIfNoSpace(getRadioButtonWidth("HS"));
 
-            if ( ::MMM::UI::FeedbackRadioButton("HS", &m_createType, 3) ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackRadioButton("HS", &m_createType, 3)) ) {
                 m_createValue =
                     getDefaultCreateValue(getCreateEffect(m_createType));
             }
@@ -1823,9 +1844,9 @@ void TimelineCanvas::renderEventCreationPopup()
             drawFullWidthInputDouble(
                 "##BPMValue", m_createValue, 0.1, 1.0, "%.4f");
             ImGui::Spacing();
-            ::MMM::UI::FeedbackCheckbox(
+            Activity::action(::MMM::UI::FeedbackCheckbox(
                 TR("ui.timeline.event_creator.keep_speed").data(),
-                &m_keepSpeedOnBpmChange);
+                &m_keepSpeedOnBpmChange));
         } else if ( createEffect == ::MMM::TimingEffect::JUMP ) {
             ImGui::TextUnformatted("Jump (ms)");
             drawFullWidthInputDouble(
@@ -2316,9 +2337,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     canvas.m_currentSnapshot &&
                         canvas.m_currentSnapshot->hasBeatmap,
                     canvas.m_currentSnapshot
-                         ? canvas.m_currentSnapshot->beatmapInstanceId
-                         : 0)
-               : TimelineTableSnapshotStatus::AwaitingSnapshot;
+                        ? canvas.m_currentSnapshot->beatmapInstanceId
+                        : 0)
+              : TimelineTableSnapshotStatus::AwaitingSnapshot;
     if ( snapshotStatus == TimelineTableSnapshotStatus::Close ) {
         closeTableWindow();
         return;
@@ -2532,7 +2553,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             ImGui::TextUnformatted(
                 TR("ui.timeline.event_creator.title").data());
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("添加 BPM") ) {
+            // 按钮触发与写入命令可能发生在同一帧，仅结算一次。
+            // 此处分辨用户动作和下方表格使用当前快照补全初值的过程。
+            if ( Activity::action(::MMM::UI::FeedbackButton("添加 BPM")) ) {
                 // 工具栏快速新增使用活动 Session 时间，而非快照视觉偏移时间。
                 constexpr double DEFAULT_BPM_VALUE = 120.0;
                 canvas.publishTimelineCommand(Event::LogicCommandEvent(
@@ -2553,11 +2576,12 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 }
             }
             ImGui::SameLine();
-            ::MMM::UI::FeedbackCheckbox(
+            Activity::action(::MMM::UI::FeedbackCheckbox(
                 TR("ui.timeline.event_creator.keep_speed").data(),
-                &canvas.m_keepSpeedOnBpmChange);
+                &canvas.m_keepSpeedOnBpmChange));
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("添加流速 (SV)") ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton("添加流速 (SV)")) ) {
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdCreateTimelineEvent{
                         tableCurrentTime, ::MMM::TimingEffect::SCROLL, 1.0 }));
@@ -2567,7 +2591,7 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     ImGui::GetTime() + NEW_TIMING_HIGHLIGHT_DURATION;
             }
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("添加 Jump") ) {
+            if ( Activity::action(::MMM::UI::FeedbackButton("添加 Jump")) ) {
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdCreateTimelineEvent{
                         tableCurrentTime, ::MMM::TimingEffect::JUMP, 1000.0 }));
@@ -2584,7 +2608,7 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             // STOP 不改变 BPM、SV、Jump 或 HS 的后续累积值。
             // 播放时是否冻结由音频调度处理，UI 不使用 sleep 模拟暂停。
             // 对不支持的保存格式仍使用能力提示，不改变用户当前编辑权限。
-            if ( ::MMM::UI::FeedbackButton("添加 STOP") ) {
+            if ( Activity::action(::MMM::UI::FeedbackButton("添加 STOP")) ) {
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdCreateTimelineEvent{
                         tableCurrentTime, ::MMM::TimingEffect::STOP, 0.5 }));
@@ -2594,7 +2618,7 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     ImGui::GetTime() + NEW_TIMING_HIGHLIGHT_DURATION;
             }
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("添加 HS") ) {
+            if ( Activity::action(::MMM::UI::FeedbackButton("添加 HS")) ) {
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdCreateTimelineEvent{
                         tableCurrentTime, ::MMM::TimingEffect::HS, 1.0 }));
@@ -2607,7 +2631,7 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             if ( elements.empty() ) {
                 ImGui::BeginDisabled();
             }
-            if ( ::MMM::UI::FeedbackButton("定位判定线") ) {
+            if ( Activity::action(::MMM::UI::FeedbackButton("定位判定线")) ) {
                 m_tableScrollToCurrentTimePending = true;
                 m_tableScrollTargetTime           = tableCurrentTime;
             }
@@ -2623,9 +2647,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             // 统一反馈按钮保持已有悬浮色与点击音效。
             // 禁用状态仍显示提示，说明补偿规则及插值限制。
             ImGui::BeginDisabled(canvas.m_selectedTimingEntities.empty());
-            if ( ::MMM::UI::FeedbackButton(
+            if ( Activity::action(::MMM::UI::FeedbackButton(
                      TR("ui.timeline.timing_points_table.keep_original_speed")
-                         .data()) ) {
+                         .data())) ) {
                 Logic::CmdKeepSpeedForBpmEvents command;
                 command.bpmEntities.assign(
                     canvas.m_selectedTimingEntities.begin(),
@@ -2660,8 +2684,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 trimTimingTableAsciiWhitespace(m_tableSearchValueBuffer.data());
             hasSearchValueText = !searchValueText.empty();
             parsedSearchValue  = hasSearchValueText
-                                                ? parseTimingTableDouble(searchValueText)
-                                                : std::nullopt;
+                                     ? parseTimingTableDouble(searchValueText)
+                                     : std::nullopt;
             hasValidSearchValue =
                 parsedSearchValue && std::isfinite(*parsedSearchValue);
             const bool hasEffectSearchFilter =
@@ -2709,8 +2733,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             const std::string onlyBpmLabel = fmt::format(
                 "{}###TimingTableOnlyBpm",
                 TR("ui.timeline.timing_points_table.filter.only_bpm"));
-            ::MMM::UI::FeedbackCheckbox(onlyBpmLabel.c_str(),
-                                        &m_tableOnlyShowBpm);
+            Activity::action(::MMM::UI::FeedbackCheckbox(onlyBpmLabel.c_str(),
+                                                         &m_tableOnlyShowBpm));
             ImGui::SameLine();
             const bool hadTimingTableFilter =
                 m_tableOnlyShowBpm ||
@@ -2725,7 +2749,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             if ( !hadTimingTableFilter ) {
                 ImGui::BeginDisabled();
             }
-            if ( ::MMM::UI::FeedbackButton(clearFilterLabel.c_str()) ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton(clearFilterLabel.c_str())) ) {
                 m_tableOnlyShowBpm = false;
                 m_tableSearchEffectFilters.fill(false);
                 m_tableSearchValueBuffer.fill('\0');
@@ -2760,9 +2785,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     fmt::format("{}###{}",
                                 TR(searchEffectTranslationKeys[filterIndex]),
                                 searchEffectIds[filterIndex]);
-                ::MMM::UI::FeedbackCheckbox(
+                Activity::action(::MMM::UI::FeedbackCheckbox(
                     filterLabel.c_str(),
-                    &m_tableSearchEffectFilters[filterIndex]);
+                    &m_tableSearchEffectFilters[filterIndex]));
             }
 
             ImGui::AlignTextToFramePadding();
@@ -2770,12 +2795,12 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 TR("ui.timeline.timing_points_table.search.value").data());
             ImGui::SameLine();
             ImGui::SetNextItemWidth(220.0f * dpiScale);
-            ImGui::InputTextWithHint(
+            Activity::editControl(ImGui::InputTextWithHint(
                 "###TimingTableSearchValue",
                 TR("ui.timeline.timing_points_table.search.value_hint").data(),
                 m_tableSearchValueBuffer.data(),
                 m_tableSearchValueBuffer.size(),
-                ImGuiInputTextFlags_CharsScientific);
+                ImGuiInputTextFlags_CharsScientific));
 
             rebuildVisibleElementIndices();
 
@@ -2800,11 +2825,12 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                                        .data());
             ImGui::SameLine();
             ImGui::SetNextItemWidth(140.0f * dpiScale);
-            ImGui::InputDouble("###TimingTableSearchReplacement",
-                               &m_tableSearchReplacementValue,
-                               0.01,
-                               0.1,
-                               "%.4f");
+            Activity::editControl(
+                ImGui::InputDouble("###TimingTableSearchReplacement",
+                                   &m_tableSearchReplacementValue,
+                                   0.01,
+                                   0.1,
+                                   "%.4f"));
             const bool replacementTouchesBpm = std::any_of(
                 visibleElementIndices.begin(),
                 visibleElementIndices.end(),
@@ -2828,7 +2854,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 TR_FMT("ui.timeline.timing_points_table.search.replace",
                        visibleElementIndices.size()) +
                 "###TimingTableSearchReplace";
-            if ( ::MMM::UI::FeedbackButton(replaceLabel.c_str()) ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton(replaceLabel.c_str())) ) {
                 Logic::CmdUpdateTimelineEvents command;
                 command.events.reserve(visibleElementIndices.size());
                 for ( std::size_t elementIndex : visibleElementIndices ) {
@@ -2865,25 +2892,29 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             if ( !hasTableSelection ) {
                 ImGui::BeginDisabled();
             }
-            if ( ::MMM::UI::FeedbackButton("复制##TimingTableCopy") ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton("复制##TimingTableCopy")) ) {
                 copyTableSelection(false);
             }
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("剪切##TimingTableCut") ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton("剪切##TimingTableCut")) ) {
                 copyTableSelection(true);
             }
             if ( !hasTableSelection ) {
                 ImGui::EndDisabled();
             }
             ImGui::SameLine();
-            if ( ::MMM::UI::FeedbackButton("粘贴##TimingTablePaste") ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton("粘贴##TimingTablePaste")) ) {
                 pasteTableSelection();
             }
             ImGui::SameLine();
             if ( !hasTableSelection ) {
                 ImGui::BeginDisabled();
             }
-            if ( ::MMM::UI::FeedbackButton("删除##TimingTableDelete") ) {
+            if ( Activity::action(
+                     ::MMM::UI::FeedbackButton("删除##TimingTableDelete")) ) {
                 canvas.deleteSelectedTimingEvents();
                 m_tableSelectionAnchorEntity = entt::null;
             }
@@ -2929,10 +2960,14 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 ImGui::TextUnformatted(BULK_OFFSET_LABEL);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetNextItemWidth(-FLT_MIN);
-                ImGui::InputDouble(
-                    "##BulkOffsetInput", &bulkOffsetValue, 0.001, 0.01, "%.4f");
+                Activity::editControl(ImGui::InputDouble("##BulkOffsetInput",
+                                                         &bulkOffsetValue,
+                                                         0.001,
+                                                         0.01,
+                                                         "%.4f"));
                 ImGui::TableSetColumnIndex(2);
-                if ( ::MMM::UI::FeedbackButton("应用时间偏移") &&
+                if ( Activity::action(
+                         ::MMM::UI::FeedbackButton("应用时间偏移")) &&
                      std::abs(bulkOffsetValue) > 1e-6 ) {
                     // 一次应用偏移对应一次历史，保留各事件自身数值与身份。
                     // 整批交给命令层校验，不能先移动前一项再拿旧位置检查后一项。
@@ -2956,10 +2991,11 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 ImGui::TextUnformatted(BULK_SCALE_LABEL);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetNextItemWidth(-FLT_MIN);
-                ImGui::InputDouble(
-                    "##BulkScaleInput", &bulkScaleValue, 0.01, 0.1, "%.4f");
+                Activity::editControl(ImGui::InputDouble(
+                    "##BulkScaleInput", &bulkScaleValue, 0.01, 0.1, "%.4f"));
                 ImGui::TableSetColumnIndex(2);
-                if ( ::MMM::UI::FeedbackButton("应用流速缩放") &&
+                if ( Activity::action(
+                         ::MMM::UI::FeedbackButton("应用流速缩放")) &&
                      std::abs(bulkScaleValue - 1.0) > 1e-6 ) {
                     // 显示流速先逐项换回存储值，全部计算完再提交一次。
                     // 该批次只含绿线，其他类型保持原值与原撤销身份。
@@ -3015,9 +3051,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                 if ( operation != Logic::SelectionOperation::Replace )
                     ImGui::SameLine();
                 // 设置只作用于下一笔，不改变已有选择或当前拖选的锁存模式。
-                if ( UI::FeedbackRadioButton(
+                if ( Activity::action(UI::FeedbackRadioButton(
                          TR(key).data(),
-                         selectionProfile.selectionOperation() == operation) )
+                         selectionProfile.selectionOperation() == operation)) )
                     selectionProfile.setSelectionOperation(operation);
             }
             // 全选只包含筛选后的结果，与表格原 Ctrl+A 的范围相同。
@@ -3025,7 +3061,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             // 横屏触控将模式和集合按钮放在同一行，避免大字号耗尽数据区。
             if ( touchTable ) ImGui::SameLine();
             ImGui::BeginDisabled(visibleElementIndices.empty());
-            if ( UI::FeedbackButton(TR("ui.selection.all_results").data()) ) {
+            if ( Activity::action(UI::FeedbackButton(
+                     TR("ui.selection.all_results").data())) ) {
                 canvas.m_selectedTimingEntities.clear();
                 for ( const auto index : visibleElementIndices )
                     canvas.m_selectedTimingEntities.insert(
@@ -3036,7 +3073,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(canvas.m_selectedTimingEntities.empty());
-            if ( UI::FeedbackButton(TR("ui.selection.clear").data()) ) {
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.selection.clear").data())) ) {
                 // 显式清空可移除筛选隐藏的旧选择，空白点击则继续遵守集合模式。
                 canvas.m_selectedTimingEntities.clear();
                 m_tableSelectionAnchorEntity = entt::null;
@@ -3055,17 +3093,21 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
         if ( touchTable ) {
             ImGui::TextWrapped("%s", TR("ui.mobile.timing.table_hint").data());
             ImGui::BeginDisabled(canvas.m_selectedTimingEntities.empty());
-            if ( UI::FeedbackButton(TR("ui.edit.copy").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.edit.copy").data())) )
                 copyTableSelection(false);
             ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.edit.cut").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.edit.cut").data())) )
                 copyTableSelection(true);
             ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.common.delete").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.common.delete").data())) )
                 canvas.deleteSelectedTimingEvents();
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.edit.paste").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.edit.paste").data())) )
                 pasteTableSelection();
             // 剩余空间够放三项时复用当前行，否则自然换行，不压缩触摸命中区。
             // 测量只针对固定三个标签，不遍历 Timing，也不复制选中集合。
@@ -3087,8 +3129,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             // 查找使用完整元素表中的实体身份，不以屏幕行号解释剪贴板或历史。
             // 筛选隐藏的旧选择仍计入数量，避免用户以为只修改了当前可见行。
             ImGui::BeginDisabled(canvas.m_selectedTimingEntities.size() != 1);
-            if ( UI::FeedbackButton(
-                     TR("ui.mobile.timing.edit_target").data()) ) {
+            if ( Activity::action(UI::FeedbackButton(
+                     TR("ui.mobile.timing.edit_target").data())) ) {
                 const auto target = std::find_if(
                     elements.begin(), elements.end(), [&](const auto& el) {
                         return canvas.m_selectedTimingEntities.contains(
@@ -3098,11 +3140,13 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.edit.undo").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.edit.undo").data())) )
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdUndo{}));
             ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.edit.redo").data()) )
+            if ( Activity::action(
+                     UI::FeedbackButton(TR("ui.edit.redo").data())) )
                 canvas.publishTimelineCommand(
                     Event::LogicCommandEvent(Logic::CmdRedo{}));
         }
@@ -3136,13 +3180,15 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
             // 触屏使用独立列布局身份，不能继承旧桌面 ini 中过窄的绝对像素列。
             // 首选宽度以当前字体为单位，序号、时间与按钮在真机大字号下仍可读。
             // 横向总宽超过窗口时沿用原表格滚动，不缩小文字或触摸热区。
+            // 表格的列宽属于 UI
+            // 布局。这里不使用整个窗口的点击或滚动来推断编辑。
             // 用户后续手工调整仍由 ImGui 保存；经典表格的 ID 与宽度保持不变。
             const float tableFont = ImGui::GetFontSize();
             const std::array<float, TIMING_TABLE_COLUMN_COUNT>
                         touchColumnWidths{ tableFont * 3.5f, tableFont * 9,
-                                   tableFont * 3.5f, tableFont * 5,
-                                   tableFont * 6,    tableFont * 5,
-                                   tableFont * 9 };
+                                           tableFont * 3.5f, tableFont * 5,
+                                           tableFont * 6,    tableFont * 5,
+                                           tableFont * 9 };
             const auto& columnWidths =
                 touchTable ? touchColumnWidths : TIMING_TABLE_COLUMN_MIN_WIDTHS;
             const ImGuiTableColumnFlags initialColumnFlags =
@@ -3241,12 +3287,13 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                         fmt::format("#{}###TimingTableRow_{}",
                                     displayIdx,
                                     static_cast<std::uint32_t>(ent));
-                    const bool rowClicked = ::MMM::UI::FeedbackSelectable(
-                        rowLabel.c_str(),
-                        rowSelected,
-                        ImGuiSelectableFlags_SpanAllColumns |
-                            ImGuiSelectableFlags_AllowOverlap,
-                        ImVec2(0.0f, ImGui::GetFrameHeight()));
+                    const bool rowClicked =
+                        Activity::action(::MMM::UI::FeedbackSelectable(
+                            rowLabel.c_str(),
+                            rowSelected,
+                            ImGuiSelectableFlags_SpanAllColumns |
+                                ImGuiSelectableFlags_AllowOverlap,
+                            ImVec2(0.0f, ImGui::GetFrameHeight())));
                     // 行控件先登记真实几何，移动呈现据此检查原始 Down 的归属。
                     // 合成鼠标可能由页面滚动器延后，不能把它当作第二次行选择。
                     // 静止长按只准备当前行参数，快速轻点则在释放后更新集合。
@@ -3508,8 +3555,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                         std::string beatId =
                             fmt::format("##Beat_{}", displayIdx);
                         // 单元值下一帧会从快照重建，步进按钮必须在变化当帧提交。
-                        const bool beatIndexChanged = ImGui::InputInt(
-                            beatId.c_str(), &beatIndexValue, 1, 4);
+                        const bool beatIndexChanged =
+                            Activity::editControl(ImGui::InputInt(
+                                beatId.c_str(), &beatIndexValue, 1, 4));
                         if ( beatIndexChanged ) {
                             if ( auto command = makeTimingBeatPositionUpdate(
                                      ent,
@@ -3620,13 +3668,17 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                             ImGui::BeginDisabled();
                         }
                         // InputDouble 的返回值同时覆盖文本编辑和步进按钮。
-                        const bool displayValueChanged = ImGui::InputDouble(
-                            vId.c_str(),
-                            &vVal,
-                            effect == ::MMM::TimingEffect::BPM ? 0.1 : 0.01,
-                            effect == ::MMM::TimingEffect::BPM ? 1.0 : 0.1,
-                            effect == ::MMM::TimingEffect::STOP ? "%.6f s"
-                                                                : "%.4f");
+                        // 提交条件仍由表格负责；例如只移动数值光标不必更新
+                        // ECS。
+                        // 记录放在禁用区内，不给只读的绑定流速字段补记操作。
+                        const bool displayValueChanged =
+                            Activity::editControl(ImGui::InputDouble(
+                                vId.c_str(),
+                                &vVal,
+                                effect == ::MMM::TimingEffect::BPM ? 0.1 : 0.01,
+                                effect == ::MMM::TimingEffect::BPM ? 1.0 : 0.1,
+                                effect == ::MMM::TimingEffect::STOP ? "%.6f s"
+                                                                    : "%.4f"));
                         if ( isBoundScroll ) {
                             ImGui::EndDisabled();
                             if ( ImGui::IsItemHovered(
@@ -3659,9 +3711,9 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     // 第 6 列：操作
                     ImGui::TableSetColumnIndex(6);
                     if ( el.interpolation ) {
-                        if ( UI::FeedbackButton(
+                        if ( Activity::action(UI::FeedbackButton(
                                  fmt::format("编辑段落##{}", displayIdx)
-                                     .c_str()) )
+                                     .c_str())) )
                             canvas.openInterpolationEditor(
                                 { ent,
                                   el.time,
@@ -3672,7 +3724,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     }
                     std::string seekId =
                         fmt::format("跳转##Seek_{}", displayIdx);
-                    if ( ::MMM::UI::FeedbackButton(seekId.c_str()) ) {
+                    if ( Activity::action(
+                             ::MMM::UI::FeedbackButton(seekId.c_str())) ) {
                         float visualOffset = Config::AppConfig::instance()
                                                  .getVisualConfig()
                                                  .getEffectiveVisualOffset();
@@ -3681,7 +3734,8 @@ void TimelineCanvas::TimingTableController::render(TimelineCanvas& canvas)
                     }
                     ImGui::SameLine();
                     std::string delId = fmt::format("删除##Del_{}", displayIdx);
-                    if ( ::MMM::UI::FeedbackButton(delId.c_str()) ) {
+                    if ( Activity::action(
+                             ::MMM::UI::FeedbackButton(delId.c_str())) ) {
                         entt::entity ent = getElementEntity(el);
                         canvas.publishTimelineCommand(Event::LogicCommandEvent(
                             Logic::CmdDeleteTimelineEvent{ ent }));
@@ -3831,6 +3885,8 @@ void TimelineCanvas::publishTimelineCommand(
         const auto format =
             timelineFormatSupport(m_currentSnapshot->beatmapPathKey);
         // 只要任一类型受限就检查，MC 虽支持原四类，仍不支持 STOP。
+        // 提示只负责格式风险；UI 命令出口仍负责按命令来源归类计时。
+        // 提示弹窗的确认和隐藏选项只改显示偏好，不算时间线编辑。
         // MMM 的全部类型均可保存，保持无需检查实体的快速路径。
         if ( !format.supportsScroll || !format.supportsJumpAndHs ||
              !format.supportsStop ) {

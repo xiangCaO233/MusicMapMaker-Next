@@ -9,9 +9,13 @@
 #include "ui/utils/CanvasContentVisibility.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <fmt/format.h>
 #include <memory>
+#include <optional>
+#include <string_view>
 
 namespace MMM::UI
 {
@@ -73,6 +77,7 @@ const char* projectOpenProgressTranslationKey(
 /// @param progress UI 线程持有的项目加载进度快照。
 /// @param statusBarHeight 状态栏高度。
 /// @param dpiScale 当前 DPI 缩放。
+/// @return 加载信息左端的窗口局部坐标，供中间字段避让进度区。
 ///
 /// 布局约束：
 /// - 进度条固定在右侧并保持稳定宽度，避免阶段变化导致抖动；
@@ -82,8 +87,8 @@ const char* projectOpenProgressTranslationKey(
 /// - fraction 只作为展示值，UI 不据此推断后台流程是否完成。
 /// @warning UI 热路径：仅在打开项目期间每帧调用，只读取 UI 本地快照并绘制
 /// 固定数量控件。
-void renderProjectOpenProgress(const ProjectOpenProgressState& progress,
-                               float statusBarHeight, float dpiScale)
+float renderProjectOpenProgress(const ProjectOpenProgressState& progress,
+                                float statusBarHeight, float dpiScale)
 {
     // 阶段文本始终存在，detail 用于显示当前文件或具体处理对象。
     const auto stageText =
@@ -133,6 +138,59 @@ void renderProjectOpenProgress(const ProjectOpenProgressState& progress,
     // 在 UI 边界再次钳制后台值，防止异常进度破坏 ImGui 几何。
     ImGui::ProgressBar(std::clamp(progress.fraction, 0.0F, 1.0F),
                        ImVec2(barWidth, progressHeight));
+    return textX;
+}
+
+/// @brief 在状态栏中间绘制今日创作时长，并避让左右信息。
+/// @param confirmedSeconds 账号当天经服务端去重后的时长；空值表示尚无当天报告。
+/// @param leftEnd 左侧状态和谱面指标结束的窗口局部坐标。
+/// @param rightStart 操作提示或工程进度开始的窗口局部坐标。
+/// @param offsetY 左右状态文本共用的基线偏移。
+/// @param gap 与两侧信息的最小距离。
+/// @details 工程和谱面状态沿用自己的游标，时长使用已经提交的屏幕坐标补画。
+/// 左侧包含悬停时间时允许中间字段偏移，其他字段无需换行。
+/// @warning 每帧只使用定长缓冲和短文本测量，不等待统计刷新。
+void drawTodayCreationTime(std::optional<int> confirmedSeconds, float leftEnd,
+                           float rightStart, float offsetY, float gap)
+{
+    // 时长最大为一个本地日，包含夏令时回拨时仍可用两位数小时显示。
+    std::array<char, 8> clock{};
+    std::string_view    duration = "--:--:--";
+    if ( confirmedSeconds ) {
+        const auto seconds = *confirmedSeconds;
+        fmt::format_to_n(clock.begin(),
+                         clock.size(),
+                         "{:02}:{:02}:{:02}",
+                         seconds / 3600,
+                         seconds / 60 % 60,
+                         seconds % 60);
+        duration = { clock.data(), clock.size() };
+    }
+    // 标签和数字分别测量，避免本地化文本在固定缓冲中被截断。
+    // 数字缓冲没有尾零，测量和绘制都传入明确的结束指针。
+    const auto  label       = TR_CACHE("ui.status.creation_today");
+    const auto  labelWidth  = ImGui::CalcTextSize(label.data()).x;
+    const auto  textGap     = ImGui::CalcTextSize(" ").x;
+    const auto* durationEnd = duration.data() + duration.size();
+    const auto  width = labelWidth + textGap +
+                        ImGui::CalcTextSize(duration.data(), durationEnd).x;
+    // 宽窗口对齐主视口中心。空间不足时先贴近中间剩余区，过窄才隐藏本字段。
+    const auto minX = leftEnd + gap;
+    const auto maxX = rightStart - gap - width;
+    // 尺寸缩到连完整时长都放不下时，保留已有的状态消息和加载提示。
+    if ( minX > maxX ) return;
+    const auto centerX = (ImGui::GetWindowWidth() - width) * 0.5F;
+    const auto origin  = ImGui::GetWindowPos();
+    const auto x       = origin.x + std::clamp(centerX, minX, maxX);
+    const auto y       = origin.y + offsetY;
+    const auto color   = ImGui::GetColorU32(
+        confirmedSeconds ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+    // 中部在绘制列表上补画，不更改左右控件的同行游标或 ImGui ID。
+    // 当天汇总尚未确认时使用弱化颜色，避免把占位当成实测零秒。
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddText({ x, y }, color, label.data());
+    draw->AddText(
+        { x + labelWidth + textGap, y }, color, duration.data(), durationEnd);
 }
 }  // namespace
 
@@ -142,9 +200,9 @@ void renderProjectOpenProgress(const ProjectOpenProgressState& progress,
 /// @param dpiScale 当前窗口内容缩放。
 ///
 /// 显示优先级从高到低为工程加载进度、活动画布统计和普通就绪状态。
-/// 工程切换期间不会读取旧画布快照；无活动画布或快照尚未发布时仅保留左侧
-/// 状态消息。所有画布派生值均来自同一份 RenderSnapshot，保证时间、BPM、
-/// SV、物件数量和操作提示在一帧内彼此一致。
+/// 工程切换期间不会读取旧画布快照；无活动画布或快照尚未发布时仅跳过画布
+/// 指标，今日时长仍可显示。所有画布派生值均来自同一份
+/// RenderSnapshot，保证时间、BPM、 SV、物件数量和操作提示在一帧内彼此一致。
 ///
 /// 状态栏数据契约：
 /// - statusMessageService 提供左侧通用反馈，其生命周期覆盖本帧绘制；
@@ -152,9 +210,10 @@ void renderProjectOpenProgress(const ProjectOpenProgressState& progress,
 /// - RenderSnapshotBuffer 只在非切换状态下按活动画布查找；
 /// - RenderSnapshot 在本帧内保持只读，所有格式化均基于同一个对象；
 /// - hoveredTime 必须同时通过有限值和视野邻域检查；
-/// - lastActionMessage 可以覆盖中部空白，但不参与布局回流。
+/// - 中部的创作汇总避免覆盖左侧指标和右侧 lastActionMessage。
 /// - 状态栏不持有会话所有权，缓冲区缺失时允许本帧不显示详情；
-/// - 所有跨线程值必须先进入 RenderSnapshot，再由本函数读取；
+/// - 跨线程画布值先进入 RenderSnapshot，创作秒数由统计面板在 UI
+/// 线程接收后发布；
 /// - 新增统计字段不得在 UI 热路径遍历谱面或实体集合。
 /// @warning UI 热路径：每帧调用；只读取当前活动画布快照和轻量状态。
 void MainDockSpaceUI::renderStatusBar(UIManager* sourceManager,
@@ -235,6 +294,9 @@ void MainDockSpaceUI::renderStatusBar(UIManager* sourceManager,
         ImGui::SetCursorPosY(offsetY);
         ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
         ImGui::SameLine();
+        // 先保存两侧的占用边界，工程加载和画布状态可分别更新各自的范围。
+        float leftEnd    = ImGui::GetCursorPosX();
+        float rightStart = ImGui::GetWindowWidth();
 
         const ProjectOpenProgressState* projectOpenProgress =
             sourceManager ? &sourceManager->getProjectOpenProgress() : nullptr;
@@ -254,7 +316,7 @@ void MainDockSpaceUI::renderStatusBar(UIManager* sourceManager,
             const auto& displayedProgress = projectOpenProgress->active
                                                 ? *projectOpenProgress
                                                 : initialProgress;
-            renderProjectOpenProgress(
+            rightStart                    = renderProjectOpenProgress(
                 displayedProgress, statusBarHeight, dpiScale);
         } else {
             // 没有活动 cameraId 时回退基础画布，兼容启动和单画布阶段。
@@ -375,25 +437,36 @@ void MainDockSpaceUI::renderStatusBar(UIManager* sourceManager,
                                 snapshot->maxCombo);
                 }
 
+                // 此后绘制的右侧提示不计入左侧指标宽度。
+                // Item 矩形是屏幕坐标，换成窗口坐标再与右侧边界比较。
+                leftEnd = ImGui::GetItemRectMax().x - p1.x;
                 // 最后一次操作信息锚定最右侧，作为弱化显示的瞬时反馈。
                 if ( !snapshot->lastActionMessage.empty() ) {
                     // 先测量文字宽度再反推起点，保证右侧安全边距固定。
                     float textWidth =
                         ImGui::CalcTextSize(snapshot->lastActionMessage.c_str())
                             .x;
+                    rightStart =
+                        ImGui::GetWindowWidth() - textWidth - 8.0f * dpiScale;
                     ImGui::SameLine();
-                    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - textWidth -
-                                         8.0f * dpiScale);
+                    ImGui::SetCursorPosX(rightStart);
                     ImGui::SetCursorPosY(offsetY);
                     ImGui::TextDisabled("%s",
                                         snapshot->lastActionMessage.c_str());
                 }
             }
         }
-
-        // Begin 成功后在同一分支 End，避免提交窗口内容到错误上下文。
-        ImGui::End();
+        // 今日值独立于项目和谱面可见性，更换项目时可继续展示。
+        drawTodayCreationTime(sourceManager
+                                  ? sourceManager->todayCreationSeconds()
+                                  : std::nullopt,
+                              leftEnd,
+                              rightStart,
+                              offsetY,
+                              8.0F * dpiScale);
     }
+    // 即使 Begin 被裁剪也必须结束固定状态栏窗口。
+    ImGui::End();
 
     // 五项颜色与三项尺寸样式成组恢复，避免污染下一窗口。
     ImGui::PopStyleColor(5);

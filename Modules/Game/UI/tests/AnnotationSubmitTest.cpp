@@ -25,6 +25,7 @@
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
 #include "ui/imgui/menu/interfaces/IMainMenuItemActionHandler.h"
 #include "ui/imgui/status/IStatusMessageSink.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/UIWidgetUtils.h"
 #include <imgui.h>
@@ -60,6 +61,8 @@ struct Fixture {
     int m_index{};
     /// @brief 从真实 ImGui 弹窗状态读取，不使用 action 私有标记。
     bool m_open{};
+    /// @brief 该帧的生产路径是否上报了有效撰写操作。
+    bool m_activity{};
 
     /// @brief 创建一个真实可选物件，并通过正常载图建立稳定批注目标。
     Fixture()
@@ -125,6 +128,7 @@ struct Fixture {
         // 不直接调用批注保存函数，菜单动作自行解析目标、作者和变更权限。
         // 创建与关闭弹窗由 action 完成，测试只读取公开的弹层状态。
         ImGui::NewFrame();
+        MMM::UI::EditorActivity::beginFrame(true);
         ImGui::Begin("AnnotationTestHost");
         if ( open ) m_action->execute(m_context, {});
         m_action->renderDeferred(m_context);
@@ -132,6 +136,7 @@ struct Fixture {
             TR("ui.edit.add_selected_annotation.title").data());
         ImGui::End();
         ImGui::EndFrame();
+        m_activity = MMM::UI::EditorActivity::finishFrame();
         // 只有正式 UI 提交了命令，正文才会出现在实际 BeatMap 的批注列表中。
         m_session->update(
             0, MMM::Logic::EditorEngine::instance().getEditorConfig(), true);
@@ -184,7 +189,26 @@ bool submission(bool shiftSubmit, bool keypad)
                f.m_session->getContext().selectedNoteEntities.size());
         return false;
     }
+    // 聚焦正文的空闲帧不应报告活动，字符和纯光标移动则应分别报告。
+    // 控件自动取得焦点时不会通过方向键或编辑结果路径。
+    // 先测试焦点后的空白帧，避免以始终为真掩盖后续用例。
+    if ( f.m_activity ) return false;
     f.type("First");
+    if ( !f.m_activity ) return false;
+    // 注入物理方向键；正文字符不变，但输入已经归属于批注框。
+    // 紧接的空批注列表保证光标移动未被错解成提交。
+    auto& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+    f.frame();
+    if ( !f.m_activity || !f.m_map->m_annotations.empty() ) return false;
+
+    // 将插入点移回末尾以复用下面原有的逐字保存断言。
+    io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+    io.AddKeyEvent(ImGuiKey_End, true);
+    f.frame();
+    io.AddKeyEvent(ImGuiKey_End, false);
+    f.frame();
+    if ( f.m_activity ) return false;
     f.enter(!shiftSubmit, keypad);
     // 换行必须留在草稿，不能提前生成任何批注或关闭窗口。
     if ( !f.m_open || !f.m_map->m_annotations.empty() ) {

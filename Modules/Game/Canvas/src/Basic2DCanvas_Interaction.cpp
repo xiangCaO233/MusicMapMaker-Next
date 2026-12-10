@@ -1,3 +1,4 @@
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/workspace/MobileInputEditor.h"
 /// @file Basic2DCanvas_Interaction.cpp
@@ -2036,6 +2037,8 @@ bool Basic2DCanvasInteraction::renderObjectAudioPreviewControls(
         });
     m_audioPreviewOverlay.volumeEditorOpen = result.volumeEditorOpen;
     if ( result.volumeChanged ) {
+        // 浮层直接提交引擎，只有本机调节已绑定音效才在这一帧记活动。
+        UI::EditorActivity::record();
         // 音量变化转换为逻辑命令，实体种类和样本子索引精确定位绑定；
         // UI 不直接修改 BeatMap 对象。
         Logic::EditorEngine::instance().pushCommand(
@@ -5409,8 +5412,9 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
         // annotationId 是编辑与新增的唯一判据；作者为空可能是历史数据，
         // 不能据此误判为新增。
         const bool editingExisting = !m_annotationEditor.annotationId.empty();
-        const auto creator         = Config::normalizeCreatorIdentity(
-            Config::AppConfig::instance().getEditorSettings().defaultCreator);
+        // 当前登录账号优先于本机默认值。弹窗绘制只借用 UI 线程的身份引用。
+        const auto creator = Config::normalizeCreatorIdentity(
+            Config::AppConfig::instance().getEffectiveDefaultCreatorForUi());
         // 新建使用当前默认创作者，编辑时界面展示原作者但提交仍由命令层
         // 按既有更新语义处理身份。
         const auto timeText = MMM::UI::Utils::formatCanvasTime(
@@ -6681,6 +6685,11 @@ void Basic2DCanvasInteraction::handleInteractions(
          (UI::Interaction::mouseDragging(0) || finishingLeftDrag) ) {
         // 保留单击与拖动的区别，释放帧不会凭空把普通单击升级为拖拽。
         m_leftPressDragged = true;
+        // 拖动事务每帧都有效，包括对象被吸附到同一位置且命令被去重的帧。
+        if ( m_leftPressStartedObjectDrag ||
+             (m_leftPressStartedOnCanvas &&
+              currentSnapshot->currentTool == Logic::EditTool::Draw) )
+            UI::EditorActivity::record();
 
         if ( m_leftPressStartedOnCanvas && !m_leftPressStartedOnEntity &&
              currentSnapshot->currentTool == Logic::EditTool::Marquee ) {
@@ -6955,6 +6964,8 @@ void Basic2DCanvasInteraction::handleInteractions(
             UI::Interaction::modifier(UI::Interaction::Modifier::Shift));
         if ( m_rightEraseActive && !currentSnapshot->isPlaying &&
              UI::Interaction::mouseDragging(1) ) {
+            // 擦除手势保持期间也属于编辑，即使当前鼠标下没有新的命中。
+            UI::EditorActivity::record();
             // 擦除拖动按坐标、快照和 Shift 状态去重，降低事件队列压力。
             if ( shouldSendContinuousEditCommand(
                      m_lastEraseUpdateCommand,

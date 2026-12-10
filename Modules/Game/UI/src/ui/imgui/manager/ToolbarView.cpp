@@ -1026,7 +1026,7 @@ void ToolbarView::update(UIManager* sourceManager)
             const auto*  viewport = ImGui::GetMainViewport();
             const ImVec2 size(horizontal ? previous->Size.x : totalFixedW,
                               horizontal ? rowHeight : previous->Size.y);
-            ImVec2 position = previous->Pos;
+            ImVec2       position = previous->Pos;
             // 整个浮窗需留在可操作区域，不能仅保证标题栏的一小部分可见。
             // 极小视口仍从起始边定位，避免上下限倒置传给 clamp。
             for ( int axis = 0; axis < 2; ++axis )
@@ -1448,8 +1448,8 @@ void ToolbarView::update(UIManager* sourceManager)
                 const ImVec2 swatchMin  = {
                     minPos.x + (btnSize - swatchSize) * 0.5f,
                     minPos.y + (showToolLabels
-                                     ? std::floor(5.0f * dpiScale)
-                                     : (btnHeight - swatchSize) * 0.5f),
+                                    ? std::floor(5.0f * dpiScale)
+                                    : (btnHeight - swatchSize) * 0.5f),
                 };
                 const ImVec2 swatchMax = { swatchMin.x + swatchSize,
                                            swatchMin.y + swatchSize };

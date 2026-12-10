@@ -85,6 +85,8 @@ configure_file(
 add_library(
   UI STATIC
   # 操作方案拥有输入解释与动作路由，不进入底层渲染模块。
+  # 本机编辑输入的帧级标记与控件观察由画布和编辑窗口共用。
+  src/ui/interaction/EditorActivityInput.cpp
   src/ui/interaction/EditorInteraction.cpp
   # 主界面动作桥独立编译，纯输入映射不拉入主窗口生命周期。
   src/ui/interaction/EditorInteractionActions.cpp
@@ -136,6 +138,15 @@ add_library(
   src/ui/imgui/audio/AudioPresetControls.cpp
   # 布局预设与文件对话框独立于相机模式，关闭布局面板仍能结束导入。
   src/ui/imgui/manager/LayoutPresetControls.cpp
+  # 账号头像的图像解码与纹理准备独立于统计窗口。
+  # 表单只产生动作，账号设置和统计窗口由同一个认证会话处理。
+  src/ui/imgui/manager/EditorAccountAvatar.cpp
+  src/ui/imgui/manager/EditorAccountForm.cpp
+  # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
+  src/ui/imgui/manager/EditorAccountSessionStore.cpp
+  src/ui/imgui/manager/EditorActivityPanel.cpp
+  # 本地持久化出站箱与账号表单分开，网络会话结束后仍保留待传区间。
+  src/ui/imgui/manager/EditorActivityOutbox.cpp
   # 主窗口固定区域、停靠布局和浮动管理器。
   src/ui/imgui/MainDockSpaceUI.cpp
   src/ui/imgui/MainDockSpaceUI_MenuBar.cpp
@@ -344,7 +355,8 @@ target_link_libraries(
          3rd_lunasvg
          3rd_concurrentqueue
          3rd_entt
-         Network)
+         Network
+  PRIVATE 3rd_mbedtls)
 # 桌面分离在后台启动独立进程；脚本随 UI 编译，安装包也能直接使用。 configure 阶段只读脚本源码，不寻找解释器或下载模型。 用户选定的
 # Python 和 MSST 入口由运行时加载，构建机无需安装推理依赖。 显式跟踪 Python 源文件，改动入口时由 Ninja 重配并更新内嵌内容。
 # Android 当前没有多文件桌面选择器，也不链接桌面进程启动入口。 SDL 传递参数向量，平台转义集中在该库。
@@ -383,8 +395,8 @@ target_link_libraries(UI PRIVATE 3rd_miniz)
 
 # Windows 系统文件管理器调用 ShellExecuteW，需要显式链接 Shell32。
 if(WIN32)
-  # 分离期间通过 WDDM 性能计数器观察 GPU，引擎支持由系统动态判断。
-  target_link_libraries(UI PRIVATE shell32 pdh)
+  # 分离期间通过 WDDM 性能计数器观察 GPU，引擎支持由系统动态判断。 Windows 上用 DPAPI 将持久会话绑定到当前系统用户。
+  target_link_libraries(UI PRIVATE shell32 pdh crypt32)
 endif()
 
 # cmake-format: off
@@ -892,6 +904,22 @@ mmm_add_test_executable(UI MobileAudioNavigationTest
 target_link_libraries(MobileAudioNavigationTest PRIVATE UI Logic Log)
 mmm_register_test_case(NAME MobileAudioNavigationTest COMMAND
                        MobileAudioNavigationTest)
+
+# 写谱时长回归使用模拟操作时刻，覆盖阈值、空闲切段和连续拖动。
+mmm_add_test_executable(UI EditorActivityClockTest
+                        tests/EditorActivityClockTest.cpp)
+# 复用正式 UI 命令出口和输入帧标记，验证同步和手动定位的来源差异。
+target_link_libraries(EditorActivityClockTest PRIVATE UI Log)
+mmm_register_test_case(NAME EditorActivityClockTest COMMAND
+                       EditorActivityClockTest)
+
+# 本机出站箱测试用实际持久化文件模拟重启、换号和服务端确认。
+mmm_add_test_executable(UI EditorActivityOutboxTest
+                        tests/EditorActivityOutboxTest.cpp)
+target_link_libraries(EditorActivityOutboxTest PRIVATE UI Config Log)
+mmm_register_test_case(
+  NAME EditorActivityOutboxTest COMMAND EditorActivityOutboxTest
+  "${CMAKE_BINARY_DIR}/test_output/EditorActivityOutboxTest")
 
 # 参数输入回归使用真实 ImGui、原始触点与平台键盘快照，禁止创建系统音频设备。
 mmm_add_test_executable(UI MobileInputEditorTest

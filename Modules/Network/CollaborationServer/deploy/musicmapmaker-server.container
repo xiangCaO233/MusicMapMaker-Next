@@ -1,0 +1,22 @@
+[Unit]
+Description=MusicMapMaker collaboration, accounts and activity server
+
+[Container]
+Image=localhost/musicmapmaker-server:local
+Pull=never
+PublishPort=127.0.0.1:24864:24864
+UserNS=keep-id:uid=10001,gid=10001
+User=10001
+Group=10001
+PodmanArgs=--umask=0077
+EnvironmentFile=%h/.config/musicmapmaker-server/mail.env
+Volume=%h/.config/musicmapmaker-server/config.json:/etc/musicmapmaker/config.json:ro
+Volume=%h/.local/share/musicmapmaker-server:/var/lib/musicmapmaker:rw
+ReadOnly=true
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

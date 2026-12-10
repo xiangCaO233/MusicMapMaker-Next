@@ -5,6 +5,7 @@
 #include "presentation/TimelineInteractionPresentation.h"
 #include "ui/Icons.h"
 #include "ui/imgui/ShortcutUtils.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/workspace/IWorkspacePresentation.h"
 // 插值弹窗沿用当前表面的取消动作，标准数值输入仍由 ImGui 处理。
 #include "ui/interaction/EditorInteraction.h"
@@ -340,6 +341,9 @@ bool TimelineCanvas::handleInterpolationInteraction(
             m_isTimingDrawPreviewing  = false;
             return true;
         }
+        // 创建曲线的拖动预览没有连续逻辑命令，保持输入时钟由持有者更新。
+        if ( UI::Interaction::mouseDown(ImGuiMouseButton_Left) )
+            UI::EditorActivity::record();
         bool snapped       = false;
         m_interpolationEnd = std::max(
             0.0,

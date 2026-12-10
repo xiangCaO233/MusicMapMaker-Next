@@ -46,7 +46,7 @@
         "ui.settings.software.default_creator.hint"
       ],
       "keywords": "software.default_creator software.default_creator.hint defaultCreator",
-      "aliases": "默认 Creator 通用设置 软件配置 联机写谱必填，并作为新谱面的作者 Default Creator General Settings Software Config Required for collaboration and used as the new beatmap author"
+      "aliases": "默认创作者 通用设置 软件配置 联机写谱必填，并用作新谱面的创作者 Default Creator General Settings Software Config Required for collaboration and used as the creator for new beatmaps"
     },
     {
       "tab": "Software",
@@ -920,10 +920,10 @@
     {
       "tab": "Beatmap",
       "section": "ui.settings.beatmap.info",
-      "label": "ui.settings.beatmap.mapper",
+      "label": "ui.settings.beatmap.creator",
       "fields": [],
-      "keywords": "mapper",
-      "aliases": "谱师/作者 谱面元数据 谱面配置 Mapper/Author Beatmap Metadata Beatmap Config"
+      "keywords": "creator",
+      "aliases": "创作者 作者 谱面元数据 谱面配置 Creator Author Beatmap Metadata Beatmap Config"
     },
     {
       "tab": "Beatmap",

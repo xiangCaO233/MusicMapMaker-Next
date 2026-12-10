@@ -1,5 +1,7 @@
 #include "ui/imgui/SideBarUI.h"
+#include "WorkspaceAvatar.h"
 #include "config/AppConfig.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/EditorSettings.h"
 #include "config/skin/SkinConfig.h"
 #include "event/core/EventBus.h"
@@ -287,15 +289,41 @@ void SideBarUI::update(UIManager* sourceManager)
     float windowPaddingVal  = std::floor(aesthetics.windowPadding * dpiScale);
     float totalSidebarWidth = sidebarWidth + 2.0f * windowPaddingVal;
 
-    // 侧栏位于菜单栏下方、状态栏上方，并保留统一浮动间距。
-    ImGui::SetNextWindowPos(
-        ImVec2(viewport->WorkPos.x + floatGap,
-               viewport->WorkPos.y + menuBarHeight + floatGap),
-        ImGuiCond_Always);
-    // 高度覆盖工作区扣除上下工具栏与两个间隙后的区域。
-    ImGui::SetNextWindowSize(ImVec2(totalSidebarWidth,
-                                    viewport->WorkSize.y - menuBarHeight -
-                                        statusBarHeight - 2.0f * floatGap));
+    // 整条左侧带位于标题栏与状态栏之间，几何也用于分离头像。
+    // 左栏的输入范围仍只由管理器按钮组成，头像独立提交绘制。
+    ImVec2 railPos{ viewport->WorkPos.x + floatGap,
+                    viewport->WorkPos.y + menuBarHeight + floatGap };
+    ImVec2 railSize{ totalSidebarWidth,
+                     viewport->WorkSize.y - menuBarHeight - statusBarHeight -
+                         2.0f * floatGap };
+    const auto& app       = Config::AppConfig::instance();
+    const auto  placement = app.creatorAvatarPlacement();
+    using Placement       = Config::CreatorAvatarPlacement;
+    // 保留现有六个入口的高度，短窗口不为头像截掉底部设置。
+    // 间距采用同一份主题值，额外的分离间距仅影响选中一端。
+    const float avatarGap = std::max(floatGap, 4.0F * dpiScale);
+    const float controlsHeight =
+        6.0F * (btnHeight + std::floor(aesthetics.itemSpacing * dpiScale)) +
+        2.0F * windowPaddingVal;
+    // 预估高度额外给按钮组留一个节距，头像间隔确实落在两窗之间。
+    // 计算使用控件实际行高，开启短标签不会按图标尺寸错误预留。
+    // 隐藏或登出后不扣除高度，侧栏立即恢复整条带。
+    if ( !app.getAccountCreatorForUi().empty() &&
+         railSize.y >= controlsHeight + btnSize + avatarGap &&
+         (placement == Placement::SidebarTop ||
+          placement == Placement::SidebarBottom) ) {
+        // 独立窗口先取得栏的一端，Clay 只在留下的矩形内排布原有按钮。
+        drawDetachedWorkspaceAvatar(*sourceManager,
+                                    railPos,
+                                    railSize,
+                                    placement == Placement::SidebarTop,
+                                    btnSize,
+                                    avatarGap);
+    }
+    // 缩短后窗口才参与 Clay 布局，命中位置与实际绘制内容一起更新。
+    // 停靠宿主仍预留原宽度，因此切换左上或左下不会影响相邻分栏。
+    ImGui::SetNextWindowPos(railPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(railSize);
     // 固定归属主视口，避免多视口模式把侧栏拆成平台窗口。
     ImGui::SetNextWindowViewport(viewport->ID);
 

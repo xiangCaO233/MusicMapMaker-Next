@@ -1,5 +1,6 @@
 #include "BpmMeasurementToolView_Domains.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
+#include "ui/interaction/EditorActivityInput.h"
 
 #include <algorithm>
 #include <utility>
@@ -148,6 +149,8 @@ bool BpmMeasurementToolView::canRedoMeasurement() const
 void BpmMeasurementToolView::undoMeasurementFromShortcut()
 {
     if ( m_history->m_measurementUndoHistory.empty() ) return;
+    // 撤销本来只更新工具的本地段落，没有提交到主时间线命令出口。
+    EditorActivity::record();
     auto entry = std::move(m_history->m_measurementUndoHistory.back());
     // 先弹出再恢复，恢复过程不会访问同一尾项。
     m_history->m_measurementUndoHistory.pop_back();
@@ -161,6 +164,8 @@ void BpmMeasurementToolView::undoMeasurementFromShortcut()
 void BpmMeasurementToolView::redoMeasurementFromShortcut()
 {
     if ( m_history->m_measurementRedoHistory.empty() ) return;
+    // 只有存在可用历史的手动重做才是本次有效操作。
+    EditorActivity::record();
     auto entry = std::move(m_history->m_measurementRedoHistory.back());
     // 与撤销对称移动同一条目，保留多步顺序和副作用标识。
     m_history->m_measurementRedoHistory.pop_back();
@@ -175,6 +180,8 @@ void BpmMeasurementToolView::redoMeasurementFromShortcut()
 /// 面板按钮可共用此入口，同位置合并为原状态时不写空历史。
 void BpmMeasurementToolView::addSegmentAtViewCenterFromShortcut()
 {
+    // 面板按钮和快捷键在此共享有效输入，不为后台分析回填建立锚点。
+    EditorActivity::record();
     beginMeasurementHistoryGesture();
     // 先确保基准段存在，再从视图中心所在段继承 BPM。
     ensureTimingSegments();

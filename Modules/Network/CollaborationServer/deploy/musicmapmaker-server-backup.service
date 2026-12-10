@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot MusicMapMaker SQLite to private NAS storage
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=5min
+EnvironmentFile=-%h/.config/musicmapmaker-server/backup.env
+ExecStart=%h/.config/musicmapmaker-server/backup-sqlite.sh

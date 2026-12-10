@@ -14,6 +14,7 @@
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/AnnotationTextInput.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -229,9 +230,9 @@ public:
             hasBeatmapMutationFlag(session->collaborationAllowedMutationFlags(),
                                    ::MMM::BeatmapMutationFlags::Annotations) &&
             !session->isCollaborationOfflineReadOnly();
-        // 创作者身份在显示与提交前使用同一规范化规则。
+        // 显示和提交共享有效默认身份；登录后批注署名跟随账号。
         const std::string creator = Config::normalizeCreatorIdentity(
-            Config::AppConfig::instance().getEditorSettings().defaultCreator);
+            Config::AppConfig::instance().getEffectiveDefaultCreatorForUi());
         ImGui::Text("%s: %s",
                     TR("ui.annotation.author").data(),
                     creator.empty() ? TR("ui.annotation.unknown_author").data()
@@ -287,6 +288,8 @@ public:
         ImGui::EndDisabled();
         // 键盘和按钮共用有效性门禁，禁用按钮不能被回车绕过。
         if ( canSubmit && (addClicked || submitFromKeyboard) ) {
+            // 用户提交此命令直达引擎，不经过通用 UI 命令出口。
+            EditorActivity::record();
             // 命令按值复制所有字段，离开弹窗与会话锁后不依赖 UI 缓冲区。
             engine.pushCommand(Logic::CmdUpsertBeatmapAnnotation{
                 .targetKind =

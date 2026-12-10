@@ -296,9 +296,15 @@ bool keyReleased(int key);
 
 namespace MMM::UI::Interaction
 {
+/// @brief 本机 UI 命令的来源，供写谱统计区别主动交互与同步。
+enum class CommandOrigin {
+    EditorInput,      ///< @brief 当前用户操作。
+    Synchronization,  ///< @brief 跟随远端视野或传输状态。
+};
 /// @brief 将短生命周期命令交给操作方案，再发送到原有逻辑事件通道。
 /// @warning UI 热路径不获取会话锁，原事件总线保持原有线程归属。
-void dispatchCommand(const Event::LogicCommandEvent& event);
+void dispatchCommand(const Event::LogicCommandEvent& event,
+                     CommandOrigin origin = CommandOrigin::EditorInput);
 /// @brief 登记菜单持有的稳定动作，所有权仍属于主菜单。
 void registerAction(IMainMenuItemActionHandler& action);
 /// @brief 菜单销毁时只移除属于自身的登记，不影响其他菜单实例。

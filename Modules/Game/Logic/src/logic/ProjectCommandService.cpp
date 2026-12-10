@@ -656,14 +656,16 @@ void applyInitialBeatmapTimings(
 ProjectCommandService::CreateBeatmapResult ProjectCommandService::createBeatmap(
     Project& project, const CmdCreateBeatmap& cmd) const
 {
-    // 向导沿用当时应用设置，后台调用可传入独立的快照以避免并发借用。
+    // 显式署名不需要读取账号和本地默认设置。
+    if ( !cmd.baseMeta.author.empty() ) return createBeatmap(project, cmd, {});
+    // 只在低频创建事务开始时冻结登录身份，不把身份锁传递到写盘。
+    const auto& appConfig      = Config::AppConfig::instance();
+    const auto  accountCreator = appConfig.getAccountCreator();
     return createBeatmap(project,
                          cmd,
-                         cmd.baseMeta.author.empty()
-                             ? std::string_view(Config::AppConfig::instance()
-                                                    .getEditorSettings()
-                                                    .defaultCreator)
-                             : std::string_view{});
+                         accountCreator.empty()
+                             ? appConfig.getEditorSettings().defaultCreator
+                             : accountCreator);
 }
 
 /// @brief 创建事务仅在作者缺省时应用指定的设置快照。

@@ -1,5 +1,7 @@
 #include "network/collaboration_server/CollaborationSignalingServer.h"
 
+#include "AccountEndpoint.h"
+
 #include "log/colorful-log.h"
 
 #include <nlohmann/json.hpp>
@@ -29,6 +31,11 @@ constexpr std::uint64_t DIRECTORY_PROTOCOL_VERSION = 1;
 /// @brief 中心服务接受的 WebSocket 路径。
 /// @note 路径检查在客户端进入状态表前完成，隔离同端口上的其他服务入口。
 constexpr std::string_view SIGNALING_PATH = "/mmm-collaboration";
+/// @brief 账户协议与旧协作信令共享监听地址，使用不同的 WebSocket 路径。
+constexpr std::string_view ACCOUNT_PATH = "/mmm-account";
+/// @brief 账户帧允许一个 Base64 头像分片和 JSON 包装，独立于旧信令协议。
+/// @details 8 KiB 头像分片加元数据须保持在 TLS 单记录发送边界内。
+constexpr std::size_t ACCOUNT_MAX_BYTES = 12U * 1024U;
 /// @brief 单条信令消息上限。
 /// @note 同时传给 libdatachannel 和 sendJson，约束入站与出站内存占用。
 constexpr int MAX_SIGNALING_MESSAGE_BYTES = 256 * 1024;
@@ -200,6 +207,8 @@ public:
     /// 等待访客状态。AcceptJoin 创建的新房主信令连接与访客进入 Paired，之后
     /// 服务端不再解析其正文。Closing 防止重复关闭和状态重入。
     enum class ClientRole {
+        /// @brief 已选择账户协议，不进入房间角色状态机。
+        Account,
         /// @brief 尚未声明用途的新连接。
         Unknown,
         /// @brief 订阅公开房间列表和按需封面的目录客户端。
@@ -262,6 +271,8 @@ public:
         std::uint64_t generation = 0;
         /// @brief 客户端职责。
         ClientRole role = ClientRole::Unknown;
+        /// @brief 每条账户连接只允许一个在途请求，保持请求与响应顺序。
+        bool accountPending = false;
         /// @brief 所属公开房间 ID。
         std::string roomId;
         /// @brief 等待配对的请求 ID。
@@ -358,7 +369,8 @@ public:
     /// - running 最后发布，使查询者不会看到半初始化服务。
     /// @param config 监听地址、端口、TLS、容量和 ICE 列表配置。
     /// @return 服务句柄与实际端口均有效时返回 true。
-    bool start(CollaborationSignalingServerConfig config)
+    bool start(CollaborationSignalingServerConfig config,
+               AccountEndpoint*                   accounts)
     {
         // 服务必须处于停止态，且房间与连接容量都至少允许一个对象。
         if ( m_running.load(std::memory_order_acquire) ||
@@ -408,6 +420,8 @@ public:
             rtcDeleteWebSocketServer(serverId);
             return false;
         }
+        // 账户端点由独立实例持有，监听线程仅在开始服务后进行队列交接。
+        m_accounts      = accounts;
         m_serverId      = serverId;
         m_listeningPort = static_cast<std::uint16_t>(actualPort);
         m_running.store(true, std::memory_order_release);
@@ -456,6 +470,7 @@ public:
         }
         m_retiredWebSockets.clear();
         m_clients.clear();
+        m_accounts = nullptr;
         m_rooms.clear();
         m_pendingJoins.clear();
         m_listeningPort  = 0;
@@ -519,6 +534,7 @@ public:
             }
         }
 
+        drainAccounts();
         expireIdleClientsAndJoins();
         // 低频维护集中在事件批次后，避免修改正在遍历的容器。
         deleteRetiredWebSockets();
@@ -717,15 +733,19 @@ private:
         }
 
         std::array<char, 128> path{};
-        // 固定缓冲足以容纳唯一合法短路径，过长路径读取失败并拒绝。
+        // 固定缓冲只容纳已登记的协议路径，过长路径读取失败并拒绝。
         const int pathLength = rtcGetWebSocketPath(
             websocketId, path.data(), static_cast<int>(path.size()));
-        if ( pathLength <= 0 ||
-             std::string_view(path.data()) != SIGNALING_PATH ) {
+        // 无账户端点时，旧部署不接受新路径；只依据握手路径分配协议。
+        // 角色在消息处理前确定，后续 JSON 不允许更改路径所选协议。
+        const std::string_view route(path.data());
+        if ( pathLength <= 0 || (route != SIGNALING_PATH &&
+                                 !(m_accounts && route == ACCOUNT_PATH)) ) {
             retireWebSocket(websocketId, generation);
             return;
         }
         Client client;
+        if ( route == ACCOUNT_PATH ) client.role = ClientRole::Account;
         // 保存回调 generation，后续每条事件都必须匹配同一连接生命期。
         client.generation = generation;
         m_clients.emplace(websocketId, std::move(client));
@@ -749,6 +769,25 @@ private:
         Client& client      = clientIterator->second;
         client.lastActivity = std::chrono::steady_clock::now();
 
+        if ( client.role == ClientRole::Account ) {
+            // 账户帧不进入协作 JSON 解析，过大帧或并发请求没有复用语义。
+            if ( !textMessage || payload.size() > ACCOUNT_MAX_BYTES ||
+                 client.accountPending ) {
+                closeClient(websocketId);
+                return;
+            }
+            // 后台线程只持有句柄和代次，不借用会随断线销毁的 Client 地址。
+            // 账户线程在返回后可能进入慢速数据库 I/O 或 SMTP 投递。
+            // 当它积压时只拒绝本次账户消息，协作事件继续在当前线程推进。
+            client.accountPending = m_accounts->submit(
+                { websocketId, generation, std::move(payload) });
+            if ( !client.accountPending ) {
+                static_cast<void>(
+                    sendJson(websocketId,
+                             { { "version", 1 }, { "error", "server_busy" } }));
+            }
+            return;
+        }
         if ( client.role == ClientRole::Paired ) {
             // 透明中继要求对端仍存在且也处于 Paired，避免向已改角色连接发送。
             const auto partnerIterator =
@@ -1460,7 +1499,32 @@ private:
         // sendJson 个别失败不阻止其他订阅者，连接错误由第三方回调处理。
     }
 
-    /// @brief 清理未声明身份连接和过期加入请求。
+    /// @brief 取出账户响应，只有连接代次和协议角色都匹配才下发。
+    /// @warning 信令循环每轮调用，队列交换不得等待邮件或数据库操作。
+    void drainAccounts()
+    {
+        // 不启用账户的旧部署仍在此处常量时间返回。
+        if ( !m_accounts ) return;
+        std::deque<AccountFrame> ready;
+        m_accounts->drain(ready);
+        for ( const auto& frame : ready ) {
+            const auto it = m_clients.find(frame.m_socket);
+            if ( it == m_clients.end() ||
+                 it->second.generation != frame.m_generation ||
+                 it->second.role != ClientRole::Account )
+                continue;
+            // 只有本代次连接的应答才能清除等待状态。
+            // 清除后发送响应；对端的新消息仍在下一轮批量处理。
+            // 发送失败的连接通过统一的退役流程释放。
+            it->second.accountPending = false;
+            if ( rtcSendMessage(frame.m_socket, frame.m_body.c_str(), -1) !=
+                 RTC_ERR_SUCCESS ) {
+                closeClient(frame.m_socket);
+            }
+        }
+    }
+
+    /// @brief 清理未声明身份连接、空闲账户连接和过期加入请求。
     /// @details
     /// Unknown 连接在十五秒内必须声明用途，PendingJoin 在两分钟内必须得到房主
     /// 决策。扫描阶段只收集 websocketId，遍历结束后调用 closeClient，避免在
@@ -1473,7 +1537,8 @@ private:
         // 同一连接理论上只属于一个集合，closeClient 幂等处理仍防御重复 ID。
         std::vector<int> clientsToClose;
         for ( const auto& [websocketId, client] : m_clients ) {
-            if ( client.role == ClientRole::Unknown &&
+            if ( (client.role == ClientRole::Unknown ||
+                  client.role == ClientRole::Account) &&
                  now - client.lastActivity > UNKNOWN_CLIENT_TIMEOUT ) {
                 clientsToClose.push_back(websocketId);
             }
@@ -1650,7 +1715,9 @@ private:
     /// @note stop 在清理上下文前先清除此标志，阻止新回调事件入队。
     std::atomic_bool m_acceptCallbacks{ false };
     /// @brief WebSocketServer 句柄。
-    int m_serverId = -1;
+    /// @brief 可选账户端点，由进程入口持有，与信令网络线程交换帧。
+    AccountEndpoint* m_accounts = nullptr;
+    int              m_serverId = -1;
     /// @brief 实际监听端口。
     std::uint16_t m_listeningPort = 0;
     /// @brief 主循环维护的客户端表。
@@ -1701,9 +1768,9 @@ CollaborationSignalingServer::~CollaborationSignalingServer() = default;
 /// @param config 服务监听、TLS、容量和 ICE 配置。
 /// @return 实现完成监听并发布有效端口时返回 true。
 bool CollaborationSignalingServer::start(
-    CollaborationSignalingServerConfig config)
+    CollaborationSignalingServerConfig config, AccountEndpoint* accounts)
 {
-    return m_impl->start(std::move(config));
+    return m_impl->start(std::move(config), accounts);
 }
 
 /// @brief 停止信令服务并释放全部房间和连接状态。

@@ -8,6 +8,7 @@
 #include "logic/BeatmapSettingsSnapshot.h"
 #include "ui/Icons.h"
 #include "ui/imgui/manager/SettingsView.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIThemeUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -277,6 +278,8 @@ void SettingsView::drawBeatmapSettings()
     /// @brief 在修改草稿之前保留本帧初值，供消费端按字段合并。
     /// @note 草稿可含尚未反映在已发布快照上的前一帧编辑，不能借用快照替代。
     const auto beginMetadataEdit = [&] {
+        // Clay 行回调在真实变更时进入，覆盖资源选择和非文本字段。
+        EditorActivity::record();
         // 用户可能在同帧变更多个值；不能以第二次写入前的草稿覆盖基线。
         if ( !baseline ) baseline = std::make_shared<const BaseMapMeta>(meta);
     };
@@ -434,7 +437,7 @@ void SettingsView::drawBeatmapSettings()
 
     if ( auto* sec =
              addHeader(TR_CACHE("ui.settings.beatmap.info").data(), true) ) {
-        // 基本信息组编辑标题、艺术家、谱师、难度版本，并展示只读文件路径。
+        // 基本信息组编辑标题、艺术家、创作者、难度版本，并展示只读文件路径。
         // 各字符串保持原始用户文本，不在 UI 层进行裁剪、转义或大小写归一化。
         // 采用统一标签宽度，使所有文本输入和值展示共享对齐基线。
 
@@ -467,7 +470,8 @@ void SettingsView::drawBeatmapSettings()
                     buf[sizeof(buf) - 1] = '\0';
                     // 输入框占满 Clay 分配的值列宽度。
                     ImGui::SetNextItemWidth(r.width);
-                    if ( ImGui::InputText("##Input", buf, sizeof(buf)) ) {
+                    if ( EditorActivity::editControl(
+                             ImGui::InputText("##Input", buf, sizeof(buf))) ) {
                         // 输入框只修改栈上缓冲，保留原始长字符串后才回写。
                         beginMetadataEdit();
                         valRef = buf;
@@ -497,8 +501,9 @@ void SettingsView::drawBeatmapSettings()
         // 原生谱面保存专辑；不支持该字段的 IMD 保留展示而禁止编辑。
         DrawInput(
             TR_CACHE("ui.settings.beatmap.album").data(), meta.album, !isImd);
-        DrawInput(
-            TR_CACHE("ui.settings.beatmap.mapper").data(), meta.author, !isImd);
+        DrawInput(TR_CACHE("ui.settings.beatmap.creator").data(),
+                  meta.author,
+                  !isImd);
         DrawInput(
             TR_CACHE("ui.settings.beatmap.version").data(), meta.version, true);
         // 难度版本在 IMD 中仍允许编辑，因此显式传入 true。
@@ -588,20 +593,20 @@ void SettingsView::drawBeatmapSettings()
 
         if ( coverType == videoCoverType ) {
             // 视频起始时间只在视频背景语义下显示，切回图片时保留原值。
-            addSettingItem(
-                *sec,
-                rowIndex,
-                TR_CACHE("ui.settings.beatmap.video_start").data(),
-                maxLabelW,
-                [&](Clay_BoundingBox r, bool) {
-                    // 暂存控件值，提交前保留原时间基线。
-                    int videoStart = meta.video_starttime;
-                    ImGui::SetNextItemWidth(r.width);
-                    if ( ImGui::InputInt("##VideoStart", &videoStart) ) {
-                        beginMetadataEdit();
-                        meta.video_starttime = videoStart;
-                    }
-                });
+            addSettingItem(*sec,
+                           rowIndex,
+                           TR_CACHE("ui.settings.beatmap.video_start").data(),
+                           maxLabelW,
+                           [&](Clay_BoundingBox r, bool) {
+                               // 暂存控件值，提交前保留原时间基线。
+                               int videoStart = meta.video_starttime;
+                               ImGui::SetNextItemWidth(r.width);
+                               if ( EditorActivity::editControl(ImGui::InputInt(
+                                        "##VideoStart", &videoStart)) ) {
+                                   beginMetadataEdit();
+                                   meta.video_starttime = videoStart;
+                               }
+                           });
         }
 
         addSettingItem(
@@ -670,7 +675,8 @@ void SettingsView::drawBeatmapSettings()
                            // 不能先在元数据对象内写入键数。
                            int trackCount = meta.track_count;
                            ImGui::SetNextItemWidth(r.width);
-                           if ( ImGui::InputInt("##Tracks", &trackCount) ) {
+                           if ( EditorActivity::editControl(ImGui::InputInt(
+                                    "##Tracks", &trackCount)) ) {
                                // 具体有效性和结构同步由逻辑命令处理，本页只记录输入变化。
                                beginMetadataEdit();
                                meta.track_count = trackCount;

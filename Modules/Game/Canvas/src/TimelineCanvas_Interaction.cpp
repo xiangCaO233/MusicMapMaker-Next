@@ -1,5 +1,6 @@
 #include "canvas/TimelineCanvas.h"
 #include "presentation/TimelineInteractionPresentation.h"
+#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 /// @file TimelineCanvas_Interaction.cpp
 /// @brief 实现总时间线 Timing 的投影、吸附、选择、拖拽、擦除和剪贴板交互。
@@ -1847,6 +1848,8 @@ void TimelineCanvas::handleTimingCanvasPointerInput(const ImVec2& canvasPos,
         }
         if ( m_isTimingErasing &&
              UI::Interaction::mouseDown(ImGuiMouseButton_Right) ) {
+            // 擦除路径在抬起时才提交，期间每个编辑预览帧都续写时间锚点。
+            UI::EditorActivity::record();
             updateTimingEraseTarget(isHovered ? hoveredTarget : std::nullopt);
         }
         if ( m_isTimingErasing &&
@@ -1894,6 +1897,8 @@ void TimelineCanvas::handleTimingCanvasPointerInput(const ImVec2& canvasPos,
         }
         if ( !m_isTimingErasing && m_isTimingDrawPreviewing &&
              UI::Interaction::mouseReleased(ImGuiMouseButton_Left) ) {
+            // 打开已选定时间的创建表单是用户操作；后续待填参数独立采集。
+            UI::EditorActivity::record();
             openTimingCreatePopupAtY(size, localMouseY, localMouseX, false);
             m_isTimingDrawPreviewing = false;
         }
@@ -2035,10 +2040,15 @@ void TimelineCanvas::handleTimingCanvasPointerInput(const ImVec2& canvasPos,
             }
         }
         if ( m_isTimingDragging &&
-             UI::Interaction::mouseDown(ImGuiMouseButton_Left) )
+             UI::Interaction::mouseDown(ImGuiMouseButton_Left) ) {
+            // 时间线移动只在释放时提交；预览期间每一帧都续写活动锚点。
+            UI::EditorActivity::record();
             updateTimingDragPreview();
+        }
         if ( m_isTimingDragging &&
              !UI::Interaction::mouseDown(ImGuiMouseButton_Left) ) {
+            // 触控可把末次移动与抬起合为一帧，记录时间线编辑的终点。
+            if ( m_pointerFinalUpdate ) UI::EditorActivity::record();
             // 快速移动与抬手可合并在一帧，触控收尾必须采用最后坐标。
             if ( m_pointerFinalUpdate ) updateTimingDragPreview();
             finishTimingDrag();

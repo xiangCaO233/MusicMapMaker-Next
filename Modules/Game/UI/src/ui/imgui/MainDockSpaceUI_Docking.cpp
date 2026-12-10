@@ -70,13 +70,14 @@ void dockActiveMainCanvasWindows(ImGuiID dockId)
 /// @param menuBarHeight 顶部菜单栏占用高度。
 /// @param statusBarHeight 底部状态栏占用高度。
 /// @param sidebarWidth 固定侧栏占用宽度。
-/// @param toolbarWidth 保留的历史参数；四边占位统一使用当前工具栏设置计算。
+/// @param rightAvatarInset 独立右侧头像栏的保留宽度，普通布局传零。
 /// @warning UI 热路径：每帧创建宿主窗口；DockBuilder 重建及会话遍历只能发生在
 /// 首次初始化的低频分支中；模式切换只调整工具栏。
 void MainDockSpaceUI::renderDockingSpace(UIManager* sourceManager,
                                          float      menuBarHeight,
                                          float      statusBarHeight,
-                                         float sidebarWidth, float toolbarWidth)
+                                         float      sidebarWidth,
+                                         float      rightAvatarInset)
 {
     // 布局坐标约定：
     // - WorkPos/WorkSize 已扣除平台视口保留区域；
@@ -91,12 +92,6 @@ void MainDockSpaceUI::renderDockingSpace(UIManager* sourceManager,
     auto& aesthetics =
         Config::AppConfig::instance().getEditorSettings().aesthetics;
     auto& toolbarSettings = Config::AppConfig::instance().getEditorSettings();
-    // 拖动停靠和四边菜单请求共用入口，在计算宿主矩形前立即转成固定模式。
-    // 只有偏好真正变化时保存，不能因为窗口尺寸逐帧变化而反复写配置。
-    if ( updateToolbarFixedDockIntent(toolbarSettings.fixedToolWindow,
-                                      toolbarSettings.toolbarHorizontal,
-                                      toolbarSettings.toolbarDockEdge) )
-        Config::AppConfig::instance().save();
     const bool fixedToolWindow = toolbarSettings.fixedToolWindow;
     float      floatGap        = std::floor(aesthetics.windowGap * dpiScale);
     // 固定启动或恢复项目时也移出旧工具节点，兼容历史 ini 的内部停靠带。
@@ -133,7 +128,8 @@ void MainDockSpaceUI::renderDockingSpace(UIManager* sourceManager,
     const auto geometry    = calculateToolbarWorkspaceGeometry(
         ImVec2(viewport->WorkPos.x + sidebarWidth + 2.0f * floatGap,
                viewport->WorkPos.y + menuBarHeight + floatGap),
-        ImVec2(viewport->WorkSize.x - sidebarWidth - 3.0f * floatGap,
+        ImVec2(viewport->WorkSize.x - sidebarWidth - 3.0f * floatGap -
+                   rightAvatarInset,
                viewport->WorkSize.y - menuBarHeight - statusBarHeight -
                    2.0f * floatGap),
         fixedToolWindow && !managerLeft,
@@ -144,8 +140,6 @@ void MainDockSpaceUI::renderDockingSpace(UIManager* sourceManager,
     // 宿主只改变矩形，已有设置页、双画布和其他分栏不重新构建。
     ImGui::SetNextWindowPos(geometry.m_dockPos);
     ImGui::SetNextWindowSize(geometry.m_dockSize);
-    // 保留外层菜单调用签名，避免旧右侧宽度与四边占位发生二次扣除。
-    (void)toolbarWidth;
     ImGui::SetNextWindowViewport(viewport->ID);
 
     // 宿主仅承载 DockSpace，本身不能响应移动、缩放或再次被停靠。
@@ -290,7 +284,7 @@ void MainDockSpaceUI::renderDockingSpace(UIManager* sourceManager,
             dockspace_id,
             fixedToolWindow,
             actualToolbarWidth,
-            ImVec2(viewport->WorkSize.x - sidebarWidth - toolbarWidth -
+            ImVec2(viewport->WorkSize.x - sidebarWidth - rightAvatarInset -
                        4.0f * floatGap,
                    viewport->WorkSize.y - menuBarHeight - statusBarHeight -
                        2.0f * floatGap)));

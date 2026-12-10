@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""在回环启动真实服务及 TLS SMTP 夹具，覆盖持久化账户和写谱周报。"""
+
+# 整个用例通过真实进程边界验证 WebSocket、SMTP 和 SQLite。
+# 服务器子进程读取临时配置、证书和数据库，夹具不会接触用户配置或中继凭据。
+# 单次用例顺序覆盖一次注册、一周活动、在线备份和重启后登录。
+# 服务端时间仍取真实时钟，测试通过构造过去的样本避免依赖运行当天是周几。
+
+import base64
+import binascii
+import email
+import email.header
+import hashlib
+import json
+import os
+import queue
+import random
+import re
+import socketserver
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+from websockets.sync.client import connect
+
+
+class SignupMailbox(socketserver.StreamRequestHandler):
+    """只实现生产 libcurl 投递所需的 SMTP 子集，邮件保存在测试进程内。"""
+
+    def handle(self):
+        """接收完整 TLS 邮件并保留原始编码给验证步骤。"""
+        # 保留 SMTP 欢迎应答，这是 libcurl 进入命令阶段的依据。
+        # 夹具没有认证流程，生产发送端仍必须完成 TLS 协议与证书校验。
+        self.wfile.write(b"220 localhost SMTP test\r\n")
+        while line := self.rfile.readline():
+            command = line.split(maxsplit=1)[0].upper()
+            if command == b"DATA":
+                # 此应答允许 libcurl 开始载入正文。发送 250 会结束请求而漏掉数据。
+                self.wfile.write(b"354 End data with <CRLF>.<CRLF>\r\n")
+                body = bytearray()
+                # SMTP 以单独的点行结束。读取其他行不做文本解码，以便验证 MIME。
+                while chunk := self.rfile.readline():
+                    if chunk == b".\r\n":
+                        break
+                    body.extend(chunk)
+                # 把协议原文交给测试线程，邮件头折行和 MIME 编码由真实发送端决定。
+                # 邮件只放在进程内队列，验证码不会进入服务日志或测试目录。
+                self.server.messages.put(bytes(body))
+            elif command == b"QUIT":
+                # 结束会话而非整个接收服务，下一条挑战可建立新连接。
+                self.wfile.write(b"221 Bye\r\n")
+                return
+            self.wfile.write(b"250 OK\r\n")
+
+
+class MailServer(socketserver.ThreadingTCPServer):
+    """由系统分配空闲端口，在 TCP 连接接受后立即执行隐式 TLS。"""
+
+    # 错误路径可能留下一条已握手但未提交 DATA 的连接，不让它阻碍夹具退出。
+    daemon_threads = True
+
+    def __init__(self, certificate, key):
+        # 内核分配端口，避免并行 CTest 之间争用固定端口。
+        # 监听地址始终是回环，环境中的代理设置也不能把测试邮件送出本机。
+        super().__init__(("127.0.0.1", 0), SignupMailbox)
+        self.messages = queue.Queue()
+        # 证书由主函数为本次运行生成，只有该夹具持有对应私钥。
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(certificate, key)
+
+    def get_request(self):
+        """接收 TCP 连接，并在工作线程创建前验证 TLS 握手。"""
+        connection, address = super().get_request()
+        # 在 TLS 包装前设定超时，空闲首连不会阻塞 SMTP 监听循环。
+        connection.settimeout(6)
+        try:
+            return self.context.wrap_socket(connection, server_side=True), address
+        except BaseException:
+            # 包装失败时套接字还没有交给请求处理器，由这里负责释放。
+            connection.close()
+            raise
+
+    def code(self, subject):
+        """解析真实 SMTP 消息，验证两个 MIME 候选使用同一个验证码。"""
+        message = email.message_from_bytes(self.messages.get(timeout=15))
+        # 夹具标题使用中文，既检查启动时读到了正确模板，也能发现邮件头编码失败。
+        # 标题有意保持为一个编码词，对应下方重启前后的两个固定标题。
+        raw, encoding = email.header.decode_header(message["Subject"])[0]
+        assert raw.decode(encoding) == subject, message["Subject"]
+        # 纯文本放在首位，支持 HTML 的客户端可选择后面的验证码卡片。
+        assert message.get_content_type() == "multipart/alternative"
+        plain, html = message.get_payload()
+        assert [part.get_content_type() for part in (plain, html)] == ["text/plain", "text/html"]
+        content = plain.get_payload(decode=True).decode("utf-8")
+        # 同一条消息含两个占位符，用反向引用核对两次都替换成同一个验证码。
+        # 完整匹配意味着多余占位符、错行或乱码都会导致失败。
+        match = re.fullmatch(r"验证码 <&> (\d{6})。\n供核对：\1。", content)
+        assert match, content
+        # HTML 必须转义运维模板，且大字号里的六个字符保持连续以便复制。
+        markup = html.get_payload(decode=True).decode("utf-8")
+        assert "验证码 &lt;&amp;&gt;" in markup and "{{code}}" not in markup
+        assert f">{match.group(1)}</td>" in markup and f"供核对：{match.group(1)}。" in markup
+        return match.group(1)
+
+
+class Service:
+    """逐次启动同一数据库的服务器，保留进程日志作为测试失败证据。"""
+
+    def __init__(self, executable, root, mailbox, probe):
+        # 实例跨重启保留路径，只有 process 代表当前运行代次。
+        # 外部可执行程序从 CMake 获取，不在测试中自行重建一份实现。
+        self.executable = executable
+        self.root = root
+        self.mailbox = mailbox
+        self.probe = probe
+        self.process = None
+
+    def start(self, subject):
+        """使用冷加载配置启动并从进程日志读取实际端口。"""
+        config = self.root / "config.json"
+        # 每次启动覆写配置，数据库仍指向同一个文件。
+        # WSS 和 SMTP 都信任本次运行创建的证书，校验路径与正常客户端一致。
+        # 使用零端口避免配置撞上本机已在运行的协作服务。
+        config.write_text(json.dumps({
+            "port": 0,
+            "bindAddress": "127.0.0.1",
+            "enableTls": True,
+            "certificatePemFile": str(self.root / "certificate.pem"),
+            "keyPemFile": str(self.root / "key.pem"),
+            "accounts": {
+                "database": str(self.root / "accounts.sqlite3"),
+                "mail": {"subject": subject, "body": "验证码 <&> {{code}}。\n供核对：{{code}}。"},
+            },
+        }), encoding="utf-8")
+        environment = {
+            # 保留进程运行所需环境，覆盖所有会决定实际邮件目标和凭据的字段。
+            # 明确指定自签信任根，避免会话依赖机器的系统证书集。
+            **os.environ,
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root),
+            "EMAIL": "smtp",
+            "EMAIL_NOREPLY": "signup@example.test",
+            "EMAIL_SMTP_HOST": "localhost",
+            "EMAIL_SMTP_PORT": str(self.mailbox.server_address[1]),
+            "EMAIL_SMTP_ENABLE_IMPLICIT_TLS": "true",
+            "EMAIL_SMTP_USERNAME": "",
+            "EMAIL_SMTP_PASSWORD": "",
+            "SSL_CERT_FILE": str(self.root / "certificate.pem"),
+        }
+        self.process = subprocess.Popen([self.executable, "--config", str(config)],
+                                        cwd=self.root, env=environment,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True)
+        # 合并标准输出和标准错误后只需一个读取者，可保留初始化错误的原始顺序。
+        started = queue.Queue()
+
+        def collect_port():
+            """消费服务日志，始终允许超时结束故障测试。"""
+            for line in self.process.stdout:
+                # 持续消费输出有助于排查 TLS 或数据库初始化失败，也防止管道填满。
+                # 只有实际绑定成功的日志才发布端口，启动失败会由等待超时显式暴露。
+                print(line, end="")
+                match = re.search(r"listening on port (\d+)", line)
+                if match:
+                    # 匹配的是运行时绑定结果，不从静态配置推断随机端口。
+                    started.put(int(match.group(1)))
+
+        self.log_reader = threading.Thread(target=collect_port, daemon=True)
+        # 后台线程不能成为又一个退出依赖；下方 stop 仍会主动回收并关闭管道。
+        self.log_reader.start()
+        self.port = started.get(timeout=10)
+        # 此处已经确认服务已完成 TLS 和 SQLite 初始化，可立即发送请求。
+
+    def stop(self):
+        """请求有序关闭，释放进程及日志管道后才能复用数据库。"""
+        if self.process is None:
+            return
+        # 正常回归先走 SIGTERM，让服务收尾 WAL 和监听句柄。
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=18)
+        except subprocess.TimeoutExpired:
+            # 进程无法优雅退出也不能遗留到下一次测试，超时作为测试失败上报。
+            self.process.kill()
+            self.process.wait()
+            raise
+        finally:
+            # 先等待日志读者读到 EOF，再关闭它所借用的输出管道。
+            self.log_reader.join(timeout=2)
+            self.process.stdout.close()
+            self.process = None
+
+    def connect_account(self):
+        """建立保留证书校验的账户 WSS，头像分片复用同一连接。"""
+        trust = ssl.create_default_context(cafile=self.root / "certificate.pem")
+        # 本地证书 SAN 绑定 localhost。留着验证可以发现错误的私钥、证书或 TLS 回退。
+        # 禁用代理，避免测试环境里的全局代理截获回环地址。
+        # 客户端与服务都使用本次证书；上传与下载均覆盖原生 TLS server 路径。
+        return connect(f"wss://localhost:{self.port}/mmm-account", ssl=trust,
+                       open_timeout=5, close_timeout=1, proxy=None)
+
+    def exchange(self, socket, operation, **fields):
+        """在连接上只有一次在途请求，完成后可安全发送下一分片。"""
+        # 避免并发请求造成响应配对不确定，每个分片都等服务端确认后继续。
+        socket.send(json.dumps({"version": 1, "type": operation, **fields}))
+        reply = json.loads(socket.recv(timeout=16))
+        # 业务错误同样必须给出账户协议版本，不能误读成旧协作协议的错误应答。
+        assert reply.get("version") == 1, reply
+        return reply
+
+    def request(self, operation, **fields):
+        """普通业务重建 WebSocket，覆盖会话跨连接使用。"""
+        # 非头像请求故意不复用连接，验证设备令牌独立于 WebSocket 生命周期。
+        with self.connect_account() as socket:
+            return self.exchange(socket, operation, **fields)
+
+    def native_request(self, description, **fields):
+        """通过生产 C++ WSS 客户端核对同一个账户响应。"""
+        if self.probe:
+            # 同一响应通过生产 C++ 客户端复查，避免仅以 Python WebSocket 可以连接为准。
+            # 会话传给探针 stdin，命令行不携带凭据。
+            subprocess.run([self.probe, "EditorActivityClientProbe", str(self.port),
+                            str(self.root / "certificate.pem"), description],
+                           input=json.dumps(fields), text=True, check=True, timeout=25)
+
+
+def dict_without_server_clock(report):
+    """保留完整报告字段，仅去掉每次拉取时随服务端变化的 UTC 秒。"""
+    return {key: value for key, value in report.items() if key != "serverNow"}
+
+
+def run(service):
+    """验证邮件、注册竞争、登录吊销和跨平台秒级合并。"""
+    service.start("注册测试")
+    # 首个标题故意与重启后的标题不同，用实际 MIME 验证冷加载的进程边界。
+    # 两个地址都能申请尚未被验证的同一个用户名；只有第一个验证成功。
+    signup = service.request("register", username="Race_Writer", email="race@example.test")
+    # 请求成功只代表中继接受投递；验证码必须从真实生成的邮件中恢复。
+    assert "challenge" in signup, signup
+    code = service.mailbox.code("注册测试")
+    rival = service.request("register", username="race_writer", email="rival@example.test")
+    # 两个申请相互独立。地址不同使它们不共享单地址的发送冷却。
+    assert "challenge" in rival, rival
+    rival_code = service.mailbox.code("注册测试")
+    # 先故意提交与真实验证码不同的值，再提交正确值。
+    # 这同时检查错误码和未耗尽尝试次数时的恢复路径。
+    incorrect = "000000" if code != "000000" else "111111"
+    assert service.request("verify", challenge=signup["challenge"],
+                           code=incorrect)["error"] == "invalid_code"
+    # 兼容旧客户端的 register 字段仍须设置新密码，省略标记不能降级注册。
+    assert service.request("verify", challenge=signup["challenge"],
+                           code=code)["error"] == "invalid_password"
+    assert service.request("verify", challenge=signup["challenge"], code=code,
+                           password="2345")["token"]
+    # 此时第一个已验证账户占用用户名。第二个申请即使持有正确验证码也不能覆盖。
+    assert service.request("verify", challenge=rival["challenge"],
+                           code=rival_code, password="3456")["error"] == "account_unavailable"
+    assert service.request("verify", challenge=signup["challenge"],
+                           code=code)["error"] == "invalid_code"
+    # 已消费挑战不得再次签发会话。后续注册也不能重复占用该用户名。
+    assert service.request("register", username="Race_Writer",
+                           email="next@example.test")["error"] == "account_unavailable"
+    # 创建一个真实旧账户状态。无密码账户只有从早期数据库迁移才会出现。
+    database = service.root / "accounts.sqlite3"
+    with sqlite3.connect(database) as legacy:
+        # 不通过注册请求绕过密码约束，此行只作为历史数据库迁移夹具。
+        legacy.execute("INSERT INTO account(username,email) VALUES(?,?)",
+                       ("writer_1", "Writer@example.test"))
+    # 邮件域名允许大小写不同，本地部分须匹配注册时的写法。
+    assert service.request("login", username="Writer_1",
+                           email="writer@example.test")["error"] == "account_unavailable"
+    old_login = service.request("login", username="Writer_1", email="Writer@EXAMPLE.TEST")
+    # 用兼容会话积累活动，迁移后可以精确对账。
+    old_code = service.mailbox.code("注册测试")
+    token = service.request("verify", challenge=old_login["challenge"], code=old_code)["token"]
+    # 匹配原地址的第二次请求仍受刚发邮件的冷却时间约束。
+    assert service.request("login", username="Writer_1",
+                           email="Writer@EXAMPLE.TEST")["error"] == "mail_rate_limited"
+
+    # 取过去的分钟边界，构造跨本地日边界和跨平台重叠。回放同帧验证幂等。
+    midnight = (int(time.time()) // 60 - 10) * 60 + 9
+    days = [midnight + (index - 1) * 86400 for index in range(8)]
+    # 把日界刻意置于某分钟内部，确保数据库按秒裁剪而非将桶整体归到一天。
+    # 先验证认证边界，再写入同一账号的时间。
+    assert service.request("activity_week", dayBoundaries=days)["error"] == "unauthorized"
+    service.native_request("unauthorized", type="activity_week", dayBoundaries=days)
+    for platform, start, end in [
+        ("Linux", midnight - 9, midnight + 10),
+        ("Linux", midnight - 9, midnight + 10),
+        ("Windows", midnight + 2, midnight + 12),
+    ]:
+        # 重放同平台时段不增加该平台时长；不同平台的重叠只影响各自分列。
+        assert service.request("record_activity", token=token, platform=platform,
+                               start=start, end=end)["recorded"]
+    assert service.request("record_activity", token=token, platform="Linux",
+                           start=midnight - 180, end=midnight)["error"] == "invalid_interval"
+    # 上报长度异常后仍应能读取此前合法数据，失败路径没有写入部分区间。
+    summary = service.request("activity_week", token=token, dayBoundaries=days)
+    # 两段共覆盖 21 个不同的秒，首日 9 秒、次日 12 秒。
+    # 日均按查询的七天计算，而不是只除以有活动记录的两天。
+    assert summary["days"] == [9, 12, 0, 0, 0, 0, 0], summary
+    assert summary["totalSeconds"] == 21 and summary["dailyAverageSeconds"] == 3
+    assert summary["mostActiveDay"] == 1
+    # 每个平台保留自己的活动秒，因此平台合计允许超过去重后的总计。
+    assert summary["platformSeconds"] == {"Linux": 19, "Windows": 10, "macOS": 0,
+                                         "Android": 0, "iOS": 0}
+    assert summary["milestones"] == {"firstActiveAt": midnight - 9, "platformCount": 2}
+    # 里程碑应与实际首次写入的秒和平台个数一致，不能让重传制造额外里程碑。
+    service.native_request("summary", type="activity_week", token=token, dayBoundaries=days)
+
+    # SQLite 在线备份必须包含仍在 WAL 的活动，不要求同时复制 WAL 或 SHM 文件。
+    with sqlite3.connect(database) as origin, sqlite3.connect(service.root / "backup.sqlite3") as backup:
+        # 源连接保持在线。备份用 SQLite 快照 API 读取一致状态，无需锁住网络服务。
+        # 完整性与活动行数同时检查，避免把结构完好但缺少最新数据的文件当成成功。
+        origin.backup(backup)
+        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert backup.execute("SELECT count(*) FROM activity").fetchone() == (2,)
+
+    # 重启必须保留会话、账户与周数据；新模板只对重启后的邮件生效。
+    service.stop()
+    # 服务退出后才修改夹具发送时间，避免人工调整与处理线程竞争。
+    with sqlite3.connect(database) as preparation:
+        # 仅将已存在的无密码账户、其会话和活动放入模拟的历史数据库。
+        preparation.execute("PRAGMA foreign_keys=ON")
+        preparation.execute("DELETE FROM account WHERE username='race_writer'")
+        # 模拟已经度过发送冷却期，避免在自动回归中等满一分钟。
+        preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61")
+        # 将只包含旧版业务数据的库还原为 v1 布局。重启须在原文件上执行增量迁移。
+        # 保留现场账户、会话和活动，降级只撤去当前变更新增的列及索引。
+        preparation.executescript("""
+            ALTER TABLE account DROP COLUMN password_hash;
+            ALTER TABLE account DROP COLUMN avatar_base64;
+            ALTER TABLE account DROP COLUMN avatar_placement;
+            ALTER TABLE account DROP COLUMN avatar_circular;
+            ALTER TABLE challenge DROP COLUMN password_required;
+            ALTER TABLE challenge DROP COLUMN password_reset;
+            ALTER TABLE activity_milestones DROP COLUMN total_seconds;
+            DROP INDEX session_expires;
+            PRAGMA user_version=1;
+        """)
+    service.start("重启后模板")
+    # 持久化会话在进程切换后仍有效；主动退出后同一凭据必须失效。
+    after_restart = service.request("activity_week", token=token, dayBoundaries=days)
+    # 服务端时钟在重启后变化；历史和本周聚合必须保持完全一致。
+    assert dict_without_server_clock(after_restart) == dict_without_server_clock(summary)
+    assert service.request("logout", token=token)["revoked"]
+    # 显式吊销必须立即跨连接生效，不能只让当前 WebSocket 无效。
+    assert service.request("activity_week", token=token,
+                           dayBoundaries=days)["error"] == "unauthorized"
+    signin = service.request("login", username="writer_1", email="Writer@EXAMPLE.TEST",
+                             passwordRequired=True)
+    # 登录复用已验证账户和现有周报，邮件必须使用刚加载的新模板。
+    assert "challenge" in signin, signin
+    signin_code = service.mailbox.code("重启后模板")
+    # 显式升级挑战同样不能通过省略 verify 的密码字段完成。
+    assert service.request("verify", challenge=signin["challenge"],
+                           code=signin_code)["error"] == "invalid_password"
+    next_token = service.request("verify", challenge=signin["challenge"],
+                                 code=signin_code, password="1111")["token"]
+    assert next_token != token
+    # 新会话仅改变授权令牌，不能重新创建空账户或清除历史统计。
+    refreshed = service.request("activity_week", token=next_token, dayBoundaries=days)
+    assert dict_without_server_clock(refreshed) == dict_without_server_clock(summary)
+    # 已设密码的账户不再接受旧版邮箱登录，原活动仍归属于同一个账户主键。
+    assert service.request("login", username="writer_1",
+                           email="Writer@example.test")["error"] == "account_unavailable"
+    # 大写拼写仍匹配数据库里的小写名字，切换登录方式后身份保持一致。
+    password_login = service.request("login", username="Writer_1", password="1111")
+    assert password_login["username"] == "writer_1"
+    refreshed = service.request("activity_week", token=password_login["token"], dayBoundaries=days)
+    assert dict_without_server_clock(refreshed) == dict_without_server_clock(summary)
+    restarted = service.request("register", username="Other_writer", email="other@example.test")
+    # 用独立账户测试挑战拒绝上限，避免前一账户的已有状态干扰结果。
+    assert "challenge" in restarted, restarted
+    correct = service.mailbox.code("重启后模板")
+    # 使用已知不同的值，避免随机验证码恰好等于固定错误示例导致偶发失败。
+    wrong = "000000" if correct != "000000" else "111111"
+    for _ in range(5):
+        assert service.request("verify", challenge=restarted["challenge"],
+                               code=wrong)["error"] == "invalid_code"
+    # 防止单个挑战在达到猜测次数上限后继续使用。
+    assert service.request("verify", challenge=restarted["challenge"],
+                           code=correct)["error"] == "invalid_code"
+
+
+def sample_avatar(width=128, height=128):
+    """生成可重复的合法 PNG，足以覆盖超过旧账户控制帧上限的头像上传。"""
+    def chunk(kind, data):
+        # PNG 的 CRC 覆盖块类型与数据，长度使用网络字节序和实际数据字节数。
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", binascii.crc32(kind + data)))
+
+    # 伪随机数仅用于夹具像素，验收不依赖主机字体或外部网络。
+    rng = random.Random(0)
+    # 固定随机纹理不易压缩，确保头像确实达到多 KB，同时不会超过测试设定的尺寸。
+    pixels = b"".join(b"\x00" + rng.randbytes(width * 4) for _ in range(height))
+    # 8 位 RGBA 和无交错为普通客户端上传格式，行首零对应 PNG None 滤波。
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    image = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+    image += chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+    return base64.b64encode(image).decode("ascii")
+
+
+def run_passwords(service):
+    """验证新注册必须有密码，并检查头像和密码跨进程持久化。"""
+    name = "谱师甲"
+    address = "artist@example.test"
+    # 新版显式要求密码。三枚多字节字符仍短于四位，不能按 UTF-8 字节错当合格。
+    signup = service.request("register", username=name, email=address,
+                             passwordRequired=True)
+    challenge = signup["challenge"]
+    code = service.mailbox.code("重启后模板")
+    assert service.request("verify", challenge=challenge, code=code)["error"] == "invalid_password"
+    assert service.request("verify", challenge=challenge, code=code,
+                           password="一二三")["error"] == "invalid_password"
+    # 补上密码仍可兑换同一封验证码，确认失败分支不会把有效挑战提前消费。
+    # 四个数字已经满足下限，不需要混入字母、标点等字符。
+    created = service.request("verify", challenge=challenge, code=code, password="1234")
+    assert created["username"] == name
+    token = created["token"]
+    # 无会话读取资料必须被拒绝，防止邮箱或头像通过公开目录暴露。
+    assert service.request("profile")["error"] == "unauthorized"
+    assert service.request("profile", token=token)["avatarBase64"] == ""
+    assert service.request("login", username=name,
+                           password="0000")["error"] == "invalid_credentials"
+
+    # 拒绝错误格式、超宽合法 PNG 和意外省略字段，随后保存较大的合法文件。
+    assert service.request("set_avatar", token=token)["error"] == "invalid_avatar"
+    for bad in ("AAAA", sample_avatar(257, 1)):
+        assert service.request("set_avatar", token=token,
+                               avatarBase64=bad)["error"] == "invalid_avatar"
+    # 生成跨越多个 TLS 记录大小的头像，确保单帧方案的发送失败能在回归中重现。
+    avatar = sample_avatar()
+    page_size = 8192
+    assert len(avatar) > 16384
+    # 真实账户服务先在同一连接拼接 Base64，完整写入后才返回资料。
+    with service.connect_account() as socket:
+        for offset in range(0, len(avatar), page_size):
+            portion = avatar[offset:offset + page_size]
+            uploaded = service.exchange(socket, "set_avatar", token=token,
+                                        offset=offset, total=len(avatar), avatarBase64=portion)
+            expected_offset = offset + len(portion)
+            # 分片应答只给下一偏移，协议不会把未提交内容误报为当前头像。
+            if expected_offset < len(avatar):
+                assert uploaded == {"version": 1, "nextOffset": expected_offset}
+            if offset == 0:
+                # 临时内容不能提前发布或被复用连接接管，续传只能在原来一条 WSS 上完成。
+                assert service.request("profile", token=token)["avatarBase64"] == ""
+                # 使用同一个合法令牌但另开连接，证明会话验证不足以恢复旧缓冲。
+                wrong_socket = service.request("set_avatar", token=token, offset=page_size,
+                                               total=len(avatar),
+                                               avatarBase64=avatar[page_size:2 * page_size])
+                assert wrong_socket["error"] == "invalid_avatar"
+    # 头像更新和查询使用同样的第一页结构。摘要覆盖完整 Base64 文本。
+    # 独立计算整图哈希，可检测以单个分片误作整图标识的实现。
+    avatar_hash = hashlib.sha256(avatar.encode("ascii")).hexdigest()
+    assert uploaded == {"version": 1, "username": name, "email": address,
+                        "avatarBase64": avatar[:page_size], "avatarLength": len(avatar),
+                        "avatarDigest": avatar_hash, "avatarPlacement": 0,
+                        "avatarCircular": False}
+    # 校验数据库内容。口令只保存可版本化哈希，头像按协议所发的 Base64 文本保存。
+    with sqlite3.connect(service.root / "accounts.sqlite3") as connection:
+        # 外部查询连接和服务并行，验证字段已提交而不是只更新了内存对象。
+        saved, image = connection.execute(
+            "SELECT password_hash,avatar_base64 FROM account WHERE username=?", (name,)
+        ).fetchone()
+        assert re.fullmatch(r"pbkdf2-sha256:600000:[0-9a-f]{96}", saved)
+        assert image == avatar
+
+    service.stop()
+    service.start("密码重启测试")
+    # 登录重新取得设备会话，旧活动与新头像仍通过同一账户返回。
+    auth = service.request("login", username=name, password="1234")
+    assert auth["username"] == name and auth["token"] != token
+    with service.connect_account() as socket:
+        # 重启后首次从 SQLite 读取，避免本次进程通过缓存掩盖写入问题。
+        new_profile = service.exchange(socket, "profile", token=auth["token"])
+        assert new_profile == uploaded
+        received = new_profile["avatarBase64"]
+        # 每页固定上限，确保服务端不向 WSS 发送超出单记录边界的响应。
+        while len(received) < len(avatar):
+            chunk = service.exchange(socket, "get_avatar", token=auth["token"],
+                                     offset=len(received), avatarDigest=avatar_hash)
+            # 下载的同一个快照必须保留总大小与摘要，直到下一页拼接完毕。
+            assert chunk["avatarLength"] == len(avatar) and chunk["avatarDigest"] == avatar_hash
+            assert 0 < len(chunk["avatarBase64"]) <= page_size
+            received += chunk["avatarBase64"]
+        assert received == avatar
+    # 通过生产 C++ 客户端再上传一张超出 TLS 单记录容量的头像。
+    # 测试探针必须完成客户端多帧上传和读取，返回与原始 PNG 一致的 Base64。
+    native_avatar = sample_avatar(112, 112)
+    if service.probe:
+        service.native_request("avatar", type="set_avatar", token=auth["token"],
+                               avatarBase64=native_avatar)
+        service.native_request("avatar", type="profile", token=auth["token"],
+                               expectedAvatarBase64=native_avatar)
+    # 原生客户端使用另一条已认证连接替换同一个账户的完整头像。
+    # 清理后旧快照的读取必须失败，从任一客户端修改都遵守相同的数据边界。
+    # 空串清除头像，与省略字段时请求失败区分。
+    assert service.request("set_avatar", token=auth["token"],
+                           avatarBase64="")["avatarBase64"] == ""
+    # 清理后的头像已不是原快照，不能继续读取其上一版本的剩余分片。
+    assert service.request("get_avatar", token=auth["token"], offset=page_size,
+                           avatarDigest=avatar_hash)["error"] == "avatar_changed"
+    # 成功登录也占额度，确保同一名字超过五次后不再消耗计算资源。
+    # 本轮进程已登录一次，后面四次可以验证，第六次必须被额度拒绝。
+    for _ in range(4):
+        assert service.request("login", username=name,
+                               password="0000")["error"] == "invalid_credentials"
+    assert service.request("login", username=name,
+                           password="0000")["error"] == "login_rate_limited"
+
+
+def run_password_recovery(service):
+    """使用真实 SMTP 邮件验证找回，区分短码用途、过期及授权边界。"""
+    # 使用独立账户，避免既有登录限流用例影响旧密码和新密码的比较。
+    # 第二个账户用于验证找回只影响目标账户的设备会话。
+    name = "recovery_writer"
+    address = "recovery@example.test"
+    signup = service.request("register", username=name, email=address)
+    # 上一轮密码回归已冷加载新主题，此处仍从同一个真实收件箱取注册短码。
+    signup_code = service.mailbox.code("密码重启测试")
+    # 注册验证码不能改作密码重置，即使客户端知道其完整明文。
+    assert service.request("verify_password_reset", challenge=signup["challenge"],
+                           code=signup_code, password="4521")["error"] == "invalid_code"
+    signed_up = service.request("verify", challenge=signup["challenge"],
+                                code=signup_code, password="1200")
+    assert signed_up["username"] == name
+    # 注册和普通登录各产生一份独立设备会话，重置需要同时吊销两份。
+    one_token = signed_up["token"]
+    two_token = service.request("login", username=name, password="1200")["token"]
+    other_token = service.request("login", username="writer_1", password="1111")["token"]
+
+    # 在独立的夹具数据库上模拟已过冷却时间，并从实际 v2 布局升级。
+    # 停止服务后修改表定义，保留被重置账户的两个 session 和另一个账户。
+    service.stop()
+    database = service.root / "accounts.sqlite3"
+    with sqlite3.connect(database) as preparation:
+        preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+        preparation.executescript("""
+            ALTER TABLE account DROP COLUMN avatar_placement;
+            ALTER TABLE account DROP COLUMN avatar_circular;
+            ALTER TABLE challenge DROP COLUMN password_reset;
+            ALTER TABLE activity_milestones DROP COLUMN total_seconds;
+            PRAGMA user_version=2;
+        """)
+    service.start("密码恢复夹具")
+    # 增列和历史统计回填都不能破坏旧令牌。重启后仍应解析为同一账户。
+    assert service.request("profile", token=one_token)["username"] == name
+    assert service.request("profile", token=two_token)["username"] == name
+    with sqlite3.connect(database) as check:
+        assert check.execute("PRAGMA user_version").fetchone() == (5,)
+
+    # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
+    missing = "not-registered@example.test"
+    unknown = service.request("reset_password", email=missing)
+    requested = service.request("reset_password", email=address)
+    # 若未知回复缺少字段，调用方就能直接辨别邮箱是否绑定。
+    assert set(unknown) == set(requested) == {"version", "challenge", "expiresInSeconds"}
+    assert unknown["expiresInSeconds"] == requested["expiresInSeconds"] == 600
+    assert len(unknown["challenge"]) == len(requested["challenge"]) == 32
+    assert service.request("reset_password", email=missing)["error"] == "mail_rate_limited"
+    assert service.request("reset_password", email=address)["error"] == "mail_rate_limited"
+    # 收件箱下一封应属于可验证账号。若错误投递了未知地址，则下面的兑换会失败。
+    code = service.mailbox.code("密码恢复夹具")
+    # 核验通过前先验证公开请求不会自行改变旧密码或授权状态。
+    # 将实际邮件与独立随机挑战配对，短码单独无法完成写入。
+    challenge = requested["challenge"]
+    assert service.request("verify_password_reset", challenge=unknown["challenge"],
+                           code=code, password="4321")["error"] == "invalid_code"
+    # 即使真实短码和挑战都齐备，重置挑战也不能兑换正常登录令牌。
+    assert service.request("verify", challenge=challenge, code=code,
+                           password="4321")["error"] == "invalid_code"
+    # 密码格式错误后仍可兑换同一挑战，无需重新发信。
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=code, password="123")["error"] == "invalid_password"
+    wrong_code = ("0" if code[0] != "0" else "1") + code[1:]
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=wrong_code, password="4321")["error"] == "invalid_code"
+    # 在验证成功前保持正常账户和旧会话有效，发码请求本身不会锁定账号。
+    assert service.request("profile", token=one_token)["username"] == name
+    # 确认成功响应的完整字段集合，避免意外发出可登录的令牌。
+    result = service.request("verify_password_reset", challenge=challenge,
+                             code=code, password="4321")
+    assert result == {"version": 1, "passwordReset": True, "username": name}
+    assert service.request("verify_password_reset", challenge=challenge,
+                           code=code, password="4123")["error"] == "invalid_code"
+    for obsolete in (one_token, two_token):
+        assert service.request("profile", token=obsolete)["error"] == "unauthorized"
+    # 全局清空会话会使其它账户失去授权，这里使用另一账号的真实令牌确认作用域。
+    assert service.request("profile", token=other_token)["username"] == "writer_1"
+    # 只通过正常密码登录获得新令牌，同时拒绝旧密码。
+    assert service.request("login", username=name, password="1200")["error"] == "invalid_credentials"
+    signed_in = service.request("login", username=name, password="4321")
+    assert service.request("profile", token=signed_in["token"])["username"] == name
+
+    # 用独立夹具数据库验证到期行为，无需实际等待十分钟。
+    # 取得另一封真实邮件，防止上一个已兑换挑战掩盖有效期判定。
+    with sqlite3.connect(database) as expiry:
+        expiry.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+    expired = service.request("reset_password", email=address)
+    expired_code = service.mailbox.code("密码恢复夹具")
+    with sqlite3.connect(database) as expiry:
+        # SMTP 收件后的服务端挑战已持久化，测试只移动该挑战的有效期。
+        expiry.execute("UPDATE challenge SET expires=0 WHERE email=? AND password_reset=1", (address,))
+    assert service.request("verify_password_reset", challenge=expired["challenge"],
+                           code=expired_code, password="1024")["error"] == "invalid_code"
+    # 即使邮箱确实收到过短码，过期失败也不能注销此前成功登录的设备。
+    assert service.request("profile", token=signed_in["token"])["username"] == name
+
+
+
+def run_password_change(service):
+    """验证已登录修改的密码、两台设备会话失效和其他账号隔离。"""
+    # 使用专门注册的账户，避免密码尝试额度和其他用例交叉影响。
+    username, address = "change_writer", "change@example.test"
+    # 简单的四位密码是有效输入，长度策略与注册一致。
+    old, replacement = "5641", "2197"
+    signup = service.request("register", username=username, email=address)
+    # 此处沿用上一个用例启动的 SMTP 夹具，旧密码方式期间无需验证码。
+    code = service.mailbox.code("密码恢复夹具")
+    first = service.request("verify", challenge=signup["challenge"],
+                            code=code, password=old)["token"]
+    # 第二个令牌模拟另一台设备，验证需撤销整个账户而非当前令牌。
+    second = service.request("login", username=username, password=old)["token"]
+    other = service.request("login", username="writer_1", password="1111")["token"]
+    # 旧密码不能在无令牌的入口直接修改账户。
+    assert service.request("change_password", currentPassword=old,
+                           password=replacement)["error"] == "unauthorized"
+    # 错误旧密码保持新旧摘要及会话不变，随后继续使用原令牌。
+    assert service.request("change_password", token=first, currentPassword="0000",
+                           password=replacement)["error"] == "invalid_current_password"
+    assert service.request("profile", token=first)["username"] == username
+    assert service.request("change_password", token=first, currentPassword=old,
+                           password="123")["error"] == "invalid_password"
+
+    # 旧密码方式完成后，此前尚未过期的找回邮件也不能再次兑换。
+    # 手动推进夹具数据库中的发信时间，不依赖分钟级等待。
+    with sqlite3.connect(service.root / "accounts.sqlite3") as database:
+        database.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+    recovery = service.request("reset_password", email=address)["challenge"]
+    recovery_code = service.mailbox.code("密码恢复夹具")
+    # 请求携带的用户名不能覆盖令牌绑定的身份。另一账号的会话继续有效。
+    changed = service.request("change_password", token=first, currentPassword=old,
+                              password=replacement, username="writer_1")
+    # 应答只确认结果，仍需走普通登录才可获得新的会话凭据。
+    assert changed == {"version": 1, "passwordReset": True, "username": username}
+    assert service.request("verify_password_reset", challenge=recovery, code=recovery_code,
+                           password="4971")["error"] == "invalid_code"
+    # 旧客户端用任一设备会话重新请求资料都应被拒绝。
+    for token in (first, second):
+        assert service.request("profile", token=token)["error"] == "unauthorized"
+    # 同时确认其他账号的作用域，防止误把所有在线会话一并清空。
+    assert service.request("profile", token=other)["username"] == "writer_1"
+    assert service.request("login", username=username, password=old)["error"] == "invalid_credentials"
+    # 只有新密码可用，且能取得原账号的资料。
+    fresh = service.request("login", username=username, password=replacement)["token"]
+    assert service.request("profile", token=fresh)["username"] == username
+
+
+def run_offline_creation(service):
+    """模拟远端已有统计，验证补传以实际时间并集更新本周和历史总量。"""
+    token = service.request("login", username="recovery_writer", password="4321")["token"]
+    now = int(time.time())
+    # 现有与近期补传时段都在固定周内，历史补传明确位于周之前。
+    days = [now - 6 * 86400 + offset * 86400 for offset in range(8)]
+    # 先制造一段远端已有的时间。后面补传需要与其重叠，不能直接加合计。
+    assert service.request("record_activity", token=token, platform="Windows",
+                           start=now - 200, end=now - 170)["recorded"]
+    baseline = service.request("activity_week", token=token, dayBoundaries=days)
+    assert baseline["totalSeconds"] == baseline["lifetimeSeconds"] == 30
+    assert baseline["serverNow"] >= now
+    old = now - 80 * 86400
+    # 一个时段跨平台与已有记录重叠，另一个超出了旧协议的 31 天窗口。
+    pending = [
+        {"platform": "Linux", "start": now - 190, "end": now - 160},
+        {"platform": "iOS", "start": old, "end": old + 25},
+    ]
+    # 报文有一项非法时不得写入此前合法的区间，避免客户端确认状态分裂。
+    invalid = pending + [{"platform": "Linux", "start": now + 30, "end": now + 40}]
+    assert service.request("record_activity_batch", token=token,
+                           intervals=invalid)["error"] == "invalid_interval"
+    # 从独立 WebSocket 读回统计，检查前面的合法记录没有被部分提交。
+    assert service.request("activity_week", token=token,
+                           dayBoundaries=days)["lifetimeSeconds"] == 30
+    # 模拟确认丢失，原样重发同一批。历史 25 秒不属于本周，但应进入总累计。
+    for _ in range(2):
+        assert service.request("record_activity_batch", token=token,
+                               intervals=pending)["recorded"]
+    # 两次提交都可获确认，但合计不能把第二次确认解释为新的创作时间。
+    merged = service.request("activity_week", token=token, dayBoundaries=days)
+    assert merged["totalSeconds"] == 40
+    assert merged["lifetimeSeconds"] == 65
+    # 平台维度保留自己的秒数；周与历史总量对跨平台重叠去重。
+    assert merged["platformSeconds"]["Windows"] == merged["platformSeconds"]["Linux"] == 30
+    assert merged["platformSeconds"]["iOS"] == 0
+    # 迟到记录比原来的首次创作早，里程碑也必须在同一事务中修正。
+    assert merged["milestones"]["firstActiveAt"] == old
+
+
+def run_sliding_session_and_avatar_display(service):
+    """不改操作系统时钟，以数据库到期点模拟续期、到期和跨设备外观。"""
+    username, password = "recovery_writer", "4321"
+    # 重用之前完整注册并找回过密码的账户，覆盖旧库迁移后的会话路径。
+    # 两个令牌来自独立登录，不能用一个令牌模拟另一设备的设置保留。
+    first, second = (service.request("login", username=username, password=password)["token"]
+                     for _ in range(2))
+    database = service.root / "accounts.sqlite3"
+    # 存储层只保留摘要，从令牌算出同一标识，才能准确修改单一设备的夹具行。
+    first_digest = hashlib.sha256(first.encode()).hexdigest()
+    now = int(time.time())
+    idle_limit = 30 * 86400
+    days = [now - 6 * 86400 + offset * 86400 for offset in range(8)]
+
+    # 只修改第一个设备的过期时间；第二个设备留作独立会话和持久化验证。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (now + 30, first_digest))
+    # 新进程恢复时实际调用 profile，隐含参数不应要求改用新版请求名。
+    profile = service.request("profile", token=first)
+    # 未设置过外观的账号在任一设备上都应采用隐藏、矩形。
+    assert profile["avatarPlacement"] == 0 and profile["avatarCircular"] is False
+    with sqlite3.connect(database) as connection:
+        expires, = connection.execute("SELECT expires FROM session WHERE digest=?",
+                                      (first_digest,)).fetchone()
+        assert now + idle_limit <= expires <= int(time.time()) + idle_limit
+        # 在下一个认证请求前移回临近到期，避免启动续期掩盖运行期续期的回归。
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (now + 30, first_digest))
+    # 常规创作统计请求代表运行期后台心跳，不依赖用户再次输入密码。
+    week = service.request("activity_week", token=first, dayBoundaries=days)
+    with sqlite3.connect(database) as connection:
+        expires, = connection.execute("SELECT expires FROM session WHERE digest=?",
+                                      (first_digest,)).fetchone()
+        # 使用和续期同一请求回传的服务端时钟，避免在整秒边界产生偶发差异。
+        assert week["serverNow"] + idle_limit == expires
+
+    # 匿名不能写偏好。合法会话也不能持久化空变更或非协议值。
+    assert service.request("set_avatar_display", avatarPlacement=4)["error"] == "unauthorized"
+    for invalid in ({}, {"avatarPlacement": 5}, {"avatarCircular": "false"}):
+        assert service.request("set_avatar_display", token=first, **invalid)["error"] == "invalid_avatar"
+    # 变化确认和远程读取都用同一个位置编号，避免枚举序号在协议中漂移。
+    assert service.request("set_avatar_display", token=first, avatarPlacement=4)["avatarPlacement"] == 4
+    # 另一设备仅修改形状，必须保留先前的布局；轮询也应返回完整外观。
+    updated = service.request("set_avatar_display", token=second, avatarCircular=True)
+    assert updated["avatarPlacement"] == 4 and updated["avatarCircular"] is True
+    week = service.request("activity_week", token=first, dayBoundaries=days)
+    assert week["avatarPlacement"] == 4 and week["avatarCircular"] is True
+    # 客户端可主动保存隐藏和矩形；零与 false 都是有效值。
+    hidden = service.request("set_avatar_display", token=first, avatarPlacement=0, avatarCircular=False)
+    assert hidden["avatarPlacement"] == 0 and hidden["avatarCircular"] is False
+    service.request("set_avatar_display", token=first, avatarPlacement=2, avatarCircular=True)
+    other = service.request("login", username="writer_1", password="1111")["token"]
+    # 同一服务上的另一个创作者看不到前者选择的形状及位置。
+    other_profile = service.request("profile", token=other)
+    assert other_profile["avatarPlacement"] == 0 and other_profile["avatarCircular"] is False
+
+    # 正好到期时拒绝续期。在服务重启后，未过期的另一个令牌仍可使用。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE session SET expires=? WHERE digest=?",
+                           (int(time.time()), first_digest))
+    assert service.request("profile", token=first)["error"] == "unauthorized"
+    service.stop()
+    service.start("创作者会话回归")
+    profile = service.request("profile", token=second)
+    assert profile["username"] == username and profile["avatarPlacement"] == 2
+    assert profile["avatarCircular"] is True
+    assert service.request("profile", token=first)["error"] == "unauthorized"
+    # 显式退出撤销设备凭据，与正常关闭客户端后继续有效的语义不同。
+    # 旧协作测试保持独立，账户请求只能在专用路径上使用。
+    service.request("logout", token=second)
+    assert service.request("profile", token=second)["error"] == "unauthorized"
+
+
+def main():
+    """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
+    executable = str(Path(sys.argv[1]).resolve())
+    probe = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
+    openssl = sys.argv[3] if len(sys.argv) > 3 else "openssl"
+    # 命令和程序路径从 CTest 传入，也可手动在带依赖的开发环境运行。
+    with tempfile.TemporaryDirectory(prefix="mmm-activity-") as directory:
+        # 证书、日志、SQLite 文件及备份都只存在于本次临时目录。
+        # 证书包含 DNS SAN，避免测试仅碰巧通过传统 CN 回退。
+        root = Path(directory)
+        certificate = root / "certificate.pem"
+        key = root / "key.pem"
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", key, "-out", certificate, "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                       check=True, capture_output=True)
+        # 密钥没有交互口令，服务需无人值守启动；临时目录限制本机其他用户读取。
+        with MailServer(certificate, key) as mailbox:
+            # 邮件中继先于服务准备好，服务退出时仍保留中继以便完成尾部投递。
+            worker = threading.Thread(target=mailbox.serve_forever, daemon=True)
+            # 生命周期由主线程控制，网络处理线程不决定何时结束测试进程。
+            worker.start()
+            service = Service(executable, root, mailbox, probe)
+            try:
+                # 异常继续由 CTest 报告，这里只负责保证夹具清理。
+                run(service)
+                run_passwords(service)
+                run_password_recovery(service)
+                run_password_change(service)
+                run_offline_creation(service)
+                run_sliding_session_and_avatar_display(service)
+            finally:
+                # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
+                service.stop()
+                mailbox.shutdown()
+
+
+if __name__ == "__main__":
+    main()
