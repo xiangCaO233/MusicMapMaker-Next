@@ -62,10 +62,15 @@ public:
      * @param window 原生窗口
      * @param 图形用户接口钩子列表
      */
-    /// @warning 热路径：主线程每帧执行；Fence/Acquire/Present 不可中断。
+    /// @warning 热路径：主线程每帧执行；Windows 的 Fence 超时后派发窗口事件。
+    /// Acquire、Present 和其他平台的 Fence 仍可能阻塞。
     /// 禁止文件系统访问、完整 ECS 遍历、完整排序和每帧堆分配。
     // clang-format on
     void render(NativeWindow& window, std::span<IGraphicUserHook*> uiManagers);
+
+    /// @brief 判断渲染器是否因 Vulkan 同步或提交错误停止，供退出界面跳过绘制。
+    /// @warning 只在拥有渲染器的线程读取，无锁。
+    [[nodiscard]] bool hasFailed() const { return m_renderFailed; }
 
     void triggerRecreate(NativeWindow& window);
 
@@ -214,6 +219,17 @@ private:
 
     /// @brief 当前并发帧索引 (0 ~ MAX_FRAMES_IN_FLIGHT-1)
     size_t m_currentFrameIndex{ 0 };
+
+    /// @brief 当前图形同步对象无法安全复用；失败状态持续到渲染器销毁。
+    bool m_renderFailed{ false };
+#ifdef _WIN32
+    /// @brief Fence 等待期间收到的关闭请求；恢复绘制后交给原有确认流程。
+    bool m_closePendingAfterFenceTimeout{ false };
+#endif
+
+    /// @brief 记录失败并请求退出，随后禁止本渲染器重入。
+    void stopRendering(NativeWindow& window, const char* operation,
+                       vk::Result result);
 
     // =========================================================================
     // 光标管理
