@@ -756,7 +756,7 @@ static bool isChartingOperation(const Logic::LogicCommand& command)
 
 /// @brief 编辑命令的单一出口，方案只接管来自本机 UI 的请求。
 /// @param event 事件和负载由调用栈拥有，方案消费结束后立即失效。
-/// @param origin 同步仍走方案和事件总线，但不产生本机写谱时间。
+/// @param origin 同步仍走方案和事件总线，但不产生本机创作时间。
 /// @warning 连续编辑热路径不复制命令集合，也不等待逻辑执行完成。
 void dispatchCommand(const Event::LogicCommandEvent& event,
                      CommandOrigin                   origin)

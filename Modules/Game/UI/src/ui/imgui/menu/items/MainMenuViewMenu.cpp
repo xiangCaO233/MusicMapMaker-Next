@@ -96,7 +96,7 @@ void MainMenuViewMenu::render(MainMenuContext& context)
         const bool chinese =
             Config::AppConfig::instance().getEditorSettings().language ==
             "zh_cn";
-        if ( FeedbackMenuItem(chinese ? "写谱统计" : "Charting activity") ) {
+        if ( FeedbackMenuItem(chinese ? "创作统计" : "Creation statistics") ) {
             context.sourceManager->openEditorActivity();
         }
     }

@@ -8,7 +8,7 @@
 namespace MMM::UI
 {
 class UIManager;
-/// @brief 登录、写谱统计授权和周报视图。通过独立后台任务与服务器连接。
+/// @brief 登录、创作时间采集和周报视图。通过独立后台任务与服务器连接。
 class EditorActivityPanel
 {
 public:

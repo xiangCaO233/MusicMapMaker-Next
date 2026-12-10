@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -16,7 +17,14 @@ inline constexpr std::array<std::string_view, 5> ACTIVITY_PLATFORMS{
     "Windows", "Linux", "macOS", "Android", "iOS"
 };
 
-/// @brief 一周内各日和各平台的累计写谱秒数。
+/// @brief 同一平台上的活动半开区间，长度和平台顺序与现有账户协议一致。
+struct ActivitySpan {
+    int          m_platform;  ///< @brief ACTIVITY_PLATFORMS 对应的下标。
+    std::int64_t m_start;     ///< @brief 首个计入统计的 UTC 秒。
+    std::int64_t m_end;       ///< @brief 区间结束的 UTC 秒，不包含该秒。
+};
+
+/// @brief 周活动、历史累计和里程碑的同一次创作统计快照。
 struct ActivityWeek {
     /// @brief 每天对重叠设备活动取并集后的秒数。
     std::array<int, 7> m_days{};
@@ -26,6 +34,8 @@ struct ActivityWeek {
     std::optional<std::int64_t> m_firstActive;
     /// @brief 有写谱记录的平台数，包括当前周之外的记录。
     int m_usedPlatforms = 0;
+    /// @brief 全部历史活动取并集后的总秒数，跨设备和平台重叠只计一次。
+    std::int64_t m_lifetimeSeconds = 0;
 };
 
 /// @brief 由已认证会话所属账户提供的个人资料。
@@ -82,9 +92,10 @@ public:
     /// @brief 将服务端已校验的 Base64 PNG 按账户主键写入；空值删除头像。
     [[nodiscard]] bool setAvatar(std::int64_t user, std::string_view avatar);
 
-    /// @brief 幂等并入一个已验证账户的半开秒区间。
-    [[nodiscard]] bool record(std::int64_t user, int platform,
-                              std::int64_t start, std::int64_t end);
+    /// @brief 在同一事务合并本批时段，并增量更新历史累计时间。
+    /// @details 传输重试或同一个时段在多个平台出现不会抬高历史总量。
+    [[nodiscard]] bool record(std::int64_t                  user,
+                              std::span<const ActivitySpan> spans);
     /// @brief 按客户端本地日界线计算一周统计，允许夏令时切换日。
     [[nodiscard]] std::optional<ActivityWeek> summarize(
         std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const;

@@ -143,6 +143,8 @@ add_library(
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
+  # 本地持久化出站箱与账号表单分开，网络会话结束后仍保留待传区间。
+  src/ui/imgui/manager/EditorActivityOutbox.cpp
   # 主窗口固定区域、停靠布局和浮动管理器。
   src/ui/imgui/MainDockSpaceUI.cpp
   src/ui/imgui/MainDockSpaceUI_MenuBar.cpp
@@ -908,6 +910,14 @@ mmm_add_test_executable(UI EditorActivityClockTest
 target_link_libraries(EditorActivityClockTest PRIVATE UI Log)
 mmm_register_test_case(NAME EditorActivityClockTest COMMAND
                        EditorActivityClockTest)
+
+# 本机出站箱测试用实际持久化文件模拟重启、换号和服务端确认。
+mmm_add_test_executable(UI EditorActivityOutboxTest
+                        tests/EditorActivityOutboxTest.cpp)
+target_link_libraries(EditorActivityOutboxTest PRIVATE UI Config Log)
+mmm_register_test_case(
+  NAME EditorActivityOutboxTest COMMAND EditorActivityOutboxTest
+  "${CMAKE_BINARY_DIR}/test_output/EditorActivityOutboxTest")
 
 # 参数输入回归使用真实 ImGui、原始触点与平台键盘快照，禁止创建系统音频设备。
 mmm_add_test_executable(UI MobileInputEditorTest

@@ -111,7 +111,7 @@ int main()
 {
     if ( !checkOperationBoundaries() || !checkContinuousDragFrames() ||
          !checkCommandOrigins() ) {
-        XERROR("写谱时长区间或拖动续段与预期不符");
+        XERROR("创作时间区间或拖动续段与预期不符");
         return 1;
     }
     return 0;

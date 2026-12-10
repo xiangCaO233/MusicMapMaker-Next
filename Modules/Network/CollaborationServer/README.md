@@ -1,6 +1,6 @@
 # MusicMapMaker-Server
 
-该模块构建独立可执行文件 `MusicMapMaker-Server`。现有房间目录与 WebRTC 信令继续使用 `/mmm-collaboration`，谱面操作和资源继续由 DataChannel 传输。账户与写谱统计共用监听器，在独立的 `/mmm-account` 路径和后台线程处理。
+该模块构建独立可执行文件 `MusicMapMaker-Server`。现有房间目录与 WebRTC 信令继续使用 `/mmm-collaboration`，谱面操作和资源继续由 DataChannel 传输。账户与创作统计共用监听器，在独立的 `/mmm-account` 路径和后台线程处理。
 
 启动方式：
 
@@ -18,13 +18,13 @@ MusicMapMaker-Server --config /path/to/config.json
 
 忘记密码可在创作者登录页选择「找回密码」。填写已绑定的邮箱，输入收到的六位验证码并设置新密码。恢复邮件复用账户 SMTP 配置、模板和发送冷却，验证码十分钟内有效且只可使用一次。重置完成后回到登录页，使用新密码重新登录；此前该账号的设备会话会被注销。
 
-登录后可开启「记录写谱时长」。每次有效操作更新计时锚点。仅当与前一次有效操作相隔不超过 45 秒时，累计这两次之间的实际时长。第一次操作只建立锚点；相隔 46 秒时中间整段为零，从第二次操作重新起算。最后一次操作之后不补记任何时间。
+在「创作统计」中可开启「记录创作时间」，无需先登录。每次有效操作更新计时锚点。仅当与前一次有效操作相隔不超过 45 秒时，累计这两次之间的实际时长。第一次操作只建立锚点；相隔 46 秒时中间整段为零，从第二次操作重新起算。最后一次操作之后不补记任何时间。
 
 有效操作包括新建谱面、自动或手动测量 BPM、编辑谱面或 Note 元数据、编写谱面或物件批注（均包含输入框光标移动）、新建或编辑时间线及其属性和按钮、切换编辑工具、主动定位播放头、在项目音频工具选择或取消绑定音效与主音轨，以及在谱面、草稿区或 BGM 区放置和编辑物件。拖动对象时每帧更新锚点，包含因吸附导致位置不变的帧。播放自行推进、远端跟随和后台分析结果不产生操作。
 
-客户端只同步已结算的 UTC 时段（秒）、平台与账户会话。断网时在本次会话内重试，服务端对同平台重传幂等合并，并将跨平台并发时间按并集计入总时长。
+客户端只同步已结算的 UTC 时段（秒）与平台。开启记录后，断网、退出和重启之间的待传时段保存在本机。未登录期间的匿名记录由下一次成功登录的账号认领，已归属的时段留给原账号及原服务。重新连接时先拉取远端统计，再提交本机待传时段；服务端按位集并集合并，确认成功后客户端才清理对应批次。
 
-统计周以客户端本地周一零点开始。日均为本周总时长除以 7，最活跃日并列时显示第一个达到最大值的日期。平台时长独立统计 Windows、Linux、macOS、Android 和 iOS。历史里程碑展示首次记录与已使用的平台数。
+累计创作时间覆盖所有历史记录，跨平台重叠的秒只计一次。统计周以客户端本地周一零点开始。日均为本周总时长除以 7，最活跃日并列时显示第一个达到最大值的日期。平台时长独立统计 Windows、Linux、macOS、Android 和 iOS。历史里程碑展示首次创作与已使用的平台数。
 
 协议接受版本为 `1` 的小型 WebSocket JSON 文本帧，每个连接一次只发送一条在途请求。客户端通过 WSS 验证服务器证书。
 
@@ -39,14 +39,15 @@ MusicMapMaker-Server --config /path/to/config.json
 | `set_avatar` | `token`、`avatarBase64`，分片上传另提供 `offset`、`total` | `nextOffset` 或完整资料的第一页 |
 | `get_avatar` | `token`、`offset`、`avatarDigest` | `avatarBase64`、`avatarLength`、`avatarDigest` |
 | `record_activity` | `token`、`platform`、UTC 秒 `start`、`end` | `recorded` |
-| `activity_week` | `token`、8 个 UTC 秒 `dayBoundaries`，覆盖七个连续本地日 | `days`、`totalSeconds`、`dailyAverageSeconds`、`mostActiveDay`、`platformSeconds`、`milestones` |
+| `record_activity_batch` | `token`、`intervals`，每项含 `platform`、`start`、`end`，最多 32 项 | `recorded` |
+| `activity_week` | `token`、8 个 UTC 秒 `dayBoundaries`，覆盖七个连续本地日 | `serverNow`、`days`、`totalSeconds`、`lifetimeSeconds`、`dailyAverageSeconds`、`mostActiveDay`、`platformSeconds`、`milestones` |
 | `logout` | `token` | `revoked` |
 
-操作失败返回 `error`。时段使用半开区间，单段最多 120 秒，可补传 31 天内的数据。
+操作失败返回 `error`。时段使用半开区间，单段最多 120 秒。批量补传接受更久的离线历史，旧单段接口接受 31 天内的区间。
 
 用户名允许 1–32 个 UTF-8 字符，ASCII 大小写按原有规则统一为小写。新注册必须在 `verify` 提交密码，至少四个字符，最多 256 个 UTF-8 字节。服务端按账户独立加盐存储 PBKDF2-SHA256 摘要，并限制连续登录尝试。
 
-已有无密码账户可通过 `login {username,email,passwordRequired:true}` 取得邮箱验证码，再通过带密码的 `verify` 完成升级。旧客户端的无密码邮箱流程仍适用于无密码账户。已设置密码的账户使用密码登录，写谱记录和设备会话不会因密码升级迁移到其他账户。
+已有无密码账户可通过 `login {username,email,passwordRequired:true}` 取得邮箱验证码，再通过带密码的 `verify` 完成升级。旧客户端的无密码邮箱流程仍适用于无密码账户。已设置密码的账户使用密码登录。旧账号首次设密时保留该账户的创作记录。
 
 客户端的账号设置接受宽、高均不超过 2048 像素的 PNG 或 JPEG，校验后将图片居中裁成 160×160 的 PNG。账户接口接收最多 256×256 像素、编码前最多 120 KiB 的 PNG，以 Base64 文本存入当前账户所在的 SQLite 行。单帧最多携带 8 KiB Base64。大图上传在同一 WSS 连接中按零基字节偏移逐片发送，最后一片收齐并校验成功才替换旧头像。上传空字符串可移除头像。
 

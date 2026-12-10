@@ -17,6 +17,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -323,6 +324,7 @@ nlohmann::json weekResponse(const ActivityWeek& week)
     // 尚无首次活动时返回 null，使其有别于实际的整数时间戳。
     return { { "days", week.m_days },
              { "totalSeconds", sum },
+             { "lifetimeSeconds", week.m_lifetimeSeconds },
              { "dailyAverageSeconds",
                static_cast<double>(sum) / week.m_days.size() },
              { "mostActiveDay",
@@ -736,30 +738,63 @@ private:
         return saveAvatar(input, user, complete);
     }
 
-    /// @brief 合并一段客户端活动。上限防止客户端长时间离线后提交超宽的区间。
-    /// @param input 含平台名称和半开区间的已认证请求。
-    /// @param user 当前服务端会话所属账户，不读取 payload 中可能自报的账户。
-    /// @param now 由服务端提供的 UTC 秒数，用来约束可接受的时间窗口。
-    /// @return 只有合并持久化成功才返回确认，客户端方可丢弃待补传区间。
-    nlohmann::json record(const nlohmann::json& input, std::int64_t user,
-                          std::int64_t now)
+    /// @brief 解析单个 UTC 半开时段，限定未来偏差与每段跨度。
+    /// @details 本机补传没有历史天数上限；旧单段协议保留原接纳窗口。
+    /// @param input 客户端提交的单个时段对象。
+    /// @param now 由服务端确认的 UTC 当前秒。
+    /// @param historical 启用不受旧客户端 31 天窗口约束的补传规则。
+    /// @return 端点顺序、跨度及平台一致时给出存储层 DTO。
+    std::optional<ActivitySpan> parseSpan(const nlohmann::json& input,
+                                          std::int64_t now, bool historical)
     {
+        if ( !input.is_object() ) return std::nullopt;
         const auto platform =
             std::ranges::find(ACTIVITY_PLATFORMS, field(input, "platform"));
-        // 起止点必须都是整数。严格的先后与跨度约束使随后的端点差值不会溢出。
+        // 平台由固定名称定位，客户端不能直接提供数据库位移索引。
         const auto start = nonnegative(input.value("start", nlohmann::json{}));
         const auto end   = nonnegative(input.value("end", nlohmann::json{}));
-        if ( start < now - 31 * 86400 || end > now + 5 || end <= start ||
-             end - start > 120 || platform == ACTIVITY_PLATFORMS.end() ) {
-            return error("invalid_interval");
+        if ( start < 0 || (!historical && start < now - 31 * 86400) ||
+             end > now + 5 || end <= start || end - start > 120 ||
+             platform == ACTIVITY_PLATFORMS.end() )
+            return std::nullopt;
+        return ActivitySpan{
+            static_cast<int>(platform - ACTIVITY_PLATFORMS.begin()), start, end
+        };
+    }
+
+    /// @brief 将本机待补传时段按并集合并至已存在账户统计。
+    /// @param input 已由账户层限制总大小的请求，账户身份只从会话取得。
+    /// @param user 已验证账号的数据库主键。
+    /// @param now 服务端 UTC 秒，禁止客户端把未来时段提前入账。
+    /// @param batch 是否使用允许跨长期离线补传的批量协议。
+    /// @return 整批持久化成功才确认，断线后重复投递同样的区间安全。
+    nlohmann::json record(const nlohmann::json& input, std::int64_t user,
+                          std::int64_t now, bool batch)
+    {
+        // 单段保留原消息形状；解析与存储仍走相同的增量事务。
+        if ( !batch ) {
+            const auto span = parseSpan(input, now, false);
+            if ( !span ) return error("invalid_interval");
+            if ( !m_store.record(user, std::span(&*span, 1)) )
+                return error("storage_error");
+            return { { "recorded", true } };
         }
-        // 存储的平台序号来自稳定映射表，不接受客户端提供的数组索引。
-        // 失败保持明确错误，以便客户端保留数据并使用同一时间区间重试。
-        if ( !m_store.record(
-                 user,
-                 static_cast<int>(platform - ACTIVITY_PLATFORMS.begin()),
-                 start,
-                 end) )
+        const auto intervals = input.find("intervals");
+        // 先校验全部同批数据，再让数据库修改任何分钟桶。
+        constexpr std::size_t MAX_ACTIVITY_BATCH = 32;
+        if ( intervals == input.end() || !intervals->is_array() ||
+             intervals->empty() || intervals->size() > MAX_ACTIVITY_BATCH )
+            return error("invalid_interval");
+        // 分配空间由协议常量决定，外部数组长度只用于提前拒绝超限输入。
+        std::array<ActivitySpan, MAX_ACTIVITY_BATCH> spans{};
+        std::size_t                                  count = 0;
+        for ( const auto& interval : *intervals ) {
+            const auto span = parseSpan(interval, now, true);
+            if ( !span ) return error("invalid_interval");
+            spans[count++] = *span;
+        }
+        // 批次中每项合法后才进入一个事务，提交失败时没有部分成功的确认状态。
+        if ( !m_store.record(user, std::span(spans).first(count)) )
             return error("storage_error");
         return { { "recorded", true } };
     }
@@ -790,7 +825,13 @@ private:
             days[index] = time;
         }
         const auto week = m_store.summarize(user, days);
-        return week ? weekResponse(*week) : error("storage_error");
+        if ( !week ) return error("storage_error");
+        // 周报与累计来自同一次存储查询，减少客户端混用不同版本结果的机会。
+        auto response = weekResponse(*week);
+        // 给客户端一个服务端时钟锚点，离线电脑时钟过快的批次保留至可接纳时。
+        // 补传基线使用 UTC，用户当前时区仅影响周报日期范围。
+        response["serverNow"] = now;
+        return response;
     }
 
     /// @brief 解析协议并将认证与持久化分派给不同操作，客户端不能指定账户 ID。
@@ -844,7 +885,8 @@ private:
             return setAvatar(input, frame, *user, tokenDigest, now);
         if ( action == "profile" || action == "get_avatar" )
             return profile(input, *user, action == "get_avatar");
-        if ( action == "record_activity" ) return record(input, *user, now);
+        if ( action == "record_activity" || action == "record_activity_batch" )
+            return record(input, *user, now, action == "record_activity_batch");
         if ( action == "activity_week" ) return summarize(input, *user, now);
         if ( action == "logout" ) {
             // 只吊销请求携带的设备会话，不影响同一账号在其他设备的登录。

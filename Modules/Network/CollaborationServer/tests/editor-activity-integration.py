@@ -231,6 +231,11 @@ class Service:
                            input=json.dumps(fields), text=True, check=True, timeout=25)
 
 
+def dict_without_server_clock(report):
+    """保留完整报告字段，仅去掉每次拉取时随服务端变化的 UTC 秒。"""
+    return {key: value for key, value in report.items() if key != "serverNow"}
+
+
 def run(service):
     """验证邮件、注册竞争、登录吊销和跨平台秒级合并。"""
     service.start("注册测试")
@@ -334,12 +339,15 @@ def run(service):
             ALTER TABLE account DROP COLUMN avatar_base64;
             ALTER TABLE challenge DROP COLUMN password_required;
             ALTER TABLE challenge DROP COLUMN password_reset;
+            ALTER TABLE activity_milestones DROP COLUMN total_seconds;
             DROP INDEX session_expires;
             PRAGMA user_version=1;
         """)
     service.start("重启后模板")
     # 持久化会话在进程切换后仍有效；主动退出后同一凭据必须失效。
-    assert service.request("activity_week", token=token, dayBoundaries=days) == summary
+    after_restart = service.request("activity_week", token=token, dayBoundaries=days)
+    # 服务端时钟在重启后变化；历史和本周聚合必须保持完全一致。
+    assert dict_without_server_clock(after_restart) == dict_without_server_clock(summary)
     assert service.request("logout", token=token)["revoked"]
     # 显式吊销必须立即跨连接生效，不能只让当前 WebSocket 无效。
     assert service.request("activity_week", token=token,
@@ -356,15 +364,16 @@ def run(service):
                                  code=signin_code, password="1111")["token"]
     assert next_token != token
     # 新会话仅改变授权令牌，不能重新创建空账户或清除历史统计。
-    assert service.request("activity_week", token=next_token, dayBoundaries=days) == summary
+    refreshed = service.request("activity_week", token=next_token, dayBoundaries=days)
+    assert dict_without_server_clock(refreshed) == dict_without_server_clock(summary)
     # 已设密码的账户不再接受旧版邮箱登录，原活动仍归属于同一个账户主键。
     assert service.request("login", username="writer_1",
                            email="Writer@example.test")["error"] == "account_unavailable"
     # 大写拼写仍匹配数据库里的小写名字，切换登录方式后身份保持一致。
     password_login = service.request("login", username="Writer_1", password="1111")
     assert password_login["username"] == "writer_1"
-    assert service.request("activity_week", token=password_login["token"],
-                           dayBoundaries=days) == summary
+    refreshed = service.request("activity_week", token=password_login["token"], dayBoundaries=days)
+    assert dict_without_server_clock(refreshed) == dict_without_server_clock(summary)
     restarted = service.request("register", username="Other_writer", email="other@example.test")
     # 用独立账户测试挑战拒绝上限，避免前一账户的已有状态干扰结果。
     assert "challenge" in restarted, restarted
@@ -534,6 +543,7 @@ def run_password_recovery(service):
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
         preparation.executescript("""
             ALTER TABLE challenge DROP COLUMN password_reset;
+            ALTER TABLE activity_milestones DROP COLUMN total_seconds;
             PRAGMA user_version=2;
         """)
     service.start("密码恢复夹具")
@@ -541,7 +551,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (3,)
+        assert check.execute("PRAGMA user_version").fetchone() == (4,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -602,6 +612,46 @@ def run_password_recovery(service):
 
 
 
+def run_offline_creation(service):
+    """模拟远端已有统计，验证补传以实际时间并集更新本周和历史总量。"""
+    token = service.request("login", username="recovery_writer", password="4321")["token"]
+    now = int(time.time())
+    # 现有与近期补传时段都在固定周内，历史补传明确位于周之前。
+    days = [now - 6 * 86400 + offset * 86400 for offset in range(8)]
+    # 先制造一段远端已有的时间。后面补传需要与其重叠，不能直接加合计。
+    assert service.request("record_activity", token=token, platform="Windows",
+                           start=now - 200, end=now - 170)["recorded"]
+    baseline = service.request("activity_week", token=token, dayBoundaries=days)
+    assert baseline["totalSeconds"] == baseline["lifetimeSeconds"] == 30
+    assert baseline["serverNow"] >= now
+    old = now - 80 * 86400
+    # 一个时段跨平台与已有记录重叠，另一个超出了旧协议的 31 天窗口。
+    pending = [
+        {"platform": "Linux", "start": now - 190, "end": now - 160},
+        {"platform": "iOS", "start": old, "end": old + 25},
+    ]
+    # 报文有一项非法时不得写入此前合法的区间，避免客户端确认状态分裂。
+    invalid = pending + [{"platform": "Linux", "start": now + 30, "end": now + 40}]
+    assert service.request("record_activity_batch", token=token,
+                           intervals=invalid)["error"] == "invalid_interval"
+    # 从独立 WebSocket 读回统计，检查前面的合法记录没有被部分提交。
+    assert service.request("activity_week", token=token,
+                           dayBoundaries=days)["lifetimeSeconds"] == 30
+    # 模拟确认丢失，原样重发同一批。历史 25 秒不属于本周，但应进入总累计。
+    for _ in range(2):
+        assert service.request("record_activity_batch", token=token,
+                               intervals=pending)["recorded"]
+    # 两次提交都可获确认，但合计不能把第二次确认解释为新的创作时间。
+    merged = service.request("activity_week", token=token, dayBoundaries=days)
+    assert merged["totalSeconds"] == 40
+    assert merged["lifetimeSeconds"] == 65
+    # 平台维度保留自己的秒数；周与历史总量对跨平台重叠去重。
+    assert merged["platformSeconds"]["Windows"] == merged["platformSeconds"]["Linux"] == 30
+    assert merged["platformSeconds"]["iOS"] == 0
+    # 迟到记录比原来的首次创作早，里程碑也必须在同一事务中修正。
+    assert merged["milestones"]["firstActiveAt"] == old
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -630,6 +680,7 @@ def main():
                 run(service)
                 run_passwords(service)
                 run_password_recovery(service)
+                run_offline_creation(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()

@@ -574,6 +574,10 @@ IWorkspacePresentation& UIManager::workspacePresentation()
 UIManager::UIManager() : m_impl(std::make_unique<Impl>())
 {
     (void)Interaction::profiles();
+    // 已开启创作统计的设备须在首次 UI
+    // 帧前恢复采集许可，不依赖用户打开设置或周报。
+    m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
+
 
     // 引导进度与页面定义均位于当前配置根，测试可通过隔离配置根保护个人设置。
     m_walkthrough = std::make_unique<Walkthrough::Service>(

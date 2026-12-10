@@ -77,9 +77,10 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE TABLE IF NOT EXISTS activity_milestones (
     account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
     first_second INTEGER NOT NULL,
-    platform_mask INTEGER NOT NULL CHECK(platform_mask BETWEEN 1 AND 31)
+    platform_mask INTEGER NOT NULL CHECK(platform_mask BETWEEN 1 AND 31),
+    total_seconds INTEGER NOT NULL DEFAULT 0
 );
-PRAGMA user_version=3;
+PRAGMA user_version=4;
 )sql";
 
 /// @brief 扩展已有库；空密码保留旧账户一次邮箱认证升级的能力。
@@ -101,6 +102,12 @@ constexpr auto MIGRATE_PASSWORD_RESET = R"sql(
 ALTER TABLE challenge ADD COLUMN password_reset INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version=3;
 )sql";
+
+/// @brief 历史总量存入既有里程碑行；旧分钟桶保持原格式。
+/// @details 升级事务还需要从历史分钟桶回填并集秒数，完成前不发布新版标记。
+constexpr auto MIGRATE_LIFETIME_ACTIVITY =
+    "ALTER TABLE activity_milestones ADD COLUMN total_seconds INTEGER NOT NULL "
+    "DEFAULT 0";
 
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
 constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
@@ -337,6 +344,58 @@ std::int64_t mask(int begin, int end)
     // 用 64 位常量保证偏移取到整分钟边界 60 时仍可表示。
     return (std::int64_t{ 1 } << end) - (std::int64_t{ 1 } << begin);
 }
+/// @brief 将旧分钟桶聚合为每个账户的历史累计创作时间。
+/// @details
+/// 主键已经按账号、分钟、平台排序，回填只保留当前分钟位集和账号累加器。
+/// 不为每次周报重扫历史，也不把跨平台同时写入的秒重复累计。
+/// @param db 当前启动迁移使用的唯一连接，事务由调用者持有。
+/// @return 完整扫描及每账号回填都成功时为真，任一步失败时调用者回滚。
+bool backfillLifetime(sqlite3* db)
+{
+    // 按账号主键、分钟、平台流式读取，数据库不必把所有历史搬进内存。
+    Statement rows(db,
+                   "SELECT account_id,minute,mask FROM activity "
+                   "ORDER BY account_id,minute,platform");
+    if ( !rows.bind() ) return false;
+    // 空库不产生新的里程碑；只有读到账号活动后才可以写回。
+    std::optional<std::int64_t> account;
+    std::int64_t                minute  = 0;
+    std::int64_t                total   = 0;
+    std::uint64_t               merged  = 0;
+    const auto                  publish = [&] {
+        return !account ||
+               write(db,
+                     "UPDATE activity_milestones SET "
+                     "total_seconds=? WHERE account_id=?",
+                     // 补入当前分钟尚未结算的位图，不重复数上个完整分钟。
+                     total + std::popcount(merged),
+                     *account);
+    };
+
+    // 显式区分空表和读取故障，后者不能误判成零记录迁移成功。
+    auto status = rows.step();
+    for ( ; status == SQLITE_ROW; status = rows.step() ) {
+        const auto id     = rows.number(0);
+        const auto bucket = rows.number(1);
+        // 切换账户时一次写出已完成总量；切换分钟只累计前一位集。
+        if ( account != id ) {
+            if ( !publish() ) return false;
+            account = id;
+            total   = 0;
+            merged  = 0;
+            minute  = bucket;
+        } else if ( minute != bucket ) {
+            total += std::popcount(merged);
+            merged = 0;
+            minute = bucket;
+        }
+        merged |= static_cast<std::uint64_t>(rows.number(2));
+    }
+    // 读失败必须放弃整个迁移事务，防止部分账户的总量被固定为零。
+    // 最后账号没有后续行触发汇总，在确认游标到达末尾后单独发布。
+    return status == SQLITE_DONE && publish();
+}
+
 }  // namespace
 
 /// @brief 由连接的 RAII 所有者调用，释放在线数据库句柄。
@@ -386,15 +445,20 @@ bool ActivityStore::open(const char* path)
     }
     // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
     // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
-    if ( version == 3 ) return true;
-    if ( version != 0 && version != 1 && version != 2 ) return false;
+    if ( version == 4 ) return true;
+    if ( version < 0 || version > 4 ) return false;
     Transaction txn(db);
     if ( !txn ) return false;
     // 从版本一依次加列，但必须统一提交，备份恢复不会暴露中间版本。
     if ( version == 0 ) return execute(db, SCHEMA) && txn.commit();
     if ( version == 1 && !execute(db, MIGRATE_PASSWORDS_AND_AVATARS) )
         return false;
-    return execute(db, MIGRATE_PASSWORD_RESET) && txn.commit();
+    if ( version <= 2 && !execute(db, MIGRATE_PASSWORD_RESET) ) return false;
+    // 历史分钟聚合只在迁移做一次，以后同一事务增量维护总量。
+    // 新列从既有分钟桶聚合，不依赖旧客户端是否上传过缓存合计。
+    // 版本标记和回填事务一并提交，恢复时不存在部分账号漏计的中间状态。
+    return execute(db, MIGRATE_LIFETIME_ACTIVITY) && backfillLifetime(db) &&
+           execute(db, "PRAGMA user_version=4") && txn.commit();
 }
 
 /// @brief 为注册、旧登录或密码重置预扣邮件额度并保存合格挑战。
@@ -732,55 +796,89 @@ bool ActivityStore::setAvatar(std::int64_t user, std::string_view avatar)
            sqlite3_changes(db) == 1;
 }
 
-/// @brief 合并已认证账户在指定平台上的活动区间。
-/// @param user 由未过期的设备会话解析出的账户主键。
-/// @param platform ACTIVITY_PLATFORMS 中的平台下标。
-/// @param start 包含在记录内的首个 UTC 秒。
-/// @param end 不包含在记录内的 UTC 秒，上层已校验其与服务端当前时间的偏差。
-/// @return 里程碑和全部受影响活动桶成功提交时返回真。
-bool ActivityStore::record(std::int64_t user, int platform, std::int64_t start,
-                           std::int64_t end)
+/// @brief 按同一账户合并一批创作区间并更新历史累计时间。
+/// @param user 由设备会话解析的账户主键。
+/// @param spans 经过协议校验的同批时段，可以乱序、重复或跨平台重叠。
+/// @return 活动桶、总累计及历史里程碑全部成功提交时返回真。
+bool ActivityStore::record(std::int64_t                  user,
+                           std::span<const ActivitySpan> spans)
 {
-    // 先验证计入位和区间，避免 SQLite CHECK 之前出现非法位移或空里程碑。
-    if ( platform < 0 ||
-         platform >= static_cast<int>(ACTIVITY_PLATFORMS.size()) || start < 0 ||
-         end <= start || end - start > 120 )
-        return false;
+    // 只有非空区间才改变最早创作时间和平台事实。
+    if ( spans.empty() ) return false;
     auto*       db = m_db.get();
     Transaction txn(db);
     if ( !txn ) return false;
-    // 首次记录和平台使用事实与区间同事务提交，早期补传也能纠正首次时间。
-    if ( !write(db,
-                "INSERT INTO activity_milestones VALUES(?,?,?) "
-                "ON CONFLICT(account_id) DO UPDATE SET "
-                "first_second=min(activity_milestones.first_second,excluded."
-                "first_second),"
-                "platform_mask=activity_milestones.platform_mask | "
-                "excluded.platform_mask",
-                user,
-                start,
-                1 << platform) )
-        return false;
-    Statement stmt(db,
-                   "INSERT INTO activity(account_id,minute,platform,mask) "
-                   "VALUES(?,?,?,?) ON CONFLICT(account_id,minute,platform) "
-                   "DO UPDATE SET mask=activity.mask | excluded.mask");
-    // 分钟桶按 UTC 对齐，重试、换设备或者乱序补传都只合并实际活动秒。
-    // 两分钟上限意味着最多写入三个桶，补传不会导致历史范围重写。
-    // 按位 OR 使相同活动重放或同平台另一设备重叠上报均不增加计时。
-    while ( start < end ) {
-        // 向下对齐而非截去首分钟，保留开始于分钟内部的有效秒。
-        const auto minute = start / 60 * 60;
-        const auto next   = std::min(end, minute + 60);
-        const auto bits   = mask(static_cast<int>(start - minute),
-                                 static_cast<int>(next - minute));
-        // 所有位置重新绑定，通过同一条准备语句写入各桶。任何一桶失败都回滚整段。
-        if ( !stmt.bind(user, minute, platform, bits) ||
-             stmt.step() != SQLITE_DONE || !stmt.reset() )
+    // 一个批次复用查询和写入语句。查询只查当前账号分钟的五个平台。
+    // 主键的账号和分钟前缀约束每次读取，单次最多访问五个平台的桶。
+    // 重复补传只比较受影响分钟，与账号积累的总年数无关。
+    Statement readMasks(
+        db, "SELECT mask FROM activity WHERE account_id=? AND minute=?");
+    // 位或保留服务端原有区间，不把迟到的记录用整行覆盖线上数据。
+    Statement putMask(db,
+                      "INSERT INTO activity(account_id,minute,platform,mask) "
+                      "VALUES(?,?,?,?) ON CONFLICT(account_id,minute,platform) "
+                      "DO UPDATE SET mask=activity.mask | excluded.mask");
+    auto      first = spans.front().m_start;
+    // 跨分钟累计的值只在写入全批成功后用于更新历史总时长。
+    std::int64_t added         = 0;
+    int          usedPlatforms = 0;
+    for ( const auto& span : spans ) {
+        // 先确认平台和端点，再做位移与分钟内偏移。坏记录会回滚同批已写的时段。
+        if ( span.m_platform < 0 ||
+             span.m_platform >= static_cast<int>(ACTIVITY_PLATFORMS.size()) ||
+             span.m_start < 0 || span.m_end <= span.m_start ||
+             span.m_end - span.m_start > 120 )
             return false;
-        start = next;
+        first = std::min(first, span.m_start);
+        // 平台里程碑保留已使用事实，即使它的所有秒都与其他平台重叠。
+        usedPlatforms |= 1 << span.m_platform;
+        for ( auto start = span.m_start; start < span.m_end; ) {
+            // 分钟边界只影响位图布局，不舍入来自客户端的剩余时间。
+            const auto minute = start / 60 * 60;
+            const auto next   = std::min(span.m_end, minute + 60);
+            const auto bits   = mask(static_cast<int>(start - minute),
+                                     static_cast<int>(next - minute));
+
+            // 先取写前所有平台的并集，仅加首次出现的秒。
+            // 查询在同一事务中可见本批较早写入的位集，保证批内也不会重复累加。
+            if ( !readMasks.bind(user, minute) ) return false;
+            std::uint64_t existing = 0;
+            // 查询同一分钟的所有平台，刚写入的同批区间也能成为既有并集。
+            auto status = readMasks.step();
+            for ( ; status == SQLITE_ROW; status = readMasks.step() )
+                existing |= static_cast<std::uint64_t>(readMasks.number(0));
+            if ( status != SQLITE_DONE || !readMasks.reset() ) return false;
+            added +=
+                // 平台内重复、平台间重叠与批次重试统一通过该增量去重。
+                std::popcount(static_cast<std::uint64_t>(bits) & ~existing);
+
+            // 每个平台仍保存自身位集，以便按平台看时长；历史总量独立跨平台去重。
+            if ( !putMask.bind(user, minute, span.m_platform, bits) ||
+                 putMask.step() != SQLITE_DONE || !putMask.reset() )
+                return false;
+            // 复用已复位的读写语句，不把 SQLite 临时值保留到下一个时间桶。
+            start = next;
+        }
     }
-    return txn.commit();
+
+    // 首次时间、平台里程碑和总量与实际区间一起提交。断线后重发只增加新出现的秒。
+    return write(db,
+                 "INSERT INTO "
+                 "activity_milestones(account_id,first_second,platform_mask,"
+                 "total_seconds) "
+                 "VALUES(?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET "
+                 "first_second=min(activity_milestones.first_second,excluded."
+                 "first_second),"
+                 "platform_mask=activity_milestones.platform_mask | "
+                 "excluded.platform_mask,"
+                 "total_seconds=activity_milestones.total_seconds + "
+                 // 事务中已累计过的秒不会再次加入；失败则与分钟桶一起回滚。
+                 "excluded.total_seconds",
+                 user,
+                 first,
+                 usedPlatforms,
+                 added) &&
+           txn.commit();
 }
 
 /// @brief 按用户给出的本地日界线汇总一周活动，并附加历史里程碑。
@@ -805,13 +903,16 @@ std::optional<ActivityWeek> ActivityStore::summarize(
     {
         // 历史里程碑独立于选择的这周和设备时区。
         Statement milestones(m_db.get(),
-                             "SELECT first_second,platform_mask "
+                             "SELECT first_second,platform_mask,total_seconds "
                              "FROM activity_milestones WHERE account_id=?");
         if ( !milestones.bind(user) ) return std::nullopt;
         const auto status = milestones.step();
         if ( status == SQLITE_ROW ) {
             // 位集中每个平台只有一位，计数不受所选周的平台使用情况影响。
             week.m_firstActive = milestones.number(0);
+            // 总量已在写入事务中跨平台去重，不是当前七天的聚合结果。
+            // 无里程碑的空账号仍保持结构体默认的零值总量。
+            week.m_lifetimeSeconds = milestones.number(2);
             week.m_usedPlatforms =
                 std::popcount(static_cast<std::uint64_t>(milestones.number(1)));
         } else if ( status != SQLITE_DONE ) {
