@@ -574,8 +574,7 @@ IWorkspacePresentation& UIManager::workspacePresentation()
 UIManager::UIManager() : m_impl(std::make_unique<Impl>())
 {
     (void)Interaction::profiles();
-    // 已开启创作统计的设备须在首次 UI
-    // 帧前恢复采集许可，不依赖用户打开设置或周报。
+    // 在首帧前恢复已保存的创作者会话和本机偏好，采集不依赖设置页或报告可见。
     m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
 
 
@@ -2101,20 +2100,24 @@ void UIManager::onUpdateUI()
     const bool editorOperation = EditorActivity::finishFrame();
     if ( m_impl->m_editorActivity ) {
         if ( editorOperation ) m_impl->m_editorActivity->recordOperation();
-        m_impl->m_editorActivity->update(*this);
+        m_impl->m_editorActivity->update();
     }
     // 帧末跟踪根窗口焦点并同步平台标题栏命中区域。
     trackImGuiFocusForAutoSave();
     syncNativeWindowDragAreas();
 }
 
-/// @brief 独立统计入口复用账号状态，窗口关闭不影响登录。
+/// @brief 统计菜单只依赖共享会话，不读取账号设置表单。
+/// @warning 菜单热路径只读取本线程状态，不初始化会话或发起请求。
+bool UIManager::isCreatorSignedIn() const
+{
+    return m_impl->m_editorActivity && m_impl->m_editorActivity->isSignedIn();
+}
+
+/// @brief 使用共享账号状态请求打开统计，窗口关闭不影响登录。
 void UIManager::openEditorActivity()
 {
-    if ( !m_impl->m_editorActivity ) {
-        m_impl->m_editorActivity = std::make_unique<EditorActivityPanel>();
-    }
-    m_impl->m_editorActivity->open();
+    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->open();
 }
 
 /// @brief 向状态栏提供当前账号本地当天的已确认创作时长。

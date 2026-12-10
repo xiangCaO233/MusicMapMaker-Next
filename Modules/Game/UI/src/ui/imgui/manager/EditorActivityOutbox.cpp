@@ -20,6 +20,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -42,10 +43,9 @@ constexpr std::size_t BATCH_SIZE = 32;
 /// @brief 限制每段长度，避免长时间拖动合并为一个无界区间。
 /// @details 单位秒，对应服务端为每项分配的最多三个分钟桶。
 constexpr std::int64_t MAX_SPAN = 120;
-/// @brief 尚未登录用户的本机批次。只有成功认证才可把文件转入账号目录。
-/// @details 独立于所有账号摘要目录，任一时刻只有已认证账号可以执行移交。
-constexpr auto UNASSIGNED = "unassigned";
-/// @brief 每批以目录为原子发布和归属转移的单位。
+/// @brief 缺少标记时启用创作统计，关闭操作才需要写入配置。
+constexpr auto TRACKING_DISABLED = "tracking-disabled";
+/// @brief 每批以目录为原子发布的单位。
 /// @details 读取只访问已经正式发布的子目录，不会走入临时目录或用户项目。
 constexpr auto CONTENT = "intervals.json";
 
@@ -57,9 +57,9 @@ struct StoredBatch {
     Batch m_batch;
 };
 
-/// @brief 排队写出的内容；每批保留其采集或认领时的归属。
+/// @brief 排队写出的内容；切换会话后仍由采集时绑定的账号持有。
 struct DraftBatch {
-    /// @brief 空值表示尚未绑定账号。
+    /// @brief 采集时绑定的服务与账号摘要。
     std::string m_owner;
     /// @brief 未落盘区间，成功发布才释放。
     std::vector<Interval> m_intervals;
@@ -74,8 +74,7 @@ struct DraftBatch {
 /// @warning 只在后台文件任务和正常退出执行，不能从操作帧直接调用。
 bool save(const Path& root, std::string_view platform, const DraftBatch& draft)
 {
-    const auto destination =
-        root / (draft.m_owner.empty() ? UNASSIGNED : draft.m_owner);
+    const auto      destination = root / draft.m_owner;
     std::error_code error;
     std::filesystem::create_directories(destination, error);
     if ( error ) return false;
@@ -100,42 +99,6 @@ bool save(const Path& root, std::string_view platform, const DraftBatch& draft)
     std::filesystem::rename(
         stage.path(), destination / stage.path().filename(), error);
     return !error;
-}
-
-/// @brief 将尚未归属的已落盘批次原子移动到已认证账号下。
-/// @details 多实例同时认领时每个源路径最多移动一次；失败时保留在原目录。
-/// @param root 同时持有匿名和已绑定记录的配置根。
-/// @param owner 只有成功认证后才能构造的账号与服务摘要。
-/// @return 当前发现的文件均已转交，或者它们已被另一登录实例认领时为真。
-/// @warning 这是低频文件读取，不能因窗口悬停或搜索结果更新而触发。
-bool claim(const Path& root, const std::string& owner)
-{
-    const auto      source      = root / UNASSIGNED;
-    const auto      destination = root / owner;
-    std::error_code error;
-    if ( !std::filesystem::exists(source, error) ) return !error;
-    std::filesystem::create_directories(destination, error);
-    if ( error ) return false;
-
-    // 文件从匿名目录移动而非复制，下一位登录者不能再次领到同一个批次。
-    // 只从匿名目录建立路径清单。之前已绑定的目录不会在这一步重新归属。
-    // 读取结果不带任何用户标识，只有目标路径承载认证后的新所有者。
-    std::vector<Path> paths;
-    for ( std::filesystem::directory_iterator it(source, error), end;
-          !error && it != end;
-          it.increment(error) ) {
-        if ( std::filesystem::is_directory(it->symlink_status(error)) )
-            paths.push_back(it->path());
-    }
-    if ( error ) return false;
-    // 先固定本次认领的列表，避免挪目录同时迭代而跳过文件；
-    // 另一进程先认领某一路径时，源不存在是正常结果。
-    for ( const auto& path : paths ) {
-        std::filesystem::rename(path, destination / path.filename(), error);
-        if ( error && error != std::errc::no_such_file_or_directory )
-            return false;
-    }
-    return true;
 }
 
 /// @brief 读一个已经发布的批次，拒绝超长输入和无效区间。
@@ -185,13 +148,13 @@ std::optional<Batch> load(const Path& path)
 /// @brief 存储开关只表示授权采集新时段。关掉时不删除已落盘的待补传数据。
 /// @param root 用于配置和持久化数据的同一根。
 /// @param enabled 只控制是否继续采集数据，已采集文件仍等待认证和补传。
-/// @return 新开关以原子替换发布，或关闭标记成功移除时为真。
+/// @return 关闭标记已原子写入或成功移除时为真。
 bool storeTracking(const Path& root, bool enabled)
 {
-    const auto      target = root / "tracking-enabled";
+    const auto      target = root / TRACKING_DISABLED;
     std::error_code error;
-    // 缺省关闭，删除标记不操作批次目录。另一启动实例可直接恢复关闭状态。
-    if ( !enabled ) {
+    // 恢复默认开启时只移除关闭标记，待同步的账号批次仍在原目录。
+    if ( enabled ) {
         std::filesystem::remove(target, error);
         return !error;
     }
@@ -221,16 +184,16 @@ bool removeAcknowledged(const std::vector<Path>& paths)
 }  // namespace
 
 /// @brief UI 享有缓冲的独占所有权，单一文件任务只处理已冻结的数据或路径。
-/// @details 文件发布、认领、读取和清理均在线程任务中执行。
+/// @details 文件发布、读取和清理均在线程任务中执行。
 /// 已被服务端确认但未删除的文件可能重放，服务器按时段并集去重。
 class EditorActivityOutbox::Impl
 {
 public:
     /// @brief 任务用途决定完成后应推进哪一个队列。
-    enum class Action { Save, Claim, Remove, Preference, Read };
+    enum class Action { Save, Remove, Preference, Read };
     /// @brief 后台任务只有这些副作用，结果需要回到 UI 线程后才能消费内存。
     struct Result {
-        /// @brief 区分磁盘写入、移交、确认与加载。
+        /// @brief 区分磁盘写入、确认与加载。
         Action m_action;
         /// @brief 失败时不丢弃本机待传数据。
         bool m_success;
@@ -240,6 +203,8 @@ public:
             /// @brief 已落盘、通过时间范围校验的批次。
             /// @details 此读视图不会取得删除权限，磁盘源必须等网络确认。
             m_loaded;
+        /// @brief 曾发现有效待传区间，包含因服务端时钟上限而延迟的批次。
+        bool m_hasBatch = false;
     };
 
     /// @brief 启动时读一次应用授权标志；待传文件仅登录后在后台扫描。
@@ -250,8 +215,10 @@ public:
         : m_root(std::move(root)), m_platform(platform)
     {
         std::error_code error;
-        m_tracking =
-            std::filesystem::exists(m_root / "tracking-enabled", error);
+        // 默认开启。无法读取关闭标记时暂缓采集，避免覆盖已有选择。
+        const bool disabled =
+            std::filesystem::exists(m_root / TRACKING_DISABLED, error);
+        m_tracking      = !disabled && !error;
         m_savedTracking = m_tracking;
         m_failed        = static_cast<bool>(error);
     }
@@ -269,10 +236,6 @@ public:
             if ( !save(m_root, m_platform, pending) )
                 XERROR("无法保存退出前的本机创作时段");
         }
-        // 保存先于认领，保证退出前留在内存的匿名草稿也可迁移到确认后的目录。
-        for ( const auto& owner : m_claims ) {
-            if ( !claim(m_root, owner) ) XERROR("无法保存本机创作时段的归属");
-        }
         for ( const auto& group : m_confirmed ) (void)removeAcknowledged(group);
         if ( m_tracking != m_savedTracking &&
              !storeTracking(m_root, m_tracking) )
@@ -286,6 +249,7 @@ public:
         if ( m_draft.empty() ) return;
         // 归属与一批时间共同冻结，后台不会读取已切换到另一账号的当前状态。
         m_writes.push_back({ m_owner, std::exchange(m_draft, {}) });
+        m_scanEmpty = false;
     }
 
     /// @brief 依据后台结果推进队列，只确认这次任务冻结的内容。
@@ -306,11 +270,9 @@ public:
         switch ( result.m_action ) {
         case Action::Save:
             m_writes.pop_front();
-            m_readAt = now;
-            break;
-        case Action::Claim:
-            m_claims.pop_front();
-            m_readAt = now;
+            // 之前完成的空扫描无法覆盖刚刚写出的区间。
+            m_scanEmpty = false;
+            m_readAt    = now;
             break;
         case Action::Remove:
             m_confirmed.pop_front();
@@ -320,8 +282,9 @@ public:
         case Action::Read:
             // 异步读取可能在另一账号登录后才完成。文件继续保留给其真正归属。
             if ( result.m_owner == m_owner ) {
-                m_loaded = std::move(result.m_loaded);
-                m_readAt = now + 5.0;
+                m_loaded    = std::move(result.m_loaded);
+                m_scanEmpty = !result.m_hasBatch;
+                m_readAt    = now + SAVE_DELAY;
             }
             break;
         }
@@ -349,9 +312,11 @@ public:
             if ( !std::filesystem::is_directory(it->symlink_status(error)) )
                 continue;
             auto batch = load(it->path());
-            // 另一客户端可能已经删除这批，或时间还未到；按其他路径继续补传。
-            if ( !batch ||
-                 std::ranges::any_of(batch->m_intervals,
+            // 并行实例可能已删除这批。无法解析的文件也保留供排查。
+            if ( !batch ) continue;
+            out.m_hasBatch = true;
+            // 超出时钟上限是待同步，而不是队列清空。继续寻找可立即提交的其他批次。
+            if ( std::ranges::any_of(batch->m_intervals,
                                      [latestEnd](const Interval& span) {
                                          return span.m_end > latestEnd;
                                      }) )
@@ -379,12 +344,13 @@ public:
         return out;
     }
 
-    /// @brief 在帧末推进异步工作，上传前必须先完成匿名认领。
+    /// @brief 在帧末推进异步工作，只从当前已绑定的账号加载待同步区间。
     /// @warning UI 每帧调用；future
     /// 只做零时限探测，文件操作全部由后台任务执行。
     /// @param now 单调时刻，只用于本机任务节流。持久化数据使用 UTC。
-    /// @param latestEnd 在负值时没有可信远端基线，只做保存和清理。
-    void tick(double now, std::int64_t latestEnd)
+    /// @param latestEnd 负值表示没有可信远端基线。
+    /// @param flush 退出前还需确认本账号是否存在待传数据，即使尚无远端基线。
+    void tick(double now, std::int64_t latestEnd, bool flush)
     {
         // 周期封存确保小批次也能持久化。后续操作始终写入独立的新草稿。
         if ( now >= m_saveAt && !m_draft.empty() ) {
@@ -411,7 +377,7 @@ public:
                                      return span.m_end > latestEnd;
                                  }) )
             m_loaded.reset();
-        // 任务按保存、认领、确认、读取推进。在未处理完旧操作前不发布新批次。
+        // 任务按偏好、保存、确认、读取推进。在未处理完旧操作前不发布新批次。
         // 每项捕获冻结数据或单个目录，外层账号换号或退出不会改写已启动的工作。
         if ( m_tracking != m_savedTracking ) {
             m_job = std::async(std::launch::async,
@@ -431,11 +397,6 @@ public:
                                                   {},
                                                   {} };
                                });
-        } else if ( !m_claims.empty() ) {
-            m_job = std::async(
-                std::launch::async, [root = m_root, owner = m_claims.front()] {
-                    return Result{ Action::Claim, claim(root, owner), {}, {} };
-                });
             // 同一进程需要先清理刚获确认的文件，再从仍存在的批次中选择下一份。
         } else if ( !m_confirmed.empty() ) {
             m_job =
@@ -444,12 +405,16 @@ public:
                         Action::Remove, removeAcknowledged(paths), {}, {}
                     };
                 });
-            // 仅在网络层已有基线时扫描账号目录，未登录时不会加载匿名载荷。
-        } else if ( !m_owner.empty() && !m_loaded && latestEnd >= 0 &&
-                    now >= m_readAt ) {
+        } else if ( !m_owner.empty() && !m_loaded && now >= m_readAt &&
+                    (flush ? !m_scanEmpty : latestEnd >= 0) ) {
+            // 退出时允许先读出已落盘数据，以便无数据的会话无需额外请求周报。
+            // 没有基线时这些数据只用于判断积压，调用者有基线后才能发包。
+            const auto cutoff = latestEnd >= 0
+                                    ? latestEnd
+                                    : std::numeric_limits<std::int64_t>::max();
             m_job = std::async(std::launch::async,
-                               [root = m_root, owner = m_owner, latestEnd] {
-                                   return read(root / owner, owner, latestEnd);
+                               [root = m_root, owner = m_owner, cutoff] {
+                                   return read(root / owner, owner, cutoff);
                                });
         }
     }
@@ -459,18 +424,14 @@ public:
     Path m_root;
     /// @brief 本进程采集新时段时使用的平台。
     std::string m_platform;
-    std::string
-        m_owner;  ///< @brief
-                  ///< 当前采集归属；无会话时允许继续为此前登录的账号记录。
+    /// @brief 当前登录账号的采集归属，空值时不接受时段。
+    std::string m_owner;
     /// @brief 当前身份尚未封存的区间。
     std::vector<Interval> m_draft;
     std::deque<DraftBatch>
         /// @brief 后台确认原子发布前保留的内存批次。
         /// @details 只有后台确认发布才推进队首，写入错误时保留内存副本。
         m_writes;
-    std::deque<std::string>
-        /// @brief 每次成功登录认领旧匿名文件，顺序不可越过。
-        m_claims;
     std::deque<std::vector<Path>>
         /// @brief 服务端已确认、待本机清理的路径。
         /// @details 目录删除不是网络事务的一部分，允许异步重试且可重复执行。
@@ -491,6 +452,8 @@ public:
     double m_saveAt = 0.0;
     /// @brief 无待传数据时限制目录扫描频率。
     double m_readAt = 0.0;
+    /// @brief 当前账号最近一次成功扫描未找到有效批次；写入或换号会使它失效。
+    bool m_scanEmpty = false;
     /// @brief 失败后的磁盘任务退避截止点。
     /// @details 网络错误不影响这个时间；磁盘未就绪时仍可继续记录到内存。
     double m_retryAt = 0.0;
@@ -544,28 +507,28 @@ std::string EditorActivityOutbox::ownerKey(std::string_view host,
     return result;
 }
 
-/// @brief 划分不同账号的采集缓冲；新登录认领退出期间的匿名时段。
-/// @param owner 已由当前服务器验证的账号摘要；显式退出传空字符串。
-/// @details 已归属的数据留在原分区，只有匿名目录接受认证后的认领。
-/// @note 不把已归属的旧文件改名。重复登录只处理仍处于匿名分区的批次。
+/// @brief 划分不同账号的采集缓冲，并在会话结束时停止接收新时段。
+/// @param owner 当前账号摘要；会话结束传空字符串。
+/// @details 已记录的数据留给采集时的账号，旧匿名文件没有可验证的账号归属。
 void EditorActivityOutbox::bind(std::string owner)
 {
     // 封存旧草稿后切换归属；正在看的旧批次只是借用，释放不会删除文件。
     if ( owner != m_impl->m_owner ) {
         m_impl->seal();
         m_impl->m_loaded.reset();
-        m_impl->m_owner = std::move(owner);
+        m_impl->m_owner     = std::move(owner);
+        m_impl->m_scanEmpty = false;
     }
-    // 正在保存的匿名批次也会先写完，再由同一文件任务队列统一迁移。
-    if ( !m_impl->m_owner.empty() ) m_impl->m_claims.push_back(m_impl->m_owner);
     m_impl->m_readAt = 0.0;
 }
 
 /// @brief 合并连续操作之间的 UTC 区间，暂未允许刷新网络也会留在本机。
-/// @pre 调用方已确认本机采集许可，span 是计时器给出的非空区间。
+/// @pre span 是计时器给出的非空区间。
 /// @warning 操作帧只比较上一段，不扫描待传历史、也不等待文件任务。
 void EditorActivityOutbox::record(Interval span)
 {
+    // 归属和开关都在 UI 线程同步更新，后续调用也不能落盘未登录的操作。
+    if ( m_impl->m_owner.empty() || !m_impl->m_tracking ) return;
     auto& draft = m_impl->m_draft;
     if ( !draft.empty() ) {
         auto& tail = draft.back();
@@ -581,11 +544,29 @@ void EditorActivityOutbox::record(Interval span)
     draft.push_back(span);
 }
 
+/// @brief 立即把最后已结算时段排入写盘队列，并要求退出前重新扫描。
+/// @warning 只移动内存缓冲；磁盘扫描仍由 tick 在后台调度。
+void EditorActivityOutbox::prepareFlush()
+{
+    m_impl->seal();
+    m_impl->m_scanEmpty = false;
+    m_impl->m_readAt    = 0.0;
+}
+
+/// @brief 只有最后一个批次已确认且重新扫描为空，才允许结束会话。
+/// @warning 帧末只检查队列和扫描结果，不读取文件。
+bool EditorActivityOutbox::flushed() const
+{
+    return m_impl->m_scanEmpty && !m_impl->m_loaded &&
+           m_impl->m_draft.empty() && m_impl->m_writes.empty() &&
+           m_impl->m_confirmed.empty();
+}
+
 /// @brief 推进低频写盘与已认证账号的补传队列。
 /// @warning 帧末只交接已完成任务，不能在这里等待写盘。
-void EditorActivityOutbox::tick(double now, std::int64_t latestEnd)
+void EditorActivityOutbox::tick(double now, std::int64_t latestEnd, bool flush)
 {
-    m_impl->tick(now, latestEnd);
+    m_impl->tick(now, latestEnd, flush);
 }
 
 /// @brief 返回待发送的已持久化批次，生命周期由下一次确认或账号切换结束。

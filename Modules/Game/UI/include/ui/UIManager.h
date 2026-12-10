@@ -71,7 +71,10 @@ public:
     IWorkspacePresentation& workspacePresentation();
     /// @brief 请求在下一帧打开欢迎页并返回主题目录，不改变启动偏好。
     void openWelcome();
-    /// @brief 在当前工作区打开独立的写谱统计视图。
+    /// @brief 查询当前工作区是否有已登录的创作者会话。
+    /// @warning 菜单每帧调用，只读已有会话状态，不分配或发起请求。
+    [[nodiscard]] bool isCreatorSignedIn() const;
+    /// @brief 登录后在当前工作区打开独立的写谱统计视图。
     void openEditorActivity();
     /// @brief 本地今天的服务端确认创作秒数，未取得报告时为空。
     /// @warning 状态栏每帧调用，只读 UI 线程发布的数值。

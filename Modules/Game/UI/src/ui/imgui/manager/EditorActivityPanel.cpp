@@ -13,10 +13,8 @@
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
-#include "event/ui/UISettingsTabEvent.h"
 #include "log/colorful-log.h"
 #include "network/EditorActivityClient.h"
-#include "ui/UIManager.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
 
@@ -360,7 +358,7 @@ public:
         if ( !interval ) return;
 
         // 这里仅追加内存草稿。磁盘发布和账户切换都由出站箱协调。
-        // 关闭周报、离线或没有账号令牌都允许保存用户已经同意采集的区间。
+        // 已登录会话断网时仍可保存区间，统计窗口是否可见不影响采集。
         // 保留原始端点，不能从格式化后的总数反向推导时间。
         m_outbox.record(*interval);
     }
@@ -471,9 +469,8 @@ public:
     /// @brief 清除登录凭据与内存中的账号视图，隔离不同账号的出站队列。
     /// @note
     /// 用户退出、密码重置或服务端拒绝会话后调用，后续需要重新登录。
-    /// @param keepActivityOwner 会话失效时传入真，继续为原账号归档本机操作。
-    /// @details 显式退出会将新操作变匿名，原先绑定的批次仍隔离于其它账号。
-    void clearSession(bool keepActivityOwner = false)
+    /// @details 立即停止采集并关闭报告，已累计的时段仍归原账号。
+    void clearSession()
     {
         // 登录身份只覆盖运行时默认署名，离线设置值始终由 AppConfig 保存。
         if ( !m_profileName.empty() )
@@ -492,10 +489,8 @@ public:
         m_form.reset();
         m_challenge.clear();
         m_passwordResetCompleted = false;
-        // 失去网络会话不影响已采集的时段。过期时继续为同一账号记，
-        // 显式退出后才开始新的匿名记录；以前的账号文件留在原目录。
-        // 在线令牌和远端视图都属于会话；本机已确认待删除的副作用可以之后完成。
-        // 只有账户归属仍存在时，后续离线记录才继续写入该账号。
+        // 登录失效与显式退出都终止采集。暂时断网不会走到这里。
+        // 文件任务独立于令牌，旧草稿在解除绑定时封存，已确认批次仍可完成清理。
         // 退出必须撤掉原凭据文件，不能在下次启动时从旧文件自动登录。
         // 正常关闭应用不会走此入口；只有账户退出、改密或失效才删除设备凭据。
         // 原账号的出站数据与令牌分开维护，因此恢复原账号后还能重传。
@@ -503,9 +498,11 @@ public:
              !forgetEditorAccountSession(m_sessionDirectory) )
             XWARN("Could not remove the stored creator session");
         m_token.clear();
-        m_fetchProfile = false;
-        if ( !keepActivityOwner ) m_outbox.bind({});
+        m_fetchProfile    = false;
+        m_logoutRequested = false;
+        m_outbox.bind({});
         m_activityClock.reset();
+        m_open      = false;
         m_report    = {};
         m_serverNow = -1;
         // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
@@ -519,8 +516,13 @@ public:
     void accept(nlohmann::json reply, double now)
     {
         m_error = stringField(reply, "error");
+        if ( m_operation == Operation::Logout ) {
+            // 开始吊销前已确认所有待同步时段。即使吊销应答丢失，也完成本机退出。
+            clearSession();
+            return;
+        }
         // 过期令牌只清除在线会话，所有未确认的文件留给原账号。
-        if ( m_error == "unauthorized" && !m_token.empty() ) clearSession(true);
+        if ( m_error == "unauthorized" && !m_token.empty() ) clearSession();
         if ( !m_error.empty() ) {
             // 应答可能在持久化成功后丢失，不能因为一次错误就释放时间段。
             // 恢复后重复投递同样的端点，由服务端做幂等并集。
@@ -556,7 +558,7 @@ public:
                 break;
             }
             // 已登录重置会撤销包括本机在内的全部令牌，保留原账号的离线批次。
-            if ( !m_token.empty() ) clearSession(true);
+            if ( !m_token.empty() ) clearSession();
             m_form.reset(username);
             m_challenge.clear();
             m_passwordResetCompleted = true;
@@ -564,7 +566,7 @@ public:
         }
         case Operation::Authenticate: {
             // 只采用服务端在验证密码或邮件后返回的规范用户名，不以表单文本署名。
-            // 新会话的统计主动关闭，在资料到齐前使用已确认的规范用户名。
+            // 新会话使用已确认的规范用户名关联署名与待同步时段。
             // 无法取得用户名的应答不具备发布 Creator 的前置条件。
             auto token    = stringField(reply, "token");
             auto username = stringField(reply, "username");
@@ -582,7 +584,7 @@ public:
             // 磁盘里的名称可支持离线展示，服务器产生的规范名称仍是最终校验。
             // 如果结果对应另一用户，关联的离线队列也不能转移给该用户。
             if ( stringField(reply, "username") != m_profileName ) {
-                if ( m_operation == Operation::Profile ) clearSession(true);
+                if ( m_operation == Operation::Profile ) clearSession();
                 m_error = "invalid_response";
                 break;
             }
@@ -639,6 +641,11 @@ public:
             m_reportAt   = now;
             m_report     = std::move(reply);
             m_refreshAt  = now + SIGNED_IN_REFRESH_INTERVAL;
+            // 老服务返回的周报可能缺少批量同步所需的时钟，等待升级或取消退出。
+            if ( m_logoutRequested && m_serverNow < 0 ) {
+                m_error     = "invalid_response";
+                m_refreshAt = now + UPLOAD_INTERVAL;
+            }
             break;
         }
         case Operation::Upload:
@@ -656,11 +663,54 @@ public:
             m_refreshAt = std::min(m_refreshAt, now + 2.0);
             m_uploadAt  = now + 0.2;
             break;
-        case Operation::Logout: break;  // 本地状态随用户操作立即清理。
+        case Operation::Logout: break;  // 吊销结果在进入业务分支前处理。
         }
     }
 
-    /// @brief 只在 UI 帧接管完成的 future，每轮至多提交一个区间。
+    /// @brief 上传一次已落盘且可被服务端时间接受的批次。
+    /// @pre 调用时已有账号会话和与之匹配的远端时钟。
+    /// @param batch 由出站箱借出，当前数据和磁盘源在确认前均保留。
+    /// @details 每次请求只发送时间端点和采样平台。服务端按区间并集去重，
+    /// 响应丢失或退出取消时可安全重发同一批。
+    /// @warning 仅有可发送批次才构造请求；网络和持久化都不在 UI 线程等待。
+    void uploadActivity(const EditorActivityOutbox::Batch& batch)
+    {
+        // 平台随落盘时段恢复，移动配置目录也不会改变这些记录的统计归属。
+        nlohmann::json spans = nlohmann::json::array();
+        for ( const auto& span : batch.m_intervals )
+            spans.push_back({ { "platform", batch.m_platform },
+                              { "start", span.m_start },
+                              { "end", span.m_end } });
+        send(Operation::Upload,
+             { { "type", "record_activity_batch" },
+               { "intervals", std::move(spans) } });
+    }
+
+    /// @brief 优先同步退出前的最后一批，并在队列清空后吊销令牌。
+    /// @param now 当前 UI 单调时间，用于网络退避。
+    /// @pre 已停止采集，当前会话仍有效，网络请求槽空闲。
+    /// @details 收到同步确认后仍由出站箱清理文件并重新扫描，避免仅清空
+    /// 当前内存批次就误判整个队列已经结束。网络失败沿用同一份待传数据。
+    /// @warning 帧末推进一个步骤，不等待磁盘或网络。
+    void finishLogout(double now)
+    {
+        // 要等后台重新扫描，空的内存缓冲不足以证明磁盘没有未同步数据。
+        if ( m_outbox.flushed() ) {
+            send(Operation::Logout, { { "type", "logout" } });
+            return;
+        }
+        // 先用只存在于本机的批次判断要不要查询周报。没有数据的退出
+        // 不触发额外的周报请求，已存在的积压则需要远端校准时间。
+        const auto* batch = m_outbox.pending();
+        if ( !batch ) return;
+        if ( m_serverNow < 0 ) {
+            if ( now >= m_refreshAt ) refresh();
+            return;
+        }
+        if ( now >= m_uploadAt ) uploadActivity(*batch);
+    }
+
+    /// @brief 只在 UI 帧接管完成的 future，每轮至多提交一个批次。
     /// @details 即使窗口关闭也推进上传，自动查询报告只在窗口开启时执行。
     /// @note 本轮可以没有活动输入；已经确认的时段仍按正常节流补传。
     /// 此处既不读活动时钟，也不会将定时唤醒作为连续性的依据。
@@ -693,10 +743,16 @@ public:
                 : m_serverNow + static_cast<std::int64_t>(
                                     std::max(0.0, now - m_reportAt));
         // 文件任务不共用邮件、头像与认证槽，任一网络请求超时仍可在本机保存。
-        m_outbox.tick(now, latestEnd);
+        m_outbox.tick(now, latestEnd, m_logoutRequested);
+        // 即使网络请求占用槽位，磁盘仍可先把本次退出封存的草稿写出。
+        // 待传的内存视图由出站箱保留至服务端确认，注销不会与上传并行。
         // 登录状态与统计采集开关、周报显示和当前表单无关。
         // 长期停在改密页也要维持账号会话，实际改密请求在途时仍独占请求槽。
         if ( m_job.valid() || m_token.empty() ) return;
+        if ( m_logoutRequested ) {
+            finishLogout(now);
+            return;
+        }
         // 自动恢复不调用登录接口，也不会保存新的密码或向用户发验证邮件。
         // 首次资料请求会验证身份并续期。未到重试时间仍允许正常周报检查。
         if ( m_fetchProfile && now >= m_profileAt ) {
@@ -721,19 +777,8 @@ public:
         // 数据落盘后才能发包，应用退出或重启不影响待传文件。
         // 不要求周报窗口保持开启，已登录会话自动逐批追上。
         if ( const auto* batch = m_outbox.pending();
-             batch && now >= m_uploadAt ) {
-            // 平台从磁盘批次恢复，移动本机目录到另一平台时不会改写原记录。
-            nlohmann::json spans = nlohmann::json::array();
-            // 单次按已有控制帧上限组织一批已落盘时段；不上传账密、路径或合计数字。
-            for ( const auto& span : batch->m_intervals )
-                spans.push_back({ { "platform", batch->m_platform },
-                                  { "start", span.m_start },
-                                  { "end", span.m_end } });
-            send(Operation::Upload,
-                 { { "type", "record_activity_batch" },
-                   { "intervals", std::move(spans) } });
-            return;
-        }
+             batch && now >= m_uploadAt )
+            uploadActivity(*batch);
     }
 
     /// @brief 为首次登录或发码冻结服务器设置；非加密连接仅用于本机回归。
@@ -838,14 +883,18 @@ public:
             });
     }
 
-    /// @brief 立即退出本地会话，并在后台吊销原令牌。
-    /// @details
-    /// 离线退出仍恢复本地默认署名。网络任务已经独立持有这次要吊销的令牌。
-    void logout()
+    /// @brief 立即停止采集，然后安排同步与注销；重复点击不能启动第二次同步。
+    /// @details 计时只承认已经发生的有效写谱区间，点击退出不补记空闲尾段。
+    /// 出站箱在原账号下封存草稿，令牌保留到最后一批确认。若用户取消退出，
+    /// 后续编辑从新的锚点开始，可继续沿用已写出的批次。
+    void beginLogout()
     {
-        // 任务开始时复制会话。设备断网后依然能退回本地用户配置，不依赖吊销完成。
-        send(Operation::Logout, { { "type", "logout" } });
-        clearSession();
+        m_logoutRequested = true;
+        m_activityClock.reset();
+        m_outbox.prepareFlush();
+        // 仍保留原令牌用于上传，临时失败由原有退避和重试机制处理。
+        m_error.clear();
+        m_refreshAt = m_uploadAt = ImGui::GetTime();
     }
 
     /// @brief 绘制账号设置并将唯一按钮意图转换为协议请求。
@@ -857,11 +906,22 @@ public:
     void drawAccount(bool zh)
     {
         // 选择文件也暂时禁用账户动作，防止相同账户同时报出两次用户准备请求。
-        using Action    = EditorAccountForm::Action;
-        const bool busy = m_job.valid() || m_choosingAvatar;
-        // 进度与错误共用卡片内的状态行。网络执行时显示当前动作，结束后再显示结果。
+        using Action = EditorAccountForm::Action;
+        const bool busy =
+            m_job.valid() || m_choosingAvatar || m_logoutRequested;
+        const bool revoking = m_job.valid() && m_operation == Operation::Logout;
+        // 退出期间保留资料和提示，用户能区分正在结算、暂时失败和吊销会话。
         const char* status = nullptr;
-        if ( busy )
+        if ( revoking )
+            status = zh ? "正在退出登录…" : "Signing out…";
+        else if ( m_logoutRequested ) {
+            const bool retrying =
+                !m_error.empty() || m_outbox.persistenceFailed();
+            status = retrying ? (zh ? "创作时间同步失败，正在重试…"
+                                    : "Could not sync creation time. Retrying…")
+                              : (zh ? "正在同步创作时间…"
+                                    : "Syncing creation time…");
+        } else if ( busy )
             status = zh ? "正在处理…" : "Working…";
         else if ( !m_error.empty() )
             status = errorText(m_error, zh);
@@ -874,6 +934,12 @@ public:
                         { m_profileName, m_profileEmail, m_hasAvatar },
                         m_avatar,
                         status);
+        // 仍在结算时允许取消，恢复计时从下一次编辑开始。吊销请求发出后则无法撤回。
+        if ( m_logoutRequested && !revoking &&
+             FeedbackButton(zh ? "取消退出" : "Cancel sign-out") ) {
+            m_logoutRequested = false;
+            m_error.clear();
+        }
         switch ( action ) {
         // 页面切换不向服务器撤销邮件，旧挑战仅依赖原过期和限流规则。
         case Action::ChangedPage:
@@ -938,17 +1004,15 @@ public:
                  { { "type", "set_avatar_display" },
                    { "avatarCircular", m_form.avatarCircular() } });
             break;
-        case Action::Logout: logout(); break;
+        case Action::Logout: beginLogout(); break;
         case Action::None: break;
         }
     }
 
     /// @brief 渲染独立周报窗口，打开、关闭不切换编辑标签。
-    /// @details 表单状态由认证结果驱动，按钮仅派发请求；网络响应在 tick 接收。
-    /// @warning 仅在窗口可见时绘制和排版，不直接执行请求或访问磁盘。
-    /// @param manager 供未登录提示打开同一设置窗口，避免额外登录表单。
-    /// 统计窗口可独立关闭，窗口可见时才定时查询周报。
-    void draw(UIManager& manager)
+    /// @details 周报只对已登录创作者开放，账号状态变化时关闭窗口。
+    /// @warning 仅在窗口可见时绘制和排版，网络响应由 tick 接收。
+    void draw()
     {
         // 可见性不等于采样授权。关闭窗口只省去绘制，队列和会话仍由帧末推进。
         if ( !m_open ) return;
@@ -971,8 +1035,10 @@ public:
                           &m_open,
                           ImGuiWindowFlags_NoDocking) ) {
             // 记录许可属于本机。关掉开关只停止采集新时段，已记录的文件仍可补传。
-            // 未登录用户也可启动采集；授权随应用配置跨进程恢复。
+            // 对已登录账号，开关的本机选择跨进程恢复。
             bool tracking = m_outbox.tracking();
+            // 退出已封存最后一批，此时不接受新的统计偏好或手动请求。
+            ImGui::BeginDisabled(m_logoutRequested);
             if ( ImGui::Checkbox(zh ? "记录创作时间" : "Track creation time",
                                  &tracking) ) {
                 // 开关切换重置活动锚点，停用期间不会落在同一连续段内。
@@ -981,35 +1047,23 @@ public:
             }
             ImGui::TextWrapped(
                 "%s",
-                zh ? "离线创作时间保存在本机，登录后自动同步。只累计相邻操作间"
-                     "隔不超过 45 秒的时间。"
-                   : "Offline creation time is saved on this device and synced "
-                     "after sign-in. Only gaps of up to 45 seconds between "
-                     "editing actions count.");
-            if ( m_token.empty() ) {
-                // 未登录的记录先归本机，认证后再转入创作者的独立同步队列。
-                if ( FeedbackButton(
-                         TR_CACHE("ui.creator.open_settings").data()) )
-                    manager.openSettingsWindow(Event::SettingsTab::Account);
-            } else {
-                // 不支持批量协议的后端可继续查看旧数据，需升级后才能补传新批次。
-                if ( m_report.is_object() && !m_report.contains("serverNow") )
-                    ImGui::TextWrapped(
-                        "%s",
-                        zh ? "账户服务升级后可同步离线创作时间，本机记录已保留"
-                             "。"
-                           : "Offline creation time is saved and will sync "
-                             "after the account server is updated.");
-                // 刷新和登出都复用任务槽；它们等待现有上传完成，停用采样仍可立即操作。
-                ImGui::BeginDisabled(m_job.valid());
-                if ( FeedbackButton(zh ? "刷新本周" : "Refresh week") )
-                    refresh();
-                ImGui::SameLine();
-                if ( FeedbackButton(zh ? "退出登录" : "Sign out") ) {
-                    logout();
-                }
-                ImGui::EndDisabled();
-            }
+                zh ? "登录后开始记录。断网期间的记录会在重新联网后同步，只累计"
+                     "相邻操作间隔不超过 45 秒的时间。"
+                   : "Tracking starts after sign-in. Creation time recorded "
+                     "offline syncs when the connection returns. Only gaps "
+                     "of up to 45 seconds between editing actions count.");
+            // 老服务只支持查询周报，待同步时段继续留在原账号的本机队列。
+            if ( m_report.is_object() && !m_report.contains("serverNow") )
+                ImGui::TextWrapped(
+                    "%s",
+                    zh ? "账户服务升级后可同步离线创作时间，本机记录已保留。"
+                       : "Offline creation time is saved and will sync "
+                         "after the account server is updated.");
+            // 刷新共用请求槽，手动刷新须等在途请求结束。
+            ImGui::BeginDisabled(m_job.valid());
+            if ( FeedbackButton(zh ? "刷新本周" : "Refresh week") ) refresh();
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
             // 请求和离线缓存分别反馈，便于辨别暂时等待与已有统计无法补齐。
             if ( m_job.valid() )
                 ImGui::TextDisabled("%s",
@@ -1023,8 +1077,7 @@ public:
                     zh ? "暂时无法保存创作时间，正在重试。"
                        : "Could not save creation time. Retrying.");
             // 无会话或报告还没成功返回时不绘图，借此区分未加载和确实没有活动。
-            if ( !m_token.empty() && m_report.is_object() )
-                drawWeek(m_report, zh);
+            if ( m_report.is_object() ) drawWeek(m_report, zh);
         }
         // 即便窗口被折叠、Begin 未返回可绘制内容，也必须成对结束 ImGui 窗口。
         ImGui::End();
@@ -1033,6 +1086,10 @@ public:
     /// @brief 是否显示统计窗口。
     /// @details 窗口可见性只约束报告绘制，状态栏共用后台刷新。
     bool m_open = false;
+    /// @brief 退出结算中暂停采集，保留会话直至待传区间确认。
+    /// @details 状态归 UI 线程所有，从用户操作持续到账号清理或明确取消，
+    /// 与单个网络请求的占用状态分开，以覆盖写盘、退避与接连上传。
+    bool m_logoutRequested = false;
     /// @brief 本机持久化队列独立于账号会话；文件确认前不会因退出而清理。
     /// @details 配置根不属于某个谱面项目，关谱面或切换项目都不删除统计。
     EditorActivityOutbox m_outbox{
@@ -1122,12 +1179,20 @@ EditorActivityPanel::EditorActivityPanel() : m_impl(std::make_unique<Impl>()) {}
 /// @warning std::async 的 future 可能在此等待，只在面板随应用销毁时发生。
 EditorActivityPanel::~EditorActivityPanel() = default;
 
-/// @brief 重新显示报告。已有认证时尝试刷新，否则继续显示登录状态。
+/// @brief 登录后才允许打开报告并请求刷新。
 void EditorActivityPanel::open()
 {
+    if ( !isSignedIn() ) return;
     m_impl->m_open = true;
-    // 有正在执行的工作则由统一请求槽拒绝这次立即刷新，下一次定时刷新仍会执行。
-    if ( !m_impl->m_token.empty() ) m_impl->refresh();
+    // 已有在途请求时由统一请求槽拒绝本次刷新，下一次定时刷新仍可执行。
+    if ( !m_impl->m_logoutRequested ) m_impl->refresh();
+}
+
+/// @brief 查询本地是否持有创作者会话，供菜单和采集入口共用。
+/// @warning UI 每帧调用，只读本线程的会话状态。
+bool EditorActivityPanel::isSignedIn() const
+{
+    return !m_impl->m_token.empty();
 }
 
 /// @brief 借用当前已确认的当日累计，避免在状态栏重读周报 JSON。
@@ -1138,12 +1203,13 @@ std::optional<int> EditorActivityPanel::todaySeconds() const
 }
 
 /// @brief 供帧循环判断本账号是否授权收集本机编辑活动。
-/// @return 显式开启本机采集时为真，与登录状态无关。
+/// @return 已登录且本机开关开启、尚未开始退出结算时为真。
 /// @warning 每帧调用，只读取 UI 线程独占的字段。
 bool EditorActivityPanel::isTracking() const
 {
-    // 本机许可和上传认证分别判断。热路径没有账号查找或网络调用。
-    return m_impl->m_outbox.tracking();
+    // 本机偏好和会话都是 UI 线程内存；暂时的网络不可用不改变登录状态。
+    return isSignedIn() && !m_impl->m_logoutRequested &&
+           m_impl->m_outbox.tracking();
 }
 
 /// @brief 由主界面结算本帧来自用户的有效操作。
@@ -1155,13 +1221,13 @@ void EditorActivityPanel::recordOperation()
 
 /// @brief 推进统计状态，并用本帧已经确认的结果绘制面板。
 /// @warning 帧末调用。正常帧不得阻塞等待请求或读取磁盘。
-void EditorActivityPanel::update(UIManager& manager)
+void EditorActivityPanel::update()
 {
     // 先消费已完成的应答，使状态跳转与报告数据在同一帧反映到窗口。
     // 窗口关闭时 draw 早退，tick 仍负责已授权的后台补传。
     // 即使界面不绘制，帧末也继续封存作业文件并推进远端确认。
     m_impl->tick();
-    m_impl->draw(manager);
+    m_impl->draw();
 }
 /// @brief 在设置窗口已有的内容区域绘制共享会话及其表单。
 /// @warning 设置页每帧调用，交互以外不读取文件和服务器。
