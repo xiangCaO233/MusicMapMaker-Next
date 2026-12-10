@@ -1,5 +1,7 @@
 #include "network/collaboration_server/CollaborationSignalingServer.h"
 
+#include "AccountEndpoint.h"
+
 #include "log/colorful-log.h"
 
 #include <nlohmann/json.hpp>
@@ -188,7 +190,8 @@ bool loadStructuredIceConfig(
 bool loadConfig(
     const std::string& path,
     MMM::Network::CollaborationServer::CollaborationSignalingServerConfig&
-        config)
+                    config,
+    nlohmann::json& accounts)
 {
     // 二进制读取避免平台文本转换，JSON 解析器自行处理 UTF-8 内容。
     std::ifstream stream(path, std::ios::binary);
@@ -197,6 +200,11 @@ bool loadConfig(
     // 禁用异常并用 discarded 表达语法错误，符合项目禁止异常约束。
     const auto json = nlohmann::json::parse(stream, nullptr, false);
     if ( json.is_discarded() || !json.is_object() ) return false;
+    // 账户子对象单独交给账户服务验证，旧配置缺少该字段时兼容信令模式。
+    // 空值仍表示旧部署只提供协作。此处不解析 SMTP 字段，
+    // 以免主进程日志或配置诊断意外输出验证模板和部署凭据。
+    accounts = json.value("accounts", nlohmann::json{});
+    if ( !accounts.is_null() && !accounts.is_object() ) return false;
 
     // 端口是可选覆盖；零值允许服务端请求操作系统分配临时端口。
     if ( const auto iterator = json.find("port");
@@ -257,7 +265,7 @@ bool loadConfig(
 int main(int argc, char** argv)
 {
     // 日志必须先于任何配置或 RTC 操作初始化，确保早期错误可诊断。
-    XLogger::init("MusicMapMaker-CollaborationServer");
+    XLogger::init("MusicMapMaker-Server");
     // 服务端默认只转发 Warning 及以上，控制长期部署日志体积。
     rtcInitLogger(RTC_LOG_WARNING, &logRtcMessage);
 
@@ -281,17 +289,44 @@ int main(int argc, char** argv)
 
     // 配置对象先保留类型默认值，再用文件中的可选字段覆盖。
     MMM::Network::CollaborationServer::CollaborationSignalingServerConfig
-        config;
-    if ( !loadConfig(configPath, config) ) {
+                   config;
+    nlohmann::json accountConfig;
+    if ( !loadConfig(configPath, config, accountConfig) ) {
         // 不输出解析到的凭据或 URI，只记录配置文件位置。
         XERROR("Failed to load collaboration signaling config: {}", configPath);
         XLogger::shutdown();
         return 3;
     }
 
+    // 账户服务活得比监听器更久，停止监听后释放后台任务和数据库句柄。
+    // 按照声明顺序逆序销毁，监听启动失败时也先析构监听器。
+    // 账户启用失败后拒绝部分启动，使部署侧能通过进程状态发现错误。
+    std::unique_ptr<MMM::Network::CollaborationServer::AccountEndpoint>
+        accounts;
+    if ( !accountConfig.is_null() ) {
+#if defined(MMM_SERVER_ACCOUNTS)
+        const auto trustedProxy = accountConfig.find("behindTlsProxy");
+        // 外部接口只允许 TLS。可信反代部署由管理员显式声明，回环可用于测试。
+        if ( config.enableTls || config.bindAddress == "127.0.0.1" ||
+             config.bindAddress == "::1" ||
+             (trustedProxy != accountConfig.end() &&
+              trustedProxy->is_boolean() && trustedProxy->get<bool>()) ) {
+            accounts = MMM::Network::CollaborationServer::createAccountEndpoint(
+                accountConfig);
+        }
+#endif
+        if ( !accounts ) {
+            XERROR(
+                "Cannot start accounts: check build options, HTTPS, SQLite and "
+                "SMTP settings");
+            XLogger::shutdown();
+            return 3;
+        }
+    }
+
     // 服务对象留在 main 栈上，确保正常路径的生命周期顺序清晰。
     MMM::Network::CollaborationServer::CollaborationSignalingServer server;
-    if ( !server.start(std::move(config)) ) {
+    if ( !server.start(std::move(config), accounts.get()) ) {
         // 配置所有权仅在启动尝试时转移，失败后无需再次访问。
         XERROR("Failed to start collaboration signaling server");
         XLogger::shutdown();
@@ -314,6 +349,9 @@ int main(int argc, char** argv)
 
     // 先停止服务并释放连接，再清理 libdatachannel 进程级资源。
     server.stop();
+    // 已停止网络接收，账户队列可以不再交付未发出的应答。
+    // 当前 SMTP 任务受传输截止时间约束，数据库在工作线程结束后释放。
+    accounts.reset();
     rtcCleanup();
     // 关闭完成后记录最终状态，随后刷新并停止项目日志系统。
     XINFO("Collaboration signaling server stopped");

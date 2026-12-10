@@ -1,0 +1,808 @@
+#include "ActivityStore.h"
+
+// 预编译 Mbed TLS 的常量时间头不为 C++ 声明 C 链接，符号由 C 库提供。
+extern "C" {
+#include <mbedtls/constant_time.h>
+}
+
+#include <mbedtls/entropy.h>
+#include <mbedtls/pkcs5.h>
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace MMM::Network::CollaborationServer
+{
+namespace
+{
+/// @brief 应用当前模式。每分钟使用 60 位整数容纳该分钟内的有效秒。
+/// @details 账户表保存长期身份，用户名和邮箱查重依赖 SQLite NOCASE。
+/// 账户仅在邮件验证成功时建立，未完成申请不占用用户名。
+/// 活动表用自然键范围查询一周，里程碑独立聚合以避免扫描全部历史。
+/// 邮件额度和短期挑战按服务时钟管理，退出后不丢失限流状态。
+/// 密码记录和头像都关联已验证账户，旧行默认空值，保留已有统计和登录会话。
+/// @par 持久化约束
+/// 账户主键关联设备会话、活动和里程碑，外键级联保证这些记录不脱离账户存在。
+/// 每个邮箱最多有一个待验证挑战，挑战摘要与设备会话摘要使用各自的主键。
+/// 邮件发送尝试不依赖账户或挑战存在，限流也能覆盖未完成注册的邮箱。
+/// 活动桶的主键顺序支持按账户加分钟范围扫描，同平台同分钟的活动只有一行。
+/// 平台序号和里程碑的对应位都使用 ACTIVITY_PLATFORMS
+/// 的协议顺序，扩展顺序时需同步演进模式。 使用有符号整数但仅保留低 60
+/// 位，所有有效掩码都能直接参与 SQLite 的按位操作。
+/// @note 模式版本保存在数据库中，备份恢复后仍按同一规则解释平台和秒位。
+constexpr auto SCHEMA = R"sql(
+CREATE TABLE IF NOT EXISTS account (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL DEFAULT '',
+    avatar_base64 TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS challenge (
+    id TEXT PRIMARY KEY NOT NULL,
+    digest TEXT NOT NULL,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    username TEXT NOT NULL,
+    signup INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    password_required INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mail_attempt (
+    email TEXT NOT NULL COLLATE NOCASE,
+    sent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_attempt_sent ON mail_attempt(sent_at);
+CREATE TABLE IF NOT EXISTS session (
+    digest TEXT PRIMARY KEY NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_expires ON session(expires);
+CREATE TABLE IF NOT EXISTS activity (
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    minute INTEGER NOT NULL,
+    platform INTEGER NOT NULL CHECK(platform BETWEEN 0 AND 4),
+    mask INTEGER NOT NULL CHECK(mask >= 0 AND mask < (1 << 60)),
+    PRIMARY KEY(account_id, minute, platform)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS activity_milestones (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    first_second INTEGER NOT NULL,
+    platform_mask INTEGER NOT NULL CHECK(platform_mask BETWEEN 1 AND 31)
+);
+PRAGMA user_version=2;
+)sql";
+
+/// @brief 扩展已有库；空密码保留旧账户一次邮箱认证升级的能力。
+/// @note 只增加列和模式版本，账户主键、统计、会话和待处理验证码均不重写。
+/// @details 会话过期索引同时服务邮件和密码登录两条清理路径。
+/// @note ALTER 与版本标记共用同一写事务，拒绝不完整的模式升级。
+constexpr auto MIGRATE_PASSWORDS_AND_AVATARS = R"sql(
+ALTER TABLE account ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE account ADD COLUMN avatar_base64 TEXT NOT NULL DEFAULT '';
+ALTER TABLE challenge ADD COLUMN password_required INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS session_expires ON session(expires);
+PRAGMA user_version=2;
+)sql";
+
+/// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
+constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
+/// @brief 密码记录约定的 PBKDF2 轮数。
+constexpr unsigned int PASSWORD_ITERATIONS = 600000;
+/// @brief 随机盐的十六进制文本长度，代表 128 位熵。
+constexpr std::size_t PASSWORD_SALT_LENGTH = 32;
+/// @brief SHA-256 派生结果的十六进制文本长度。
+constexpr std::size_t PASSWORD_DIGEST_LENGTH = 64;
+/// @brief 不存在或尚未设置密码的账户使用同长度的虚拟盐执行检查。
+constexpr std::string_view DUMMY_PASSWORD_SALT =
+    "00000000000000000000000000000000";
+
+/// @brief 将盐或密码派生结果编码为固定长度的小写十六进制。
+/// @param bytes 熵源给出的盐，或派生函数给出的固定长度摘要。
+/// @return 与原始随机位一一对应的文本表示。
+/// @note 显示和存储不依赖数据库字节序。
+std::string hexBytes(const auto& bytes)
+{
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string                hex;
+    // 固定宽度能直接校验记录格式，盐文本本身可作为派生函数的参数。
+    hex.reserve(bytes.size() * 2);
+    for ( auto byte : bytes ) {
+        // 每个字节保留两位，解读持久化记录时可按固定字段宽度切分。
+        hex.push_back(digits[byte >> 4]);
+        hex.push_back(digits[byte & 15]);
+    }
+    return hex;
+}
+
+/// @brief 使用从数据库记录取出的独立盐派生密码摘要，不保存明文。
+/// @param password 通过账户协议长度校验的原始 UTF-8，不裁剪空白。
+/// @param salt 持久化表示中的固定宽度十六进制随机盐。
+/// @return 派生失败时返回空值，调用方不得据此签发会话。
+/// @note 调用方先检查长度并限制密码尝试频率，只在账户工作线程消耗 CPU。
+std::string derivePassword(std::string_view password, std::string_view salt)
+{
+    // 固定 32 字节保持应用整个登录路径的摘要长度一致。
+    std::array<unsigned char, 32> bytes{};
+    // 使用盐的固定文本表示作为输入，每个不同的随机盐仍有独立派生空间。
+    if ( mbedtls_pkcs5_pbkdf2_hmac_ext(
+             MBEDTLS_MD_SHA256,
+             reinterpret_cast<const unsigned char*>(password.data()),
+             password.size(),
+             reinterpret_cast<const unsigned char*>(salt.data()),
+             salt.size(),
+             PASSWORD_ITERATIONS,
+             bytes.size(),
+             bytes.data()) != 0 )
+        return {};
+    return hexBytes(bytes);
+}
+
+/// @brief 创建一个带独立随机盐的密码记录，不把明文交给 SQLite。
+/// @details 前缀同时标记算法和轮数。其余字段宽度固定，不接受可变长度解析。
+/// @return 适合 SQLite 文本列的独立记录。失败时不得消耗有效验证码。
+std::string hashPassword(std::string_view password)
+{
+    mbedtls_entropy_context entropy;
+    mbedtls_entropy_init(&entropy);
+    // 账户之间不共用盐，选择相同密码也不会得到相同的持久化值。
+    std::array<unsigned char, PASSWORD_SALT_LENGTH / 2> random{};
+    const auto                                          status =
+        mbedtls_entropy_func(&entropy, random.data(), random.size());
+    // 随机数失败时不能使用重复盐，及时清理熵源并拒绝本次设置。
+    mbedtls_entropy_free(&entropy);
+    if ( status != 0 ) return {};
+    const auto salt   = hexBytes(random);
+    const auto digest = derivePassword(password, salt);
+    return digest.empty() ? std::string{}
+                          : std::string(PASSWORD_PREFIX) + salt + digest;
+}
+
+/// @brief 按版本比对固定长度摘要；不暴露正确前缀的位置。
+/// @param stored 数据库密码记录，为空表示账户尚未设置密码。
+/// @details 必须同时满足格式合法、派生成功和常量时间摘要比较。
+bool matchesPassword(std::string_view password, std::string_view stored)
+{
+    const bool valid = stored.starts_with(PASSWORD_PREFIX) &&
+                       stored.size() == PASSWORD_PREFIX.size() +
+                                            PASSWORD_SALT_LENGTH +
+                                            PASSWORD_DIGEST_LENGTH;
+    // 空记录也执行相同轮数，避免通过有无密码的响应耗时枚举账户。
+    const auto salt =
+        valid ? stored.substr(PASSWORD_PREFIX.size(), PASSWORD_SALT_LENGTH)
+              : DUMMY_PASSWORD_SALT;
+    const auto digest = derivePassword(password, salt);
+    // 损坏或旧版空记录仍执行派生。只有完整、同版本的记录可以通过比较。
+    return valid && digest.size() == PASSWORD_DIGEST_LENGTH &&
+           mbedtls_ct_memcmp(
+               stored.data() + PASSWORD_PREFIX.size() + PASSWORD_SALT_LENGTH,
+               digest.data(),
+               PASSWORD_DIGEST_LENGTH) == 0;
+}
+
+/// @brief 执行固定 SQL，不把输入值拼入语句，也不输出含账户信息的诊断。
+/// @param db 已打开且归当前线程操作的数据库连接。
+/// @param sql 预先定义的完整 SQL，可以包含启动阶段执行的一组语句。
+/// @return 整组语句执行成功时返回真。需要原子执行时由调用者提供事务。
+bool execute(sqlite3* db, const char* sql)
+{
+    // 此接口用于不消费结果行的内部语句。查询实际生效值时走 Statement。
+    return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+/// @brief 连接级事务守卫；任意提前返回都会撤销未提交的更新。
+/// @details
+/// 当前调用者在读前锁定写事务，读取的资格、限流计数或挑战状态在写入前保持有效。
+/// @pre 同一连接上没有外层事务。守卫析构前连接须继续有效。
+class Transaction
+{
+public:
+    /// @brief 获取独占写事务，避免分步检查遇到另一进程的并发注册。
+    /// @note IMMEDIATE 在检查前取得 SQLite 写权限，WAL
+    /// 下在线备份仍可读取数据库。
+    explicit Transaction(sqlite3* db)
+        : m_db(execute(db, "BEGIN IMMEDIATE") ? db : nullptr)
+    {
+    }
+    /// @brief 释放未提交事务。
+    ~Transaction()
+    {
+        // 只有成功开启且仍由本对象管理的事务需要回滚。
+        if ( m_db ) execute(m_db, "ROLLBACK");
+    }
+    /// @brief 是否成功取得写事务。
+    explicit operator bool() const { return m_db != nullptr; }
+    /// @brief 提交成功后撤销回滚职责。
+    /// @pre 当前守卫成功开启事务且尚未提交。
+    bool commit()
+    {
+        // COMMIT 失败后仍保留连接，离开作用域时尝试清理剩余事务。
+        if ( !execute(m_db, "COMMIT") ) return false;
+        m_db = nullptr;
+        return true;
+    }
+
+private:
+    /// @brief 仅在同一线程持有活动事务期间指向连接。
+    sqlite3* m_db;
+};
+
+/// @brief 带类型绑定的临时 SQLite 语句，保证绑定值和实际 SQL 隔离。
+/// @details 行读取保留 SQLite
+/// 的返回状态，存在性检查需要区分查无记录和执行失败。 连接从准备语句到 finalize
+/// 始终存活，且同一语句不在不同线程之间传递。
+class Statement
+{
+public:
+    /// @brief 准备语句并保持到作用域结束。
+    /// @note 准备失败由后续 bind 报出，调用者可统一处理准备与参数错误。
+    Statement(sqlite3* db, const char* sql)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if ( sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK ) {
+            m_stmt.reset(stmt);
+        }
+    }
+    /// @brief 一次绑定整数和字符串参数；绑定失败禁止执行。
+    /// @param args 按 SQL 问号顺序传入的参数。应覆盖语句要求的所有位置。
+    /// @return 语句有效且所有参数绑定成功时返回真。
+    template<typename... Args> bool bind(Args... args)
+    {
+        // SQLite 参数下标从 1 开始。无参数查询仍经这里检查准备是否成功。
+        int index = 0;
+        return m_stmt && (bindOne(++index, args) && ...);
+    }
+    /// @brief 执行或推进到下一行，保留 SQLite 的结束与错误区别。
+    /// @pre 已成功绑定参数。读列之前应检查此次推进是否返回 SQLITE_ROW。
+    int step() const { return sqlite3_step(m_stmt.get()); }
+    /// @brief 读取整数列，调用者必须已经取得 SQLITE_ROW。
+    /// @param index 从零开始的结果列下标，不使用绑定参数的下标规则。
+    /// @note SQLite 把 NULL
+    /// 转为零，额度查询借此处理没有历史发送记录的初始状态。
+    std::int64_t number(int index) const
+    {
+        return sqlite3_column_int64(m_stmt.get(), index);
+    }
+    /// @brief 借用文本列直至当前语句推进或释放。
+    /// @details
+    /// 当前查询只读取模式标志、账户字段和摘要，调用者不持久保存此视图。
+    std::string_view string(int index) const
+    {
+        // SQLite 保有这一行的文本内存。传给另一个语句时使用拷贝式绑定。
+        const auto* text = sqlite3_column_text(m_stmt.get(), index);
+        return text ? reinterpret_cast<const char*>(text) : "";
+    }
+    /// @brief 重用固定语句，调用者会覆盖全部绑定项。
+    /// @note SQLite reset 只回到指令起点，上一轮绑定不会随之清空。
+    bool reset() { return sqlite3_reset(m_stmt.get()) == SQLITE_OK; }
+
+private:
+    /// @brief 绑定有符号整数，时间戳和掩码在 SQLite 中均为 64 位。
+    /// @note 秒级时间戳可能超过 32 位范围，掩码也最多占用 60 位。
+    bool bindOne(int index, std::int64_t value)
+    {
+        return sqlite3_bind_int64(m_stmt.get(), index, value) == SQLITE_OK;
+    }
+    /// @brief 复制文本，确保 SQLite 不依赖调用者的缓冲生命周期。
+    /// @pre 参数长度能放入 SQLite 的 int
+    /// 长度参数，当前调用方只绑定短标识和邮箱。
+    bool bindOne(int index, std::string_view value)
+    {
+        // 显式长度允许直接传入切出的 string_view，调用者无需补终止符。
+        return sqlite3_bind_text(m_stmt.get(),
+                                 index,
+                                 value.data(),
+                                 static_cast<int>(value.size()),
+                                 SQLITE_TRANSIENT) == SQLITE_OK;
+    }
+    /// @brief 语句必须在其所属的连接关闭前释放。
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> m_stmt{
+        nullptr, sqlite3_finalize
+    };
+};
+
+/// @brief 执行不产生结果行的参数化语句。
+/// @return SQLite
+/// 完成语句时返回真。写入影响零行仍可能成功，数量由业务调用方判断。
+template<typename... Args>
+bool write(sqlite3* db, const char* sql, Args... args)
+{
+    Statement stmt(db, sql);
+    // 参数出错时不推进语句；准备和绑定的失败由同一返回值交给事务调用者。
+    return stmt.bind(args...) && stmt.step() == SQLITE_DONE;
+}
+
+/// @brief 返回一分钟内 [begin,end) 对应掩码，端点须位于 [0,60]。
+/// @pre begin 不大于 end。偏移相对于活动分钟的 UTC 起点。
+std::int64_t mask(int begin, int end)
+{
+    // 两个二次幂相减只置位半开区间内的秒，空区间自然得到零。
+    // 用 64 位常量保证偏移取到整分钟边界 60 时仍可表示。
+    return (std::int64_t{ 1 } << end) - (std::int64_t{ 1 } << begin);
+}
+}  // namespace
+
+/// @brief 由连接的 RAII 所有者调用，释放在线数据库句柄。
+/// @pre 工作线程已结束使用连接，局部查询和事务守卫均已析构。
+void ActivityStore::Close::operator()(sqlite3* db) const
+{
+    sqlite3_close(db);
+}
+
+/// @brief 打开持久化数据库，配置连接并在首次启动时创建模式。
+/// @param path 部署端指定的数据文件路径，父目录须已存在且允许创建辅助文件。
+/// @return 连接、日志模式、当前模式版本全部可用时返回真。
+/// @details WAL 支持独立备份工具读取一致视图。
+/// @note 模式版本未知时失败，旧程序不会覆盖新版本数据库布局。
+/// @warning 仅在线程启动前调用，失败后不接受账户请求。
+bool ActivityStore::open(const char* path)
+{
+    sqlite3* db = nullptr;
+    // 冷启动完成后该连接由工作线程独占，SQLite 无需再串行化同一连接的访问。
+    const auto status = sqlite3_open_v2(
+        path,
+        &db,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+        nullptr);
+    // SQLite 可能在打开失败时交回可释放的句柄，统一由 RAII 接管。
+    m_db.reset(db);
+    // 给短暂锁竞争留重试窗口。外键和提交同步级别须设置到每次打开的连接。
+    // FULL 要求 WAL 提交同步到存储，成功验证码兑换和活动写入据此对外确认。
+    if ( status != SQLITE_OK || sqlite3_busy_timeout(db, 1000) != SQLITE_OK ||
+         !execute(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;") ) {
+        return false;
+    }
+    // 日志模式必须生效，避免把并发在线读取能力误报为可用。
+    {
+        // PRAGMA 返回实际状态。若数据库回落到其他模式，仍可能成功返回一行。
+        Statement journal(db, "PRAGMA journal_mode=WAL");
+        if ( !journal.bind() || journal.step() != SQLITE_ROW ||
+             journal.string(0) != "wal" )
+            return false;
+    }
+    int version = 0;
+    {
+        // 版本查询先结束并释放语句，再进入模式写事务。
+        Statement schema(db, "PRAGMA user_version");
+        if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
+        version = static_cast<int>(schema.number(0));
+    }
+    // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
+    // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
+    if ( version == 2 ) return true;
+    if ( version != 0 && version != 1 ) return false;
+    Transaction txn(db);
+    // 新文件直接建立最新模式，已有文件只执行对应版本的增量语句。
+    const auto* sql = version == 0 ? SCHEMA : MIGRATE_PASSWORDS_AND_AVATARS;
+    return txn && execute(db, sql) && txn.commit();
+}
+
+/// @brief 为一个注册或登录请求检查资格，预扣邮件额度并保存新挑战。
+/// @param username 协议层已规范化的用户名。
+/// @param email 域名已规范化、本地部分保持原始大小写的投递地址。
+/// @param signup 真表示申请新账户，假表示验证已有用户名和邮箱的组合。
+/// @param passwordRequired 新注册或旧账户升级完成时必须提交密码。
+/// @param challenge 随机挑战标识的摘要，用于后续定位记录。
+/// @param digest 绑定该挑战的验证码摘要。
+/// @param now 当前服务端 UTC 秒，用于限流和确定过期时间。
+/// @details 资格检查、发送额度和挑战保存必须原子执行。SMTP 在事务外投递。
+/// @return 成功返回空视图，失败返回稳定服务错误码，避免泄漏数据库诊断和邮箱。
+std::string_view ActivityStore::beginChallenge(
+    std::string_view username, std::string_view email, bool signup,
+    bool passwordRequired, std::string_view challenge, std::string_view digest,
+    std::int64_t now)
+{
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    // 注册阶段不预留用户名。只有取得邮件后才能占用名字，减少未验证注册抢占。
+    {
+        // 注册时任一字段冲突即可拒绝，因此 OR 能利用两列各自的唯一约束。
+        Statement account(db,
+                          "SELECT username,email,password_hash FROM account "
+                          "WHERE username=? OR email=?");
+        if ( !account.bind(username, email) ) return "storage_error";
+        const auto result = account.step();
+        if ( result != SQLITE_ROW && result != SQLITE_DONE )
+            return "storage_error";
+        // 已验证的账户先于新注册请求，同邮箱或同名都不能覆盖旧记录。
+        if ( signup && result == SQLITE_ROW ) return "account_unavailable";
+        // 查重大小写不敏感；派发给已验证邮箱时须精确匹配本地部分。
+        // 这也阻止输入有效用户名配其他邮箱来取得账户会话。
+        // 有密码账户不发旧版邮箱登录码，避免登录方式降级。
+        if ( !signup &&
+             (result != SQLITE_ROW || account.string(0) != username ||
+              account.string(1) != email || !account.string(2).empty()) )
+            return "account_unavailable";
+    }
+    // 每地址一分钟一次、每小时五次，并限制整个服务的投递量。
+    {
+        // 全局量、邮箱量和上次时间来自同一个滚动窗口，共用按发送时间的范围查询。
+        // 邮箱比较沿用列的 NOCASE 排序规则，地址大小写变化不会重置额度。
+        Statement rate(db,
+                       "SELECT count(*),sum(email=?),"
+                       "max(CASE WHEN email=? THEN sent_at ELSE 0 END) "
+                       "FROM mail_attempt WHERE sent_at>?");
+        if ( !rate.bind(email, email, now - 3600) || rate.step() != SQLITE_ROW )
+            return "storage_error";
+        // 新邮箱的最近发送时间按零处理，冷却时间以服务端接收时间为准。
+        if ( rate.number(0) >= 60 || rate.number(1) >= 5 ||
+             now - rate.number(2) < 60 )
+            return "mail_rate_limited";
+    }
+    // 额度与挑战先提交再投递。SMTP 失败也保留额度，避免故障期间反复重试。
+    // 同邮箱新挑战替换此前生成的验证码，避免先后两封邮件交叉使用。
+    // 数据库写入失败时不发邮件，用户不会收到服务端无法验证的验证码。
+    // 挑战和会话读操作本身检查到期时间。这里顺带清理过期数据，无需独立扫描线程。
+    const bool persisted =
+        write(db, "DELETE FROM mail_attempt WHERE sent_at<=?", now - 3600) &&
+        write(db,
+              "DELETE FROM challenge WHERE expires<=? OR email=?",
+              now,
+              email) &&
+        write(db, "DELETE FROM session WHERE expires<=?", now) &&
+        write(db,
+              "INSERT INTO mail_attempt(email,sent_at) VALUES(?,?)",
+              email,
+              now) &&
+        write(db,
+              "INSERT INTO challenge(id,digest,email,username,signup,expires,"
+              "password_required) VALUES(?,?,?,?,?,?,?)",
+              challenge,
+              digest,
+              email,
+              username,
+              signup,
+              now + 600,
+              passwordRequired);
+    return persisted && txn.commit() ? "" : "storage_error";
+}
+
+/// @brief 尽力清理投递失败的挑战。
+/// @details SMTP 失败后删除不可交付的挑战。额度保持独立，使故障重试仍限频。
+void ActivityStore::discardChallenge(std::string_view challenge)
+{
+    // 按本次摘要删除，以免误删同邮箱稍后保存的挑战。失败时该行仍会按原时间过期。
+    write(m_db.get(), "DELETE FROM challenge WHERE id=?", challenge);
+}
+
+/// @brief 校验邮箱挑战，根据申请类型创建账户，并提交新的设备会话。
+/// @param challenge 协议层对客户端挑战标识计算的摘要。
+/// @param digest 协议层对该挑战与用户所填验证码计算的摘要。
+/// @param sessionDigest 新生成的设备凭据摘要，原始凭据只由协议层发给客户端。
+/// @param password 允许为空的旧版流程密码，校验验证码后才执行昂贵的派生。
+/// @param now 用于验证挑战和建立会话期限的服务端 UTC 秒。
+/// @param username 成功时回填本次认证账户的规范用户名。
+/// @return 成功返回空视图，业务拒绝和底层写入失败使用不同的稳定错误码。
+std::string_view ActivityStore::verifyChallenge(std::string_view challenge,
+                                                std::string_view digest,
+                                                std::string_view sessionDigest,
+                                                std::string_view password,
+                                                std::int64_t     now,
+                                                std::string&     username)
+{
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    // 只用随机挑战摘要定位有效记录。过期、猜错过多和无记录共享返回码。
+    Statement row(db,
+                  "SELECT email,username,signup,digest,password_required "
+                  "FROM challenge "
+                  "WHERE id=? AND expires>? AND attempts<5");
+    if ( !row.bind(challenge, now) ) return "storage_error";
+    const auto result = row.step();
+    // 查询没有符合条件的行时是正常的校验拒绝，其余非 ROW 状态视作故障。
+    if ( result == SQLITE_DONE ) return "invalid_code";
+    if ( result != SQLITE_ROW ) return "storage_error";
+    // OTP 摘要以固定宽度比较，错误响应的耗时不暴露匹配前缀。
+    const auto expected = row.string(3);
+    if ( digest.size() != expected.size() ||
+         mbedtls_ct_memcmp(digest.data(), expected.data(), digest.size()) !=
+             0 ) {
+        // 错误次数必须与验证结果一起提交，避免重试回滚掉计数。
+        return write(db,
+                     "UPDATE challenge SET attempts=attempts+1 WHERE id=?",
+                     challenge) &&
+                       txn.commit()
+                   ? "invalid_code"
+                   : "storage_error";
+    }
+    // 必填密码缺失时保留有效挑战。用户补填后无需额外请求一封邮件。
+    // 先核对有效短码才派生密码，拒绝请求不会持有 SQLite 写权限执行大量计算。
+    // 正确短码的派生保持在事务内，注册与消费仍一次提交，备份可从 WAL 并发读取。
+    // 从旧库迁移的注册挑战也必须设置密码；只允许已存在的旧账户进行无密码登录。
+    if ( (row.number(2) || row.number(4)) && password.empty() )
+        return "invalid_password";
+    // 每次合法验证最多派生一次。空值只用于保持旧账户的原有登录能力。
+    const auto passwordHash =
+        password.empty() ? std::string{} : hashPassword(password);
+    if ( !password.empty() && passwordHash.empty() )
+        return "service_unavailable";
+    if ( row.number(2) != 0 ) {
+        // UNIQUE 是最终裁决；两个待验证邮箱可能选择了相同用户名。
+        if ( !write(db,
+                    "INSERT INTO account(username,email,password_hash) "
+                    "VALUES(?,?,?) "
+                    "ON CONFLICT DO NOTHING",
+                    row.string(1),
+                    row.string(0),
+                    passwordHash) ) {
+            return "storage_error";
+        }
+        if ( sqlite3_changes(db) != 1 ) return "account_unavailable";
+    } else {
+        // 升级只允许填补空密码。已设置密码的账户不能用过期流程绕过密码登录。
+        if ( !write(db,
+                    "UPDATE account SET password_hash=? "
+                    "WHERE username=? AND email=? AND password_hash=''",
+                    passwordHash,
+                    row.string(1),
+                    row.string(0)) )
+            return "storage_error";
+        if ( sqlite3_changes(db) != 1 ) return "account_unavailable";
+    }
+    // 用挑战固定的账户字段解析主键。登录路径只为已验证且仍存在的账户签发会话。
+    // INSERT SELECT 找不到匹配账户时不会触发 SQLite
+    // 错误，所以还需核对写入行数。
+    // 会话写入与挑战消费同事务提交，成功后同一验证码不能再次签发设备会话。
+    if ( !write(db,
+                "INSERT INTO session(digest,account_id,expires) "
+                "SELECT ?,id,? FROM account WHERE username=? AND email=?",
+                sessionDigest,
+                now + 30 * 86400,
+                row.string(1),
+                row.string(0)) ||
+         sqlite3_changes(db) != 1 ||
+         !write(db, "DELETE FROM challenge WHERE id=?", challenge) ) {
+        return "storage_error";
+    }
+    // 成功姓名由挑战中的规范值提供，不能用本次 verify 附带的任意显示名覆盖。
+    // 提交后输出不再依赖 SQLite 当前行的借用指针。
+    const std::string verifiedUsername(row.string(1));
+    if ( !txn.commit() ) return "storage_error";
+    username = verifiedUsername;
+    return "";
+}
+
+/// @brief 比对密码摘要并为正确凭据签发新会话。
+/// @details 口令派生期间不占用写事务，签发时已可复用规范用户名和账户主键。
+/// @param canonical 仅在会话提交后写出，不允许调用者先用未验证的姓名更新 UI。
+/// @return 错误凭据共享同一个业务错误码，存储问题仍可单独诊断。
+std::string_view ActivityStore::loginWithPassword(
+    std::string_view username, std::string_view password,
+    std::string_view sessionDigest, std::int64_t now, std::string& canonical)
+{
+    auto*        db   = m_db.get();
+    std::int64_t user = 0;
+    std::string  name;
+    std::string  stored;
+    {
+        // 复制后立即释放查询。较慢的派生过程不应让 SQLite WAL 保持读快照。
+        Statement row(
+            db,
+            "SELECT id,username,password_hash FROM account WHERE username=?");
+        if ( !row.bind(username) ) return "storage_error";
+        const auto step = row.step();
+        if ( step != SQLITE_ROW && step != SQLITE_DONE ) return "storage_error";
+        // 不存在的用户保留空记录进入派生，不从账户状态提前暴露用户名。
+        if ( step == SQLITE_ROW ) {
+            user   = row.number(0);
+            name   = row.string(1);
+            stored = row.string(2);
+        }
+    }
+    // 不存在、未升级和密码错误使用相同的派生过程与可见错误。
+    if ( !matchesPassword(password, stored) ) return "invalid_credentials";
+    Transaction txn(db);
+    // 密码登录无需触发邮件，因此在成功签发时也低成本回收已过期的会话。
+    if ( !txn || !write(db, "DELETE FROM session WHERE expires<=?", now) ||
+         !write(db,
+                "INSERT INTO session(digest,account_id,expires) VALUES(?,?,?)",
+                sessionDigest,
+                user,
+                now + 30 * 86400) ||
+         !txn.commit() )
+        return "storage_error";
+    // 认证和资料请求共用持久化姓名，客户端可以安全锁定署名。
+    canonical = std::move(name);
+    return "";
+}
+
+/// @details 客户端只能提交会话凭据；服务器从会话取实际统计归属。
+/// @param digest 客户端会话凭据的摘要。
+/// @param now 服务端 UTC 秒，用于拒绝到期会话。
+/// @return 有效会话关联的账户主键；无法确认会话时返回空。
+std::optional<std::int64_t> ActivityStore::sessionUser(std::string_view digest,
+                                                       std::int64_t now) const
+{
+    Statement stmt(m_db.get(),
+                   "SELECT account_id FROM session "
+                   "WHERE digest=? AND expires>?");
+    // 即使过期行尚未被邮件请求清理，它也不能用于读取或写入活动。
+    if ( !stmt.bind(digest, now) || stmt.step() != SQLITE_ROW )
+        return std::nullopt;
+    return stmt.number(0);
+}
+
+/// @brief 按摘要撤销指定设备会话。
+/// @details 在网络重试中重复删除同一会话不会改变其他设备的登录状态。
+/// @return 语句成功执行时为真，已不存在的会话视为撤销完成。
+bool ActivityStore::revoke(std::string_view digest)
+{
+    return write(m_db.get(), "DELETE FROM session WHERE digest=?", digest);
+}
+
+/// @brief 只读取指定账户的数据；不对其他账户暴露邮箱和头像。
+/// @param user 从已经认证的令牌查出的真实账户主键。
+/// @return 账户存在时返回当前姓名、邮箱和头像，无头像时 Base64 文本为空。
+/// @note 输出不携带会话凭据或密码记录，避免网络层序列化内部身份。
+std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
+{
+    Statement row(
+        m_db.get(),
+        "SELECT username,email,avatar_base64 FROM account WHERE id=?");
+    if ( !row.bind(user) || row.step() != SQLITE_ROW ) return std::nullopt;
+    // 返回独立文本，确保 SQLite 释放本语句后仍可序列化应答。
+    // 用户资料体积由上传上限限定。复制三个字段后即可释放本次查询。
+    return AccountProfile{ std::string(row.string(0)),
+                           std::string(row.string(1)),
+                           std::string(row.string(2)) };
+}
+
+/// @brief 更新会话对应账户的头像文本，在单语句中完成替换。
+/// @param avatar 已在协议端校验的 Base64 PNG，空值清除现有头像。
+/// @note 使用单一账户主键和完整数据替换，文件读写不进入服务端调用路径。
+/// @param user 由尚未过期的会话解析出的账户主键。
+/// @return 实际找到目标账户且 SQLite 完成写入时为真。
+bool ActivityStore::setAvatar(std::int64_t user, std::string_view avatar)
+{
+    // 检查受影响行，避免账户被移除后误确认一次头像更新。
+    auto* db = m_db.get();
+    return write(db,
+                 "UPDATE account SET avatar_base64=? WHERE id=?",
+                 avatar,
+                 user) &&
+           sqlite3_changes(db) == 1;
+}
+
+/// @brief 合并已认证账户在指定平台上的活动区间。
+/// @param user 由未过期的设备会话解析出的账户主键。
+/// @param platform ACTIVITY_PLATFORMS 中的平台下标。
+/// @param start 包含在记录内的首个 UTC 秒。
+/// @param end 不包含在记录内的 UTC 秒，上层已校验其与服务端当前时间的偏差。
+/// @return 里程碑和全部受影响活动桶成功提交时返回真。
+bool ActivityStore::record(std::int64_t user, int platform, std::int64_t start,
+                           std::int64_t end)
+{
+    // 先验证计入位和区间，避免 SQLite CHECK 之前出现非法位移或空里程碑。
+    if ( platform < 0 ||
+         platform >= static_cast<int>(ACTIVITY_PLATFORMS.size()) || start < 0 ||
+         end <= start || end - start > 120 )
+        return false;
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return false;
+    // 首次记录和平台使用事实与区间同事务提交，早期补传也能纠正首次时间。
+    if ( !write(db,
+                "INSERT INTO activity_milestones VALUES(?,?,?) "
+                "ON CONFLICT(account_id) DO UPDATE SET "
+                "first_second=min(activity_milestones.first_second,excluded."
+                "first_second),"
+                "platform_mask=activity_milestones.platform_mask | "
+                "excluded.platform_mask",
+                user,
+                start,
+                1 << platform) )
+        return false;
+    Statement stmt(db,
+                   "INSERT INTO activity(account_id,minute,platform,mask) "
+                   "VALUES(?,?,?,?) ON CONFLICT(account_id,minute,platform) "
+                   "DO UPDATE SET mask=activity.mask | excluded.mask");
+    // 分钟桶按 UTC 对齐，重试、换设备或者乱序补传都只合并实际活动秒。
+    // 两分钟上限意味着最多写入三个桶，补传不会导致历史范围重写。
+    // 按位 OR 使相同活动重放或同平台另一设备重叠上报均不增加计时。
+    while ( start < end ) {
+        // 向下对齐而非截去首分钟，保留开始于分钟内部的有效秒。
+        const auto minute = start / 60 * 60;
+        const auto next   = std::min(end, minute + 60);
+        const auto bits   = mask(static_cast<int>(start - minute),
+                                 static_cast<int>(next - minute));
+        // 所有位置重新绑定，通过同一条准备语句写入各桶。任何一桶失败都回滚整段。
+        if ( !stmt.bind(user, minute, platform, bits) ||
+             stmt.step() != SQLITE_DONE || !stmt.reset() )
+            return false;
+        start = next;
+    }
+    return txn.commit();
+}
+
+/// @brief 按用户给出的本地日界线汇总一周活动，并附加历史里程碑。
+/// @param user 已认证的账户主键。
+/// @param boundaries 八个严格递增的 UTC 秒；相邻界线围成一个本地日。
+/// @return 查询成功时返回统计，包括没有活动的零值周。数据库错误时返回空。
+/// @details 端点由协议层确保相邻且有序，此处允许首尾落在分钟内部。
+/// @note 周范围按索引扫描，逐个归并，不需要为一周所有记录分配数组。
+std::optional<ActivityWeek> ActivityStore::summarize(
+    std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const
+{
+    Statement stmt(m_db.get(),
+                   "SELECT minute,platform,mask FROM activity "
+                   "WHERE account_id=? AND minute>=? AND minute<? "
+                   "ORDER BY minute");
+    // SQL 按桶起点筛选，首个边界向下取整令跨界桶入选。
+    // 末边界仍用精确秒值，边界处开始的新桶无需读取。
+    if ( !stmt.bind(user, boundaries.front() / 60 * 60, boundaries.back()) ) {
+        return std::nullopt;
+    }
+    ActivityWeek week;
+    {
+        // 历史里程碑独立于选择的这周和设备时区。
+        Statement milestones(m_db.get(),
+                             "SELECT first_second,platform_mask "
+                             "FROM activity_milestones WHERE account_id=?");
+        if ( !milestones.bind(user) ) return std::nullopt;
+        const auto status = milestones.step();
+        if ( status == SQLITE_ROW ) {
+            // 位集中每个平台只有一位，计数不受所选周的平台使用情况影响。
+            week.m_firstActive = milestones.number(0);
+            week.m_usedPlatforms =
+                std::popcount(static_cast<std::uint64_t>(milestones.number(1)));
+        } else if ( status != SQLITE_DONE ) {
+            return std::nullopt;
+        }
+    }
+    // 按分钟合并多平台，再按日界线统计。平台占比仍保留实际的交叠使用量。
+    std::int64_t previousMinute = 0;
+    std::int64_t unionMask      = 0;
+    std::size_t  day            = 0;
+    /// @brief 把当前分钟的跨平台并集按本地日分配到周报。
+    /// @pre 当前分钟已收齐，且属于 SQL 选出的周范围。
+    const auto addMinute = [&] {
+        // 行按分钟递增，本地日游标也只向前跳过空白日期。
+        while ( boundaries[day + 1] <= previousMinute ) ++day;
+        for ( auto index = day; index < week.m_days.size() &&
+                                boundaries[index] < previousMinute + 60;
+              ++index ) {
+            // 与日边界取交集，跨午夜的同一分钟由两个本地日各取其有效秒。
+            // 直接使用日界线可保留夏令时切换日的实际长度。
+            const auto begin = std::max(boundaries[index], previousMinute);
+            const auto end =
+                std::min(boundaries[index + 1], previousMinute + 60);
+            week.m_days[index] += std::popcount(static_cast<std::uint64_t>(
+                unionMask & mask(static_cast<int>(begin - previousMinute),
+                                 static_cast<int>(end - previousMinute))));
+        }
+    };
+    for ( int status = stmt.step(); status != SQLITE_DONE;
+          status     = stmt.step() ) {
+        if ( status != SQLITE_ROW ) return std::nullopt;
+        const auto minute = stmt.number(0);
+        if ( minute != previousMinute ) {
+            // 进入下一分钟即表示旧分钟的平台记录已全部消费。
+            if ( unionMask != 0 ) addMinute();
+            previousMinute = minute;
+            unionMask      = 0;
+        }
+        // 首尾桶可能含有周外的有效位。先裁剪，再分别累加平台用量和跨平台并集。
+        const auto begin = std::max(boundaries.front(), minute);
+        const auto end   = std::min(boundaries.back(), minute + 60);
+        const auto bits =
+            stmt.number(2) & mask(static_cast<int>(begin - minute),
+                                  static_cast<int>(end - minute));
+        unionMask |= bits;
+        week.m_platforms[static_cast<std::size_t>(stmt.number(1))] +=
+            std::popcount(static_cast<std::uint64_t>(bits));
+    }
+    // 最后一个分钟没有后继行触发结算，由结束分支补上。
+    if ( unionMask != 0 ) addMinute();
+    return week;
+}
+}  // namespace MMM::Network::CollaborationServer

@@ -1,0 +1,852 @@
+#include "AccountEndpoint.h"
+#include "ActivityStore.h"
+#include "RegistrationMailer.h"
+
+#include <curl/curl.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/sha256.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace MMM::Network::CollaborationServer
+{
+namespace
+{
+/// @brief 协议首版，客户端和服务端以同一版本验证请求。
+/// @details 这里的版本独立于协作信令协议，只在账户专用路由上校验。
+constexpr int VERSION = 1;
+/// @brief 待处理和已完成队列共享上限，避免 SMTP 失败时持续积压输入。
+/// @details
+/// 工作线程可以额外持有正在处理的一帧；信令线程收走回复后才释放对应队列槽。
+constexpr std::size_t MAX_FRAMES = 64;
+/// @brief 方便 SQLite 文本绑定与协议携带的十六进制字符表。
+/// @details 固定小写字母表使相同二进制摘要总是以同一个数据库键表示。
+constexpr std::string_view HEX = "0123456789abcdef";
+/// @brief 普通账户消息仍按旧限制处理，大帧仅用于头像上传。
+constexpr std::size_t MAX_ACCOUNT_CONTROL_BYTES = 4096;
+/// @brief 单张 PNG 解码后的最大字节数，约束基础设施和 SQLite 占用。
+constexpr std::size_t MAX_AVATAR_PNG_BYTES = 120U * 1024U;
+/// @brief 头像宽高的共同上限，以像素计。
+constexpr std::uint32_t MAX_AVATAR_DIMENSION = 256;
+/// @brief Base64 数据对应的最大文本长度，独立于外层 JSON 字节数。
+constexpr auto MAX_AVATAR_BASE64_BYTES = (MAX_AVATAR_PNG_BYTES + 2) / 3 * 4;
+/// @brief 每个账号 WebSocket 消息只携带一个 Base64 分片，适配 TLS 单记录边界。
+/// @details 元数据仍留在同一 JSON 帧中，不能占用全部底层记录长度。
+constexpr std::size_t AVATAR_CHUNK_BYTES = 8U * 1024U;
+/// @brief 同时缓存的未完成上传数量，限制连接中断后的临时内存占用。
+constexpr std::size_t MAX_AVATAR_UPLOADS = 32;
+/// @brief 上传分片之间允许的空闲秒数；超时会释放缓存且不会修改 SQLite。
+constexpr std::int64_t AVATAR_UPLOAD_IDLE_SECONDS = 60;
+
+/// @brief 从已解析对象借用定长字段，错误类型返回空字符串。
+/// @param object 已由外层校验为对象的 JSON。
+/// @param key 由协议定义的键名。
+/// @return
+/// 借用字符串在对象销毁或修改该字段后失效；缺失或类型不匹配时返回空视图。
+std::string_view field(const nlohmann::json& object, const char* key)
+{
+    // 类型检查先于 get_ref，输入来自网络时也能沿普通错误分支退出。
+    auto it = object.find(key);
+    return it != object.end() && it->is_string()
+               ? std::string_view(it->get_ref<const std::string&>())
+               : "";
+}
+
+/// @brief 读取非负整数，拒绝自动将浮点或溢出数值转成时间戳。
+/// @return 合法非负输入原值，负数和非法类型均以负值供调用方拒绝。
+/// @details 请求版本和时间字段共用这个边界，避免截断后碰巧成为合法值。
+std::int64_t nonnegative(const nlohmann::json& value)
+{
+    // JSON 将能表示的正整数保留为无符号类型，转为有符号前须单独检查上界。
+    if ( !value.is_number_integer() ||
+         (value.is_number_unsigned() &&
+          value.get<std::uint64_t>() > INT64_MAX) )
+        return -1;
+    return value.get<std::int64_t>();
+}
+
+/// @brief 转换用户名或地址大小写，规则与 SQLite NOCASE 的 ASCII 部分一致。
+/// @param text 用户名或邮箱域名；邮箱本地部分不能通过此函数归一化。
+/// @return 独立字符串，调用端可在协议对象销毁后交给持久化层。
+std::string asciiLower(std::string_view text)
+{
+    std::string result(text);
+    for ( auto& c : result ) {
+        // 显式限定 ASCII，使账户键不受进程区域设置或高位 UTF-8 字节影响。
+        if ( c >= 'A' && c <= 'Z' ) c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return result;
+}
+
+/// @brief 计数 JSON 已验证过的 UTF-8 标量值。对每段编码只计首字节。
+/// @param text 由严格 JSON 解析器验证过的字符串，不可直接传入外部字节流。
+/// @return Unicode 码点数，组合字符按各自码点计数。
+std::size_t characters(std::string_view text)
+{
+    return std::ranges::count_if(
+        text, [](unsigned char byte) { return (byte & 0xc0) != 0x80; });
+}
+
+/// @brief 验证可供客户端直接作为谱师署名展示的用户名。
+/// @details ASCII 仍按旧版归一化；其他文字使用已校验的 UTF-8 原样存储。
+/// @param username 经服务端 ASCII 归一化后的名字。
+/// @return 单行非空且不会被 Creator 首尾裁剪再次改变时为真。
+bool validUsername(std::string_view username)
+{
+    // 二阶检查限制多字节文本的存储和字符数，边界空格避免与默认署名规范化冲突。
+    return !username.empty() && username.size() <= 128 &&
+           username.front() != ' ' && username.back() != ' ' &&
+           characters(username) <= 32 &&
+           std::ranges::none_of(username, [](unsigned char byte) {
+               return byte < 0x20 || byte == 0x7f;
+           });
+}
+
+/// @brief 密码按字符计至少四位，不要求数字与字母混合。
+/// @param password 客户端原样提供的 UTF-8 字符串，主调不做修剪或转换。
+/// @return 字符数满足下限且字节数不超过密码派生入口的上限。
+bool validPassword(std::string_view password)
+{
+    // 先限制字节数，再计 UTF-8 字符，避免按字节误接收单个多字节字符。
+    return password.size() <= 256 && characters(password) >= 4;
+}
+
+/// @brief 从已确认至少有四个字节的位置读取 PNG 网络字节序整数。
+/// @pre 指针后有至少四个可读字节，范围在 Base64 解码所得长度内。
+/// @note 逐字节组合避免地址对齐要求和宿主大小端差异。
+std::uint32_t pngNumber(const unsigned char* bytes)
+{
+    return (std::uint32_t(bytes[0]) << 24) | (std::uint32_t(bytes[1]) << 16) |
+           (std::uint32_t(bytes[2]) << 8) | std::uint32_t(bytes[3]);
+}
+
+/// @brief 检查小尺寸 PNG 头像的编码、尺寸、数据块边界和终止标记。
+/// @details 账户服务只保存 Base64。图片解码留给客户端的常规头像加载流程。
+/// 客户端遇到无法渲染的图像可使用默认图案；服务端不分配像素缓冲。
+/// @param image 已认证账户提交的 Base64，不允许 data URI 前缀。
+/// @return 格式可存储时返回真，空字符串表示显式清除旧头像。
+bool validAvatar(std::string_view image)
+{
+    if ( image.empty() ) return true;
+    // 协议传输紧凑的 Base64 字符串，不接受 URI、换行或外部地址。
+    if ( image.size() > MAX_AVATAR_BASE64_BYTES || image.size() % 4 != 0 ||
+         !std::ranges::all_of(image, [](char ch) {
+             return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' ||
+                    ch == '=';
+         }) )
+        return false;
+    // 编码长度已有上界，可以在堆中一次分配解码缓冲，不在栈上分配变长空间。
+    // Base64 填充可能使实际少一到两字节，扫描时必须使用解码返回的长度。
+    std::vector<unsigned char> data(image.size() / 4 * 3);
+    std::size_t                size = 0;
+    if ( mbedtls_base64_decode(
+             data.data(),
+             data.size(),
+             &size,
+             reinterpret_cast<const unsigned char*>(image.data()),
+             image.size()) != 0 ||
+         size < 45 || size > MAX_AVATAR_PNG_BYTES )
+        return false;
+    constexpr std::array<unsigned char, 8> signature{ 137, 80, 78, 71,
+                                                      13,  10, 26, 10 };
+    // 先验证固定签名和 IHDR 长度，后续读取尺寸字段不依赖用户提供的块偏移。
+    if ( !std::equal(signature.begin(), signature.end(), data.begin()) ||
+         pngNumber(data.data() + 8) != 13 ||
+         std::string_view(reinterpret_cast<const char*>(data.data() + 12), 4) !=
+             "IHDR" )
+        return false;
+    // 尺寸直接取自已定位的 IHDR，未验证的 IDAT 数据不能参与像素分配。
+    const auto width  = pngNumber(data.data() + 16);
+    const auto height = pngNumber(data.data() + 20);
+    if ( width == 0 || height == 0 || width > MAX_AVATAR_DIMENSION ||
+         height > MAX_AVATAR_DIMENSION )
+        return false;
+    bool hasImageData = false;
+    // 33 字节覆盖签名、IHDR 内容以及该块的长度、类型和 CRC 字段。
+    // 后续每块至少 12 字节，即使输入只包含多个空块也总会推进。
+    for ( std::size_t cursor = 33; size - cursor >= 12; ) {
+        // 先以剩余量检查块头、内容和 CRC 字段，再推进到下一个块，避免整数溢出。
+        const auto length = pngNumber(data.data() + cursor);
+        if ( length > size - cursor - 12 ) return false;
+        const std::string_view type(
+            reinterpret_cast<const char*>(data.data() + cursor + 4), 4);
+        cursor += length + 12;
+        if ( type == "IDAT" && length != 0 ) hasImageData = true;
+        // PNG 必须以空 IEND 结束，禁止在图片尾部附加其他文件内容。
+        if ( type == "IEND" )
+            return hasImageData && length == 0 && cursor == size;
+    }
+    return false;
+}
+
+/// @brief 将原始随机数或摘要转为小写十六进制。
+/// @tparam Size 原始材料的字节数，输出长度固定为其两倍。
+/// @return 不含终止字节的文本，可直接用于 JSON 字符串和 SQLite 文本参数。
+template<std::size_t Size>
+std::string hex(const std::array<unsigned char, Size>& bytes)
+{
+    std::string encoded;
+    encoded.reserve(Size * 2);
+    for ( auto value : bytes ) {
+        // 每字节总是写两位，保留前导零，挑战和令牌才能按固定长度验证。
+        encoded.push_back(HEX[value >> 4]);
+        encoded.push_back(HEX[value & 15]);
+    }
+    return encoded;
+}
+
+/// @brief 从系统熵源取得短期挑战、验证码或会话随机材料。
+/// @tparam Size 本次材料所需的字节数，由各协议字段固定。
+/// @return 熵源失败时无值，由上层返回服务不可用并终止签发。
+template<std::size_t Size>
+std::optional<std::array<unsigned char, Size>> randomBytes()
+{
+    std::array<unsigned char, Size> result{};
+    mbedtls_entropy_context         entropy;
+    mbedtls_entropy_init(&entropy);
+    const auto status = mbedtls_entropy_func(&entropy, result.data(), Size);
+    // 无论生成结果如何都释放熵源上下文；失败时不返回被初始化为零的数组。
+    mbedtls_entropy_free(&entropy);
+    return status == 0 ? std::optional(result) : std::nullopt;
+}
+
+/// @brief 会话和挑战只存摘要；验证码摘要额外绑定未落盘的挑战明文。
+/// @param value 此次需要存储或查询的凭据明文，借用范围仅限于当前调用。
+/// @return 固定长度的 SHA-256 十六进制摘要，哈希失败返回空字符串。
+std::string digest(std::string_view value)
+{
+    std::array<unsigned char, 32> output{};
+    if ( mbedtls_sha256(reinterpret_cast<const unsigned char*>(value.data()),
+                        value.size(),
+                        output.data(),
+                        0) != 0 )
+        return {};
+    return hex(output);
+}
+
+/// @brief 生成六位含前导零的十进制验证码，拒绝超出均匀区间的随机值。
+/// @return 六位验证码，熵源错误或耗尽拒绝采样次数时返回空字符串。
+/// @details 设定有限重试，单个请求无法长时间占据串行服务工作线程。
+std::string randomCode()
+{
+    for ( int attempt = 0; attempt < 4; ++attempt ) {
+        const auto random = randomBytes<4>();
+        if ( !random ) return {};
+        // 按网络字节顺序组合随机字节，避免依赖宿主的整数布局。
+        std::uint32_t bits = 0;
+        for ( auto value : *random ) bits = bits * 256 + value;
+        // 丢弃不能平分给一百万种结果的尾部，否则取模会偏向较小的验证码。
+        if ( bits >= 4'294'000'000u ) continue;
+        // 加一百万后去掉首位可补足前导零，无需引入依赖区域的格式转换。
+        return std::to_string(1'000'000 + bits % 1'000'000).substr(1);
+    }
+    return {};
+}
+
+/// @brief 统一返回可供客户端翻译的错误码。
+/// @details 数据库和邮件传输细节不写入应答，协议仅传递稳定错误字符串。
+/// @param code 业务错误标识，调用方使用固定值或存储层返回的已知值。
+nlohmann::json error(std::string_view code)
+{
+    return { { "error", code } };
+}
+
+/// @brief 返回头像的一段 Base64 及完整快照标识。
+/// @param offset 已校验的 Base64 字节偏移。调用者保证不超过总长度。
+/// @param hash 完整头像的 SHA-256 摘要，跨帧续传时用来检测头像变化。
+/// @param avatar 完整且已持久化的 Base64 图片，不带 data URI 前缀。
+/// @return 借用视图立即复制到 JSON，发送队列不引用 SQLite 存储。
+nlohmann::json avatarPage(std::string_view avatar, std::size_t offset,
+                          std::string_view hash)
+{
+    // 每帧大小独立有界。客户端只按重新确认过的总长度拼接，不能递增到不同头像。
+    return { { "avatarBase64", avatar.substr(offset, AVATAR_CHUNK_BYTES) },
+             { "avatarLength", avatar.size() },
+             { "avatarDigest", hash } };
+}
+
+/// @brief 组装可公开给会话所有者的个人资料字段，不返回密码或权限内部信息。
+/// @param profile 从认证账户主键读取的个人资料。
+/// @return 独立 JSON 值，存储层对象销毁后仍可交给网络队列。
+nlohmann::json profileResponse(const AccountProfile& profile)
+{
+    const auto hash = digest(profile.m_avatarBase64);
+    if ( hash.empty() ) return error("service_unavailable");
+    // 第一页附带身份字段，后续头像分片只返回组成头像所需的数据。
+    auto result        = avatarPage(profile.m_avatarBase64, 0, hash);
+    result["username"] = profile.m_username;
+    result["email"]    = profile.m_email;
+    return result;
+}
+
+/// @brief 新设备会话响应。用户名与资料使用同一个持久化规范值。
+/// @param token 本次设备凭据，只在认证成功的响应输出。
+/// @param username 存储层确认的姓名，不能借用未经验证的输入。
+/// @note 登录回复保持小型；头像由独立请求按需读取。
+nlohmann::json sessionResponse(std::string_view token,
+                               std::string_view username)
+{
+    return { { "token", token },
+             { "expiresInSeconds", 30 * 86400 },
+             { "username", username } };
+}
+
+/// @brief 构建验证后的周汇总。若并列，展示周内第一个达到最大值的有效日。
+/// @param week 由数据库按时间边界聚合出的七日活跃数据与里程碑。
+/// @return 传输对象不带版本，由工作线程组织最终应答时统一补上。
+nlohmann::json weekResponse(const ActivityWeek& week)
+{
+    const auto max = std::ranges::max_element(week.m_days);
+    const auto sum = std::accumulate(week.m_days.begin(), week.m_days.end(), 0);
+    nlohmann::json platforms = nlohmann::json::object();
+    // 平台统计保留并发活动；周总量采用已经跨平台去重的逐日秒数。
+    // 即使某平台没有活动也输出零，客户端可按固定平台顺序完整展示。
+    for ( std::size_t index = 0; index < ACTIVITY_PLATFORMS.size(); ++index ) {
+        platforms[ACTIVITY_PLATFORMS[index]] = week.m_platforms[index];
+    }
+    // 日均分母包含没有活动的日子；无活跃日用索引 -1 与周首日区分。
+    // 尚无首次活动时返回 null，使其有别于实际的整数时间戳。
+    return { { "days", week.m_days },
+             { "totalSeconds", sum },
+             { "dailyAverageSeconds",
+               static_cast<double>(sum) / week.m_days.size() },
+             { "mostActiveDay",
+               *max > 0 ? static_cast<int>(max - week.m_days.begin()) : -1 },
+             { "platformSeconds", std::move(platforms) },
+             { "milestones",
+               { { "firstActiveAt",
+                   week.m_firstActive ? nlohmann::json(*week.m_firstActive)
+                                      : nlohmann::json{} },
+                 { "platformCount", week.m_usedPlatforms } } } };
+}
+
+/// @brief 账户协议处理器，在单一服务工作线程上串行访问 SQLite。
+/// @details
+/// 信令线程只打包请求和提取应答。等数据库或邮件的操作不会占用信令周期。
+/// @note 网络连接句柄和代次由 AccountFrame 透传，工作线程不直接访问连接。
+class AccountService final : public AccountEndpoint
+{
+public:
+    /// @brief 校验冷加载设置，数据库就绪后才启动请求线程。
+    /// @param config 账户子配置，含持久化数据库路径及邮件模板和传输设置。
+    /// @return 必要依赖全部就绪且消费线程已启动时返回真。
+    /// @pre 只用于刚构造的实例，成功后不得重复启动。
+    bool start(const nlohmann::json& config)
+    {
+        if ( !config.is_object() ) return false;
+        const auto path = field(config, "database");
+        const auto mail = config.find("mail");
+        // 目录由部署端创建并授权。禁止使用临时内存数据库代替在线持久化。
+        if ( !path.starts_with('/') || path.contains('\0') ||
+             mail == config.end() || !m_mailer.configure(*mail) ||
+             !m_store.open(std::string(path).c_str()) ||
+             curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK )
+            return false;
+
+        // 线程只在冷加载和全局库初始化成功后可见，运行中不再读取配置对象。
+        // 此时数据库句柄和发信对象已构造完成，生命周期先于并长于消费线程。
+        m_worker = std::jthread([this](std::stop_token stop) { run(stop); });
+        return true;
+    }
+
+    /// @brief 关闭时停止消费新请求，并等待当前 SQLite 或 SMTP 操作收尾。
+    /// @details 关闭过程允许尚未处理的请求留在队列，随服务停止统一释放。
+    /// @warning 只在进程停止阶段 join，最坏等待一次 SMTP 传输时限。
+    ~AccountService() override
+    {
+        if ( m_worker.joinable() ) {
+            // 停止请求也能唤醒在队列上等待的线程。先等待当前操作收尾再清理
+            // curl。
+            m_worker.request_stop();
+            m_worker.join();
+            curl_global_cleanup();
+        }
+    }
+
+    /// @brief 只在短临界区内为后台任务转移帧所有权。
+    /// @param frame 信令线程按连接及代次封装的独立账户请求。
+    /// @return 已入队返回真；上限命中时由信令层通知客户端稍后重试。
+    /// @warning 信令循环入口，只能操作内存队列，不进行数据库或邮件工作。
+    bool submit(AccountFrame frame) override
+    {
+        std::scoped_lock lock(m_mutex);
+        // 已完成但未送达的回复仍占队列容量，避免暂停分发时内存持续增长。
+        if ( m_incoming.size() + m_ready.size() >= MAX_FRAMES ) return false;
+        m_incoming.push_back(std::move(frame));
+        m_work.notify_one();
+        return true;
+    }
+
+    /// @brief 只在短临界区内交换已完成帧，完成状态由信令线程下发。
+    /// @param ready 调用方消费本轮结果的容器，正常使用时为空。
+    /// @warning 信令循环入口，不逐条复制序列化结果，也不等待尚未完成的任务。
+    void drain(std::deque<AccountFrame>& ready) override
+    {
+        std::scoped_lock lock(m_mutex);
+        // 整体转移已完成队列，发送 WebSocket 回复时不会持有工作线程的队列锁。
+        ready.swap(m_ready);
+    }
+
+private:
+    /// @brief 等待请求，不持有队列锁执行磁盘操作或投递邮件。
+    /// @param stop 由析构请求的停止标记，可中断空闲队列等待。
+    /// @details 同一工作线程串行处理所有账户请求，使 SQLite
+    /// 事务不会交叉使用连接。
+    void run(std::stop_token stop)
+    {
+        while ( !stop.stop_requested() ) {
+            AccountFrame frame;
+            {
+                std::unique_lock lock(m_mutex);
+                // 优先处理停止通知，即使待处理队列仍有注册请求，也不再发送新邮件。
+                if ( !m_work.wait(
+                         lock, stop, [this] { return !m_incoming.empty(); }) ||
+                     stop.stop_requested() )
+                    return;
+                frame = std::move(m_incoming.front());
+                m_incoming.pop_front();
+            }
+            // 数据库、邮件与 JSON 序列化都可慢于信令周期。退出临界区后才处理。
+            // 用原帧承载应答，保留路由回原连接所需的编号和代次。
+            auto result       = request(frame);
+            result["version"] = VERSION;
+            frame.m_body      = result.dump();
+            std::scoped_lock lock(m_mutex);
+            // 回复加入队列前已完全序列化，信令线程取得后可直接发送。
+            m_ready.push_back(std::move(frame));
+        }
+    }
+
+    /// @brief 发送注册或登录邮件。数据库先预留投递额度，邮件失败则注销挑战。
+    /// @param input 含用户名和邮件地址的注册或登录对象。
+    /// @param signup 真表示建立待注册挑战，假表示给既有账户建立登录挑战。
+    /// @param now 一次请求共用的服务端 UTC 秒数，用于限流和有效期。
+    /// @return 邮件送交 SMTP
+    /// 后才返回挑战明文；邮箱归属要在后续验证码校验中确认。
+    nlohmann::json challenge(const nlohmann::json& input, bool signup,
+                             std::int64_t now)
+    {
+        const auto username = asciiLower(field(input, "username"));
+        const auto address  = field(input, "email");
+        // 不合约束的标识无需查询账户，也不能消耗 SMTP 投递额度。
+        if ( !validUsername(username) || !validAccountEmail(address) ) {
+            return error("invalid_account");
+        }
+        // 新注册始终要求密码。既有旧账户的客户端可以标记此次邮件用于升级密码。
+        // 升级约束与验证码一起持久化，完成验证时不能通过省略标记降级。
+        const auto passwordRequired = input.find("passwordRequired");
+        if ( passwordRequired != input.end() &&
+             !passwordRequired->is_boolean() )
+            return error("invalid_account");
+        // false 只适用于旧版邮件登录，不能关闭新用户的注册密码要求。
+        const bool requiresPassword =
+            signup ||
+            (passwordRequired != input.end() && passwordRequired->get<bool>());
+        // SMTP 允许区分本地部分的大小写。登录必须匹配已验证的本地部分，
+        // 避免另一种大小写的真实邮箱接收验证码。域名始终不区分大小写。
+        const auto at    = address.find('@');
+        const auto email = std::string(address.substr(0, at + 1)) +
+                           asciiLower(address.substr(at + 1));
+        // 随机挑战与邮件中的短码分开生成；只有两项同时具备才能提交验证。
+        const auto bytes = randomBytes<16>();
+        const auto code  = randomCode();
+        if ( !bytes || code.empty() ) return error("service_unavailable");
+        const auto id = hex(*bytes);
+        // 摘要既隔离数据库键与挑战明文，也让短码摘要绑定到本次随机挑战。
+        const auto idDigest   = digest(id);
+        const auto codeDigest = digest(id + code);
+        if ( idDigest.empty() || codeDigest.empty() )
+            return error("service_unavailable");
+        // 账户资格、频率限制与待验证记录由持久化层统一裁决，发送前必须成功。
+        const auto result = m_store.beginChallenge(username,
+                                                   email,
+                                                   signup,
+                                                   requiresPassword,
+                                                   idDigest,
+                                                   codeDigest,
+                                                   now);
+        if ( !result.empty() ) return error(result);
+        // 投递与持久化使用同一已验证目标；限流和账号查重另由 NOCASE 约束。
+        if ( !m_mailer.send(email, code) ) {
+            // SMTP 失败时撤销本次挑战，客户端下一次只能用新挑战继续。
+            m_store.discardChallenge(idDigest);
+            return error("delivery_failed");
+        }
+        return { { "challenge", id }, { "expiresInSeconds", 600 } };
+    }
+
+    /// @brief 验证短验证码并签发独立于 WebSocket 的可吊销设备会话。
+    /// @param input 客户端持有的挑战和用户从邮箱读出的六位验证码。
+    /// @param now 服务端时间，供存储层判断挑战和会话有效期。
+    /// @return 仅在存储层接受尝试并写入会话后返回令牌明文。
+    nlohmann::json verify(const nlohmann::json& input, std::int64_t now)
+    {
+        const auto id   = field(input, "challenge");
+        const auto code = field(input, "code");
+        // 先验证线上的固定字段长度；验证码只允许数字，前导零参与哈希。
+        if ( id.size() != 32 || code.size() != 6 ||
+             !std::ranges::all_of(
+                 code, [](char c) { return c >= '0' && c <= '9'; }) ) {
+            return error("invalid_code");
+        }
+        const auto password = field(input, "password");
+        // 新注册或升级必填约束由存储层应用，明确传入的密码必须遵守字符数约定。
+        if ( input.contains("password") && !validPassword(password) )
+            return error("invalid_password");
+        const auto bytes = randomBytes<32>();
+        if ( !bytes ) return error("service_unavailable");
+        // 会话使用独立的随机材料，不从可在邮箱中看到的验证码推导。
+        const auto token       = hex(*bytes);
+        const auto tokenDigest = digest(token);
+        const auto codeDigest  = digest(std::string(id) + std::string(code));
+        const auto idDigest    = digest(id);
+        if ( tokenDigest.empty() || idDigest.empty() || codeDigest.empty() ) {
+            return error("service_unavailable");
+        }
+        // 存储层同时校验验证码并写入会话，避免二者分开造成重复签发。
+        std::string username;
+        const auto  result = m_store.verifyChallenge(
+            idDigest, codeDigest, tokenDigest, password, now, username);
+        if ( !result.empty() ) return error(result);
+        return sessionResponse(token, username);
+    }
+
+    /// @brief 限制登录尝试；全局额度限制后台派生负荷，名字额度限制连续猜测。
+    /// @param username 规范用户名，大小写变体共用额度。
+    /// @param now 与当前认证请求共享的 UTC 秒。
+    /// @return 可以执行一次检查时，同时在有限窗口内保留该尝试。
+    /// @warning 队列由唯一的账户工作线程管理，信令回调不触碰该状态。
+    bool allowPasswordAttempt(std::string_view username, std::int64_t now)
+    {
+        // 单线程有界队列以最长窗口保留尝试。未知用户名也消耗额度，避免绕过全局限制。
+        std::erase_if(m_passwordAttempts,
+                      [now](const PasswordAttempt& attempt) {
+                          return attempt.m_time <= now - 15 * 60;
+                      });
+        // 重用同一份有界列表计算两类窗口，避免按任意名字维护无界哈希表。
+        const auto accountCount = std::ranges::count_if(
+            m_passwordAttempts, [username](const PasswordAttempt& attempt) {
+                return attempt.m_username == username;
+            });
+        const auto recentCount = std::ranges::count_if(
+            m_passwordAttempts, [now](const PasswordAttempt& attempt) {
+                return attempt.m_time > now - 60;
+            });
+        if ( accountCount >= 5 || recentCount >= 20 ) return false;
+        m_passwordAttempts.push_back({ std::string(username), now });
+        return true;
+    }
+
+    /// @brief 校验用户名和密码并签发设备凭据，避免依赖邮件通道完成普通登录。
+    /// @param input 登录所需的名字和密码，凭据不进入日志。
+    /// @param now 当前请求的服务端时间，供额度与会话有效期计算。
+    /// @return 成功时签发新设备凭据，拒绝时返回稳定错误码。
+    nlohmann::json login(const nlohmann::json& input, std::int64_t now)
+    {
+        const auto username = asciiLower(field(input, "username"));
+        const auto password = field(input, "password");
+        if ( !validUsername(username) || !validPassword(password) )
+            return error("invalid_credentials");
+        if ( !allowPasswordAttempt(username, now) )
+            return error("login_rate_limited");
+        // 同一账户重复登录也为每个设备签发不同的随机凭据。
+        const auto random = randomBytes<32>();
+        if ( !random ) return error("service_unavailable");
+        const auto token       = hex(*random);
+        const auto tokenDigest = digest(token);
+        if ( tokenDigest.empty() ) return error("service_unavailable");
+        std::string canonical;
+        const auto  result = m_store.loginWithPassword(
+            username, password, tokenDigest, now, canonical);
+        // 规范用户名在会话持久化完成后才对客户端可见。
+        return result.empty() ? sessionResponse(token, canonical)
+                              : error(result);
+    }
+
+    /// @brief 读取账户资料或续读同一快照的头像页。
+    /// @param input 账号业务帧；续读要求明确的偏移和之前页的摘要。
+    /// @param user 已认证会话解析出的实际账户，不能从消息提供其它账户。
+    /// @param continuation 为真时只返回图片数据，账户名与邮箱已在第一页提供。
+    nlohmann::json profile(const nlohmann::json& input, std::int64_t user,
+                           bool continuation = false)
+    {
+        // 先按已认证主键读一次快照，摘要和分片必须从同一个读取结果产生。
+        const auto value = m_store.profile(user);
+        if ( !value ) return error("storage_error");
+        if ( !continuation ) return profileResponse(*value);
+        const auto offset =
+            nonnegative(input.value("offset", nlohmann::json{}));
+        const auto supplied = field(input, "avatarDigest");
+        if ( offset < 0 || supplied.size() != 64 )
+            return error("invalid_avatar");
+        // 先检查摘要。其他设备中途更换或删除头像时，拒绝旧快照的后续页。
+        const auto hash = digest(value->m_avatarBase64);
+        if ( hash.empty() ) return error("service_unavailable");
+        if ( supplied != hash ) return error("avatar_changed");
+        if ( static_cast<std::uint64_t>(offset) >=
+             value->m_avatarBase64.size() )
+            return error("invalid_avatar");
+        return avatarPage(
+            value->m_avatarBase64, static_cast<std::size_t>(offset), hash);
+    }
+
+    /// @brief 校验并替换完整头像；省略图片字段不能代替显式空串。
+    /// @param avatar 已收齐的原始 Base64 文本，可来自单帧或多帧。
+    /// @return 保持读取与写入成功后的资料协议一致，带头像第一页。
+    /// @note 保存及重新读取都发生在后台线程，信令循环只交付最终响应。
+    nlohmann::json saveAvatar(const nlohmann::json& input, std::int64_t user,
+                              std::string_view avatar)
+    {
+        // 无效或未完成的数据不会覆盖数据库里的原头像，空数据表示主动移除。
+        if ( !validAvatar(avatar) ) return error("invalid_avatar");
+        if ( !m_store.setAvatar(user, avatar) ) return error("storage_error");
+        return profile(input, user);
+    }
+
+    /// @brief 将顺序到达的图片片段拼接在本连接中，直至整张图片校验完成。
+    /// @param frame 提供 WebSocket 连接代次，不能跨连接续写未提交的上传。
+    /// @param session 当前设备令牌摘要，连接内换用其它账户也不能共享临时数据。
+    /// @param now 当前请求 UTC 秒，用于回收没有继续发送分片的上传。
+    /// @param input 含当前分片和可选的偏移、总长，二者要么同时出现要么都缺省。
+    /// @param user 会话对应的账户键，只有完整校验通过才用于更新。
+    /// @return 未完成时返回下一偏移，完成后返回账户资料及头像首页。
+    nlohmann::json setAvatar(const nlohmann::json& input,
+                             const AccountFrame& frame, std::int64_t user,
+                             std::string_view session, std::int64_t now)
+    {
+        const auto image = input.find("avatarBase64");
+        if ( image == input.end() || !image->is_string() )
+            return error("invalid_avatar");
+        const auto part = field(input, "avatarBase64");
+        if ( part.size() > AVATAR_CHUNK_BYTES ) return error("invalid_avatar");
+        // 没有分页字段时，小图及显式删除仍可在一帧内立即提交。
+        if ( !input.contains("offset") && !input.contains("total") )
+            return saveAvatar(input, user, part);
+        const auto offset =
+            nonnegative(input.value("offset", nlohmann::json{}));
+        const auto total = nonnegative(input.value("total", nlohmann::json{}));
+        // 先校验总长度和差值范围；后续才能把外部整数转换为容器尺寸。
+        if ( offset < 0 || total <= 0 || offset >= total || part.empty() ||
+             static_cast<std::uint64_t>(total) > MAX_AVATAR_BASE64_BYTES ||
+             total % 4 != 0 ||
+             part.size() > static_cast<std::uint64_t>(total - offset) )
+            return error("invalid_avatar");
+        // 只有上传请求访问暂存表。过期记录在新的入站分片中惰性清理。
+        std::erase_if(m_avatarUploads, [now](const AvatarUpload& pending) {
+            return pending.m_expires <= now;
+        });
+        auto upload = std::ranges::find_if(
+            m_avatarUploads, [&frame](const AvatarUpload& pending) {
+                return pending.m_generation == frame.m_generation;
+            });
+        if ( offset == 0 ) {
+            // 首片显式开始或重启本连接的上传。分片逐步增长，不按总大小预分配。
+            if ( upload != m_avatarUploads.end() )
+                m_avatarUploads.erase(upload);
+            if ( m_avatarUploads.size() >= MAX_AVATAR_UPLOADS )
+                return error("service_unavailable");
+            upload =
+                m_avatarUploads.insert(m_avatarUploads.end(),
+                                       { frame.m_generation,
+                                         std::string(session),
+                                         {},
+                                         static_cast<std::size_t>(total),
+                                         now + AVATAR_UPLOAD_IDLE_SECONDS });
+        }
+        // 仅同连接、同账户、同总长、无间隙的分片可累积到既有上传中。
+        if ( upload == m_avatarUploads.end() || upload->m_session != session ||
+             upload->m_total != static_cast<std::uint64_t>(total) ||
+             upload->m_base64.size() != static_cast<std::uint64_t>(offset) )
+            return error("invalid_avatar");
+        // 通过精确偏移验证后才追加，乱序请求不会破坏现有缓冲。
+        upload->m_base64.append(part);
+        upload->m_expires = now + AVATAR_UPLOAD_IDLE_SECONDS;
+        if ( upload->m_base64.size() < upload->m_total )
+            return { { "nextOffset", upload->m_base64.size() } };
+        // 先移出临时数据，成功或失败都结束上传；只有最终验证通过才写数据库。
+        auto complete = std::move(upload->m_base64);
+        m_avatarUploads.erase(upload);
+        return saveAvatar(input, user, complete);
+    }
+
+    /// @brief 合并一段客户端活动。上限防止客户端长时间离线后提交超宽的区间。
+    /// @param input 含平台名称和半开区间的已认证请求。
+    /// @param user 当前服务端会话所属账户，不读取 payload 中可能自报的账户。
+    /// @param now 由服务端提供的 UTC 秒数，用来约束可接受的时间窗口。
+    /// @return 只有合并持久化成功才返回确认，客户端方可丢弃待补传区间。
+    nlohmann::json record(const nlohmann::json& input, std::int64_t user,
+                          std::int64_t now)
+    {
+        const auto platform =
+            std::ranges::find(ACTIVITY_PLATFORMS, field(input, "platform"));
+        // 起止点必须都是整数。严格的先后与跨度约束使随后的端点差值不会溢出。
+        const auto start = nonnegative(input.value("start", nlohmann::json{}));
+        const auto end   = nonnegative(input.value("end", nlohmann::json{}));
+        if ( start < now - 31 * 86400 || end > now + 5 || end <= start ||
+             end - start > 120 || platform == ACTIVITY_PLATFORMS.end() ) {
+            return error("invalid_interval");
+        }
+        // 存储的平台序号来自稳定映射表，不接受客户端提供的数组索引。
+        // 失败保持明确错误，以便客户端保留数据并使用同一时间区间重试。
+        if ( !m_store.record(
+                 user,
+                 static_cast<int>(platform - ACTIVITY_PLATFORMS.begin()),
+                 start,
+                 end) )
+            return error("storage_error");
+        return { { "recorded", true } };
+    }
+
+    /// @brief 读取连续七天的 UTC 日界线。夏令时切换日可以是 23 或 25 小时。
+    /// @param input 客户端按本地周历计算的八个日界点，按秒传输。
+    /// @param user 已认证账户，活动日历不能用于读取其他用户的记录。
+    /// @param now 服务端时间，为过远的未来日界点设置上限。
+    /// @details 由客户端提供日界点，使数据库不依赖服务器所在时区。
+    nlohmann::json summarize(const nlohmann::json& input, std::int64_t user,
+                             std::int64_t now)
+    {
+        const auto boundaries = input.find("dayBoundaries");
+        // 七个半开日区间需要首尾共八个端点，长度误差不得静默截断。
+        if ( boundaries == input.end() || !boundaries->is_array() ||
+             boundaries->size() != 8 )
+            return error("invalid_week");
+        std::array<std::int64_t, 8> days{};
+        for ( std::size_t index = 0; index < days.size(); ++index ) {
+            const auto time = nonnegative((*boundaries)[index]);
+            // 单点合法后才计算相邻差值；拒绝逆序、重叠或无法解释的长间隔。
+            if ( time < 0 || time > now + 8 * 86400 )
+                return error("invalid_week");
+            if ( index > 0 && (time - days[index - 1] < 23 * 3600 ||
+                               time - days[index - 1] > 25 * 3600) ) {
+                return error("invalid_week");
+            }
+            days[index] = time;
+        }
+        const auto week = m_store.summarize(user, days);
+        return week ? weekResponse(*week) : error("storage_error");
+    }
+
+    /// @brief 解析协议并将认证与持久化分派给不同操作，客户端不能指定账户 ID。
+    /// @param frame 携带信令层限制过的正文及 WebSocket 连接代次。
+    /// @return 所有路径均返回可序列化的业务对象，非法帧也会收到稳定错误。
+    nlohmann::json request(const AccountFrame& frame)
+    {
+        const auto input = nlohmann::json::parse(frame.m_body, nullptr, false);
+        // 语法错误、非对象或版本不匹配都在访问数据库之前拒绝。
+        if ( !input.is_object() ||
+             nonnegative(input.value("version", nlohmann::json{})) !=
+                 VERSION ) {
+            return error("unsupported_protocol");
+        }
+        const auto now =
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        // 只有注册、登录与验证可在没有账户会话时执行。
+        const auto action = field(input, "type");
+        // 物理帧上限扩大只为上传头像，认证和统计仍沿用小消息限制。
+        if ( frame.m_body.size() > MAX_ACCOUNT_CONTROL_BYTES &&
+             action != "set_avatar" )
+            return error("request_too_large");
+        if ( action == "login" && input.contains("password") )
+            return login(input, now);
+        if ( action == "register" || action == "login" ) {
+            return challenge(input, action == "register", now);
+        }
+        if ( action == "verify" ) return verify(input, now);
+
+        // 会话通过显式随机凭据传递；不会从房间身份或浏览器 Cookie 推导。
+        const auto token = field(input, "token");
+        if ( token.size() != 64 ) return error("unauthorized");
+        // 用摘要尝试解析账户标识，令牌不进入存储层也不附在错误应答上。
+        const auto tokenDigest = digest(token);
+        const auto user        = m_store.sessionUser(tokenDigest, now);
+        if ( !user ) return error("unauthorized");
+        // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
+        if ( action == "set_avatar" )
+            return setAvatar(input, frame, *user, tokenDigest, now);
+        if ( action == "profile" || action == "get_avatar" )
+            return profile(input, *user, action == "get_avatar");
+        if ( action == "record_activity" ) return record(input, *user, now);
+        if ( action == "activity_week" ) return summarize(input, *user, now);
+        if ( action == "logout" ) {
+            // 只吊销请求携带的设备会话，不影响同一账号在其他设备的登录。
+            return m_store.revoke(tokenDigest)
+                       ? nlohmann::json{ { "revoked", true } }
+                       : error("storage_error");
+        }
+        return error("unknown_action");
+    }
+
+    /// @brief 独立连接的暂存头像，由账户线程独占。
+    struct AvatarUpload {
+        /// @brief 信令服务唯一分配的 WebSocket 连接代次，句柄复用不会混用数据。
+        std::uint64_t m_generation;
+        /// @brief 当前设备令牌的摘要。WebSocket
+        /// 可在两帧中传入不同令牌，需单独验证。
+        std::string m_session;
+        /// @brief 依次到达、尚未向 SQLite 发布的 Base64 字节。
+        std::string m_base64;
+        /// @brief 第一帧声明的完整编码大小，续帧不得修改。
+        std::size_t m_total;
+        /// @brief 最后一帧到达后允许继续上传的 UTC 时间上界。
+        std::int64_t m_expires;
+    };
+    /// @brief 至多保留 MAX_AVATAR_UPLOADS 个有大小上限的临时上传。
+    std::deque<AvatarUpload> m_avatarUploads;
+    /// @brief 账户工作线程私有的密码尝试记录，最多保留两道额度窗口所需的行。
+    struct PasswordAttempt {
+        /// @brief 按查重规则规范化的名字，覆盖大小写变体。
+        std::string m_username;
+        /// @brief 此次尝试的服务端 UTC 秒。
+        std::int64_t m_time;
+    };
+    /// @brief 短期密码尝试队列，注册邮件仍由 SQLite 持久化限流。
+    std::deque<PasswordAttempt> m_passwordAttempts;
+    /// @brief 仅后台线程使用，主线程只在启动阶段完成句柄初始化。
+    ActivityStore m_store;
+    /// @brief 冷加载的 SMTP 配置，正常运行只读。
+    /// @details 实际发信由账户工作线程调用，信令线程不接触中继参数。
+    RegistrationMailer m_mailer;
+    /// @brief 仅保护两条内存队列，绝不涵盖数据库和邮件调用。
+    /// @details 提交、取件及回收应答均在同一把锁上建立各帧转移顺序。
+    std::mutex m_mutex;
+    /// @brief 允许 stop_token 唤醒空闲工作线程。
+    /// @details 常规入队只需唤醒一个消费者，因为没有其他账户工作线程。
+    std::condition_variable_any m_work;
+    /// @brief 接收从信令线程转移来的账户请求。
+    /// @details 先进先出，同一连接发起的后续请求不会越过前一条请求。
+    std::deque<AccountFrame> m_incoming;
+    /// @brief 等待信令线程送达的账户响应。
+    /// @details 只存放已序列化帧，连接有效性留给信令线程按代次确认。
+    std::deque<AccountFrame> m_ready;
+    /// @brief 最后声明，保证数据库和邮件配置活得比工作线程更久。
+    std::jthread m_worker;
+};
+}  // namespace
+
+/// @details 先构造独立实例，冷加载失败时只销毁该实例。
+/// @return 返回值为空表示账户子服务未启动，启用账户的调用方据此终止启动。
+std::unique_ptr<AccountEndpoint> createAccountEndpoint(
+    const nlohmann::json& config)
+{
+    auto service = std::make_unique<AccountService>();
+    if ( !service->start(config) ) return {};
+    return service;
+}
+}  // namespace MMM::Network::CollaborationServer

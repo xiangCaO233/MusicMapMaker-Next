@@ -1,0 +1,94 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+struct sqlite3;
+
+namespace MMM::Network::CollaborationServer
+{
+/// @brief 声明客户端平台的协议顺序；数据库保存该顺序对应的整数。
+inline constexpr std::array<std::string_view, 5> ACTIVITY_PLATFORMS{
+    "Windows", "Linux", "macOS", "Android", "iOS"
+};
+
+/// @brief 一周内各日和各平台的累计写谱秒数。
+struct ActivityWeek {
+    /// @brief 每天对重叠设备活动取并集后的秒数。
+    std::array<int, 7> m_days{};
+    /// @brief 每个平台独立去重后的周秒数；同时使用不同平台会分别显示。
+    std::array<int, ACTIVITY_PLATFORMS.size()> m_platforms{};
+    /// @brief 历史首次写谱的 UTC 秒，没有记录时为空。
+    std::optional<std::int64_t> m_firstActive;
+    /// @brief 有写谱记录的平台数，包括当前周之外的记录。
+    int m_usedPlatforms = 0;
+};
+
+/// @brief 由已认证会话所属账户提供的个人资料。
+struct AccountProfile {
+    /// @brief 数据库中的规范用户名，也是客户端默认谱师名。
+    std::string m_username;
+    /// @brief 完成验证的邮箱，保留投递所需的本地部分大小写。
+    std::string m_email;
+    /// @brief 有界的 PNG Base64 文本，空值表示使用占位头像。
+    std::string m_avatarBase64;
+};
+
+/// @brief 保存已验证账户、邮件挑战、会话及写谱区间。
+/// @note 实例由服务工作线程独占，SQLite 连接无需额外互斥量。
+class ActivityStore
+{
+public:
+    /// @brief 在服务接收请求前打开在线库、校验模式版本并准备持久化。
+    [[nodiscard]] bool open(const char* path);
+
+    /// @brief 保存一次邮件发送额度和挑战，或返回可公开的业务原因。
+    [[nodiscard]] std::string_view beginChallenge(
+        std::string_view username, std::string_view email, bool signup,
+        bool passwordRequired, std::string_view challenge,
+        std::string_view digest, std::int64_t now);
+    /// @brief 删除投递失败的挑战，同时保留其发送额度。
+    void discardChallenge(std::string_view challenge);
+    /// @brief 验证邮件挑战并原子地创建账户和会话。
+    [[nodiscard]] std::string_view verifyChallenge(
+        std::string_view challenge, std::string_view digest,
+        std::string_view sessionDigest, std::string_view password,
+        std::int64_t now, std::string& username);
+    /// @brief 验证用户名和密码并创建会话，成功后回填规范用户名。
+    [[nodiscard]] std::string_view loginWithPassword(
+        std::string_view username, std::string_view password,
+        std::string_view sessionDigest, std::int64_t now,
+        std::string& canonical);
+    /// @brief 解析尚未过期的会话对应账户。
+    [[nodiscard]] std::optional<std::int64_t> sessionUser(
+        std::string_view digest, std::int64_t now) const;
+    /// @brief 吊销当前设备的会话。
+    [[nodiscard]] bool revoke(std::string_view digest);
+    /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
+    [[nodiscard]] std::optional<AccountProfile> profile(
+        std::int64_t user) const;
+    /// @brief 将服务端已校验的 Base64 PNG 按账户主键写入；空值删除头像。
+    [[nodiscard]] bool setAvatar(std::int64_t user, std::string_view avatar);
+
+    /// @brief 幂等并入一个已验证账户的半开秒区间。
+    [[nodiscard]] bool record(std::int64_t user, int platform,
+                              std::int64_t start, std::int64_t end);
+    /// @brief 按客户端本地日界线计算一周统计，允许夏令时切换日。
+    [[nodiscard]] std::optional<ActivityWeek> summarize(
+        std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const;
+
+private:
+    /// @brief 在定义可见的实现文件释放数据库连接。
+    struct Close {
+        /// @brief 关闭 SQLite 连接。
+        void operator()(sqlite3* db) const;
+    };
+
+    /// @brief 独立服务实例持有的在线数据库句柄。
+    std::unique_ptr<sqlite3, Close> m_db;
+};
+}  // namespace MMM::Network::CollaborationServer
