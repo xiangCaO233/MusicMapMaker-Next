@@ -158,38 +158,43 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
 
-    const auto* resetLabel  = TR_CACHE("ui.creator.reset.via_email").data();
-    const auto* changeLabel = TR_CACHE("ui.creator.reset.via_password").data();
+    const auto* resetLabel  = TR_CACHE("ui.creator.reset.submit").data();
     const auto* logoutLabel = text(zh, "退出登录", "Sign out");
-    // 三个动作共享最大自然宽度，避免不同语言造成按钮宽窄不齐。
-    const auto   accountButtonWidth = std::max({ buttonWidth(resetLabel),
-                                                 buttonWidth(changeLabel),
-                                                 buttonWidth(logoutLabel) });
+    // 详情页的两个操作共用较长译文的宽度，窄栏下允许分行。
+    const auto accountButtonWidth =
+        std::max(buttonWidth(resetLabel), buttonWidth(logoutLabel));
     const ImVec2 buttonSize{ std::min(width, accountButtonWidth), 0.0F };
-    // 按一整行的宽度统一选择并列或竖排，避免第三个动作单独掉到下一行。
-    const bool inlineActions =
-        accountButtonWidth * 3.0F + ImGui::GetStyle().ItemSpacing.x * 2.0F <=
-        width;
-    // 资料尚未确认时不允许以空邮箱发码，旧密码入口仍可用。
-    ImGui::BeginDisabled(profile.m_email.empty() ||
-                         profile.m_email.size() >= m_email.size());
-    if ( FeedbackButton(resetLabel, buttonSize) ) {
-        // 只在进入页面时复制服务端确认的地址，随后使用只读输入框。
-        // 按钮只切换表单，验证码必须由该表单上的发送按钮主动触发。
-        openPage(Page::ResetPassword);
-        std::ranges::copy(profile.m_email, m_email.begin());
-        action = Action::ChangedPage;
-    }
-    ImGui::EndDisabled();
-    if ( inlineActions ) ImGui::SameLine();
-    // 旧密码方式只依赖当前会话，资料还在加载邮箱时也可进入。
-    if ( FeedbackButton(changeLabel, buttonSize) ) {
-        openPage(Page::ChangePassword);
-        action = Action::ChangedPage;
-    }
-    if ( inlineActions ) ImGui::SameLine();
+    // 打开菜单不切换表单。点击菜单外部或按 Esc 仍停留在资料页。
+    // 菜单 ID 独立于本地化按钮文字，切换语言不会改变弹出层的内部标识。
+    constexpr auto PASSWORD_RESET_MENU = "CreatorPasswordResetMenu";
+    if ( FeedbackButton(resetLabel, buttonSize) )
+        FeedbackOpenPopup(PASSWORD_RESET_MENU);
+    if ( accountButtonWidth * 2.0F + ImGui::GetStyle().ItemSpacing.x <= width )
+        ImGui::SameLine();
     // 会话撤销和未上传统计的归属由控制器处理。
     if ( FeedbackButton(logoutLabel, buttonSize) ) action = Action::Logout;
+
+    if ( ImGui::BeginPopup(PASSWORD_RESET_MENU) ) {
+        // 资料回包前禁用邮箱项，旧密码方式只依赖当前会话，仍可选择。
+        // 邮箱必须给零结尾字节留出空间，防止复制不完整的地址用于发码。
+        const bool emailAvailable =
+            !profile.m_email.empty() && profile.m_email.size() < m_email.size();
+        if ( FeedbackMenuItem(TR_CACHE("ui.creator.reset.via_email").data(),
+                              nullptr,
+                              false,
+                              emailAvailable) ) {
+            // 只在选中时复制绑定邮箱，进入表单后由用户主动发送验证码。
+            openPage(Page::ResetPassword);
+            std::ranges::copy(profile.m_email, m_email.begin());
+            action = Action::ChangedPage;
+        } else if ( FeedbackMenuItem(
+                        TR_CACHE("ui.creator.reset.via_password").data()) ) {
+            openPage(Page::ChangePassword);
+            action = Action::ChangedPage;
+        }
+        // 菜单项激活时由 ImGui 关闭菜单，下一帧使用新表单的输入 ID。
+        ImGui::EndPopup();
+    }
     return action;
 }
 
