@@ -1,5 +1,6 @@
 #include "EditorAccountAvatar.h"
 
+#include "config/AppConfig.h"
 #include "graphic/imguivk/VKTexture.h"
 
 #include <imgui.h>
@@ -365,8 +366,8 @@ void EditorAccountAvatar::upload(vk::PhysicalDevice& physical,
     m_impl->m_texture = std::move(texture);
 }
 
-/// @brief 在设置页布局中绘制头像或占位图形。
-/// @warning 设置页每帧渲染，仅使用预先注册的描述符。
+/// @brief 在设置页或独立窗按本机偏好裁剪同一份头像。
+/// @warning UI 每帧渲染，仅使用预先注册的描述符，不修改纹理或图片文件。
 void EditorAccountAvatar::draw(float side)
 {
     // Dummy 负责布局和裁剪范围，向 draw list 追加图像不改变控件的占位尺寸。
@@ -375,8 +376,13 @@ void EditorAccountAvatar::draw(float side)
     const auto min  = ImGui::GetItemRectMin();
     const auto max  = ImGui::GetItemRectMax();
     auto*      draw = ImGui::GetWindowDrawList();
-    // 头像显示形状与主题圆角一致。占位不需要网络请求或额外图标资源。
-    const auto rounding = ImGui::GetStyle().FrameRounding;
+    // 矩形保留主题圆角但限制曲率，窄栏里仍能与半径为半边长的圆形区分。
+    // 两种形状只改变绘制遮罩，上传格式和裁剪后的原始头像均保持一致。
+    const bool circular = Config::AppConfig::instance().creatorAvatarCircular();
+    const auto radius   = side * 0.5F;
+    const auto rounding =
+        circular ? radius
+                 : std::min(ImGui::GetStyle().FrameRounding, side * 0.2F);
     if ( m_impl->m_id != ImTextureID_Invalid ) {
         // 全白调色不改动原图 RGB。保留 ImGui 原有 alpha 混合用于透明边缘。
         draw->AddImageRounded(m_impl->m_id,
@@ -388,8 +394,13 @@ void EditorAccountAvatar::draw(float side)
                               rounding);
     } else {
         // 没有头像或首次上传未完成时保持相同大小，避免下方表单在加载后移动。
-        draw->AddRectFilled(
-            min, max, ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
+        const auto color = ImGui::GetColorU32(ImGuiCol_FrameBg);
+        // 占位符也随选择切换，不必先上传图片才看见效果。
+        if ( circular )
+            draw->AddCircleFilled(
+                { min.x + radius, min.y + radius }, radius, color);
+        else
+            draw->AddRectFilled(min, max, color, rounding);
         // 文字宽高取当前主题字体度量，与尺度变化一起重新居中。
         const auto label = ImGui::CalcTextSize("MMM");
         draw->AddText({ min.x + (side - label.x) * 0.5F,

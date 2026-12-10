@@ -11,7 +11,6 @@
 #include "config/AppConfig.h"
 #include "config/AudioPresets.h"
 #include "config/ColorPaletteFile.h"
-#include "config/CreatorAvatarPlacement.h"
 #include "config/EditorConfig.h"
 #include "config/LayoutPresets.h"
 #include "config/Utf8Path.h"
@@ -1119,39 +1118,6 @@ void ToolbarView::update(UIManager* sourceManager)
                   window->Pos.y + window->Size.y },
                 window->Viewport);
         }
-        // 工具栏方位和间距在进入图标字体栈前确定，头像占位使用正文字形。
-        const float itemSpacing = std::floor(aesthetics.itemSpacing * dpiScale);
-        /// @brief 根据排布方向推进到下一个工具栏项目。
-        // SameLine 必须在当前可见控件之后提交；隐藏项不能留下空白占位。
-        // 工具提示和图标覆盖仍引用该控件矩形，不改变后续流式布局起点。
-        // 竖排按主题间距增高游标，横排保持基线，不通过整体旋转绘制实现。
-        auto advanceItem = [&]() {
-            // 横排所有工具共享同一行；竖排保留原有显式垂直间距。
-            if ( horizontal ) {
-                ImGui::SameLine(0.0f, itemSpacing);
-            } else if ( itemSpacing > 0.0f ) {
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + itemSpacing);
-            }
-        };
-
-        // 共用账号页已上传的纹理，未登录或选择其他栏位时保持布局原样。
-        using AvatarPlacement = Config::CreatorAvatarPlacement;
-        const auto& appConfig = Config::AppConfig::instance();
-        const auto  placement =
-            sourceManager && !appConfig.getAccountCreatorForUi().empty()
-                ? appConfig.creatorAvatarPlacement()
-                : AvatarPlacement::Hidden;
-        // 方形始终适配工具栏的短轴；停靠到横向时随工具栏切换到首端或末端。
-        // 固定和浮动都使用窗口实际分配的内容区，避免覆盖标题条或装饰边距。
-        const auto avatarArea = ImGui::GetContentRegionAvail();
-        const auto avatarSide =
-            std::min({ btnSize, avatarArea.x, avatarArea.y });
-        if ( avatarSide > 0.0F && placement == AvatarPlacement::ToolbarTop ) {
-            // 头像作为第一个布局项提交，使用已有间距为下一项留位。
-            sourceManager->drawEditorAccountAvatar(avatarSide);
-            advanceItem();
-        }
-
         bool pushedIconFont = false;
         if ( auto f = skinCfg.getFont("pure_icons") ) {
             // 工具图标优先使用纯图标字体，缺失时保持当前字体栈。
@@ -1160,8 +1126,9 @@ void ToolbarView::update(UIManager* sourceManager)
         }
 
         // 垂直项目间距由显式游标推进控制，ImGui ItemSpacing 已设为零。
-        auto&       engine         = Logic::EditorEngine::instance();
-        const auto  editorCfg      = currentEditorConfig();
+        const float itemSpacing = std::floor(aesthetics.itemSpacing * dpiScale);
+        auto&       engine      = Logic::EditorEngine::instance();
+        const auto  editorCfg   = currentEditorConfig();
         const auto& shortcutConfig = editorCfg.settings.shortcutConfig;
         // 每帧观察当前模式，使快捷切换知道最近非隐藏模式。
         m_impl->m_beatLineDisplayModeHistory.observe(
@@ -1274,6 +1241,19 @@ void ToolbarView::update(UIManager* sourceManager)
                     !engine.isSyncSameMainAudioCanvasesEnabled());
             }
         }
+
+        /// @brief 根据排布方向推进到下一个工具栏项目。
+        // SameLine 必须在当前可见控件之后提交；隐藏项不能留下空白占位。
+        // 工具提示和图标覆盖仍引用该控件矩形，不改变后续流式布局起点。
+        // 竖排按主题间距增高游标，横排保持基线，不通过整体旋转绘制实现。
+        auto advanceItem = [&]() {
+            // 横排所有工具共享同一行；竖排保留原有显式垂直间距。
+            if ( horizontal ) {
+                ImGui::SameLine(0.0f, itemSpacing);
+            } else if ( itemSpacing > 0.0f ) {
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + itemSpacing);
+            }
+        };
 
         /// @brief 绘制基于 EditorConfig 快照的布尔切换按钮。
         auto drawToggleButton = [&](const char*                    icon,
@@ -1690,45 +1670,30 @@ void ToolbarView::update(UIManager* sourceManager)
             bottomButtonsH +=
                 itemSpacing * static_cast<float>(bottomButtonCount - 1);
         }
-        // 当头像位于末端时把它算进同一组，避免覆盖临近状态栏的缩放按钮。
-        // 横排继承末端各按钮原有宽度规则；竖排仍区分带标签的播放按钮高度。
-        const float footerWidth =
-            btnSize * static_cast<float>(bottomButtonCount) +
-            itemSpacing *
-                static_cast<float>(std::max(0, bottomButtonCount - 1));
-        const float avatarFooterSpace =
-            avatarSide + (bottomButtonCount > 0 ? itemSpacing : 0.0F);
-        const auto footerArea = ImGui::GetContentRegionAvail();
-        // 过窄或过矮时保留既有可用工具，等空间恢复再显示末端头像。
-        // 仅有头像时无需额外间距，主体区为空仍能对齐到栏的末端。
-        const bool avatarAtEnd =
-            placement == AvatarPlacement::ToolbarBottom && avatarSide > 0.0F &&
-            (horizontal ? footerArea.x - footerWidth
-                        : footerArea.y - bottomButtonsH) >= avatarFooterSpace;
-        const int bottomItemCount =
-            bottomButtonCount + static_cast<int>(avatarAtEnd);
-        const float additionalSpace = avatarAtEnd ? avatarFooterSpace : 0.0F;
-        if ( horizontal && bottomItemCount > 0 ) {
+        if ( horizontal && bottomButtonCount > 0 ) {
             // 横排的播放与参数组贴近右端，空间不足时接续当前项目而不重叠。
-            const float startX = ImGui::GetCursorPosX() + footerArea.x -
-                                 (footerWidth + additionalSpace);
+            const float bottomWidth =
+                btnSize * static_cast<float>(bottomButtonCount) +
+                itemSpacing * static_cast<float>(bottomButtonCount - 1);
+            const float startX = ImGui::GetCursorPosX() +
+                                 ImGui::GetContentRegionAvail().x - bottomWidth;
             if ( startX > ImGui::GetCursorPosX() ) ImGui::SetCursorPosX(startX);
-        } else if ( bottomItemCount > 0 ) {
+        } else if ( bottomButtonCount > 0 ) {
             // 只在下方仍有余量时移动游标；窗口过矮时保持自然流式布局，
             // 让 ImGui 裁剪内容，而不是把按钮反向压到已绘制控件之上。
-            float bottomStartY = ImGui::GetCursorPosY() + footerArea.y -
-                                 (bottomButtonsH + additionalSpace);
+            float bottomStartY = ImGui::GetCursorPosY() +
+                                 ImGui::GetContentRegionAvail().y -
+                                 bottomButtonsH;
             if ( bottomStartY > ImGui::GetCursorPosY() ) {
                 ImGui::SetCursorPosY(bottomStartY);
             }
         }
 
         // 该计数器只负责在底部组内部插入间距，最后一项后不追加空白。
-        // 有头像时最后一个工具也提供一个节距，随后复用当前游标直接画头像。
         int  renderedBottomButtonCount = 0;
         auto advanceBottomButton       = [&]() {
             ++renderedBottomButtonCount;
-            if ( renderedBottomButtonCount < bottomItemCount ) {
+            if ( renderedBottomButtonCount < bottomButtonCount ) {
                 advanceItem();
             }
         };
@@ -2034,12 +1999,9 @@ void ToolbarView::update(UIManager* sourceManager)
             advanceBottomButton();
         }
 
-        // 占位头像也需要正文字形，离开工具图标字体栈后再绘制末端头像。
-        if ( pushedIconFont ) ImGui::PopFont();
-        if ( avatarAtEnd ) sourceManager->drawEditorAccountAvatar(avatarSide);
-
         // 弹出菜单使用正文可用字体，不能继承只包含图标的字体作为文字字体。
         // 恢复字体后仍保留统一 FeedbackButton，以维持鼠标悬浮和点击反馈。
+        if ( pushedIconFont ) ImGui::PopFont();
         if ( ImGui::BeginPopupContextWindow(
                  "ToolbarLayoutMenu", ImGuiPopupFlags_MouseButtonRight) ) {
             // 菜单写入布局请求，由下一帧宿主消费，不在活跃 Begin 中重建节点。

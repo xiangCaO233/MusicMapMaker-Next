@@ -55,6 +55,8 @@ struct AppConfig::State {
     /// @brief 独立保存个人头像位置，不随谱面或预设切换。
     CreatorAvatarPlacement m_creatorAvatarPlacement =
         CreatorAvatarPlacement::Hidden;
+    /// @brief 只影响客户端裁剪样式，无需改变服务端保存的头像。
+    bool m_creatorAvatarCircular = false;
     /// @brief 仅由 UI 线程更新的账号名。后台借用前必须通过锁复制快照。
     std::string m_accountCreator;
     /// @brief 串行化账号状态变化与后台复制；与文件持久化锁独立。
@@ -258,6 +260,25 @@ void AppConfig::setCreatorAvatarPlacement(CreatorAvatarPlacement placement)
     queueConfigSnapshot(getDefaultConfigPath(), snapshotForSave());
 }
 
+/// @brief 读取账号页与独立头像窗共用的形状偏好。
+/// @warning 仅 UI 热路径读取，不与后台保存共用可变引用。
+bool AppConfig::creatorAvatarCircular() const
+{
+    return m_state->m_creatorAvatarCircular;
+}
+
+/// @brief 更新显示形状，不改动当前账号或图片数据。
+/// @warning 用户点击边沿使用，与位置偏好共享后台快照队列。
+void AppConfig::setCreatorAvatarCircular(bool circular)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if ( m_state->m_creatorAvatarCircular == circular ) return;
+        m_state->m_creatorAvatarCircular = circular;
+    }
+    queueConfigSnapshot(getDefaultConfigPath(), snapshotForSave());
+}
+
 /// @brief 将编辑器设置恢复到类型定义的默认值。
 /// @warning 低频配置路径：获取互斥锁，只能在初始化或显式重置时调用。
 void AppConfig::reset()
@@ -269,6 +290,7 @@ void AppConfig::reset()
     m_state->m_layoutPresets          = LayoutPresets();
     m_state->m_mobileWorkspace        = {};
     m_state->m_creatorAvatarPlacement = CreatorAvatarPlacement::Hidden;
+    m_state->m_creatorAvatarCircular  = false;
     setMcpEnabled(false);
 }
 
@@ -368,6 +390,11 @@ bool AppConfig::load(const std::filesystem::path& path)
                  static_cast<int>(CreatorAvatarPlacement::ToolbarBottom) )
             m_state->m_creatorAvatarPlacement =
                 static_cast<CreatorAvatarPlacement>(placement->get<int>());
+        // 旧版本没有形状选择，只有显式布尔真值才启用圆形。
+        const auto circular              = j.find("creatorAvatarCircular");
+        m_state->m_creatorAvatarCircular = circular != j.end() &&
+                                           circular->is_boolean() &&
+                                           circular->get<bool>();
         // 升级时把现有全部键数布局收为默认项，不覆盖用户已有编辑结果。
         m_state->m_layoutPresets = LayoutPresets();
 
@@ -472,6 +499,7 @@ nlohmann::json AppConfig::snapshotForSave() const
         // 只保存本机位置；头像纹理和账号资料不进入配置。
         j["creatorAvatarPlacement"] =
             static_cast<int>(m_state->m_creatorAvatarPlacement);
+        j["creatorAvatarCircular"]      = m_state->m_creatorAvatarCircular;
         j["collaborationParticipantId"] = m_collaborationParticipantId;
         // 只保存开关。实际绑定端口由运行时发布。
         j["mcpEnabled"] = mcpEnabled();

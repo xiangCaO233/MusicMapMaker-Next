@@ -1,4 +1,5 @@
 #include "ui/imgui/SideBarUI.h"
+#include "WorkspaceAvatar.h"
 #include "config/AppConfig.h"
 #include "config/CreatorAvatarPlacement.h"
 #include "config/EditorSettings.h"
@@ -31,14 +32,6 @@ namespace MMM::UI
 {
 namespace
 {
-/// @brief 共同用于测量宽度和为现有入口保留高度，不含可隐藏的头像。
-/// @details 指定顺序与实际的管理器按钮相同，设置按钮占最后一格。
-constexpr std::array SIDEBAR_TABS{
-    SideBarTab::Search,        SideBarTab::FileExplorer,
-    SideBarTab::AudioExplorer, SideBarTab::BeatMapExplorer,
-    SideBarTab::Collaboration, SideBarTab::Settings
-};
-
 /// @brief 无异常解析侧边栏布局浮点配置。
 /// @param value 配置字符串。
 /// @param fallback 解析失败时的默认值。
@@ -91,8 +84,13 @@ float SideBarUI::GetSidebarWidth(float dpiScale)
     if ( menuFont && ImGui::GetCurrentContext() ) {
         // CalcTextSize 使用当前字体栈，因此在循环外只压栈一次。
         ImGui::PushFont(menuFont, menuFont->LegacySize);
-        // 固定集合还用于预留原有按钮的总高度。
-        for ( auto tab : SIDEBAR_TABS ) {
+        // 数组顺序与实际侧栏按钮顺序保持一致。
+        const std::array tabs = {
+            SideBarTab::Search,        SideBarTab::FileExplorer,
+            SideBarTab::AudioExplorer, SideBarTab::BeatMapExplorer,
+            SideBarTab::Collaboration, SideBarTab::Settings
+        };
+        for ( auto tab : tabs ) {
             // 短标签已包含缺失翻译时的稳定回退文本。
             std::string label = TabToShortLabel(tab);
             if ( !label.empty() ) {
@@ -291,15 +289,41 @@ void SideBarUI::update(UIManager* sourceManager)
     float windowPaddingVal  = std::floor(aesthetics.windowPadding * dpiScale);
     float totalSidebarWidth = sidebarWidth + 2.0f * windowPaddingVal;
 
-    // 侧栏位于菜单栏下方、状态栏上方，并保留统一浮动间距。
-    ImGui::SetNextWindowPos(
-        ImVec2(viewport->WorkPos.x + floatGap,
-               viewport->WorkPos.y + menuBarHeight + floatGap),
-        ImGuiCond_Always);
-    // 高度覆盖工作区扣除上下工具栏与两个间隙后的区域。
-    ImGui::SetNextWindowSize(ImVec2(totalSidebarWidth,
-                                    viewport->WorkSize.y - menuBarHeight -
-                                        statusBarHeight - 2.0f * floatGap));
+    // 整条左侧带位于标题栏与状态栏之间，几何也用于分离头像。
+    // 左栏的输入范围仍只由管理器按钮组成，头像独立提交绘制。
+    ImVec2 railPos{ viewport->WorkPos.x + floatGap,
+                    viewport->WorkPos.y + menuBarHeight + floatGap };
+    ImVec2 railSize{ totalSidebarWidth,
+                     viewport->WorkSize.y - menuBarHeight - statusBarHeight -
+                         2.0f * floatGap };
+    const auto& app       = Config::AppConfig::instance();
+    const auto  placement = app.creatorAvatarPlacement();
+    using Placement       = Config::CreatorAvatarPlacement;
+    // 保留现有六个入口的高度，短窗口不为头像截掉底部设置。
+    // 间距采用同一份主题值，额外的分离间距仅影响选中一端。
+    const float avatarGap = std::max(floatGap, 4.0F * dpiScale);
+    const float controlsHeight =
+        6.0F * (btnHeight + std::floor(aesthetics.itemSpacing * dpiScale)) +
+        2.0F * windowPaddingVal;
+    // 预估高度额外给按钮组留一个节距，头像间隔确实落在两窗之间。
+    // 计算使用控件实际行高，开启短标签不会按图标尺寸错误预留。
+    // 隐藏或登出后不扣除高度，侧栏立即恢复整条带。
+    if ( !app.getAccountCreatorForUi().empty() &&
+         railSize.y >= controlsHeight + btnSize + avatarGap &&
+         (placement == Placement::SidebarTop ||
+          placement == Placement::SidebarBottom) ) {
+        // 独立窗口先取得栏的一端，Clay 只在留下的矩形内排布原有按钮。
+        drawDetachedWorkspaceAvatar(*sourceManager,
+                                    railPos,
+                                    railSize,
+                                    placement == Placement::SidebarTop,
+                                    btnSize,
+                                    avatarGap);
+    }
+    // 缩短后窗口才参与 Clay 布局，命中位置与实际绘制内容一起更新。
+    // 停靠宿主仍预留原宽度，因此切换左上或左下不会影响相邻分栏。
+    ImGui::SetNextWindowPos(railPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(railSize);
     // 固定归属主视口，避免多视口模式把侧栏拆成平台窗口。
     ImGui::SetNextWindowViewport(viewport->ID);
 
@@ -493,45 +517,12 @@ void SideBarUI::update(UIManager* sourceManager)
             }
         };
 
-        // 登录且明确选择左侧位置才为头像添加节点；默认布局不留空位。
-        // 账号名从现有 UI 身份读取，退出后本帧起不再放置预览。
-        const auto& config    = Config::AppConfig::instance();
-        const auto  placement = config.getAccountCreatorForUi().empty()
-                                    ? Config::CreatorAvatarPlacement::Hidden
-                                    : config.creatorAvatarPlacement();
-        // 与图标相同的方形尺寸，在带标签的宽侧栏中仍保持水平居中。
-        // 不能用按钮的增高尺寸；有标签时按钮可以比方形预览更高。
-        const auto avatarSide = std::min(btnSize, sidebarWidth);
-        const auto drawAvatar = [sourceManager,
-                                 avatarSide](Clay_BoundingBox rect, bool) {
-            // Clay 返回栏内元素的屏幕坐标，居中只改元素自身的水平偏移。
-            // 回调在同一帧执行，借用现有面板而不转移头像纹理的所有权。
-            ImGui::SetCursorScreenPos(
-                { rect.x + (rect.width - avatarSide) * 0.5F, rect.y });
-            sourceManager->drawEditorAccountAvatar(avatarSide);
-        };
-        const auto spacing = std::floor(aesthetics.itemSpacing * dpiScale);
-        // 极短窗口优先保留原有六个入口，头像不抢占它们的空间。
-        // 添加头像后，弹簧本身也参与相邻项间距，但其最小占用高度为零。
-        // 因此总节距数等于既有按钮数量加一，顶部和底部的需求相同。
-        const auto buttonCount = static_cast<float>(SIDEBAR_TABS.size());
-        const bool avatarFits =
-            avatarSide > 0.0F && ImGui::GetContentRegionAvail().y >=
-                                     buttonCount * btnHeight +
-                                         (buttonCount + 1.0F) * spacing +
-                                         avatarSide;
-        // 顶部在所有页签之前；底部追加到弹簧后的设置按钮之下。
-        // 头像和按钮由同一次 Clay 布局定位，底部间距随窗口缩放重算。
+        // 纵向 Clay 容器按固定顺序排列五个管理器入口和底部设置入口。
         CLayVBox vbox;
-        vbox.setPadding(0, 0, 0, 0).setSpacing(spacing);
-        // 列表顶端新增真实布局项，避免遮住第一个搜索入口或它的点击区域。
-        if ( avatarFits &&
-             placement == Config::CreatorAvatarPlacement::SidebarTop )
-            vbox.addElement("CreatorAvatar",
-                            Sizing::Grow(),
-                            Sizing::Fixed(avatarSide),
-                            drawAvatar);
-        vbox.addElement("SearchButton",
+        // 页面间距来自外观配置，容器自身不再增加内边距。
+        vbox.setPadding(0, 0, 0, 0)
+            .setSpacing(std::floor(aesthetics.itemSpacing * dpiScale))
+            .addElement("SearchButton",
                         Sizing::Grow(),
                         Sizing::Fixed(btnHeight),
                         [&](Clay_BoundingBox rect, bool isHovered) {
@@ -587,13 +578,6 @@ void SideBarUI::update(UIManager* sourceManager)
                             DrawSidebarButton(
                                 ICON_MMM_COG, SideBarTab::Settings, rect);
                         });
-        // 底端头像排在设置后方，弹簧仍把两者一同推到状态栏上缘。
-        if ( avatarFits &&
-             placement == Config::CreatorAvatarPlacement::SidebarBottom )
-            vbox.addElement("CreatorAvatar",
-                            Sizing::Grow(),
-                            Sizing::Fixed(avatarSide),
-                            drawAvatar);
 
         // Clay 布局覆盖当前 ImGui 窗口完整内容区。
         ImVec2 startPos = ImGui::GetCursorScreenPos();

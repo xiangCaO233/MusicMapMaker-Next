@@ -1,4 +1,6 @@
+#include "../imgui/WorkspaceAvatar.h"
 #include "config/AppConfig.h"
+#include "config/CreatorAvatarPlacement.h"
 #include "config/EditorConfig.h"
 #include "config/EditorSettings.h"
 #include "config/skin/SkinConfig.h"
@@ -15,7 +17,8 @@ namespace MMM::UI
 {
 /// @brief 桌面工作区原有外壳，移动端使用独立策略而不执行本路径。
 /// @param sourceManager 当前工作区宿主，原生窗口仍由管理器持有。
-/// @details 本次迁移只改变布局实现的归属，不重排原有窗口提交顺序。
+/// @details 标题栏和状态栏围出桌面工作区，侧栏、头像窗与停靠宿主共享该范围。
+/// 头像作为独立窗口提交，不在工具栏的按钮布局中插入占位。
 /// 菜单和状态栏共享高度计算，固定工具栏复用原有四边布局算法。
 /// 外壳不拥有项目会话，关闭或切换布局不会改变谱面生命周期。
 /// 桌面工厂是本函数唯一的平台入口，移动目标不链接此实现。
@@ -36,7 +39,8 @@ void MainDockSpaceUI::renderDesktopWorkspace(UIManager* sourceManager)
     // 配置只在本帧借用，不引入新的配置拷贝或持久化入口。
     // 实际窗口缩放仍由统一的平台 DPI 来源决定。
 
-    const auto& editorSettings =
+    auto& app = Config::AppConfig::instance();
+    auto& editorSettings =
         Config::AppConfig::instance().getEditorConfig().settings;
     const auto& aesthetics = editorSettings.aesthetics;
 
@@ -87,23 +91,76 @@ void MainDockSpaceUI::renderDesktopWorkspace(UIManager* sourceManager)
                   toolbarLayoutWidth,
                   dpiScale);
 
+    // 在计算工作区和独立头像的几何前，统一消费用户提交的固定带方向。
+    // 菜单处理过的停靠请求在同一帧生效，DockSpace 和工具窗口采样同一方向。
+    // 只有语义确实变化才保存，调整窗口尺寸不会产生额外 I/O。
+    if ( updateToolbarFixedDockIntent(editorSettings.fixedToolWindow,
+                                      editorSettings.toolbarHorizontal,
+                                      editorSettings.toolbarDockEdge) )
+        app.save();
+    const auto edge      = toolbarDockDirection(editorSettings.toolbarDockEdge);
+    const auto placement = app.creatorAvatarPlacement();
+    // 左侧窗口由 SideBarUI 布置，主工作区只消费右上和右下两个选择。
+    using Placement           = Config::CreatorAvatarPlacement;
+    const bool  avatarAtRight = sourceManager &&
+                                !app.getAccountCreatorForUi().empty() &&
+                                (placement == Placement::ToolbarTop ||
+                                 placement == Placement::ToolbarBottom);
+    const float gap           = std::floor(aesthetics.windowGap * dpiScale);
+    // 即使主题不留窗间距，也用一个短间隔显出头像与工具栏的分离。
+    // 方形边长与图标列相当，不会因工具栏开启短标签而放大。
+    const float avatarGap  = std::max(gap, 4.0F * dpiScale);
+    const float avatarSide = std::floor(32.0F * dpiScale);
+    // 几何从标题栏底和状态栏顶之间计算，不受活动项目或画布类型影响。
+    const float railHeight =
+        viewport->WorkSize.y - menuBarHeight - statusBarHeight - 2.0F * gap;
+    // 右侧固定工具栏提供可分离的纵向带。工具栏自由停靠或移到其他边时，
+    // 另留一格在主视口右侧，让右上/右下仍对应实际方位且不盖住画布。
+    const bool splitRightToolbar =
+        editorSettings.fixedToolWindow && edge == ImGuiDir_Right;
+    // 太小的主视口不额外扣除右侧矩形，避免中间停靠区退化为无效尺寸。
+    // 非右侧固定带时只保留一列，不改浮动工具窗口的长轴或 Dock ID。
+    const bool standaloneRight =
+        avatarAtRight && !splitRightToolbar &&
+        railHeight >= 2.0F * avatarSide + avatarGap &&
+        viewport->WorkSize.x >
+            sidebarWidth + 3.0F * gap + 2.0F * (avatarSide + avatarGap);
+    // 工作区扣掉头像和内侧间距，原有最外侧间距仍由宿主统一保留。
+    const float rightAvatarInset =
+        standaloneRight ? avatarSide + avatarGap : 0.0F;
+    // 控件仍在同一 DockSpace；仅宿主矩形改变，不重建已停靠的节点。
     // 中央 DockSpace 使用扣除四周固定区域后的剩余矩形。
     renderDockingSpace(sourceManager,
                        menuBarHeight,
                        statusBarHeight,
                        sidebarWidth,
-                       toolbarLayoutWidth);
+                       rightAvatarInset);
 
     // 状态栏在 DockSpace 之后绘制，以覆盖底部边界接缝。
     renderStatusBar(sourceManager, statusBarHeight, dpiScale);
 
+    // 头像窗与侧栏同属主视口，不能影响菜单栏或状态栏的全宽。
+    if ( standaloneRight ) {
+        // 同样贴齐视口内的标题栏及状态栏。这里没有工具窗口需要消费余量。
+        ImVec2 avatarPos{ viewport->WorkPos.x + viewport->WorkSize.x - gap -
+                              avatarSide,
+                          viewport->WorkPos.y + menuBarHeight + gap };
+        // 填入右侧可用高度，底边定位由与左侧共用的计算完成。
+        ImVec2 avatarRail{ avatarSide, railHeight };
+        drawDetachedWorkspaceAvatar(*sourceManager,
+                                    avatarPos,
+                                    avatarRail,
+                                    placement == Placement::ToolbarTop,
+                                    avatarSide,
+                                    avatarGap);
+    }
+
     // 固定工具栏直接占据宿主留出的边缘矩形，不使用任何 Dock 节点。
-    // renderDockingSpace 已在移出窗口前记录实际停靠边缘，不能用旧缓存定位。
+    // 使用在标题栏绘制后统一消费的停靠边缘，不能根据已移出节点的旧坐标猜测。
+    // 四边算法仍决定固定条厚度，头像只在右侧固定条扣高度。
     if ( editorSettings.fixedToolWindow ) {
         // 非固定模式保留原有 ImGui 窗口位置，不提交固定尺寸约束。
         // 此分支只处理固定工具栏，不能改变用户保存的浮动布局。
-        const float gap  = std::floor(aesthetics.windowGap * dpiScale);
-        const auto  edge = toolbarDockDirection(editorSettings.toolbarDockEdge);
         const bool  horizontal = edge == ImGuiDir_Up || edge == ImGuiDir_Down;
         const float thickness =
             std::floor(
@@ -115,9 +172,9 @@ void MainDockSpaceUI::renderDesktopWorkspace(UIManager* sourceManager)
         const auto geometry = calculateToolbarWorkspaceGeometry(
             ImVec2(viewport->WorkPos.x + sidebarWidth + 2.0f * gap,
                    viewport->WorkPos.y + menuBarHeight + gap),
-            ImVec2(viewport->WorkSize.x - sidebarWidth - 3.0f * gap,
-                   viewport->WorkSize.y - menuBarHeight - statusBarHeight -
-                       2.0f * gap),
+            ImVec2(viewport->WorkSize.x - sidebarWidth - 3.0f * gap -
+                       rightAvatarInset,
+                   railHeight),
             true,
             edge,
             thickness,
@@ -125,8 +182,21 @@ void MainDockSpaceUI::renderDesktopWorkspace(UIManager* sourceManager)
         // 始终相对当前视口设定，主窗口缩放和 DPI 改变后仍紧贴同一条边。
         // 必须在 ToolbarView::Begin 之前提交，停靠标签宿主不再参与固定几何。
         // 非固定阶段不提交这些约束，用户拖动位置和长轴尺寸由 ImGui 保存。
-        ImGui::SetNextWindowPos(geometry.m_toolbarPos);
-        ImGui::SetNextWindowSize(geometry.m_toolbarSize);
+        auto toolbarPos  = geometry.m_toolbarPos;
+        auto toolbarSize = geometry.m_toolbarSize;
+        if ( avatarAtRight && splitRightToolbar ) {
+            // 头像和按钮使用两个独立窗口，工具栏的矩形只覆盖剩余部分。
+            // 顶部改变起点与长度，底部仅扣短工具区域，底部控件随可用长轴重排。
+            drawDetachedWorkspaceAvatar(*sourceManager,
+                                        toolbarPos,
+                                        toolbarSize,
+                                        placement == Placement::ToolbarTop,
+                                        avatarSide,
+                                        avatarGap);
+        }
+        // 在头像窗口结束后才写入这些参数，避免被前一次 Begin 消耗。
+        ImGui::SetNextWindowPos(toolbarPos);
+        ImGui::SetNextWindowSize(toolbarSize);
         // 管理器展开时左侧固定带位于它与画布之间，以本帧占位叶几何定位。
         // 占位只提供矩形，实际工具窗口仍强制移出 DockSpace 并保持独立固定。
         if ( edge == ImGuiDir_Left ) {

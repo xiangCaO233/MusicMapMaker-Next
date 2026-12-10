@@ -147,6 +147,39 @@ void drawAvatarPlacement()
     }
     // 最后一项后保留正常换行，后续资料字段仍使用卡片原左边距。
 }
+
+/// @brief 绘制两个互斥的头像形状，详情预览和独立头像窗共用此偏好。
+/// @details 形状与展示位置互相独立，即使隐藏工作区头像也可预览。
+/// 上传决定图片裁切范围，此处仅控制最终绘制所用的轮廓。
+/// @warning 每帧只测量固定标签，点击才会更新配置。
+void drawAvatarShape()
+{
+    const auto* heading = TR_CACHE("ui.creator.avatar.shape").data();
+    centerItem(ImGui::CalcTextSize(heading).x);
+    ImGui::TextUnformatted(heading);
+    const std::array labels{ TR_CACHE("ui.creator.avatar.rectangle").data(),
+                             TR_CACHE("ui.creator.avatar.circle").data() };
+    // 只在完整的一行能容下两种译文时并排。与位置按钮使用同样的选中反馈。
+    // 与位置区分别测量，形状只有两个短选项，较窄时仍可保留这一行。
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float width     = std::min(
+        available, std::max(buttonWidth(labels[0]), buttonWidth(labels[1])));
+    const float rowWidth   = 2.0F * width + ImGui::GetStyle().ItemSpacing.x;
+    const bool  horizontal = rowWidth <= available;
+    auto&       config     = Config::AppConfig::instance();
+    // 直接借用本机偏好，旧配置默认矩形，重开设置保留已保存的选项。
+    const auto circular = config.creatorAvatarCircular();
+    if ( horizontal ) centerItem(rowWidth);
+    // 固定顺序使矩形在前，单一布尔值保证两种选中外观互斥。
+    for ( bool circle : { false, true } ) {
+        if ( !horizontal ) centerItem(width);
+        if ( FeedbackSelectableButton(
+                 labels[circle], circular == circle, { width, 0.0F }) )
+            config.setCreatorAvatarCircular(circle);
+        // 用户点击只更新选中值，相同选择由配置层短路，不重复保存。
+        if ( horizontal && !circle ) ImGui::SameLine();
+    }
+}
 }  // namespace
 
 /// @brief 绘制服务器已确认的账号资料和头像操作。
@@ -195,6 +228,9 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     // 位置选择紧随上传说明；移除图片的入口属于已有头像的可选动作。
     ImGui::Spacing();
     drawAvatarPlacement();
+    // 两组操作分行，隐藏选项仍只负责头像出现在哪一处。
+    ImGui::Spacing();
+    drawAvatarShape();
     if ( profile.m_hasAvatar ) {
         // 远端状态决定能否删除，GPU 预览延迟不影响已存在图片的操作。
         centerItem(avatarButtonWidth);
