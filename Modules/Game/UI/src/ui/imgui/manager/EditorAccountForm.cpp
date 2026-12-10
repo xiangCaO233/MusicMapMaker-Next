@@ -334,17 +334,28 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh)
     const auto* alternateLabel = login
                                      ? text(zh, "注册", "Register")
                                      : text(zh, "返回登录", "Back to sign in");
-    const auto  available      = ImGui::GetContentRegionAvail().x;
-    const auto& style          = ImGui::GetStyle();
-    const auto  gap            = style.ItemSpacing.x;
-    // 主按钮获得剩余空间，次按钮至少容纳本地化标签；极窄时改为竖排。
-    // 两个按钮共享 FramePadding，高度一致并填满输入框的同一对左右边界。
-    const auto secondaryWidth = std::max(
-        ImGui::CalcTextSize(alternateLabel).x + style.FramePadding.x * 2.0F,
-        (available - gap) * 0.35F);
-    const auto primaryWidth = available - secondaryWidth - gap;
-    const bool paired = primaryWidth >= ImGui::CalcTextSize(submitLabel).x +
-                                            style.FramePadding.x * 2.0F;
+    const auto* recoveryLabel =
+        login ? TR_CACHE("ui.creator.reset.open").data() : nullptr;
+    const auto  available = ImGui::GetContentRegionAvail().x;
+    const auto& style     = ImGui::GetStyle();
+    // 登录同时提供注册和找回入口，其他页面只需要返回登录。
+    const auto secondaryCount = login ? 2 : 1;
+    // 先扣掉 SameLine 使用的实际间距，让最后一个按钮和输入框右沿对齐。
+    const auto buttonSpace = available - style.ItemSpacing.x * secondaryCount;
+    // 次按钮统一宽度，给最长译文留足空间，其余宽度给表单主操作。
+    float secondaryTextWidth = ImGui::CalcTextSize(alternateLabel).x;
+    if ( recoveryLabel )
+        secondaryTextWidth =
+            std::max(secondaryTextWidth, ImGui::CalcTextSize(recoveryLabel).x);
+    const auto padding        = style.FramePadding.x * 2.0F;
+    const auto secondaryWidth = std::max(secondaryTextWidth + padding,
+                                         buttonSpace * (login ? 0.23F : 0.35F));
+    const auto primaryWidth   = buttonSpace - secondaryWidth * secondaryCount;
+    // 无法在同一行完整显示各按钮时改为等宽竖排，沿用同一套控件高度和间距。
+    const bool inlineActions =
+        primaryWidth >= ImGui::CalcTextSize(submitLabel).x + padding;
+    const ImVec2 secondarySize{ inlineActions ? secondaryWidth : available,
+                                0.0F };
     // 禁用状态只包住提交按钮，表单不完整时仍能在登录和注册间切换。
     ImGui::BeginDisabled(!ready);
     // 提交按钮采用皮肤中的强调色，次操作继续使用普通按钮背景。
@@ -355,25 +366,27 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh)
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                           style.Colors[ImGuiCol_HeaderActive]);
     const bool pressed = FeedbackButton(
-        submitLabel, { paired ? primaryWidth : available, 0.0F });
+        submitLabel, { inlineActions ? primaryWidth : available, 0.0F });
     ImGui::PopStyleColor(3);
     // 重发验证码与提交同时出现时只保留重发，不使用已失效的旧挑战。
     if ( ready && (pressed || enter) && action == Action::None )
         action = login ? Action::Login : Action::Verify;
     ImGui::EndDisabled();
-    if ( paired ) ImGui::SameLine();
+    if ( inlineActions ) ImGui::SameLine();
     // 页面切换优先于本帧的提交意图，切换后调用方清除旧错误和挑战。
-    // 两项操作尺寸不随校验状态变化，输入结束后按钮不会横向移动。
-    if ( FeedbackButton(alternateLabel,
-                        { paired ? secondaryWidth : available, 0.0F }) ) {
+    // 次按钮和主按钮使用同一高度，禁用主操作不会压缩其它按钮。
+    if ( FeedbackButton(alternateLabel, secondarySize) ) {
         openPage(login ? Page::Register : Page::Login);
         action = Action::ChangedPage;
     }
-    // 忘记凭据时可以直接找回，无需先尝试一次注定失败的登录。
-    if ( login &&
-         FeedbackSmallButton(TR_CACHE("ui.creator.reset.open").data()) ) {
-        openPage(Page::ResetPassword);
-        action = Action::ChangedPage;
+    // 找回入口仍只切换表单页面。验证码的一次性请求由进入该页面后的显式操作发出。
+    // 两个次操作走相同按钮入口，在窄栏下也保留正常的垂直内边距。
+    if ( recoveryLabel ) {
+        if ( inlineActions ) ImGui::SameLine();
+        if ( FeedbackButton(recoveryLabel, secondarySize) ) {
+            openPage(Page::ResetPassword);
+            action = Action::ChangedPage;
+        }
     }
     ImGui::PopID();
     return action;
