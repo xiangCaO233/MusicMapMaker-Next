@@ -137,12 +137,11 @@ EditorAccountForm::Action EditorAccountForm::draw(
 {
     const auto  available = ImGui::GetContentRegionAvail().x;
     const float inset     = std::min(SETTINGS_INSET, available * 0.125F);
-    const float width =
-        std::min(ImGui::GetFontSize() * 31.0F, available - inset * 2.0F);
+    const float width     = available - inset * 2.0F;
     // 停靠区域可能正缩到零宽。此时不创建退化容器，也不消耗表单动作。
     if ( width < 1.0F ) return Action::None;
 
-    // 卡片与其他设置页从同一个内容起点向内缩进，不再按宽屏的剩余空间居中。
+    // 卡片铺满设置内容区，只在两侧预留与其他设置页一致的边距。
     // 登录和注册都沿用这一起点，注册面板增高仍交给外层设置页滚动。
     const auto origin = ImGui::GetCursorPos();
     ImGui::SetCursorPos({ origin.x + inset, origin.y + SETTINGS_INSET });
