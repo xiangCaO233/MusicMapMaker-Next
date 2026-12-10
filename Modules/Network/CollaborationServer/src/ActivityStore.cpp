@@ -739,6 +739,63 @@ std::string_view ActivityStore::loginWithPassword(
     return "";
 }
 
+/// @brief 仅查找账户名，避免为密码检查读取头像等大字段。
+/// @param user 已通过会话校验的账户主键。
+/// @return 查询失败或已无此账户时返回空名称。
+std::string ActivityStore::accountName(std::int64_t user) const
+{
+    // 从主键索引取名称，统一登录与变更密码的限额身份。
+    Statement row(m_db.get(), "SELECT username FROM account WHERE id=?");
+    if ( !row.bind(user) || row.step() != SQLITE_ROW ) return {};
+    return std::string(row.string(0));
+}
+
+/// @brief 使用当前密码证明身份后更新已有账户。
+/// @param user 会话认证得到的账户主键，不接受表单中的账户标识。
+/// @param current 当前密码，已通过协议的长度和格式预检。
+/// @param replacement 新密码，必须符合与注册相同的输入规则。
+/// @return 成功返回空视图；失败时保持原密码、会话和挑战。
+std::string_view ActivityStore::changePassword(std::int64_t     user,
+                                               std::string_view current,
+                                               std::string_view replacement)
+{
+    auto*       db = m_db.get();
+    std::string stored;
+    {
+        // 读语句在派生前释放，不让耗时的密码验证持有 SQLite 快照。
+        Statement row(db, "SELECT password_hash FROM account WHERE id=?");
+        if ( !row.bind(user) || row.step() != SQLITE_ROW )
+            return "storage_error";
+        stored = row.string(0);
+    }
+    // 无密码的旧账户只能走邮箱找回，不能以空密码通过旧密码验证。
+    if ( !matchesPassword(current, stored) ) return "invalid_current_password";
+    // 验证通过后生成新盐和摘要，数据库始终只接收派生后的记录。
+    const auto updated = hashPassword(replacement);
+    if ( updated.empty() ) return "service_unavailable";
+
+    Transaction txn(db);
+    // 比对已验证的摘要，避免在派生期间发生的密码变化被旧请求覆盖。
+    // 查不到匹配行时守卫回滚，不撤销别的进程随后建立的会话。
+    if ( !txn || !write(db,
+                        "UPDATE account SET password_hash=? "
+                        "WHERE id=? AND password_hash=?",
+                        updated,
+                        user,
+                        stored) )
+        return "storage_error";
+    if ( sqlite3_changes(db) != 1 ) return "invalid_current_password";
+    // 已发的找回码和各设备令牌一起失效，避免重置后的旧凭据仍可使用。
+    // 两个清理操作和写入摘要必须一次提交，保留其他账户和统计表。
+    const bool revoked =
+        write(db, "DELETE FROM session WHERE account_id=?", user) &&
+        write(db,
+              "DELETE FROM challenge WHERE password_reset=1 AND "
+              "email=(SELECT email FROM account WHERE id=?)",
+              user);
+    return revoked && txn.commit() ? "" : "storage_error";
+}
+
 /// @details 客户端只能提交会话凭据；服务器从会话取实际统计归属。
 /// @param digest 客户端会话凭据的摘要。
 /// @param now 服务端 UTC 秒，用于拒绝到期会话。

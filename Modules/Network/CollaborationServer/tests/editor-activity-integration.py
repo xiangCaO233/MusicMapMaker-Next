@@ -612,6 +612,54 @@ def run_password_recovery(service):
 
 
 
+def run_password_change(service):
+    """验证已登录修改的密码、两台设备会话失效和其他账号隔离。"""
+    # 使用专门注册的账户，避免密码尝试额度和其他用例交叉影响。
+    username, address = "change_writer", "change@example.test"
+    # 简单的四位密码是有效输入，长度策略与注册一致。
+    old, replacement = "5641", "2197"
+    signup = service.request("register", username=username, email=address)
+    # 此处沿用上一个用例启动的 SMTP 夹具，旧密码方式期间无需验证码。
+    code = service.mailbox.code("密码恢复夹具")
+    first = service.request("verify", challenge=signup["challenge"],
+                            code=code, password=old)["token"]
+    # 第二个令牌模拟另一台设备，验证需撤销整个账户而非当前令牌。
+    second = service.request("login", username=username, password=old)["token"]
+    other = service.request("login", username="writer_1", password="1111")["token"]
+    # 旧密码不能在无令牌的入口直接修改账户。
+    assert service.request("change_password", currentPassword=old,
+                           password=replacement)["error"] == "unauthorized"
+    # 错误旧密码保持新旧摘要及会话不变，随后继续使用原令牌。
+    assert service.request("change_password", token=first, currentPassword="0000",
+                           password=replacement)["error"] == "invalid_current_password"
+    assert service.request("profile", token=first)["username"] == username
+    assert service.request("change_password", token=first, currentPassword=old,
+                           password="123")["error"] == "invalid_password"
+
+    # 旧密码方式完成后，此前尚未过期的找回邮件也不能再次兑换。
+    # 手动推进夹具数据库中的发信时间，不依赖分钟级等待。
+    with sqlite3.connect(service.root / "accounts.sqlite3") as database:
+        database.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+    recovery = service.request("reset_password", email=address)["challenge"]
+    recovery_code = service.mailbox.code("密码恢复夹具")
+    # 请求携带的用户名不能覆盖令牌绑定的身份。另一账号的会话继续有效。
+    changed = service.request("change_password", token=first, currentPassword=old,
+                              password=replacement, username="writer_1")
+    # 应答只确认结果，仍需走普通登录才可获得新的会话凭据。
+    assert changed == {"version": 1, "passwordReset": True, "username": username}
+    assert service.request("verify_password_reset", challenge=recovery, code=recovery_code,
+                           password="4971")["error"] == "invalid_code"
+    # 旧客户端用任一设备会话重新请求资料都应被拒绝。
+    for token in (first, second):
+        assert service.request("profile", token=token)["error"] == "unauthorized"
+    # 同时确认其他账号的作用域，防止误把所有在线会话一并清空。
+    assert service.request("profile", token=other)["username"] == "writer_1"
+    assert service.request("login", username=username, password=old)["error"] == "invalid_credentials"
+    # 只有新密码可用，且能取得原账号的资料。
+    fresh = service.request("login", username=username, password=replacement)["token"]
+    assert service.request("profile", token=fresh)["username"] == username
+
+
 def run_offline_creation(service):
     """模拟远端已有统计，验证补传以实际时间并集更新本周和历史总量。"""
     token = service.request("login", username="recovery_writer", password="4321")["token"]
@@ -680,6 +728,7 @@ def main():
                 run(service)
                 run_passwords(service)
                 run_password_recovery(service)
+                run_password_change(service)
                 run_offline_creation(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。

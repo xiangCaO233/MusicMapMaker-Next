@@ -632,6 +632,29 @@ private:
                               : error(result);
     }
 
+    /// @brief 为已认证会话验证旧密码，成功时仅确认更新，不签发新会话。
+    /// @param input 携带当前密码和新密码，不接收客户端指定的用户名。
+    /// @param user 从当前有效令牌解析的账号主键。
+    /// @param now 用于与普通密码登录共享账户和全局尝试额度。
+    nlohmann::json changePassword(const nlohmann::json& input,
+                                  std::int64_t user, std::int64_t now)
+    {
+        // 无效输入在派生与计数前短路，保留可重试的当前会话。
+        const auto replacement = field(input, "password");
+        if ( !validPassword(replacement) ) return error("invalid_password");
+        const auto current = field(input, "currentPassword");
+        if ( !validPassword(current) ) return error("invalid_current_password");
+        const auto username = m_store.accountName(user);
+        if ( username.empty() ) return error("storage_error");
+        // 账号名由会话导出，多个令牌也只能消耗同一个密码尝试额度。
+        if ( !allowPasswordAttempt(username, now) )
+            return error("login_rate_limited");
+        // 复用邮箱重置的成功响应，已撤销的令牌不会被重新发到客户端。
+        const auto result = m_store.changePassword(user, current, replacement);
+        if ( !result.empty() ) return error(result);
+        return { { "passwordReset", true }, { "username", username } };
+    }
+
     /// @brief 读取账户资料或续读同一快照的头像页。
     /// @param input 账号业务帧；续读要求明确的偏移和之前页的摘要。
     /// @param user 已认证会话解析出的实际账户，不能从消息提供其它账户。
@@ -880,6 +903,9 @@ private:
         const auto tokenDigest = digest(token);
         const auto user        = m_store.sessionUser(tokenDigest, now);
         if ( !user ) return error("unauthorized");
+        // 旧密码只允许修改当前已登录账号，邮件找回保留独立入口。
+        if ( action == "change_password" )
+            return changePassword(input, *user, now);
         // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
         if ( action == "set_avatar" )
             return setAvatar(input, frame, *user, tokenDigest, now);

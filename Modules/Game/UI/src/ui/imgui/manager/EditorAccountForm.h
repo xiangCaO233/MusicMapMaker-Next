@@ -21,15 +21,15 @@ struct EditorAccountProfileView {
 class EditorAccountForm
 {
 public:
-    /// @brief 未登录账号页的可见流程，清除会话后回到 Login。
-    enum class Page { Login, Register, ResetPassword };
+    /// @brief 凭据表单的流程，已登录时 Login 对应账号详情。
+    enum class Page { Login, Register, ResetPassword, ChangePassword };
     /// @brief 一帧内可提交的单一用户意图。
     enum class Action {
         None,          ///< 继续绘制，无需修改会话。
         ChangedPage,   ///< 释放上一页在调用方保存的验证码挑战和错误。
         RequestCode,   ///< 依据当前页面提交注册或密码重置的发码请求。
         Login,         ///< 使用创作者名称和密码提交登录。
-        Verify,        ///< 使用已发的验证码和新密码提交当前流程。
+        Verify,        ///< 使用验证码或旧密码提交当前流程。
         ChooseAvatar,  ///< 请求打开文件选择器，确认后才上传。
         RemoveAvatar,  ///< 请求删除服务端保存的头像。
         Logout         ///< 清除会话并恢复本地 Creator。
@@ -58,11 +58,18 @@ public:
     [[nodiscard]] const char* code() const;
     /// @brief 借用密码字节，只用于派发一次认证请求。
     [[nodiscard]] const char* password() const;
+    /// @brief 借用当前密码，只用于已登录的改密请求。
+    [[nodiscard]] const char* currentPassword() const;
 
 private:
-    /// @brief 绘制三种未登录状态共用的输入，修改发码身份使验证码失效。
+    /// @brief 绘制资料与头像操作，打开密码重置时锁定绑定邮箱。
+    /// @warning 设置页每帧绘制，只使用已有纹理并返回用户操作。
+    [[nodiscard]] Action drawProfile(bool                     chinese,
+                                     EditorAccountProfileView profile,
+                                     EditorAccountAvatar&     avatar);
+    /// @brief 绘制凭据输入，已登录重置时邮箱只读，取消后返回详情。
     /// @warning 每帧只处理表单状态，无阻塞任务。
-    [[nodiscard]] Action drawCredentials(bool chinese);
+    [[nodiscard]] Action drawCredentials(bool chinese, bool signedIn);
     /// @brief 切换页面后清除邮箱、验证码和密码，只保留创作者名称。
     void openPage(Page page);
 
@@ -74,7 +81,9 @@ private:
     std::array<char, 7> m_code{};
     /// @brief 密码最多 256 个 UTF-8 字节，切换页面时清空。
     std::array<char, 257> m_password{};
-    /// @brief 密码找回时的确认输入，仅在本地比较，独立于上传的密码字段。
+    /// @brief 旧密码与新密码分开保存，仅用于已登录的改密。
+    std::array<char, 257> m_currentPassword{};
+    /// @brief 注册或重置时的确认输入，仅在本地比较。
     std::array<char, 257> m_passwordConfirmation{};
     /// @brief 界面启动时只显示用户名和密码。
     Page m_page = Page::Login;

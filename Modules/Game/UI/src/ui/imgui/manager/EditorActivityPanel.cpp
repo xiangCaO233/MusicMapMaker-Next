@@ -257,6 +257,9 @@ const char* errorText(std::string_view error, bool chinese)
     if ( error == "invalid_credentials" )
         return chinese ? "创作者名称或密码不正确。"
                        : "Incorrect creator name or password.";
+    // 保持登录和改密错误文案独立，后者始终对应当前会话的账号。
+    if ( error == "invalid_current_password" )
+        return TR_CACHE("ui.creator.reset.invalid_current_password").data();
     if ( error == "login_rate_limited" )
         return chinese ? "登录尝试过多，请稍后重试。"
                        : "Too many attempts. Please try again later.";
@@ -364,8 +367,8 @@ public:
 
     /// @brief 清除凭据及其未发送的本地队列，避免跨账户归属。
     /// @note
-    /// 在用户退出或服务端明确返回未授权后调用，两者都应要求重新同意采样。
-    /// @param keepActivityOwner 令牌过期传入真，继续为原账号归档本机操作。
+    /// 用户退出、密码重置或服务端拒绝会话后调用，后续需要重新登录。
+    /// @param keepActivityOwner 会话失效时传入真，继续为原账号归档本机操作。
     /// @details 显式退出会将新操作变匿名，原先绑定的批次仍隔离于其它账号。
     void clearSession(bool keepActivityOwner = false)
     {
@@ -437,6 +440,8 @@ public:
                 m_error = "invalid_response";
                 break;
             }
+            // 已登录重置会撤销包括本机在内的全部令牌，保留原账号的离线批次。
+            if ( !m_token.empty() ) clearSession(true);
             m_form.reset(username);
             m_challenge.clear();
             m_passwordResetCompleted = true;
@@ -560,7 +565,11 @@ public:
                                     std::max(0.0, now - m_reportAt));
         // 文件任务不共用邮件、头像与认证槽，任一网络请求超时仍可在本机保存。
         m_outbox.tick(now, latestEnd);
-        if ( m_job.valid() || m_token.empty() ) return;
+        // 两种改密表单都优先使用网络请求槽，本机统计仍在上方落盘。
+        // 退出表单后沿用原调度点，不跳过已经持久化的区间。
+        if ( m_job.valid() || m_token.empty() ||
+             m_form.page() != EditorAccountForm::Page::Login )
+            return;
         // 头像仍是显式操作，优先取得网络槽，避免后台补传影响用户交互。
         if ( !m_avatarPath.empty() ) {
             uploadSelectedAvatar();
@@ -616,10 +625,12 @@ public:
     /// 新账号不用先创建未验证身份，挑战由服务端绑定到当前用户名和邮箱。
     void sendChallenge()
     {
-        // 有待兑换的挑战时重发不能改变认证目的地；切换页面后可以重新选择。
-        // 登录、注册和找回页面互换时会丢弃前一个挑战。
-        // 同页发送的新请求保留已选地址，不把挑战传给中途更改的服务器。
-        if ( m_challenge.empty() && !prepareAccountRequest() ) return;
+        // 已登录时始终使用当前会话的服务器。未登录时一旦收到挑战，重发也保持
+        // 原地址，避免将会话或验证码发送到设置中途改选的服务器。
+        if ( m_token.empty() && m_challenge.empty() &&
+             !prepareAccountRequest() )
+            return;
+        m_error.clear();
         if ( m_form.page() == EditorAccountForm::Page::ResetPassword ) {
             send(Operation::Challenge,
                  { { "type", "reset_password" }, { "email", m_form.email() } });
@@ -752,10 +763,19 @@ public:
             break;
         case Action::Verify: {
             // 确认密码不离开表单；只有经过本地比对的第一个输入进入请求。
-            // 两种用途分别兑换。重置成功后回到登录表单，不取得账户会话。
+            // 旧密码方式借当前令牌定位账号，不使用邮箱挑战。
+            m_error.clear();
+            if ( m_form.page() == EditorAccountForm::Page::ChangePassword ) {
+                // 两个密码只送给当前会话服务器，确认输入不会写入 JSON。
+                send(Operation::PasswordReset,
+                     { { "type", "change_password" },
+                       { "currentPassword", m_form.currentPassword() },
+                       { "password", m_form.password() } });
+                break;
+            }
+            // 邮件挑战按用途分别兑换。重置成功后回到登录页，不取得新会话。
             const bool recovering =
                 m_form.page() == EditorAccountForm::Page::ResetPassword;
-            m_error.clear();
             send(
                 recovering ? Operation::PasswordReset : Operation::Authenticate,
                 { { "type", recovering ? "verify_password_reset" : "verify" },

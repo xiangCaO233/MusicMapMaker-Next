@@ -67,57 +67,131 @@ void drawHeading(const char* title)
     ImGui::Spacing();
 }
 
+/// @brief 在卡片当前行水平居中，保留皮肤提供的左右内边距。
+/// @param width 控件实际占位宽度，按钮包含皮肤内边距。
+/// @details 每帧以这一行的起点重新定位，随停靠区域宽度变化。
+/// @warning 每帧仅调整当前绘制游标，宽控件留给调用方约束或换行。
+void centerItem(float width)
+{
+    ImGui::SetCursorPosX(
+        ImGui::GetCursorPosX() +
+        std::max(0.0F, (ImGui::GetContentRegionAvail().x - width) * 0.5F));
+}
+
+/// @brief 计算包含皮肤水平内边距的按钮自然宽度。
+/// @param label 按钮实际使用的译文，使用活动字体测量。
+/// @warning 每帧只测量已本地化的短标签。
+float buttonWidth(const char* label)
+{
+    return ImGui::CalcTextSize(label).x +
+           ImGui::GetStyle().FramePadding.x * 2.0F;
+}
+}  // namespace
+
 /// @brief 绘制服务器已确认的账号资料和头像操作。
 /// @details 此区域不保存认证凭据；在资料请求期间允许使用已知创作者名称绘制。
+/// 媒体控件和账户操作分组，不在单个头像资源上附加会话动作。
 /// @param zh 是否显示简体中文。
 /// @param profile 当前会话的资料视图；头像状态由服务端成功响应确认。
 /// @param avatar 仅借用已经准备好的头像预览资源。
-/// @return 本帧唯一的媒体或会话操作，没有按钮激活时返回 None。
+/// @return 本帧唯一的资料、页面或会话操作，没有按钮激活时返回 None。
 /// @warning 设置页热路径，使用已有纹理和字符串视图，点击才返回操作。
-EditorAccountForm::Action drawProfile(bool zh, EditorAccountProfileView profile,
-                                      EditorAccountAvatar& avatar)
+EditorAccountForm::Action EditorAccountForm::drawProfile(
+    bool zh, EditorAccountProfileView profile, EditorAccountAvatar& avatar)
 {
-    using Action = EditorAccountForm::Action;
     drawHeading(TR_CACHE("ui.creator.account").data());
-    // 头像尺寸取当前字体行高的倍数，使放大皮肤和窄屏保留同样的相对密度。
-    avatar.draw(ImGui::GetFrameHeightWithSpacing() * 3.0F);
-    ImGui::SameLine();
-    // 创作者名称和邮箱用 TextUnformatted，避免将用户提供的百分号解释为格式串。
-    ImGui::BeginGroup();
-    // 资料列只占头像右侧的剩余空间，长用户名和邮箱在窄设置页也能完整阅读。
-    ImGui::PushTextWrapPos();
-    ImGui::TextUnformatted(profile.m_name.data(),
-                           profile.m_name.data() + profile.m_name.size());
-    // 首次恢复会话时，待资料回包前不绘制占位邮箱，避免与已验证邮箱混淆。
-    if ( !profile.m_email.empty() )
-        ImGui::TextUnformatted(profile.m_email.data(),
-                               profile.m_email.data() + profile.m_email.size());
-    ImGui::PopTextWrapPos();
-    ImGui::EndGroup();
+    // 头像、操作与约束分别居中，资料字段的长度不会改变头像的位置。
+    // 占位图和实际图像使用同一边长，收到头像后不会移动周围的资料。
+    const auto width = ImGui::GetContentRegionAvail().x;
+    // 边长跟随字体行高，但不能比窄栏中实际剩余的空间更宽。
+    const auto side =
+        std::min(width, ImGui::GetFrameHeightWithSpacing() * 3.0F);
+    centerItem(side);
+    avatar.draw(side);
     ImGui::Spacing();
-    // 头像可直接替换；服务端尚无头像时不显示无效的移除按钮。
+
+    const auto* upload = text(zh, "上传头像", "Upload avatar");
+    const auto* remove = text(zh, "移除头像", "Remove avatar");
+    // 取两种操作中较长的译文，保持上传和移除按钮宽度一致。
+    const auto avatarButtonWidth =
+        std::min(width, std::max(buttonWidth(upload), buttonWidth(remove)));
+    centerItem(avatarButtonWidth);
     auto action = Action::None;
-    if ( FeedbackButton(text(zh, "上传头像", "Upload avatar")) )
+    if ( FeedbackButton(upload, { avatarButtonWidth, 0.0F }) )
         action = Action::ChooseAvatar;
-    // 远端状态决定能否删除，GPU 预览延迟不影响已存在图片的操作。
+    // 在选择文件前显示源格式和尺寸规则，避免上传失败后才告知限制。
+    const auto* hint = text(
+        zh, "PNG 或 JPEG，最大 2048 × 2048", "PNG or JPEG, up to 2048 × 2048");
+    // 先按卡片宽度测量换行后的文本块，缩窄时仍将可见说明块居中。
+    const auto hintWidth =
+        std::min(width, ImGui::CalcTextSize(hint, nullptr, false, width).x);
+    centerItem(hintWidth);
+    // 居中后从当前游标推回卡片右沿，说明不会形成横向滚动。
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width -
+                           (width - hintWidth) * 0.5F);
+    ImGui::TextDisabled("%s", hint);
+    ImGui::PopTextWrapPos();
     if ( profile.m_hasAvatar ) {
-        ImGui::SameLine();
-        if ( FeedbackButton(text(zh, "移除头像", "Remove avatar")) )
+        // 远端状态决定能否删除，GPU 预览延迟不影响已存在图片的操作。
+        centerItem(avatarButtonWidth);
+        if ( FeedbackButton(remove, { avatarButtonWidth, 0.0F }) )
             action = Action::RemoveAvatar;
     }
-    // 在选择文件前显示源格式和尺寸规则，避免上传失败后才告知限制。
-    // 显示的是原图限制，头像在保存和预览时使用统一的方形布局。
-    ImGui::TextDisabled("%s",
-                        text(zh,
-                             "PNG 或 JPEG，最大 2048 × 2048",
-                             "PNG or JPEG, up to 2048 × 2048"));
     ImGui::Spacing();
-    // 退出放到单独一行，避免与更新头像并列时误触会话操作。
-    if ( FeedbackButton(text(zh, "退出登录", "Sign out")) )
-        action = Action::Logout;
+    // 分隔线仅划分头像区和资料区，保持原主题的颜色与厚度。
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // 两项资料使用同一个左起点，按原文换行，避免把账号字符解释成格式串。
+    ImGui::PushTextWrapPos();
+    // 标签和值分两行，给国际化文本以及长用户名留下完整的行宽。
+    ImGui::TextDisabled("%s", TR_CACHE("ui.creator.profile.name").data());
+    ImGui::TextUnformatted(profile.m_name.data(),
+                           profile.m_name.data() + profile.m_name.size());
+    // 资料回包前还没有已确认的邮箱，等待回包再显示和开放发码。
+    if ( !profile.m_email.empty() ) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", TR_CACHE("ui.creator.profile.email").data());
+        ImGui::TextUnformatted(profile.m_email.data(),
+                               profile.m_email.data() + profile.m_email.size());
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+
+    const auto* resetLabel  = TR_CACHE("ui.creator.reset.via_email").data();
+    const auto* changeLabel = TR_CACHE("ui.creator.reset.via_password").data();
+    const auto* logoutLabel = text(zh, "退出登录", "Sign out");
+    // 三个动作共享最大自然宽度，避免不同语言造成按钮宽窄不齐。
+    const auto   accountButtonWidth = std::max({ buttonWidth(resetLabel),
+                                                 buttonWidth(changeLabel),
+                                                 buttonWidth(logoutLabel) });
+    const ImVec2 buttonSize{ std::min(width, accountButtonWidth), 0.0F };
+    // 按一整行的宽度统一选择并列或竖排，避免第三个动作单独掉到下一行。
+    const bool inlineActions =
+        accountButtonWidth * 3.0F + ImGui::GetStyle().ItemSpacing.x * 2.0F <=
+        width;
+    // 资料尚未确认时不允许以空邮箱发码，旧密码入口仍可用。
+    ImGui::BeginDisabled(profile.m_email.empty() ||
+                         profile.m_email.size() >= m_email.size());
+    if ( FeedbackButton(resetLabel, buttonSize) ) {
+        // 只在进入页面时复制服务端确认的地址，随后使用只读输入框。
+        // 按钮只切换表单，验证码必须由该表单上的发送按钮主动触发。
+        openPage(Page::ResetPassword);
+        std::ranges::copy(profile.m_email, m_email.begin());
+        action = Action::ChangedPage;
+    }
+    ImGui::EndDisabled();
+    if ( inlineActions ) ImGui::SameLine();
+    // 旧密码方式只依赖当前会话，资料还在加载邮箱时也可进入。
+    if ( FeedbackButton(changeLabel, buttonSize) ) {
+        openPage(Page::ChangePassword);
+        action = Action::ChangedPage;
+    }
+    if ( inlineActions ) ImGui::SameLine();
+    // 会话撤销和未上传统计的归属由控制器处理。
+    if ( FeedbackButton(logoutLabel, buttonSize) ) action = Action::Logout;
     return action;
 }
-}  // namespace
 
 /// @brief 绘制设置页所需的登录表单或已验证资料。
 /// @details 通过稳定的外层 ID，避免账号设置控件与独立统计窗口中的按钮共享状态。
@@ -125,7 +199,7 @@ EditorAccountForm::Action drawProfile(bool zh, EditorAccountProfileView profile,
 /// 无账号时仍复用原有表单状态，重新排版不会清除用户已输入的字段。
 /// @param zh 当前界面是否使用简体中文。
 /// @param busy 存在尚未完成的请求或文件选择时，拒绝其他会话动作。
-/// @param profile 已验证资料视图；名称非空时不展示凭据输入。
+/// @param profile 已验证资料视图；名称非空时默认展示资料。
 /// @param avatar 与 profile 属于同一会话的已有预览。
 /// @param status 当前请求的本地化状态；没有提示时不占用高度。
 /// @return 一个同步动作；调用者在提交后台工作前复制借用的表单字段。
@@ -138,6 +212,7 @@ EditorAccountForm::Action EditorAccountForm::draw(
     const float inset     = std::min(SETTINGS_INSET, available * 0.125F);
     const float width     = available - inset * 2.0F;
     // 停靠区域可能正缩到零宽。此时不创建退化容器，也不消耗表单动作。
+    // 宽度不足时也不会修改页面，展开后仍继续之前的输入。
     if ( width < 1.0F ) return Action::None;
 
     // 卡片铺满设置内容区，只在两侧预留与其他设置页一致的边距。
@@ -170,8 +245,11 @@ EditorAccountForm::Action EditorAccountForm::draw(
                  ImGuiWindowFlags_NoScrollWithMouse) ) {
         // 一个任务槽使回包始终属于当前可见表单，等待期间统一禁用账号动作。
         ImGui::BeginDisabled(busy);
-        action = profile.m_name.empty() ? drawCredentials(zh)
-                                        : drawProfile(zh, profile, avatar);
+        // 改密页面仍沿用已登录的资料。只有重置完成才更新会话视图。
+        const bool signedIn = !profile.m_name.empty();
+        action              = signedIn && m_page == Page::Login
+                                  ? drawProfile(zh, profile, avatar)
+                                  : drawCredentials(zh, signedIn);
         ImGui::EndDisabled();
         if ( status ) {
             // 状态与表单同宽；不中断热区和 Tab 键顺序，网络状态也不会变成控件。
@@ -189,28 +267,44 @@ EditorAccountForm::Action EditorAccountForm::draw(
     return busy ? Action::None : action;
 }
 
-/// @brief 绘制未认证凭据，并将有效的单次提交转换成后台意图。
+/// @brief 绘制凭据或密码重置，并将有效的单次提交转换成后台意图。
 /// @details 注册与密码找回共用邮箱及验证码字段，只有注册需要填写创作者名称。
 /// 发码和兑换的用途由调用方读取当前页面决定；密码登录不依赖发码状态。
+/// 已登录修改读取旧密码，注册和两种重置方式都必须确认新密码。
+/// 非登录页面之间不共享 ImGui 编辑状态，返回时表单不会带回密码。
 /// @param zh 当前界面是否使用简体中文。
+/// @param signedIn 当前是否持有已登录会话，决定绑定邮箱和返回按钮的行为。
 /// @return 本帧选择的操作；收到动作前，编辑字段不触发网络请求。
 /// @warning 设置页每帧绘制，仅更新调用线程独占的有限表单缓冲。
-EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh)
+EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh,
+                                                             bool signedIn)
 {
     const bool login      = m_page == Page::Login;
     const bool recovering = m_page == Page::ResetPassword;
+    const bool changing   = m_page == Page::ChangePassword;
+    const bool needsEmail = !login && !changing;
+    // 发码控件与提交条件共用 needsEmail，旧密码页不会受验证码缓存影响。
     // 每套表单有独立 ImGui 输入状态，切换后不沿用上一页选区或活动输入控件。
     // 输入框仍使用原字段标识，调整尺寸不改变键盘导航或掩码行为。
     ImGui::PushID(static_cast<int>(m_page));
     // 账户状态的标题与字段都从目录读取，设置页和自定义语言可统一身份用语。
-    drawHeading(login ? TR_CACHE("ui.creator.login").data()
-                      : (recovering ? TR_CACHE("ui.creator.reset.title").data()
-                                    : TR_CACHE("ui.creator.register").data()));
+    auto title =
+        login ? TR_CACHE("ui.creator.login") : TR_CACHE("ui.creator.register");
+    // 已登录入口已经由资料页选定方式，两个表单使用同一个重置标题。
+    if ( signedIn )
+        title = TR_CACHE("ui.creator.reset.submit");
+    else if ( recovering )
+        title = TR_CACHE("ui.creator.reset.title");
+    drawHeading(title.data());
     // 找回页保留邮箱作为唯一身份输入，账号名由验证后的响应安全预填。
     // 返回登录仍在原设置卡片里，不打开第二个弹窗或改变工作区焦点。
     if ( recovering ) {
-        ImGui::TextWrapped("%s", TR_CACHE("ui.creator.reset.hint").data());
-    } else {
+        // 已登录提示写明重置后会失去当前会话，取消仍能回到原资料。
+        ImGui::TextWrapped("%s",
+                           signedIn
+                               ? TR_CACHE("ui.creator.reset.bound_hint").data()
+                               : TR_CACHE("ui.creator.reset.hint").data());
+    } else if ( !changing ) {
         ImGui::TextUnformatted(TR_CACHE("ui.creator.name").data());
         ImGui::SetNextItemWidth(-1.0F);
         // 注册挑战绑定发送时的账号。恢复入口只需要原邮箱，不要求知道原名称。
@@ -222,37 +316,40 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh)
 
     auto action = Action::None;
     // 已有密码的账号只凭创作者名称和密码登录，避免把邮箱作为常规登录条件。
-    if ( !login ) {
-        ImGui::TextUnformatted(text(zh, "邮箱", "Email"));
+    if ( needsEmail ) {
+        ImGui::TextUnformatted(signedIn
+                                   ? TR_CACHE("ui.creator.profile.email").data()
+                                   : text(zh, "邮箱", "Email"));
         const auto* button = text(zh, "发送验证码", "Send code");
         const auto& style  = ImGui::GetStyle();
         // 在内容区足够时，邮箱输入框和发码按钮共享行。宽度计算包含皮肤留白，
         // 窄栏下若邮箱只剩几个像素，则把按钮移到下一行的右边。
         // 按钮自身也不超出可用宽度，避免英文长标签撑开外层设置窗口。
         const auto availableWidth = ImGui::GetContentRegionAvail().x;
-        const auto buttonWidth    = std::min(
-            availableWidth,
-            ImGui::CalcTextSize(button).x + style.FramePadding.x * 2.0F);
+        const auto sendWidth = std::min(availableWidth, buttonWidth(button));
         const auto fieldWidth =
-            availableWidth - buttonWidth - style.ItemSpacing.x;
+            availableWidth - sendWidth - style.ItemSpacing.x;
         const bool sideBySide = fieldWidth >= ImGui::GetFrameHeight() * 3.0F;
         ImGui::SetNextItemWidth(sideBySide ? fieldWidth : -1.0F);
         // 改变收件地址禁用兑换，即使上次请求成功也不沿用旧身份。
         // 改邮箱即切换收件人，先让原挑战失效，再允许新的发码操作。
-        if ( ImGui::InputText("##Email", m_email.data(), m_email.size()) )
+        // 从资料页进入时允许复制绑定地址，但不能把验证码发到别处。
+        const auto emailFlags = signedIn ? ImGuiInputTextFlags_ReadOnly : 0;
+        if ( ImGui::InputText(
+                 "##Email", m_email.data(), m_email.size(), emailFlags) )
             noteCodeSent(false);
         if ( sideBySide ) {
             ImGui::SameLine();
         } else {
             // 下移仍靠右对齐，保持按钮与邮箱字段的关联并避免横向滚动。
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                                 std::max(0.0F, availableWidth - buttonWidth));
+                                 std::max(0.0F, availableWidth - sendWidth));
         }
         // 邮箱格式由服务端校验；此处只挡住没有输入的无效请求。
         ImGui::BeginDisabled(m_email.front() == '\0' ||
                              (!recovering && m_username.front() == '\0'));
         // 成功重发才替换短码；触发服务端冷却时允许继续使用先前的验证码。
-        if ( FeedbackButton(button, { buttonWidth, 0.0F }) )
+        if ( FeedbackButton(button, { sendWidth, 0.0F }) )
             action = Action::RequestCode;
         ImGui::EndDisabled();
         ImGui::Spacing();
@@ -280,65 +377,87 @@ EditorAccountForm::Action EditorAccountForm::drawCredentials(bool zh)
         ImGui::Spacing();
     }
 
-    ImGui::TextUnformatted(
-        recovering ? TR_CACHE("ui.creator.reset.new_password").data()
-                   : text(zh, "密码", "Password"));
-    ImGui::SetNextItemWidth(-1.0F);
     // 使用掩码且禁止复制密码，禁用撤销也减少控件中的凭据历史。
     // 回车与登录按钮走同一准备条件，不会因密码字段先获得焦点而绕过校验。
-    // 重置的两处密码字段使用一致的输入限制与回车行为。
+    // 用户名和邮箱都由已登录会话确定，旧密码方式只显示三项密码输入。
     constexpr ImGuiInputTextFlags PASSWORD_FLAGS =
         ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue |
         ImGuiInputTextFlags_NoUndoRedo;
+    if ( changing ) {
+        // 旧密码使用独立缓冲，回车只从新密码或确认字段提交。
+        // 与注册页不同，此处无需在页面内重复提供已认证的姓名。
+        ImGui::TextUnformatted(
+            TR_CACHE("ui.creator.reset.current_password").data());
+        ImGui::SetNextItemWidth(-1.0F);
+        ImGui::InputText("##CurrentPassword",
+                         m_currentPassword.data(),
+                         m_currentPassword.size(),
+                         PASSWORD_FLAGS);
+        ImGui::Spacing();
+    }
+    ImGui::TextUnformatted(
+        (recovering || changing)
+            ? TR_CACHE("ui.creator.reset.new_password").data()
+            : text(zh, "密码", "Password"));
+    ImGui::SetNextItemWidth(-1.0F);
     bool enter = ImGui::InputText(
         "##Password", m_password.data(), m_password.size(), PASSWORD_FLAGS);
-    if ( recovering ) {
+    // 注册和两种重置统一校验确认值。普通登录保留一个密码框。
+    if ( !login ) {
         ImGui::Spacing();
         ImGui::TextUnformatted(
-            TR_CACHE("ui.creator.reset.confirm_password").data());
+            (recovering || changing)
+                ? TR_CACHE("ui.creator.reset.confirm_password").data()
+                : TR_CACHE("ui.creator.register.confirm_password").data());
         ImGui::SetNextItemWidth(-1.0F);
-        // 确认字段只在本地比对。密码重置也允许从确认框按回车提交。
+        // 确认字段只在本地比对。注册和重置都允许从确认框按回车提交。
         enter |= ImGui::InputText("##PasswordConfirmation",
                                   m_passwordConfirmation.data(),
                                   m_passwordConfirmation.size(),
                                   PASSWORD_FLAGS);
     }
     // 两次新密码按完整 UTF-8 字节比较。仅第一个值交给服务端验证。
-    // 普通登录和新注册都不读取确认缓冲。
-    const bool passwordsMatch =
-        !recovering ||
-        std::string_view(m_password.data()) == m_passwordConfirmation.data();
+    // 普通登录仍使用单一密码输入，不读取确认缓冲。
+    const bool passwordsMatch = login || std::string_view(m_password.data()) ==
+                                             m_passwordConfirmation.data();
     if ( login ) {
         // 说明账号身份仅提供新建草稿的默认署名，创建者仍可编辑该字段。
         ImGui::TextWrapped("%s", TR_CACHE("ui.creator.login.hint").data());
     } else {
         ImGui::TextDisabled("%s",
                             text(zh, "至少 4 个字符", "At least 4 characters"));
+        // 用户尚未填写第二个框时只禁用提交，避免初始状态就显示错误。
         if ( !passwordsMatch && m_passwordConfirmation.front() != '\0' )
             ImGui::TextWrapped(
                 "%s", TR_CACHE("ui.creator.reset.password_mismatch").data());
     }
     // 控件限制数字和长度，提交时检查是否已经填满六位，保留开头的零。
     const std::string_view codeText(m_code.data());
-    const bool ready = (recovering || m_username.front() != '\0') &&
-                       passwordsMatch &&
-                       hasMinimumPassword(m_password.data()) &&
-                       (login || (m_codeSent && codeText.size() == 6));
+    // 只有邮件流程需要验证码，旧密码方式由会话和当前密码同时验证。
+    const bool ready =
+        (recovering || changing || m_username.front() != '\0') &&
+        (!changing || hasMinimumPassword(m_currentPassword.data())) &&
+        passwordsMatch && hasMinimumPassword(m_password.data()) &&
+        (!needsEmail || (m_codeSent && codeText.size() == 6));
 
     // 最后一行输入与动作区留出独立间距，保持同一页内的交互顺序。
     ImGui::Spacing();
     const auto* submitLabel =
         login ? text(zh, "登录", "Sign in")
-              : (recovering ? TR_CACHE("ui.creator.reset.submit").data()
-                            : text(zh, "注册", "Register"));
-    const auto* alternateLabel = login
-                                     ? text(zh, "注册", "Register")
-                                     : text(zh, "返回登录", "Back to sign in");
+              : ((recovering || changing)
+                     ? TR_CACHE("ui.creator.reset.submit").data()
+                     : text(zh, "注册", "Register"));
+    // 登录后的重置可取消并返回资料，继续使用当前会话。
+    const auto* alternateLabel =
+        login ? text(zh, "注册", "Register")
+              : (signedIn ? TR_CACHE("ui.common.cancel").data()
+                          : text(zh, "返回登录", "Back to sign in"));
     const auto* recoveryLabel =
         login ? TR_CACHE("ui.creator.reset.open").data() : nullptr;
     const auto  available = ImGui::GetContentRegionAvail().x;
     const auto& style     = ImGui::GetStyle();
-    // 登录同时提供注册和找回入口，其他页面只需要返回登录。
+    // 登录同时提供注册和找回入口，其他页面显示一个返回或取消按钮。
+    // 已登录取消仅回到详情，原会话可继续上传本机创作记录。
     const auto secondaryCount = login ? 2 : 1;
     // 先扣掉 SameLine 使用的实际间距，让最后一个按钮和输入框右沿对齐。
     const auto buttonSpace = available - style.ItemSpacing.x * secondaryCount;
@@ -425,7 +544,9 @@ void EditorAccountForm::openPage(Page page)
     // 仅保留名称便于再次填写，验证码和密码不得跨注册、登录和找回流程复用。
     m_email.fill(0);
     m_password.fill(0);
-    // 重置页额外持有确认缓冲，离开页面及成功重置时一起清理。
+    // 旧密码不跨页面缓存，取消后再次进入需要重新输入。
+    m_currentPassword.fill(0);
+    // 确认输入也只属于当前表单，取消或改用其他方式时不能沿用。
     m_passwordConfirmation.fill(0);
     noteCodeSent(false);
 }
@@ -462,5 +583,12 @@ const char* EditorAccountForm::code() const
 const char* EditorAccountForm::password() const
 {
     return m_password.data();
+}
+
+/// @brief 借用需要服务端核验的旧密码，只在已登录改密时读取。
+/// @return 在 UI 线程将值复制进单次请求后不保留该指针。
+const char* EditorAccountForm::currentPassword() const
+{
+    return m_currentPassword.data();
 }
 }  // namespace MMM::UI

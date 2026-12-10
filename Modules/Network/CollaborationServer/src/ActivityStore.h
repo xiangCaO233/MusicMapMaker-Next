@@ -81,6 +81,12 @@ public:
         std::string_view username, std::string_view password,
         std::string_view sessionDigest, std::int64_t now,
         std::string& canonical);
+    /// @brief 读取已认证账户的规范名称，供密码重试限流使用。
+    [[nodiscard]] std::string accountName(std::int64_t user) const;
+    /// @brief 验证旧密码，原子更新密码并吊销该账号的设备会话与找回码。
+    [[nodiscard]] std::string_view changePassword(std::int64_t     user,
+                                                  std::string_view current,
+                                                  std::string_view replacement);
     /// @brief 解析尚未过期的会话对应账户。
     [[nodiscard]] std::optional<std::int64_t> sessionUser(
         std::string_view digest, std::int64_t now) const;
