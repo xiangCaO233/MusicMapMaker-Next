@@ -1,6 +1,7 @@
 #include "logic/ChartCreationService.h"
 
 #include "common/LogicCommands.h"
+#include "config/AppConfig.h"
 #include "config/EditorConfig.h"
 #include "config/Utf8Path.h"
 #include "logic/EditorEngine.h"
@@ -366,11 +367,17 @@ nlohmann::json createProjectChart(const Json&        args,
 
     // 生命周期切换与既有向导创建使用同一会话锁；只在最后发布时获取。
     const auto& engine = EditorEngine::instance();
-    // 仅读取已发布配置。UI 文本框可能正在编辑作者，不能借用 AppConfig
-    // 的可变字符串。
-    const auto creator = cmd.baseMeta.author.empty()
-                             ? engine.getEditorConfig().settings.defaultCreator
-                             : std::string{};
+    // 只在作者缺省时冻结当前账号名，退出或切换账号不能改变正在写入的身份。
+    // 这里不依赖项目快照中的账号信息，也不会把账号名写回用户设置。
+    std::string creator;
+    if ( cmd.baseMeta.author.empty() ) {
+        creator = Config::AppConfig::instance().getAccountCreator();
+        if ( creator.empty() ) {
+            // 离线回退需要已发布的配置。UI 文本框可能正在编辑本地作者。
+            creator = engine.getEditorConfig().settings.defaultCreator;
+        }
+    }
+    // 身份快照已独立拥有，获取会话锁时不会嵌套身份锁。
     const std::lock_guard lock(engine.getSessionMutex());
     // 同一根目录可以多次打开，必须使用代次辨认准备工作的原始工程。
     // 准备过程中用户可切换工程，旧结果不会跨过这里的生命周期检查。

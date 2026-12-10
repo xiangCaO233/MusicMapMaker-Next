@@ -51,6 +51,10 @@ struct AppConfig::State {
     mutable LayoutPresets m_layoutPresets;
     /// @brief 与桌面布局、项目快照分离的移动客户端标量状态。
     MobileWorkspaceSettings m_mobileWorkspace;
+    /// @brief 仅由 UI 线程更新的账号名。后台借用前必须通过锁复制快照。
+    std::string m_accountCreator;
+    /// @brief 串行化账号状态变化与后台复制；与文件持久化锁独立。
+    mutable std::mutex m_accountCreatorMutex;
 };
 
 
@@ -122,6 +126,42 @@ EditorSettings& AppConfig::getEditorSettings()
 const EditorSettings& AppConfig::getEditorSettings() const
 {
     return m_state->m_editorConfig.settings;
+}
+
+/// @brief 发布服务端确认的完整谱师名，或在退出时清空运行时身份。
+/// @details 不跟随用户配置加载、项目恢复或配置保存。
+void AppConfig::setAccountCreator(std::string username)
+{
+    // 只有账号状态变化才触碰身份锁，后台保存配置不参与此同步关系。
+    const std::lock_guard lock(m_state->m_accountCreatorMutex);
+    m_state->m_accountCreator.swap(username);
+    // 旧字符串由入参在锁释放后销毁。
+}
+
+/// @brief 为工作线程提供独立的身份值，随后的登录状态切换不会改变它。
+/// @warning 低频复制入口。不可用于绘制或逐帧轮询。
+std::string AppConfig::getAccountCreator() const
+{
+    // 身份锁只保护内存字符串，调用者不会持锁执行后续磁盘或网络操作。
+    const std::lock_guard lock(m_state->m_accountCreatorMutex);
+    return m_state->m_accountCreator;
+}
+
+/// @brief UI 线程读取自己发布的运行时账号名。
+/// @warning 仅在 UI 线程同步借用，不转交给异步任务。
+const std::string& AppConfig::getAccountCreatorForUi() const noexcept
+{
+    return m_state->m_accountCreator;
+}
+
+/// @brief 选择当前账号名或持久化的本地 Creator。
+/// @warning UI 热路径：不加锁、复制或分配。
+const std::string& AppConfig::getEffectiveDefaultCreatorForUi() const noexcept
+{
+    const auto& account = getAccountCreatorForUi();
+    // 本地设置不被账号覆盖，因此退出无需恢复备份或写配置。
+    return account.empty() ? m_state->m_editorConfig.settings.defaultCreator
+                           : account;
 }
 
 /// @brief 读取包含用户倍率的界面缩放，隐藏完整配置定义。

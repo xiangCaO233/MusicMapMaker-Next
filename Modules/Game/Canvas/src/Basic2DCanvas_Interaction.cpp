@@ -5409,8 +5409,9 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
         // annotationId 是编辑与新增的唯一判据；作者为空可能是历史数据，
         // 不能据此误判为新增。
         const bool editingExisting = !m_annotationEditor.annotationId.empty();
-        const auto creator         = Config::normalizeCreatorIdentity(
-            Config::AppConfig::instance().getEditorSettings().defaultCreator);
+        // 当前登录账号优先于本机默认值。弹窗绘制只借用 UI 线程的身份引用。
+        const auto creator = Config::normalizeCreatorIdentity(
+            Config::AppConfig::instance().getEffectiveDefaultCreatorForUi());
         // 新建使用当前默认创作者，编辑时界面展示原作者但提交仍由命令层
         // 按既有更新语义处理身份。
         const auto timeText = MMM::UI::Utils::formatCanvasTime(

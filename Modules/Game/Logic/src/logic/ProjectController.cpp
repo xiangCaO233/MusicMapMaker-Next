@@ -53,16 +53,23 @@ void applyProjectCreationOptions(
         options.m_title.empty() ? fallbackTitle : options.m_title;
     project.m_metadata.m_artist =
         options.m_artist.empty() ? "Unknown" : options.m_artist;
-    // 谱师优先采用本次输入，其次采用规范化后的个人身份；两者均缺失才用占位值。
-    const auto defaultCreator = Config::normalizeCreatorIdentity(
-        Config::AppConfig::instance().getEditorSettings().defaultCreator);
-    // 显式 options.m_mapper
-    // 不经过本次默认身份规范化，调用方提交的值仍优先保留。
-    project.m_metadata.m_mapper =
-        options.m_mapper.empty()
-            ? (defaultCreator.empty() ? std::string{ "Unknown" }
-                                      : defaultCreator)
-            : options.m_mapper;
+    // 显式项目署名不受登录状态影响，也不经过本地默认身份的规范化。
+    if ( !options.m_mapper.empty() ) {
+        project.m_metadata.m_mapper = options.m_mapper;
+    } else {
+        // 此处来自低频创建入口。复制账号名，避免在写项目时借用会改变的身份。
+        const auto& appConfig      = Config::AppConfig::instance();
+        auto        defaultCreator = appConfig.getAccountCreator();
+        if ( defaultCreator.empty() ) {
+            // 未登录才回退到软件设置，保留既有的本地身份及占位规则。
+            defaultCreator = Config::normalizeCreatorIdentity(
+                appConfig.getEditorSettings().defaultCreator);
+        }
+        // 项目持有独立署名。此后切换账号或重置配置都不会改写现有项目。
+        // 两层默认值均为空时，继续使用原有的新项目占位。
+        project.m_metadata.m_mapper =
+            defaultCreator.empty() ? "Unknown" : std::move(defaultCreator);
+    }
     // 配色方案的空值保留给配置继承逻辑，不在创建阶段固定为某个全局方案。
     // 侧栏则需要可定位的页签标识，以便首次进入项目时恢复到文件浏览。
     project.m_settings.m_colorPaletteSchemeName =

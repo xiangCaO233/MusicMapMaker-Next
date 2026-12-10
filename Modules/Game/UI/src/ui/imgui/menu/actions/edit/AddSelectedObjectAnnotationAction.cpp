@@ -229,9 +229,9 @@ public:
             hasBeatmapMutationFlag(session->collaborationAllowedMutationFlags(),
                                    ::MMM::BeatmapMutationFlags::Annotations) &&
             !session->isCollaborationOfflineReadOnly();
-        // 创作者身份在显示与提交前使用同一规范化规则。
+        // 显示和提交共享有效默认身份；登录后批注署名跟随账号。
         const std::string creator = Config::normalizeCreatorIdentity(
-            Config::AppConfig::instance().getEditorSettings().defaultCreator);
+            Config::AppConfig::instance().getEffectiveDefaultCreatorForUi());
         ImGui::Text("%s: %s",
                     TR("ui.annotation.author").data(),
                     creator.empty() ? TR("ui.annotation.unknown_author").data()

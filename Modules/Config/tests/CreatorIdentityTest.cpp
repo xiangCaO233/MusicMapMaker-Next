@@ -66,6 +66,65 @@ namespace
     return true;
 }
 
+/// @brief 验证账号名优先生效，退出后使用原本的本地 Creator。
+/// @details 使用明确不同的身份和非 ASCII 账号名，检出归一化和持久化误用。
+/// 账号名从进程内发布，不需要访问网络或读取本地登录令牌。
+/// @return 登录优先级、退出后的回退与磁盘内容均符合预期时返回 true。
+/// @note 每次执行使用独立临时配置；不读取默认路径或测试用户真实偏好。
+[[nodiscard]] bool testAccountCreatorPrecedence()
+{
+    // 套件内其他用例共用 AppConfig 单例，保存原值以便恢复测试边界。
+    auto&      config        = MMM::Config::AppConfig::instance();
+    auto&      local         = config.getEditorSettings().defaultCreator;
+    const auto previousLocal = local;
+    local                    = "Local Mapper";
+    // 各并行测试进程只读写自己的配置，避免路径冲突掩盖身份生效问题。
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        ("mmm-account-creator-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".json");
+
+    // 设置不同的本地和远程身份，使错误回退无法偶然通过断言。
+    config.setAccountCreator("账号谱师");
+    // UI 借用和跨线程复制入口应选中同一账号，同时本地字段仍可安全保存。
+    const bool signedIn =
+        config.getAccountCreatorForUi() == "账号谱师" &&
+        config.getAccountCreator() == "账号谱师" &&
+        config.getEffectiveDefaultCreatorForUi() == "账号谱师" &&
+        local == "Local Mapper";
+    // 必须在账号生效期间保存，才能观察序列化是否错误持久化有效身份。
+    const bool saved = config.save(path);
+
+    config.setAccountCreator({});
+    // 清除账号身份无需重新加载磁盘，当前会话立即回到原本的本地设置。
+    const bool signedOut =
+        config.getAccountCreator().empty() &&
+        config.getEffectiveDefaultCreatorForUi() == "Local Mapper";
+    // 在检查错误或返回前恢复全局配置，确保失败也不会污染随后的用例。
+    local = previousLocal;
+    // 直接读取 JSON，避免保存错误被读取时的回退逻辑掩盖。
+    std::ifstream input(path);
+    const auto    serialized = nlohmann::json::parse(input, nullptr, false);
+    // Windows 下文件句柄关闭前不能删除，先读成独立 JSON 再清理文件。
+    input.close();
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    // 确认配置仍保有本地值，并搜索全文，防止账号名被写进其他普通配置字段。
+    // 生成的快照使用 UTF-8，因此 dump 保留多字节字面文本供此处比对。
+    if ( !saved || !signedIn || !signedOut || !serialized.is_object() ||
+         !serialized.contains("settings") ||
+         serialized["settings"].value("defaultCreator", std::string()) !=
+             "Local Mapper" ||
+         serialized.dump().contains("账号谱师") ) {
+        XERROR("Signed-in Creator override did not preserve the local default");
+        return false;
+    }
+    // 临时配置已清理，此后用例无需知道账号或本地偏好测试值。
+    return true;
+}
+
 /// @brief 验证协作稳定标识生成、大小写规范化和非法值拒绝规则。
 /// @return 连续生成值不同且均能稳定规范化时返回 true。
 /// @details 不假设生成值可排序或具有加密随机性，只验证公开格式契约。
@@ -200,6 +259,7 @@ int main()
     // 短路顺序从纯字符串规则到磁盘持久化，基础失败时避免无关文件操作。
     // 单个返回码交给 CTest，具体失败阶段由各子测试的日志标识。
     return testCreatorNormalization() && testCreatorConfigRoundTrip() &&
+                   testAccountCreatorPrecedence() &&
                    testCollaborationStableIdentity() &&
                    // 文件持久化放在最后，基础失败不会留下临时文件。
                    testCollaborationStableIdentityPersistence() &&

@@ -1073,8 +1073,10 @@ void NewProjectWizard::close()
 /// 位置步骤选择；配色默认继承，初始侧边栏默认文件浏览器。
 void NewProjectWizard::reset()
 {
-    // 读取一次设置快照，确保本轮默认值来源一致。
-    const auto& settings = Config::AppConfig::instance().getEditorSettings();
+    // 只在表单初始化时读取默认身份，后续编辑的是本次项目的显式署名。
+    const auto& appConfig      = Config::AppConfig::instance();
+    const auto& settings       = appConfig.getEditorSettings();
+    const auto& defaultCreator = appConfig.getEffectiveDefaultCreatorForUi();
 
     // 新向导总是从项目基本信息页开始，并重新启用目录名自动生成。
     m_currentStep      = Step::ProjectInfo;
@@ -1083,10 +1085,9 @@ void NewProjectWizard::reset()
                  sizeof(m_titleBuf),
                  TR("ui.wizard.new_project.default_title").data());
     copyToBuffer(m_artistBuf, sizeof(m_artistBuf), "Unknown");
-    copyToBuffer(
-        m_mapperBuf,
-        sizeof(m_mapperBuf),
-        settings.defaultCreator.empty() ? "Unknown" : settings.defaultCreator);
+    copyToBuffer(m_mapperBuf,
+                 sizeof(m_mapperBuf),
+                 defaultCreator.empty() ? "Unknown" : defaultCreator);
     // 标题、艺术家、谱师准备完成后派生初始目录名。
     refreshFolderNameFromTitle();
     // 清除上一轮可恢复错误和弹窗防穿透状态。

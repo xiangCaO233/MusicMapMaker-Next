@@ -1099,17 +1099,18 @@ void CollaborationView::drawRoomCover(std::string_view textureKey, ImVec2 size)
 /// @param sourceManager 用于打开软件设置页。
 /// @return 规范化 Creator 非空时返回 true。
 ///
-/// Creator 是开房和加入请求的用户身份前置条件；这里只读取默认设置并规范化，不在
-/// 协作面板内直接编辑。无效状态以警告和跳转按钮呈现。
+/// Creator 是开房和加入请求的用户身份前置条件；读取当前账号名或本地默认值，
+/// 不在协作面板内直接编辑。无效状态以警告和跳转按钮呈现。
 /// @details normalizeCreatorIdentity
 /// 会处理空白等无效输入，面板展示的也是规范化结果； 网络配置仍从 AppConfig
 /// 读取原始值，由网络层按同一规则建立身份。 设置按钮仅在 UIManager
 /// 有效时可执行，缺少管理器仍返回 false 并禁用连接入口。
+/// @warning 协作面板按帧绘制；借用 UI 线程的配置引用，不获取后台身份锁。
 bool CollaborationView::drawIdentitySection(UIManager* sourceManager)
 {
     // 使用与网络配置构造相同的规范化规则判断空身份。
     const auto creator = Config::normalizeCreatorIdentity(
-        Config::AppConfig::instance().getEditorSettings().defaultCreator);
+        Config::AppConfig::instance().getEffectiveDefaultCreatorForUi());
     ImGui::TextUnformatted(TR("ui.collaboration.identity").data());
     if ( workspaceAllowsHoverFeedback() ) ImGui::SameLine();
     if ( creator.empty() ) {
@@ -1344,9 +1345,8 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
                             ImVec2(-1.0F, 0.0F)) ) {
             // 点击时按值冻结全部房主配置，后续输入变化不会影响请求。
             Network::Collaboration::CollaborationHostRoomConfig config;
-            config.creator = Config::AppConfig::instance()
-                                 .getEditorSettings()
-                                 .defaultCreator;
+            config.creator =
+                Config::AppConfig::instance().getEffectiveDefaultCreatorForUi();
             // 稳定参与者 ID 来自应用配置，不使用可变 Creator 作为身份键。
             config.participantId =
                 Config::AppConfig::instance().getCollaborationParticipantId();
@@ -1524,8 +1524,7 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
                              ImVec2(-1.0F, 0.0F)) ) {
                         // 配置在 beginGuestJoin 中冻结并进入非阻塞准备状态机。
                         beginGuestJoin(Config::AppConfig::instance()
-                                           .getEditorSettings()
-                                           .defaultCreator,
+                                           .getEffectiveDefaultCreatorForUi(),
                                        room.roomId,
                                        room.roomName,
                                        sourceManager);

@@ -51,6 +51,23 @@ public:
     EditorSettings&       getEditorSettings();
     const EditorSettings& getEditorSettings() const;
 
+    /// @brief 发布已登录谱师的账号名；传入空字符串恢复本地默认值。
+    /// @warning 仅由 UI 线程在登录状态变化时调用；不修改持久化设置。
+    void setAccountCreator(std::string username);
+
+    /// @brief 复制已登录的账号名，供后台创建项目或谱面时使用。
+    /// @warning 低频命令路径：获取独立身份锁，不在逐帧路径调用。
+    [[nodiscard]] std::string getAccountCreator() const;
+
+    /// @brief 借用已登录账号名，未登录时返回空字符串引用。
+    /// @warning 仅 UI 线程调用，不加锁；使用期限限于当前同步调用。
+    [[nodiscard]] const std::string& getAccountCreatorForUi() const noexcept;
+
+    /// @brief 借用 UI 当前生效的默认 Creator，已登录时优先使用账号名。
+    /// @warning UI 热路径：只借用已有字符串，不分配或等待后台线程。
+    [[nodiscard]] const std::string&
+    getEffectiveDefaultCreatorForUi() const noexcept;
+
     /// @brief 获取当前应用配置持久化的协作者稳定标识。
     /// @return 不随房间 PeerId 或重连变化的 128 位十六进制标识。
     [[nodiscard]] const std::string& getCollaborationParticipantId() const

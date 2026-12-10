@@ -2131,9 +2131,9 @@ void NewBeatmapWizard::reset()
     // 使用值初始化的 BaseMapMeta 清除所有遗留元数据字段。
     m_meta = MMM::BaseMapMeta();
 
-    // 默认制谱者来自用户设置，空配置时回退明确占位。
+    // 打开向导时取得当前默认署名。账号优先于本地设置，未设置时才使用占位。
     const auto& defaultCreator =
-        Config::AppConfig::instance().getEditorSettings().defaultCreator;
+        Config::AppConfig::instance().getEffectiveDefaultCreatorForUi();
 
     // 新谱面提供常见四轨和 120 BPM 起点。
     m_bpm        = 120.0;
