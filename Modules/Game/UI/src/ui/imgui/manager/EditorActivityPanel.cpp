@@ -30,6 +30,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -60,10 +61,18 @@ constexpr const char* platform()
 #endif
 }
 
+/// @brief 一次周报查询的日期范围，保存发起请求时今天对应的下标。
+struct LocalActivityWeek {
+    /// @brief 从本地周一到次周周一的八个 UTC 日界线。
+    std::array<std::int64_t, 8> m_boundaries{};
+    /// @brief 周一为零；所有设备使用同一 UTC 存储但可按不同本地日期查询。
+    std::size_t m_today = 0;
+};
+
 /// @brief 生成本地周一至次周周一的 UTC 界线，独立转换每天的夏令时。
-/// @return 八个 Unix 时间戳描述七个半开日区间，本地时间转换失败时返回零值数组。
+/// @return 本周范围和今天下标，本地时间转换失败时日界线全部为零。
 /// @details 服务端存储统一时间基准，同一账户仍可按查看设备所在时区显示周报。
-std::array<std::int64_t, 8> localWeek()
+LocalActivityWeek localWeek()
 {
     const auto now = std::time(nullptr);
     std::tm    local{};
@@ -77,7 +86,9 @@ std::array<std::int64_t, 8> localWeek()
     // tm_wday 以周日为零，偏移后才能使周一对应第一个查询区间。
     const int sinceMonday = (local.tm_wday + 6) % 7;
     // 周首日和次周首日都在同一份本地时间快照上计算，循环期间跨日也不会改变所选周。
-    std::array<std::int64_t, 8> days{};
+    LocalActivityWeek week;
+    week.m_today = static_cast<std::size_t>(sinceMonday);
+    auto& days   = week.m_boundaries;
     for ( std::size_t i = 0; i < days.size(); ++i ) {
         // mktime 归一化跨月日号；每一天重新判定是否处于夏令时。
         auto day    = local;
@@ -89,7 +100,7 @@ std::array<std::int64_t, 8> localWeek()
         day.tm_isdst = -1;
         days[i]      = static_cast<std::int64_t>(std::mktime(&day));
     }
-    return days;
+    return week;
 }
 
 /// @brief 从应答对象提取文本字段。
@@ -359,10 +370,14 @@ public:
     /// @pre 由已登录路径调用，服务端仍会校验凭据和日界线。
     void refresh()
     {
+        // 发出后保留请求日历，不能用应答抵达时的日期直接索引旧周报。
+        if ( m_job.valid() ) return;
+        m_requestedWeek = localWeek();
         // 每次查询重新计算本地周，保持跨过午夜或系统更改时区后的刷新正确。
         // 请求给出日界线，分日去重仍由服务端完成。客户端无须拉取明细活动。
         send(Operation::Week,
-             { { "type", "activity_week" }, { "dayBoundaries", localWeek() } });
+             { { "type", "activity_week" },
+               { "dayBoundaries", m_requestedWeek.m_boundaries } });
     }
 
     /// @brief 清除凭据及其未发送的本地队列，避免跨账户归属。
@@ -396,8 +411,8 @@ public:
         m_activityClock.reset();
         m_report    = {};
         m_serverNow = -1;
-        // 丢弃旧基线，下一次认证先获取该账号的新远端统计。
-        m_refreshAfterUpload = false;
+        // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
+        m_todaySeconds.reset();
     }
 
     /// @brief 消费已完成的网络结果；错误上传保留队首供重试。
@@ -515,10 +530,23 @@ public:
                 remoteTime != reply.end() && remoteTime->is_number_integer()
                     ? remoteTime->get<std::int64_t>()
                     : -1;
-            m_reportAt           = now;
-            m_report             = std::move(reply);
-            m_refreshAfterUpload = false;
-            m_refreshAt          = now + 60.0;
+            // 采用请求时间的星期索引，日界线已由服务端用于切分区间。
+            const auto today = m_requestedWeek.m_today;
+            m_todayStart     = m_requestedWeek.m_boundaries[today];
+            m_todayEnd       = m_requestedWeek.m_boundaries[today + 1];
+            // 解析一次供状态栏使用。有效的零秒与尚未加载须能区分。
+            const auto& value = (*days)[today];
+            m_todaySeconds.reset();
+            // 限制为该本地日的实际长度，夏令时切换日不固定为 24 小时。
+            const double duration = seconds(value);
+            if ( value.is_number() && m_todayEnd > m_todayStart )
+                m_todaySeconds = static_cast<int>(std::min(
+                    duration, static_cast<double>(m_todayEnd - m_todayStart)));
+            // 如果网络应答跨过午夜，这一帧就校验它的日期归属。
+            m_dayCheckAt = now;
+            m_reportAt   = now;
+            m_report     = std::move(reply);
+            m_refreshAt  = now + 60.0;
             break;
         }
         case Operation::Upload:
@@ -533,9 +561,8 @@ public:
             m_outbox.acknowledge();
             // 让远端重算包含本批的总量，而非客户端直接把累计数字相加。
             // 统计页关闭也保留刷新标志，下一次打开能够直接读到合并后的结果。
-            m_refreshAfterUpload = true;
-            m_refreshAt          = std::min(m_refreshAt, now + 2.0);
-            m_uploadAt           = now + 0.2;
+            m_refreshAt = std::min(m_refreshAt, now + 2.0);
+            m_uploadAt  = now + 0.2;
             break;
         case Operation::Logout: break;  // 本地状态随用户操作立即清理。
         }
@@ -554,6 +581,16 @@ public:
         if ( m_job.valid() && m_job.wait_for(std::chrono::seconds{ 0 }) ==
                                   std::future_status::ready ) {
             accept(m_job.get(), now);
+        }
+        if ( m_todaySeconds && now >= m_dayCheckAt ) {
+            // 用本地午夜区间判断日期，墙钟只低频采样，午夜前后的有效时长不混用。
+            // 清除缓存只触发一次提前刷新，失败后沿用已有退避，不逐帧请求。
+            m_dayCheckAt    = now + 1.0;
+            const auto wall = std::time(nullptr);
+            if ( wall < m_todayStart || wall >= m_todayEnd ) {
+                m_todaySeconds.reset();
+                m_refreshAt = std::min(m_refreshAt, now);
+            }
         }
         // 无网络、令牌或远端基线时仍照常保存；只禁止加载新的待传批次。
         // 负值表示尚无可验证的远端基线，也用于区分旧服务和新服务。
@@ -575,11 +612,14 @@ public:
             uploadSelectedAvatar();
             return;
         }
-        // 首次登录、重新连接或上传失败时先拉远端统计，再合并本机待传区间。
-        if ( m_serverNow < 0 ) {
-            if ( now >= m_refreshAt ) refresh();
+        // 状态栏需要周报中的当天值。关闭周报仍共享原任务槽和刷新节奏。
+        // 刷新到期优先于下一批补传，避免大量积压长期挡住当天时长。
+        if ( now >= m_refreshAt ) {
+            refresh();
             return;
         }
+        // 首次、重连或上传失败时只有最新的远端基线能授权补传。
+        if ( m_serverNow < 0 ) return;
         // 数据落盘后才能发包，应用退出或重启不影响待传文件。
         // 不要求周报窗口保持开启，已登录会话自动逐批追上。
         if ( const auto* batch = m_outbox.pending();
@@ -596,8 +636,6 @@ public:
                    { "intervals", std::move(spans) } });
             return;
         }
-        // 报告由服务端结合该账号所有设备重新生成，客户端不试图累加旧合计。
-        if ( (m_open || m_refreshAfterUpload) && now >= m_refreshAt ) refresh();
     }
 
     /// @brief 为首次登录或发码冻结服务器设置；非加密连接仅用于本机回归。
@@ -884,7 +922,7 @@ public:
     }
 
     /// @brief 是否显示统计窗口。
-    /// @details 窗口可见性只约束报告刷新和绘制，不控制会话或采样生命周期。
+    /// @details 窗口可见性只约束报告绘制，状态栏共用后台刷新。
     bool m_open = false;
     /// @brief 本机持久化队列独立于账号会话；文件确认前不会因退出而清理。
     /// @details 配置根不属于某个谱面项目，关谱面或切换项目都不删除统计。
@@ -896,10 +934,15 @@ public:
     std::int64_t m_serverNow = -1;
     /// @brief 接收远端基线时的 UI 单调时刻，用来估计目前可接纳的时段上界。
     double m_reportAt = 0.0;
-    /// @brief 补传确认后要获取远端新总量，即使统计窗口已经关闭。
-    /// @details
-    /// 成功上传后可能与别的设备发生重叠，显示必须用重新取得的远端并集。
-    bool m_refreshAfterUpload = false;
+    /// @brief 当前在途周报发送的日期范围，用于接收后定位今天的一列。
+    LocalActivityWeek m_requestedWeek;
+    /// @brief 状态栏展示的已确认秒数，远端并集避免跨设备或补传的重复计时。
+    std::optional<int> m_todaySeconds;
+    /// @brief 已确认日数据对应的两个本地午夜，按 Unix 秒存储。
+    std::int64_t m_todayStart = 0;
+    std::int64_t m_todayEnd   = 0;
+    /// @brief 下次用于检查跨日或时钟回拨的 UI 单调时间。
+    double m_dayCheckAt = 0.0;
     /// @brief 有效操作的前一时刻，仅保留到退出账户或停止采集。
     /// @details 在前一次和当前操作都有效时判定是否产生区间。
     /// 它只保存时间值，不持有窗口或谱面对象。
@@ -907,7 +950,7 @@ public:
     EditorActivityClock m_activityClock;
     /// @brief 下一次允许上传的 ImGui 单调时钟值。
     double m_uploadAt = 0.0;
-    /// @brief 已打开报告的下次刷新时间，确认上传后可以提前。
+    /// @brief 共享周报与状态栏的下次刷新时间，确认上传后可以提前。
     double m_refreshAt = 0.0;
     // 以下字段属于会话，不参与画布热路径的活动计数。
     /// @brief 账号表单独立保留掩码输入及发码按钮状态。
@@ -964,6 +1007,13 @@ void EditorActivityPanel::open()
     m_impl->m_open = true;
     // 有正在执行的工作则由统一请求槽拒绝这次立即刷新，下一次定时刷新仍会执行。
     if ( !m_impl->m_token.empty() ) m_impl->refresh();
+}
+
+/// @brief 借用当前已确认的当日累计，避免在状态栏重读周报 JSON。
+/// @warning 每帧只复制可空标量，空值由状态栏使用占位符显示。
+std::optional<int> EditorActivityPanel::todaySeconds() const
+{
+    return m_impl->m_todaySeconds;
 }
 
 /// @brief 供帧循环判断本账号是否授权收集本机编辑活动。

@@ -2117,6 +2117,14 @@ void UIManager::openEditorActivity()
     m_impl->m_editorActivity->open();
 }
 
+/// @brief 向状态栏提供当前账号本地当天的已确认创作时长。
+/// @warning 只借用已创建的面板状态，不初始化会话或请求数据。
+std::optional<int> UIManager::todayCreationSeconds() const
+{
+    return m_impl->m_editorActivity ? m_impl->m_editorActivity->todaySeconds()
+                                    : std::nullopt;
+}
+
 /// @brief 只在绘制账号页时初始化单一会话；设置预览不打开统计窗口。
 /// @warning 每帧绘制不等待网络，第一次访问会创建短期表单状态。
 void UIManager::drawEditorAccountSettings()

@@ -1736,6 +1736,7 @@ return {
 
 	-- Status Bar
 	["ui.status.ready"] = "Ready",
+	["ui.status.creation_today"] = "Creation today",
 	["ui.status.mouse_time"] = "Mouse",
 	["ui.status.max_combo"] = "Max Combo",
 	["ui.status.note_count"] = "Objects",

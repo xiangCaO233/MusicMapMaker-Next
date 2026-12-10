@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace MMM::UI
 {
@@ -18,6 +19,9 @@ public:
     ~EditorActivityPanel();
     /// @brief 请求显示统计窗口，保持当前谱面标签。
     void open();
+    /// @brief 返回本地今天的确认时长，未登录、未加载或已跨日时为空。
+    /// @warning 状态栏每帧调用，只读已解析的秒数。
+    [[nodiscard]] std::optional<int> todaySeconds() const;
     /// @brief 判断当前进程已登录并允许记录活动。
     /// @warning 画布每帧调用，只读取 UI 线程独占的内存。
     [[nodiscard]] bool isTracking() const;
