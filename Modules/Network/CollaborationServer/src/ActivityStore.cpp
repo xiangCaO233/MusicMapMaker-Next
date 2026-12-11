@@ -990,6 +990,24 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
                            std::move(stableName) };
 }
 
+/// @brief 通过已校验公开状态的展览用户查询头像正文。
+/// @param user 展览记录中的账户主键。
+/// @param username 该实名记录发表时冻结的规范名称。
+/// @return 找到的头像文本，无头像时为空文本；无法关联到当前账号时为空值。
+/// @details
+/// 不读取邮箱、会话或工作区外观。调用方每次公开传输时须复核楼层匿名状态。
+std::optional<std::string> ActivityStore::avatarForPublishedAuthor(
+    std::int64_t user, std::string_view username) const
+{
+    // BINARY 覆盖账户名默认的 NOCASE，保持和展览归属校验的逐字节规则一致。
+    Statement row(m_db.get(),
+                  "SELECT avatar_base64 FROM account WHERE id=? AND username=? "
+                  "COLLATE BINARY");
+    if ( !row.bind(user, username) || row.step() != SQLITE_ROW )
+        return std::nullopt;
+    return std::string(row.string(0));
+}
+
 /// @brief 更新会话对应账户的头像文本，在单语句中完成替换。
 /// @param avatar 已在协议端校验的 Base64 PNG，空值清除现有头像。
 /// @note 使用单一账户主键和完整数据替换，文件读写不进入服务端调用路径。

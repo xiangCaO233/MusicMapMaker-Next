@@ -15,7 +15,10 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -33,6 +36,12 @@ namespace
 /// 不给每个客户端各分配一组独立队列。回收任务不生产待发送的帧。
 constexpr std::size_t MAX_GALLERY_FRAMES = 16;
 
+/// @brief 每帧只返回一段头像，给 JSON 元数据和 TLS 记录预留空间。
+constexpr std::size_t GALLERY_AVATAR_CHUNK_BYTES = 8U * 1024U;
+/// @brief 为账户库中旧数据或人工写入设定独立的头像读取上限。
+/// @details 对应账号端允许存储的 120 KiB PNG，加上 Base64 编码开销。
+constexpr std::size_t GALLERY_AVATAR_MAX_BYTES = (120U * 1024U + 2) / 3 * 4;
+
 /// @brief 取已经通过 JSON UTF-8 校验的字符串字段。
 /// @param input 请求对象或其中一项资源记录；字段不存在视为空值。
 /// @param key 固定的协议键名。
@@ -46,16 +55,16 @@ std::string_view field(const nlohmann::json& input, const char* key)
                : std::string_view{};
 }
 
-/// @brief 使用与账户服务同样的 SHA-256 查询现有设备令牌，明文只存在于当前请求。
-/// @param token 只在当前请求生命周期内借用的设备凭据。
-/// @return 与已有 session.digest 字段相同的固定 64 字符格式。
-/// @note 不把摘要当作公开展览标识，也不把令牌传给对象存储。
-std::string tokenDigest(std::string_view token)
+/// @brief 计算会话查询键或公开头像快照的 SHA-256。
+/// @param bytes 当前操作使用的完整凭据或头像文本。
+/// @return 与账户协议一致的固定 64 字符小写摘要。
+/// @note 会话摘要只用于账号库查询，只有已确认公开的头像摘要可对外返回。
+std::string sha256Hex(std::string_view bytes)
 {
     constexpr std::string_view    hex = "0123456789abcdef";
     std::array<unsigned char, 32> digest{};
-    if ( mbedtls_sha256(reinterpret_cast<const unsigned char*>(token.data()),
-                        token.size(),
+    if ( mbedtls_sha256(reinterpret_cast<const unsigned char*>(bytes.data()),
+                        bytes.size(),
                         digest.data(),
                         0) != 0 )
         return {};
@@ -68,6 +77,25 @@ std::string tokenDigest(std::string_view token)
         text.push_back(hex[byte & 15U]);
     }
     return text;
+}
+
+/// @brief 读取非负协议整数，在转为有符号值前拒绝超出范围的 JSON 数字。
+/// @param input 已解析的展览请求。
+/// @param key 缺失时默认为零的字段。显式 null 或小数不使用回退值。
+/// @return 有效整数或缺失字段的零值，非法输入为空。
+std::optional<std::int64_t> nonnegativeField(const nlohmann::json& input,
+                                             const char*           key)
+{
+    const auto it = input.find(key);
+    if ( it == input.end() ) return 0;
+    constexpr auto limit =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    // offset 不允许先截断再判断，否则前一个字节位置可能回绕成第一段。
+    if ( !it->is_number_integer() ||
+         (it->is_number_unsigned() && it->get<std::uint64_t>() > limit) )
+        return std::nullopt;
+    const auto value = it->get<std::int64_t>();
+    return value < 0 ? std::nullopt : std::optional(value);
 }
 
 /// @brief 拒绝相对路径或通往账户数据库的别名，仅在低频冷启动验证。
@@ -141,6 +169,92 @@ public:
     }
 
 private:
+    /// @brief 查询公开署名在账户库中仍对应的图像，限制响应准备时的图像大小。
+    /// @param author 由楼层可见性检查获得的账号和署名快照。
+    /// @return 有效时返回完整 Base64；无账户或历史数据异常时不暴露内部原因。
+    [[nodiscard]] std::optional<std::string> publishedAvatar(
+        const GalleryStore::PublicEntryAuthor& author) const
+    {
+        auto avatar =
+            m_accounts.avatarForPublishedAuthor(author.m_id, author.m_username);
+        // 正式上传会检查长度。读取仍应约束旧库和外部恢复得到的记录。
+        if ( avatar && avatar->size() > GALLERY_AVATAR_MAX_BYTES )
+            return std::nullopt;
+        return avatar;
+    }
+
+    /// @brief 在已分页楼层附上小型头像快照键，图片正文由客户端按需拉取。
+    /// @param response 元数据层已经过滤并格式化的公开楼层。
+    /// @param post 与该页绑定的帖子编号。
+    /// @details 每页只为实名楼层查询头像，每个唯一身份最多读取一次完整图像。
+    /// 不能公开内部账号编号，也不能附带可把匿名楼层关联到实名记录的键。
+    void addEntryAvatarDigests(nlohmann::json& response,
+                               std::int64_t    post) const
+    {
+        const auto entries = response.find("entries");
+        if ( entries == response.end() ) return;
+        std::map<std::pair<std::int64_t, std::string>, std::string> digests;
+        for ( auto& entry : *entries ) {
+            // 显示值由本进程的 GalleryStore 产生，不消费客户端提供的署名。
+            // 作者本人看匿名楼层也走同一分支，不通过附带字段绕过匿名。
+            if ( entry["anonymous"].get<bool>() ) continue;
+            const auto author = m_metadata.publicEntryAuthor(
+                post, entry["id"].get<std::int64_t>());
+            if ( !author ) continue;
+            // 名称也参与去重，编号复用后的新作者不能借同页缓存绑定到旧楼层。
+            // 缓存不跨请求。账号端可在下次读取前换头像，或删除原有账号。
+            const auto [it, inserted] = digests.try_emplace(
+                std::pair{ author->m_id, author->m_username });
+            if ( inserted ) {
+                const auto avatar = publishedAvatar(*author);
+                if ( avatar && !avatar->empty() )
+                    it->second = sha256Hex(*avatar);
+            }
+            if ( !it->second.empty() ) entry["avatarDigest"] = it->second;
+        }
+    }
+
+    /// @brief 查询指定公开楼层作者的头像分片。
+    /// @param input 展览请求，楼层编号和所属帖共同限定查询范围。
+    /// @return 只返回图片分片、总长与完整快照摘要，不携带账号资料。
+    /// @note 分片续传时仍验证匿名标记。图像若已更换，旧摘要不能读取后续字节。
+    nlohmann::json fetchEntryAvatar(const nlohmann::json& input) const
+    {
+        const auto post     = nonnegativeField(input, "id");
+        const auto entry    = nonnegativeField(input, "entryId");
+        const auto offset   = nonnegativeField(input, "offset");
+        const auto expected = field(input, "avatarDigest");
+        if ( !post || *post == 0 || !entry || *entry == 0 )
+            return { { "error", "invalid_id" } };
+        // 首段允许客户先探测当前摘要。续页必须说明调用者持有的是哪一代图像。
+        if ( !offset || ((*offset != 0 || input.contains("avatarDigest")) &&
+                         expected.size() != 64) )
+            return { { "error", "invalid_avatar" } };
+
+        const auto author = m_metadata.publicEntryAuthor(*post, *entry);
+        if ( !author ) return { { "error", author.error() } };
+        // 只从持久化署名已确认的账号读取，陌生账号不能因为整数编号相同而匹配。
+        const auto avatar = publishedAvatar(*author);
+        if ( !avatar ) return { { "error", "not_found" } };
+        // 先用同一次账号读取计算完整摘要，不能把更新后的头像拼接到旧快照末尾。
+        const auto digest = sha256Hex(*avatar);
+        if ( digest.empty() ) return { { "error", "service_unavailable" } };
+        if ( !expected.empty() && expected != digest )
+            return { { "error", "avatar_changed" } };
+        // 空图在第一页返回零长度，客户端因此可以立即使用占位头像。
+        const auto position = static_cast<std::uint64_t>(*offset);
+        if ( position != 0 && position >= avatar->size() )
+            return { { "error", "invalid_avatar" } };
+        // 串联各页时使用编码文本的字节位置，偏移不按 PNG 解码后的长度解释。
+        // 头像字段不会将工作区头像位置和形状等私有界面设置转发给访客。
+        return { { "avatarBase64",
+                   std::string_view(*avatar).substr(
+                       static_cast<std::size_t>(position),
+                       GALLERY_AVATAR_CHUNK_BYTES) },
+                 { "avatarLength", avatar->size() },
+                 { "avatarDigest", digest } };
+    }
+
     /// @brief 在展览线程完成解析和身份验证；访客仅可读取已发布数据。
     /// @param frame 路由器已经将此帧与协作和账户帧分开。
     /// @param now 认证、暂存期限和发表时间一致使用同一个 Unix 时间。
@@ -169,10 +283,11 @@ private:
             if ( token.size() != 64 ) return { { "error", "unauthorized" } };
             // 查询真实会话归属，客户端既不能通过匿名标记绕过身份，也不能自报作者。
             const auto owner =
-                m_accounts.sessionUser(tokenDigest(token), now, false);
+                m_accounts.sessionUser(sha256Hex(token), now, false);
             if ( !owner ) return { { "error", owner.error() } };
             user = *owner;
         }
+        if ( action == "gallery_entry_avatar" ) return fetchEntryAvatar(input);
         // 公开浏览只提供写入数据库的引用，不曝光仍处于草稿状态的对象。
         if ( action == "gallery_asset_chunk" ) {
             // 传输层后端只识别对象键，访问控制由已发布元数据约束。
@@ -224,8 +339,13 @@ private:
         }
         // 读取及匿名切换都由存储层结合账户 ID 与规范名称确定归属。
         // 访客没有所有者标记，已匿名条目的公开作者字段始终为空。
-        return m_metadata.handle(
+        auto response = m_metadata.handle(
             input, user, user != 0 ? m_accounts.accountName(user) : "", now);
+        // 延续现有分页和修订协议，空列表或错误应答不需要访问账户资料。
+        // 能生成 entries 时，存储层已经验证帖编号及请求字段类型。
+        if ( action == "gallery_entries" && response.contains("entries") )
+            addEntryAvatarDigests(response, input["id"].get<std::int64_t>());
+        return response;
     }
 
     /// @brief 在后台串行执行同一事务涉及的 SQL 与文件操作。

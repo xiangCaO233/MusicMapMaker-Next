@@ -603,6 +603,23 @@ constexpr auto PUBLIC_ASSET_SQL =
     "OR (p.anonymous=0 AND a.kind='chart') "
     "OR (p.anonymous=1 AND a.kind='anonymous_chart'))";
 
+/// @brief 优先返回明确登记的封面，旧帖只在恰有一张图片附件时使用该图片。
+/// @details 列表和详情共享同一段投影。仅扫描当前帖受上限约束的普通资源，
+/// 不把隐藏的谱面原件、音轨或多个可能的图片中的任意一张标记为封面。
+/// 超过客户端图像解码上限的资源仍保留在附件清单，不触发封面请求。
+/// @pre 外层查询的 p 是帖子行，c 是通过部分唯一索引命中的显式封面。
+constexpr char POST_COVER_SQL[] = R"sql(
+COALESCE(c.id, (
+    SELECT CASE WHEN count(*) = 1 AND min(a.size) <= 16777216
+        THEN min(a.id) END
+    FROM gallery_asset a
+    WHERE a.post_id = p.id AND a.kind = 'resource'
+      AND (lower(a.name) LIKE '%.png'
+        OR lower(a.name) LIKE '%.jpg'
+        OR lower(a.name) LIKE '%.jpeg')
+))
+)sql";
+
 /// @brief 以同一套字段读取列表和帖子详情，确保两处匿名显示一致。
 /// @details 真实作者只在公开时放入响应；还未登录的读者不匹配任何已发表账户。
 /// @param row 固定选择列顺序下的帖子行，末尾可附带详情需要的正文。
@@ -635,12 +652,17 @@ Json listPosts(sqlite3* db, const Json& request, Actor viewer)
 {
     const auto cursor = optionalId(request, "cursor");
     if ( !cursor ) return error("invalid_cursor");
-    Statement select(
-        db,
-        "SELECT p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
-        "p.updated_at,p.comments,p.annotations,c.id FROM gallery_post p "
+    // 封面兼容查询只读取该帖子下的公开资源，不依赖客户端逐条请求详情。
+    const auto query =
+        std::string(
+            "SELECT "
+            "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
+            "p.updated_at,p.comments,p.annotations,") +
+        POST_COVER_SQL +
+        " FROM gallery_post p "
         "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
-        "WHERE p.id<? ORDER BY p.id DESC LIMIT ?");
+        "WHERE p.id<? ORDER BY p.id DESC LIMIT ?";
+    Statement select(db, query.c_str());
     // 首屏也使用索引范围；插入新帖不会产生 OFFSET 分页带来的重复行。
     const auto before =
         *cursor == 0 ? std::numeric_limits<std::int64_t>::max() : *cursor;
@@ -671,12 +693,17 @@ Json listPosts(sqlite3* db, const Json& request, Actor viewer)
 /// @return 详情含全部有界资源名和对象 ID，可用下一步的资源接口读取对应正文。
 Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
 {
-    Statement select(
-        db,
-        "SELECT p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
-        "p.updated_at,p.comments,p.annotations,c.id,p.body FROM gallery_post p "
+    // 正文列仍位于封面投影之后，与列表共享前十列的解释顺序。
+    const auto query =
+        std::string(
+            "SELECT "
+            "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
+            "p.updated_at,p.comments,p.annotations,") +
+        POST_COVER_SQL +
+        ",p.body FROM gallery_post p "
         "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
-        "WHERE p.id=?");
+        "WHERE p.id=?";
+    Statement select(db, query.c_str());
     if ( !select.bind(id) ) return error("storage_error");
     const int status = select.step();
     if ( status != SQLITE_ROW )
@@ -1265,6 +1292,27 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
         return setAnonymous(db, request, id, actor);
     }
     return error("unknown_action");
+}
+
+/// @brief 读取实时匿名状态并取得公开署名，头像查询不能用旧列表跳过校验。
+/// @param post 访客当前阅读的展览。
+/// @param entry 评论及批注共用的稳定标识。
+/// @return 仅供进程内部匹配账号库的主键和名称快照。
+/// @details 按楼层主键点查并核对帖编号，不读取楼层正文或父楼层。
+/// 匿名记录和其他帖的记录外部行为一致，不通过错误码区分存在性。
+std::expected<GalleryStore::PublicEntryAuthor, std::string_view>
+GalleryStore::publicEntryAuthor(std::int64_t post, std::int64_t entry) const
+{
+    if ( !m_db ) return std::unexpected("gallery_unavailable");
+    Statement row(m_db.get(),
+                  "SELECT account_id,author FROM gallery_entry "
+                  "WHERE id=? AND post_id=? AND anonymous=0");
+    if ( !row.bind(entry, post) ) return std::unexpected("storage_error");
+    const auto status = row.step();
+    if ( status == SQLITE_DONE ) return std::unexpected("not_found");
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    // SQLite 文本视图随语句释放，账号库匹配必须使用独立的发表时署名。
+    return PublicEntryAuthor{ row.number(0), std::string(row.text(1)) };
 }
 
 /// @brief 确认存储对象已随帖子提交，可供外层下载。

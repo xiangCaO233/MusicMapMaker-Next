@@ -3,9 +3,11 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 struct sqlite3;
@@ -18,6 +20,13 @@ namespace MMM::Network::CollaborationServer
 class GalleryStore
 {
 public:
+    /// @brief 公开楼层背后的账号查询条件，只供服务内部读取允许公开的头像。
+    /// @details 名称与编号必须同时匹配，避免管理员删号后复用编号造成头像串用。
+    struct PublicEntryAuthor {
+        std::int64_t m_id;        ///< @brief 发表时记录的内部账号编号。
+        std::string  m_username;  ///< @brief 该楼层发表时的公开署名快照。
+    };
+
     /// @brief 打开配置指定的 SQLite 数据库，并验证这是受支持的展览库。
     /// @param database 展览元数据数据库路径。父目录由服务配置准备。
     /// @return 打开并完成模式初始化后返回真；失败时可重新打开。
@@ -37,6 +46,13 @@ public:
                                         std::int64_t          user,
                                         std::string_view      username,
                                         std::int64_t          now);
+
+    /// @brief 只对当前实名显示的楼层解析其署名，匿名楼层没有头像入口。
+    /// @param post 目标帖子编号。
+    /// @param entry 归属该帖的评论或批注编号。
+    /// @return 内部头像查询条件；隐藏和不存在统一返回 not_found。
+    [[nodiscard]] std::expected<PublicEntryAuthor, std::string_view>
+    publicEntryAuthor(std::int64_t post, std::int64_t entry) const;
 
     /// @brief 查询对象是否已包含在提交成功的展览帖中。
     /// @param id 文件存储分配的公开标识。

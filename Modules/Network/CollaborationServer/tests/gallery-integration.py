@@ -20,6 +20,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from runpy import run_path
 
 from websockets.sync.client import connect
 
@@ -130,14 +131,15 @@ def service(executable, directory, backend_port):
             child.wait(timeout=10)
 
 
-def seed_account(directory, name):
+def seed_account(directory, name, avatar=""):
     """模拟已注册的设备会话，隔离 SMTP 夹具和展览行为。"""
     # 明文仅保留在请求进程，数据库使用和正常注册相同的 SHA-256 摘要格式。
     token = secrets.token_hex(32)
     with sqlite3.connect(directory / "accounts.db") as db:
         # 只在服务准备好模式后插入测试账户，验证过程使用实际会话查询而非假认证。
-        user = db.execute("INSERT INTO account(username,email) VALUES(?,?) RETURNING id",
-                          (name, f"{name.lower()}@example.test")).fetchone()[0]
+        # 头像沿用账户端已有的 PNG/Base64 表示，展览读取不需要新的存储格式。
+        user = db.execute("INSERT INTO account(username,email,avatar_base64) VALUES(?,?,?) RETURNING id",
+                          (name, f"{name.lower()}@example.test", avatar)).fetchone()[0]
         # 令牌的有效时间覆盖完整对象传输和重启，同一次测试重启仍使用原凭据。
         db.execute("INSERT INTO session(digest,account_id,expires) VALUES(?,?,?)",
                    (hashlib.sha256(token.encode()).hexdigest(), user, int(time.time()) + 900))
@@ -174,11 +176,76 @@ def native_file(probe, port, action, path, kind_or_id, token=""):
     return json.loads(outcome.stdout)
 
 
+def verify_public_avatar(port, directory, token, post, reply, hidden_note,
+                         original, replacement):
+    """用访客视角查阅实名头像，并验证可见性与头像版本不会跨续页串用。"""
+    identity = dict(id=post, entryId=reply)
+    # 摘要的输入是从账户库导出的 Base64。用 Python 独立求值区分 PNG 底层摘要。
+    digest = hashlib.sha256(original.encode("ascii")).hexdigest()
+    # 账户和展览的尺寸上限不同，列表只携带摘要。分页端点单独确认总长。
+    page = rpc(port, "gallery_entry_avatar", **identity)
+    # 对整个应答匹配，确保访客除了图像和传输元数据之外得不到账户其他字段。
+    assert page == dict(version=1, avatarBase64=original[:8192],
+                        avatarLength=len(original), avatarDigest=digest)
+    received = page["avatarBase64"]
+    while len(received) < len(original):
+        # 真实客户端按消费的字节数继续读取，不假定最后一段一定填满。
+        chunk = rpc(port, "gallery_entry_avatar", **identity, offset=len(received),
+                    avatarDigest=digest)
+        # 各段由不同 WebSocket 获得，续页不能依赖首帧所在的连接。
+        assert chunk["avatarLength"] == len(original) and chunk["avatarDigest"] == digest
+        # 空成功应答会让拼接卡在同一偏移，因此续页检查必须包含进展。
+        assert 0 < len(chunk["avatarBase64"]) <= 8192
+        received += chunk["avatarBase64"]
+    assert received == original
+
+    # 头像公开性绑定到具体楼层，即使同一个作者同时有实名和匿名记录。
+    # 登录用户自身也必须遵循相同投影，以免带凭据的预加载缓存泄漏身份。
+    for viewer in (None, token):
+        assert rpc(port, "gallery_entry_avatar", viewer, id=post,
+                   entryId=hidden_note)["error"] == "not_found"
+    # 改用其他帖编号不能凭全局楼层 ID 跳过范围校验。
+    assert rpc(port, "gallery_entry_avatar", id=post + 1,
+               entryId=reply)["error"] == "not_found"
+    for offset in (8192, -1, 2**64 - 1):
+        # 续页没有绑定摘要，或偏移在无符号到有符号转换前已不合法。
+        assert rpc(port, "gallery_entry_avatar", **identity,
+                   offset=offset)["error"] == "invalid_avatar"
+
+    # 此时访客已拿到有图楼层的固定 ID 和摘要。切换后用同一身份信息重试。
+    assert rpc(port, "gallery_set_anonymous", token, **identity,
+               target="comment", anonymous=True)["updated"]
+    # 匿名开关应使面向该楼层的已知缓存键也失去分片读取资格。
+    assert rpc(port, "gallery_entry_avatar", token, **identity, offset=8192,
+               avatarDigest=digest)["error"] == "not_found"
+    # 列表不能偷偷复用旧楼层对象里的摘要，即便访问者恰好是作者并能编辑。
+    hidden = rpc(port, "gallery_entries", token, id=post, kind="comment")["entries"][1]
+    assert hidden["id"] == reply and hidden["anonymous"] and "avatarDigest" not in hidden
+    assert rpc(port, "gallery_set_anonymous", token, **identity,
+               target="comment", anonymous=False)["updated"]
+
+    # 模拟另一个已登录设备更改账户头像；楼层内容和修订保持不变。
+    with sqlite3.connect(directory / "accounts.db") as db:
+        db.execute("UPDATE account SET avatar_base64=? WHERE username=?",
+                   (replacement, "GalleryBob"))
+    # 同一条公开评论读取新的摘要，不必重复发表条目才能让头像换版。
+    changed = rpc(port, "gallery_entries", id=post, kind="comment")["entries"][1]
+    assert changed["avatarDigest"] == hashlib.sha256(replacement.encode("ascii")).hexdigest()
+    assert changed["avatarDigest"] != digest
+    # 新图长度不影响当前读取的拒绝原因，先检查续页所属的快照。
+    assert rpc(port, "gallery_entry_avatar", **identity, offset=8192,
+               avatarDigest=digest)["error"] == "avatar_changed"
+    # 过时的续传失败不能破坏新快照；用列表更新的摘要直接开始一轮读取。
+    assert rpc(port, "gallery_entry_avatar", **identity,
+               avatarDigest=changed["avatarDigest"])["avatarBase64"] == replacement[:8192]
+
+
 def run(executable, probe, directory, backend_port):
     """覆盖资源上传、匿名开关、讨论线程、批注过滤和重启后的公开读取。"""
     chart_path = directory / "示例谱面.mmm"
     audio_path = directory / "audio.ogg"
     public_chart_path = directory / "exhibition.mmm"
+    legacy_cover_path = directory / "bg.PNG"
     # 多字节文件名通过本地路径、协议 JSON 和下载清单的三处转换。
     # 循环字节包含零和不可作为 UTF-8 的字节，可发现文本化传输的破坏。
     chart_path.write_bytes(b"Private Creator" + bytes(range(256)) * 209)
@@ -186,9 +253,20 @@ def run(executable, probe, directory, backend_port):
     public_chart_path.write_bytes(b"Anonymous export" + bytes(range(256)) * 191)
     # 两个真实对象都跨越分片边界，防止只验证单次收发。
     audio_path.write_bytes(bytes(range(256)) * 401)
+    # 模拟旧客户端按普通资源上传谱面背景。文件后缀保留大小写兼容性。
+    # 真实 PNG 避免夹具把已损坏但有正确扩展名的数据误认为可展示背景。
+    # 直传背景路径不创建单独的 cover 字段，验证服务端旧帖投影。
+    legacy_cover_path.write_bytes(bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+        "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"))
     with service(executable, directory, backend_port) as port:
+        # 两套集成回归共用合法 PNG 生成器，使附件和账户的格式约束保持一致。
+        sample_avatar = run_path(str(Path(__file__).with_name(
+            "editor-activity-integration.py")))["sample_avatar"]
+        bob_avatar = sample_avatar()
+        updated_avatar = sample_avatar(112, 112)
         alice = seed_account(directory, "GalleryAlice")
-        bob = seed_account(directory, "GalleryBob")
+        bob = seed_account(directory, "GalleryBob", bob_avatar)
         # 空展览列表是合法结果，访客不得以 anonymous 为由跳过发表所需会话。
         assert rpc(port, "gallery_list")["posts"] == []
         # 鉴权必须先于判断目标是否存在，否则错误顺序会遗漏入口身份约束。
@@ -197,6 +275,8 @@ def run(executable, probe, directory, backend_port):
         audio = native_file(probe, port, "upload", audio_path, "audio", alice)["asset"]
         projection = native_file(probe, port, "upload", public_chart_path,
                                  "anonymous_chart", alice)["asset"]
+        legacy_cover = native_file(probe, port, "upload", legacy_cover_path,
+                                   "resource", alice)["asset"]
         # 用户可以选择与匿名导出同名的原谱。两种公开投影的文件名相同，存储对象仍不同。
         # 匿名切换时每次只对外返回其中一个，普通附件的重名约束不需要放宽。
         projection["name"] = chart["name"]
@@ -208,7 +288,8 @@ def run(executable, probe, directory, backend_port):
         # 知道对象编号仍不能绕过未发表草稿的可见性约束。
         assert rpc(port, "gallery_asset_chunk", assetId=chart["id"], offset=0)["error"] == "not_found"
         # 将谱面和音频作为单一发布清单；另一账户不应能冒用已上传的附件。
-        post = dict(title="合奏 · 展览", body="已匿名", anonymous=True, assets=[chart, audio, projection])
+        post = dict(title="合奏 · 展览", body="已匿名", anonymous=True,
+                    assets=[chart, audio, projection, legacy_cover])
         # 旧客户端也必须提交音频资产。失败的清单不消耗同一批尚未发布的上传。
         silent_post = dict(post, assets=[chart, projection])
         assert rpc(port, "gallery_publish", alice, **silent_post)["error"] == "missing_main_audio"
@@ -221,14 +302,19 @@ def run(executable, probe, directory, backend_port):
         assert public["anonymous"] and not public["author"] and not public["own"]
         assert "GalleryAlice" not in json.dumps(public) and "userId" not in public
         assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
-        # 展览列表与详情通过同一稳定 ID 关联，资源文件名只属于清单。
-        assert rpc(port, "gallery_list")["posts"][0]["id"] == post_id
+        # 单张背景自动出现在列表和详情。公开者身份和普通资源类型不因此改变。
+        # 两个入口比较相同资产 ID，确保列表不会猜中其他帖子上的同名图片。
+        # 这里只验证对外展示；通过详情清单确认原资产类型仍然未被改写。
+        listed = rpc(port, "gallery_list")["posts"][0]
+        assert listed["id"] == post_id
+        assert listed["coverId"] == public["coverId"] == legacy_cover["id"]
         # 匿名态只返回匿名稿。就算知道原谱对象键，也不能查询到摘要或读取分片。
         details = {asset["id"]: asset for asset in public["assets"]}
         assert chart["id"] not in details
         assert details[projection["id"]]["kind"] == "chart"
         assert details[projection["id"]]["anonymousProjection"]
         assert details[projection["id"]]["name"] == projection["name"]
+        assert details[legacy_cover["id"]]["kind"] == "resource"
         # 发表者自己也读取同一份公开投影，带本人凭据不能绕过资产路由。
         # 再用另一个创作者阻止仅依赖“已登录”的错误实现。
         for token in (None, alice, bob):
@@ -276,12 +362,23 @@ def run(executable, probe, directory, backend_port):
         entries = rpc(port, "gallery_entries", id=post_id, kind="comment")["entries"]
         assert entries[1]["id"] == reply and entries[1]["parentId"] == comment
         assert not entries[0]["author"] and entries[1]["author"] == "GalleryBob"
+        # 即便共有多帧大的头像，只需一个定长键即可渲染讨论列表的可见区。
+        assert "avatarDigest" not in entries[0] and "avatarBase64" not in entries[1]
+        assert entries[1]["avatarDigest"] == hashlib.sha256(bob_avatar.encode("ascii")).hexdigest()
+        verify_public_avatar(port, directory, bob, post_id, reply, note,
+                             bob_avatar, updated_avatar)
         # 本人过滤依据服务端作者关系，匿名批注仍可从作者自己的列表找回。
         # 小数毫秒的位置须原样往返，不可在数据库的 INTEGER 列上截断。
         mine = rpc(port, "gallery_entries", bob, id=post_id, kind="annotation", filter="mine")["entries"]
         assert len(mine) == 1 and mine[0]["id"] == note and mine[0]["timeMs"] == 1234.5
         # 访客默认列表包含所有人的记录，过滤不会修改共享存储。
-        assert len(rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"]) == 2
+        annotations = rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"]
+        assert len(annotations) == 2
+        # 匿名作者有真实头像和公开评论，无头像的实名作者也不应出现可下载摘要。
+        assert all("avatarDigest" not in item for item in annotations)
+        # 直接请求实名无头像楼层时，同一端点提供零长度回退。
+        assert rpc(port, "gallery_entry_avatar", id=post_id,
+                   entryId=annotations[1]["id"])["avatarLength"] == 0
         # 模拟两个已看到同一修订的客户端。另一项写入后，旧基线不能覆盖现有记录。
         # 版本与楼层内容一起推进，端点只认事务提交后的修订。
         # 第一次编辑只修改正文，用于验证遗漏时间仍保留精确毫秒的兼容性。
@@ -375,7 +472,7 @@ def run(executable, probe, directory, backend_port):
                 "SELECT id FROM account WHERE username=?", ("GalleryBob",)
             ).fetchone()[0]
             db.execute("DELETE FROM account WHERE id=?", (bob_id,))
-        replacement = seed_account(directory, "GalleryReplacement")
+        replacement = seed_account(directory, "GalleryReplacement", bob_avatar)
         with sqlite3.connect(directory / "accounts.db") as db:
             # 先验证构造了真实的编号复用，否则权限断言可能因夹具没有命中而虚过。
             replacement_id = db.execute(
@@ -397,6 +494,10 @@ def run(executable, probe, directory, backend_port):
                        kind="comment", filter="all")["entries"]
         assert comments[1]["id"] == reply and comments[1]["author"] == "GalleryBob"
         assert not comments[1]["own"]
+        # 新账号已有实际图像，旧实名楼层也不能展示这个不同署名的头像。
+        assert "avatarDigest" not in comments[1]
+        assert rpc(port, "gallery_entry_avatar", id=post_id,
+                   entryId=reply)["error"] == "not_found"
         assert rpc(port, "gallery_entries", replacement, id=post_id,
                    kind="annotation", filter="mine")["entries"] == []
         # 匿名状态不能由同编号不同规范名的用户揭开。

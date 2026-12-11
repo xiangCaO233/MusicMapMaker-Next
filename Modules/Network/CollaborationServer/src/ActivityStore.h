@@ -116,6 +116,12 @@ public:
     /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
     [[nodiscard]] std::optional<AccountProfile> profile(
         std::int64_t user) const;
+    /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
+    /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
+    /// @param username 发布时的规范署名，使用逐字节匹配。
+    /// @return 头像 Base64，账户已不存在、名称变化或查询失败时无结果。
+    [[nodiscard]] std::optional<std::string> avatarForPublishedAuthor(
+        std::int64_t user, std::string_view username) const;
     /// @brief 将服务端已校验的 Base64 PNG 按账户主键写入；空值删除头像。
     [[nodiscard]] bool setAvatar(std::int64_t user, std::string_view avatar);
     /// @brief 只更新请求涉及的外观属性，保留其他设备已修改的字段。
