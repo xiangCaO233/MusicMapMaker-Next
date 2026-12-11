@@ -52,6 +52,8 @@ constexpr std::size_t AVATAR_CHUNK_BYTES = 8U * 1024U;
 constexpr std::size_t MAX_AVATAR_UPLOADS = 32;
 /// @brief 上传分片之间允许的空闲秒数；超时会释放缓存且不会修改 SQLite。
 constexpr std::int64_t AVATAR_UPLOAD_IDLE_SECONDS = 60;
+/// @brief 在多次客户端轮询缺失后才判定在线状态结束，容许短时断网。
+constexpr std::int64_t CREATOR_PRESENCE_SECONDS = 35;
 
 /// @brief 从已解析对象借用定长字段，错误类型返回空字符串。
 /// @param object 已由外层校验为对象的 JSON。
@@ -299,6 +301,29 @@ nlohmann::json profileResponse(const AccountProfile& profile)
     result["avatarPlacement"] = profile.m_avatarDisplay.m_placement;
     result["avatarCircular"]  = profile.m_avatarDisplay.m_circular;
     return result;
+}
+
+/// @brief 校验公开创作者标识，统一好友及公开资料路由使用的键格式。
+bool validCreatorId(std::string_view id)
+{
+    return id.size() == 32 &&
+           id.find_first_not_of(HEX) == std::string_view::npos;
+}
+
+/// @brief 编码关系角色；在线状态只随已确认的好友关系返回。
+nlohmann::json contactResponse(const CreatorContact& contact)
+{
+    std::string_view state = "none";
+    switch ( contact.m_state ) {
+    case CreatorContactState::None: break;
+    case CreatorContactState::Incoming: state = "incoming"; break;
+    case CreatorContactState::Outgoing: state = "outgoing"; break;
+    case CreatorContactState::Accepted: state = "accepted"; break;
+    }
+    return { { "creatorId", contact.m_creatorId },
+             { "username", contact.m_username },
+             { "state", state },
+             { "online", contact.m_online } };
 }
 
 /// @brief 新设备会话响应。用户名与资料使用同一个持久化规范值。
@@ -751,9 +776,7 @@ private:
     {
         const auto id = field(input, "creatorId");
         // 随机标识以固定长度的十六进制文本传输。拒绝用户名、邮箱和内部编号。
-        if ( id.size() != 32 || id.find_first_not_of("0123456789abcdef") !=
-                                    std::string_view::npos )
-            return error("not_found");
+        if ( !validCreatorId(id) ) return error("not_found");
         // 查询只选择公开类型所需的列。私有活动名与邮箱不进入此作用域。
         const auto value = m_store.publicCreator(id);
         if ( !value ) return error("not_found");
@@ -781,6 +804,56 @@ private:
         result["creatorId"] = id;
         result["username"]  = value->m_username;
         return result;
+    }
+
+    /// @brief 按完整用户名精确查找，使用认证后的视角读取关系。
+    nlohmann::json findContact(const nlohmann::json& input, std::int64_t user,
+                               std::int64_t now)
+    {
+        const auto username = field(input, "username");
+        if ( !validUsername(username) ) return error("invalid_username");
+        const auto contact = m_store.findContact(
+            user, username, now, now - CREATOR_PRESENCE_SECONDS);
+        return contact ? contactResponse(*contact) : error(contact.error());
+    }
+
+    /// @brief 返回有界的关系快照，首页同时更新当前设备的在线状态。
+    nlohmann::json contacts(const nlohmann::json& input, std::int64_t user,
+                            std::string_view session, std::int64_t now)
+    {
+        const auto after = field(input, "after");
+        if ( input.contains("after") && !validCreatorId(after) )
+            return error("invalid_cursor");
+        const auto contacts = m_store.contacts(
+            user, session, now, now - CREATOR_PRESENCE_SECONDS, after);
+        if ( !contacts ) return error(contacts.error());
+        auto rows = nlohmann::json::array();
+        // 续页以最后传输的行作为游标；额外读取的那行由下一页正常返回。
+        std::string_view next;
+        for ( const auto& contact : *contacts ) {
+            if ( rows.size() ==
+                 static_cast<std::size_t>(CREATOR_CONTACT_PAGE_SIZE) )
+                return { { "contacts", std::move(rows) }, { "next", next } };
+            rows.push_back(contactResponse(contact));
+            next = contact.m_creatorId;
+        }
+        return { { "contacts", std::move(rows) } };
+    }
+
+    /// @brief 发送或处理好友申请。收件人和状态的写入约束由事务保证。
+    nlohmann::json updateFriend(const nlohmann::json& input, std::int64_t user,
+                                bool response)
+    {
+        const auto id = field(input, "creatorId");
+        if ( !validCreatorId(id) ) return error("not_found");
+        const auto accept = input.find("accept");
+        if ( response && (accept == input.end() || !accept->is_boolean()) )
+            return error("invalid_response");
+        const auto result =
+            response ? m_store.respondFriend(user, id, accept->get<bool>())
+                     : m_store.requestFriend(user, id);
+        return result.empty() ? nlohmann::json{ { "updated", true } }
+                              : error(result);
     }
 
     /// @brief 校验并替换完整头像；省略图片字段不能代替显式空串。
@@ -1055,6 +1128,13 @@ private:
         if ( action == "change_password" )
             return changePassword(input, *user, now);
         if ( action == "change_username" ) return changeUsername(input, *user);
+        if ( action == "creator_find" ) return findContact(input, *user, now);
+        if ( action == "creator_contacts" )
+            return contacts(input, *user, tokenDigest, now);
+        if ( action == "creator_request_friend" )
+            return updateFriend(input, *user, false);
+        if ( action == "creator_respond_friend" )
+            return updateFriend(input, *user, true);
         // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
         if ( action == "set_avatar" )
             return setAvatar(input, frame, *user, tokenDigest, now);

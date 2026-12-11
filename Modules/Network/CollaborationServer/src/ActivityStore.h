@@ -17,6 +17,8 @@ namespace MMM::Network::CollaborationServer
 {
 /// @brief 连续未使用会话的有效期限，账号请求会滚动延长此期限。
 inline constexpr std::int64_t SESSION_IDLE_SECONDS = 30 * 86400;
+/// @brief 限制单页好友数，使公开名称全部转义时也能装进单个 TLS 记录。
+inline constexpr std::int64_t CREATOR_CONTACT_PAGE_SIZE = 32;
 
 /// @brief 已认证账户的头像展示偏好，默认隐藏工作区头像并采用矩形。
 struct AvatarDisplay {
@@ -70,6 +72,22 @@ struct AccountProfile {
 struct PublicCreatorProfile {
     std::string m_username;      ///< @brief 当前规范用户名，保留原始大小写。
     std::string m_avatarBase64;  ///< @brief 当前公开头像，空值代表占位图。
+};
+
+/// @brief 从当前账号的视角解释好友记录。
+enum class CreatorContactState {
+    None,      ///< @brief 尚未建立关系。
+    Incoming,  ///< @brief 正在等待当前账号处理的申请。
+    Outgoing,  ///< @brief 正在等待对方处理的申请。
+    Accepted,  ///< @brief 双方已建立好友关系。
+};
+
+/// @brief 好友列表和精确用户名查找共享的公开身份及关系快照。
+struct CreatorContact {
+    std::string         m_creatorId;  ///< @brief 改名后保持不变的公开标识。
+    std::string         m_username;   ///< @brief 当前规范用户名。
+    CreatorContactState m_state;      ///< @brief 从请求方角度计算的关系。
+    bool                m_online;     ///< @brief 仅向已确认的好友提供。
 };
 
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
@@ -135,6 +153,23 @@ public:
     /// @param username 发布时冻结的用户名，允许归属已确认的曾用名。
     [[nodiscard]] std::string publishedCreatorId(
         std::int64_t user, std::string_view username) const;
+    /// @brief 精确查找一名其他创作者，沿用登录的区分大小写规则。
+    [[nodiscard]] std::expected<CreatorContact, std::string_view> findContact(
+        std::int64_t user, std::string_view username, std::int64_t now,
+        std::int64_t onlineSince) const;
+    /// @brief 延长设备的在线状态并读取当前账号的申请及好友。
+    /// @param onlineSince 早于此时间的设备心跳视为过期。
+    [[nodiscard]] std::expected<std::vector<CreatorContact>, std::string_view>
+    contacts(std::int64_t user, std::string_view sessionDigest,
+             std::int64_t now, std::int64_t onlineSince,
+             std::string_view after);
+    /// @brief 为当前账号申请好友，重复申请保留原来的方向和状态。
+    [[nodiscard]] std::string_view requestFriend(std::int64_t     user,
+                                                 std::string_view creatorId);
+    /// @brief 仅允许待处理申请的收件人接受或拒绝。
+    [[nodiscard]] std::string_view respondFriend(std::int64_t     user,
+                                                 std::string_view creatorId,
+                                                 bool             accept);
     /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
     /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
     /// @param username 发布时的规范署名，使用逐字节匹配。

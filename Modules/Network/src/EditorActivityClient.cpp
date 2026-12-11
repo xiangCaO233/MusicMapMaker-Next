@@ -382,6 +382,31 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
     }
     return reply;
 }
+/// @brief 取得完整好友快照，同一连接内逐页读取，响应全部校验成功才替换界面。
+/// @warning 仅在后台调用，所有页面共用连接的单调时钟截止点。
+nlohmann::json readContacts(AccountConnection& connection,
+                            nlohmann::json     request)
+{
+    auto        contacts = nlohmann::json::array();
+    std::string after;
+    for ( ;; ) {
+        // 首帧刷新会话心跳，续帧只借稳定公开标识推进列表。
+        auto page = connection.exchange(request, MAX_PROFILE_MESSAGE_BYTES);
+        if ( page.contains("error") ) return page;
+        const auto rows = page.find("contacts");
+        if ( rows == page.end() || !rows->is_array() )
+            return { { "error", "invalid_response" } };
+        for ( auto& row : *rows ) contacts.push_back(std::move(row));
+        if ( !page.contains("next") )
+            return { { "contacts", std::move(contacts) } };
+        const auto* next = textField(page, "next");
+        // 游标必须单调。远端重复页或错误类型都不应造成无限循环。
+        if ( !next || next->size() != 32 || *next <= after )
+            return { { "error", "invalid_response" } };
+        after            = *next;
+        request["after"] = after;
+    }
+}
 }  // namespace
 
 /// @details 普通请求仅执行一次交换；头像操作可在同一连接上进行多次交换。
@@ -409,6 +434,8 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     const auto deadline =
         Clock::now() + std::chrono::seconds(profile ? 45 : 20);
     AccountConnection connection(std::move(endpoint), deadline);
+    if ( *type == "creator_contacts" )
+        return readContacts(connection, std::move(request));
     if ( !profile )
         return connection.exchange(std::move(request),
                                    MAX_STANDARD_MESSAGE_BYTES);

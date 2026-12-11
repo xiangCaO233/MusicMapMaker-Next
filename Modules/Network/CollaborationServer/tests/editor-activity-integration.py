@@ -366,6 +366,7 @@ def run(service):
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61")
         # 将只包含旧版业务数据的库还原为 v1 布局。重启须在原文件上执行增量迁移。
         # 保留现场账户、会话和活动，降级只撤去当前变更新增的列及索引。
+        remove_creator_contacts_schema(preparation)
         preparation.executescript("""
             ALTER TABLE account DROP COLUMN password_hash;
             ALTER TABLE account DROP COLUMN avatar_base64;
@@ -580,6 +581,7 @@ def run_password_recovery(service):
     database = service.root / "accounts.sqlite3"
     with sqlite3.connect(database) as preparation:
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+        remove_creator_contacts_schema(preparation)
         preparation.executescript("""
             ALTER TABLE account DROP COLUMN avatar_placement;
             ALTER TABLE account DROP COLUMN avatar_circular;
@@ -593,7 +595,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (8,)
+        assert check.execute("PRAGMA user_version").fetchone() == (9,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -816,6 +818,13 @@ def run_sliding_session_and_avatar_display(service):
     assert service.request("profile", token=second)["error"] == "unauthorized"
 
 
+def remove_creator_contacts_schema(database):
+    """去除所有 v9 新增对象，确保旧版升级测试真实重建好友表。"""
+    database.execute("DROP TABLE creator_friend")
+    database.execute("DROP TABLE creator_presence")
+    database.execute("DROP INDEX session_by_account")
+
+
 def restore_v6_username_schema(database):
     """将两张用户名表恢复为 v6 的查重规则，保留真实会话和活动记录。
 
@@ -826,6 +835,8 @@ def restore_v6_username_schema(database):
     # 返回后由调用方提交，确保服务启动时读到的版本与表结构一致。
     database.execute("PRAGMA foreign_keys=OFF")
     database.execute("BEGIN")
+    # 恢复的 v6 库尚无好友及在线状态，下一次启动必须重新建表。
+    remove_creator_contacts_schema(database)
     # v6 没有公开 ID。移除索引和写入触发器后，才能恢复原列集。
     database.execute("DROP TRIGGER account_assign_creator_id")
     database.execute("DROP INDEX account_creator_id")
@@ -890,7 +901,7 @@ def run_username_change(service):
         # 校验真实主键、表行和关联约束，账号历史仍指向同一个账户。
         # 独立的展览库也保存账号编号，仅比对显示名无法覆盖这一关联。
         # 在发出资料请求之前检查，避免客户端续期改变现场后再判断迁移结果。
-        assert database.execute("PRAGMA user_version").fetchone() == (8,)
+        assert database.execute("PRAGMA user_version").fetchone() == (9,)
         assert not database.execute("PRAGMA foreign_key_check").fetchall()
         upgraded = database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone()
         assert upgraded[:-1] == account and len(upgraded[-1]) == 32
@@ -946,6 +957,54 @@ def run_username_change(service):
         assert updated["username"] == name and updated["activityName"] == current
 
 
+def run_creator_contacts(service):
+    """验证申请方向、对称好友记录和独立设备的在线状态。"""
+    applicant = service.request("login", username="谱师乙", password="4321")["token"]
+    peer = service.request("login", username="Recovery_Writer", password="1111")["token"]
+    other_device = service.request("login", username="Recovery_Writer", password="1111")["token"]
+    assert service.request("creator_contacts")["error"] == "unauthorized"
+
+    # 搜索复用当前用户名的比较规则。陌生人即使有近期心跳也不返回在线信息。
+    assert service.request("creator_contacts", token=peer)["contacts"] == []
+    target = service.request("creator_find", token=applicant, username="Recovery_Writer")
+    sender = service.request("creator_find", token=peer, username="谱师乙")
+    assert target["state"] == sender["state"] == "none"
+    assert not target["online"]
+    assert service.request("creator_find", token=applicant,
+                           username="recovery_writer")["error"] == "not_found"
+
+    # 发起人无法批准自己的申请，双方同时点击添加仍保留首个申请的方向。
+    peer_id, applicant_id = target["creatorId"], sender["creatorId"]
+    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
+    assert service.request("creator_request_friend", token=peer, creatorId=applicant_id)["updated"]
+    assert service.request("creator_respond_friend", token=applicant,
+                           creatorId=peer_id, accept=True)["error"] == "not_found"
+    incoming = service.request("creator_contacts", token=peer)["contacts"]
+    assert len(incoming) == 1 and incoming[0]["state"] == "incoming"
+    assert not incoming[0]["online"]
+    assert service.request("creator_contacts", token=applicant)["contacts"][0]["state"] == "outgoing"
+
+    # 拒绝后双方均无这条关系；重新发送并明确批准后双方都有好友记录。
+    assert service.request("creator_respond_friend", token=peer,
+                           creatorId=applicant_id, accept=False)["updated"]
+    assert service.request("creator_contacts", token=applicant)["contacts"] == []
+    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
+    assert service.request("creator_respond_friend", token=peer,
+                           creatorId=applicant_id, accept=True)["updated"]
+    for token, expected in ((peer, applicant_id), (applicant, peer_id)):
+        contacts = service.request("creator_contacts", token=token)["contacts"]
+        assert len(contacts) == 1 and contacts[0]["state"] == "accepted"
+        assert contacts[0]["creatorId"] == expected and contacts[0]["online"]
+    assert service.request("creator_contacts", token=applicant, after=peer_id)["contacts"] == []
+
+    # 一个设备退出后仍能看到另一设备在线；最后一份会话撤销后立即生效。
+    assert service.request("creator_contacts", token=other_device)["contacts"][0]["online"]
+    assert service.request("logout", token=peer)["revoked"]
+    assert service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+    assert service.request("logout", token=other_device)["revoked"]
+    assert not service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -978,6 +1037,7 @@ def main():
                 run_offline_creation(service)
                 run_sliding_session_and_avatar_display(service)
                 run_username_change(service)
+                run_creator_contacts(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()
