@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace MMM::Network::Collaboration
 {
@@ -72,6 +73,23 @@ private:
     /// @warning UI 热路径：仅遍历房间层最多保留的 200 条内存消息；发送操作
     /// 只投递一条小型可靠消息，不执行文件系统访问或网络等待。
     void drawChatSection();
+    /// @brief 以系统或内置选择器选择聊天附件。
+    void openChatImagePicker();
+    /// @brief 在聊天侧栏关闭前推进跨帧的内置文件对话框。
+    /// @warning UI 热路径；仅打开时绘制，完成后把读取交给文件池。
+    void renderChatImagePicker();
+    /// @brief 在文件线程读取并预检用户选择的文件。
+    void loadChatImage(const std::filesystem::path& path);
+    /// @brief 非阻塞消费后台解码结果，并隔离当前房间的媒体状态。
+    /// @warning UI 热路径；不等待后台任务、不操作 GPU。
+    void pollChatImages();
+    /// @brief 绘制并按可见性解码一张聊天附件。
+    /// @warning UI 热路径；只有首次可见的附件复制有界负载到文件池。
+    void drawChatImage(std::uint64_t                    sequence,
+                       const std::vector<std::uint8_t>& image);
+    /// @brief 在统一资源阶段上传已解码的聊天图片并按预算淘汰旧纹理。
+    void reloadChatImages(vk::PhysicalDevice&, vk::Device&, vk::CommandPool&,
+                          vk::Queue&);
     /// @brief 在协作侧栏内绘制可收起的实时日志。
     /// @warning UI 热路径：仅在区域展开时委托常驻控制器遍历日志。
     void drawLogSection(UIManager* sourceManager) const;
@@ -107,6 +125,7 @@ private:
 
     struct PendingHostStart;
     struct PendingGuestJoin;
+    struct ChatImages;
 
     /// @brief 应用级协作房间。
     std::shared_ptr<Network::Collaboration::CollaborationRoom> m_room;
@@ -150,6 +169,8 @@ private:
     static constexpr std::size_t CHAT_INPUT_BUFFER_BYTES = 1025U;
     /// @brief 单条协作聊天消息输入缓冲区。
     std::array<char, CHAT_INPUT_BUFFER_BYTES> m_chatInput{};
+    /// @brief 房间私有的附件选择、后台解码与 GPU 缓存。
+    std::unique_ptr<ChatImages> m_chatImages;
     /// @brief 上一次完成绘制的聊天记录序号，用于新消息自动滚动。
     std::uint64_t m_lastRenderedChatSequence{ 0 };
     /// @brief 上一次发送聊天消息是否被协议或传输拒绝。

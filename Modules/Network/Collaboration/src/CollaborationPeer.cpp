@@ -503,32 +503,35 @@ SubmitOperationResult CollaborationPeer::commitHostCorrection(
     return SubmitOperationResult::Accepted;
 }
 
-/// @brief 校验并提交本地单行聊天消息。
-/// @param text 用户输入的 UTF-8 正文。
+/// @brief 校验并提交本地文字或图片聊天消息。
+/// @param text 用户输入的单行 UTF-8 正文。
+/// @param image 已由界面预检的附件，无图片时为空。
 /// @return 接受、无效或传输失败结果。
-/// @warning 用户提交路径；仅执行一次有界协议编码和发送。
-SubmitChatMessageResult CollaborationPeer::submitChatMessage(std::string text)
+/// @warning 仅在用户提交时编码有界负载，不读取本地图片文件。
+SubmitChatMessageResult CollaborationPeer::submitChatMessage(std::string text,
+                                                             ByteBuffer  image)
 {
     // 无效 Peer 不触发协议编码，保持聊天序号不变。
     if ( !m_valid ) return SubmitChatMessageResult::InvalidPeer;
 
     // 本地身份与当前待消费序号覆盖调用方不可控字段。
-    CollaborationChatMessage chat;
-    chat.peerId   = m_config.peerId;
-    chat.sequence = m_nextChatSequence;
-    chat.text     = std::move(text);
+    CollaborationMessage message(CollaborationChatMessage{ m_config.peerId,
+                                                           m_nextChatSequence,
+                                                           std::move(text),
+                                                           std::move(image) });
     // 复用正式编码器执行 UTF-8、控制字符和长度的完整校验。
-    if ( !encodeCollaborationMessage(chat,
-                                     m_config.limits.maxOperationBytes) ) {
-        return SubmitChatMessageResult::InvalidMessage;
-    }
+    auto encoded =
+        encodeCollaborationMessage(message, m_config.limits.maxOperationBytes);
+    if ( !encoded ) return SubmitChatMessageResult::InvalidMessage;
 
     if ( m_config.isHost ) {
-        // 房主消息直接进入统一处理器，再由处理器回调并广播。
-        handleChatMessage(m_config.peerId, chat);
-        // 本地处理器会验证身份表并通过相同回调/广播路径发布。
-    } else if ( !sendMessage(m_config.hostPeerId, chat) ) {
-        // 发送失败时不消费序号，允许上层用同一语义重试。
+        // 房主消息复用统一的身份绑定、回调和广播语义。
+        handleChatMessage(m_config.peerId,
+                          std::get<CollaborationChatMessage>(message),
+                          *encoded);
+    } else if ( !m_transport->send(m_config.hostPeerId, *encoded) ) {
+        // 发送失败时不消费序号，允许上层重试原消息。
+        ++m_stats.sendFailures;
         return SubmitChatMessageResult::TransportUnavailable;
     }
     // 接受后递增，保证同一 Peer 的聊天序号单调。
@@ -924,7 +927,8 @@ void CollaborationPeer::update()
             continue;
         }
         // 分派器再根据当前角色和真实 senderId 验证消息方向。
-        handleMessage(packet.senderId, message.value());
+        // payload 借用范围止于本轮处理，只有已验证的聊天沿同一帧立即转发。
+        handleMessage(packet.senderId, message.value(), packet.payload);
     }
 
     if ( m_config.isHost ) {
@@ -952,8 +956,9 @@ bool CollaborationPeer::enqueueHostRequest(EditRequest request)
 /// @brief 根据本地角色和传输确认的发送者分派消息。
 /// @param senderId 不能由消息负载伪造的直接发送方。
 /// @param message 已通过线协议解码的类型安全消息。
-void CollaborationPeer::handleMessage(PeerId                      senderId,
-                                      const CollaborationMessage& message)
+void CollaborationPeer::handleMessage(PeerId                        senderId,
+                                      const CollaborationMessage&   message,
+                                      std::span<const std::uint8_t> frame)
 {
     // 跟随状态按角色区分请求和确认，不能落入普通视口转发路径。
     if ( const auto* follow = std::get_if<ParticipantFollowState>(&message) ) {
@@ -981,7 +986,7 @@ void CollaborationPeer::handleMessage(PeerId                      senderId,
             // 房主处理器负责把最新视口继续广播给其他访客。
         } else if ( const auto* chat =
                         std::get_if<CollaborationChatMessage>(&message) ) {
-            handleChatMessage(senderId, *chat);
+            handleChatMessage(senderId, *chat, frame);
             // 房主处理器在去重后统一触发聊天回调与广播。
         } else if ( std::holds_alternative<ResourceRequest>(message) &&
                     m_participants.contains(senderId) && m_resourceCallback ) {
@@ -1012,7 +1017,7 @@ void CollaborationPeer::handleMessage(PeerId                      senderId,
         handleParticipantViewport(senderId, *viewport);
     } else if ( const auto* chat =
                     std::get_if<CollaborationChatMessage>(&message) ) {
-        handleChatMessage(senderId, *chat);
+        handleChatMessage(senderId, *chat, frame);
     } else if ( const auto* permissions =
                     std::get_if<ParticipantPermissions>(&message) ) {
         handleParticipantPermissions(senderId, *permissions);
@@ -1316,9 +1321,11 @@ void CollaborationPeer::handleParticipantViewport(
 
 /// @brief 校验聊天来源与序号，通知产品层并由房主广播。
 /// @param senderId 直接发送方。
-/// @param chat 声明原始发送者、序号和正文的消息。
+/// @param chat 声明原始发送者、序号和正文的已验证消息。
+/// @param frame 对应完整线协议帧，可靠传输立即复制数据。
 void CollaborationPeer::handleChatMessage(PeerId senderId,
-                                          const CollaborationChatMessage& chat)
+                                          const CollaborationChatMessage& chat,
+                                          std::span<const std::uint8_t>   frame)
 {
     // 聊天正文已由线协议验证，本层只验证拓扑来源和去重水位。
     // 房主可处理自身或在线访客消息；访客只接受房主转发。
@@ -1348,7 +1355,9 @@ void CollaborationPeer::handleChatMessage(PeerId senderId,
     if ( m_config.isHost ) {
         // 广播包括原发送访客，使其也以房主权威顺序显示消息。
         for ( const PeerId participantId : m_participants ) {
-            static_cast<void>(sendMessage(participantId, chat));
+            // 转发原始可信帧，图片不因访客数量而重复分配或编码。
+            if ( !m_transport->send(participantId, frame) )
+                ++m_stats.sendFailures;
         }
     }
 }
