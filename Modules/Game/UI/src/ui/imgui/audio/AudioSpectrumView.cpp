@@ -151,7 +151,7 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     // 过渡期使用空来源，并撤回已经排队的计算与 GPU 上传。
     const auto source = transitioning ? Audio::AudioManager::BgmAnalysisSource{}
                                       : audioManager.getBgmAnalysisSource();
-    retarget(source.generation, static_cast<bool>(source.track));
+    retarget(source.generation, source.track);
     // 保存已观察的细节，即使打开失败也不因旧纹理参数每帧重复打开文件。
     const auto detail =
         Config::AppConfig::instance().getVisualConfig().spectrumDetailLevel;
@@ -165,37 +165,6 @@ void AudioSpectrumView::update(UIManager* sourceManager)
     if ( m_sourceAvailable && m_recalculateRequested && !m_calcFuture.valid() )
         startAsyncRecalculate(source.track);
 
-    // 完成、过渡与无来源都要处理已打开的模态，不能在关闭它之前早退。
-    // 持续保留进度弹窗直到已经退出或正在过渡；不在弹窗内部迁移结果。
-    // 结果消费不再依赖 ImGui 是否认为弹窗可见。
-    // 若旧任务正在收尾，不能把上一首的百分比作为当前来源的进度。
-    const bool calculating = m_sourceAvailable && m_calcFuture.valid() &&
-                             !m_calcStopSource.stop_requested();
-    if ( calculating ) {
-        m_touchNavigation.suspend();
-        ::MMM::UI::FeedbackOpenPopup("###SpectrumCalcModal");
-    }
-    {
-        const float dpiScale =
-            Config::AppConfig::instance().getWindowContentScale();
-        Utils::CenteredModalPopupScope modalScope(dpiScale);
-        if ( modalScope.begin((TR("ui.spectrum.calc_modal.title").toString() +
-                               "###SpectrumCalcModal")
-                                  .c_str()) ) {
-            // 只有仍有显示资格的来源才能在前台继续展示进度。
-            if ( calculating ) {
-                const float progress =
-                    m_calcProgress.load(std::memory_order_relaxed);
-                ImGui::Text("%s", TR("ui.spectrum.calc_modal.text").data());
-                ImGui::Spacing();
-                ImGui::ProgressBar(progress, ImVec2(400, 0));
-                ImGui::Text("%.0f%%", progress * 100.0f);
-            } else {
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
-        }
-    }
     if ( !m_sourceAvailable ) {
         m_touchNavigation.suspend();
         if ( transitioning )
@@ -204,7 +173,15 @@ void AudioSpectrumView::update(UIManager* sourceManager)
             ImGui::Text("%s", TR("ui.audio_manager.initial_hint").data());
         return;
     }
-    if ( calculating ) return;
+    if ( m_calcFuture.valid() && !m_calcStopSource.stop_requested() ) {
+        // 进度跟随频谱视图，不抢占编辑器焦点，也不显示已撤销任务的百分比。
+        // 当前频谱正在替换，暂停图内定位；其他编辑器窗口继续接收输入。
+        m_touchNavigation.suspend();
+        const float progress = m_calcProgress.load(std::memory_order_relaxed);
+        ImGui::TextWrapped("%s", TR("ui.spectrum.calc_modal.text").data());
+        ImGui::ProgressBar(progress);
+        return;
+    }
 
     // 通用视觉偏移控制时间轴，频谱专用偏移只移动频谱内容。
     const auto& visualConfig = Config::AppConfig::instance().getVisualConfig();
@@ -365,12 +342,11 @@ void AudioSpectrumView::update(UIManager* sourceManager)
             ImGui::Text("%s", TR("ui.spectrum.max_freq").data());
             ImGui::SameLine();
             ImGui::SetNextItemWidth(maxFreqSliderW);
-            if ( ::MMM::UI::FeedbackSliderFloat(
-                     "##max_freq", &m_maxFreq, 2000.0f, 24000.0f, "%.4f Hz") ) {
-                if ( ImGui::IsItemDeactivatedAfterEdit() ) {
-                    // 拖动中只更新数值显示，结束编辑时才执行昂贵分析。
-                    requestRecalculate();
-                }
+            ::MMM::UI::FeedbackSliderFloat(
+                "##max_freq", &m_maxFreq, 2000.0f, 24000.0f, "%.4f Hz");
+            if ( ImGui::IsItemDeactivatedAfterEdit() ) {
+                // 释放帧未必修改数值，单独判断编辑结束才能提交最终配置。
+                requestRecalculate();
             }
         });
     // 对数偏置调整低频到高频的纵向分配，同样在释放后重算。
@@ -384,12 +360,11 @@ void AudioSpectrumView::update(UIManager* sourceManager)
             ImGui::Text("%s", TR("ui.spectrum.log_bias").data());
             ImGui::SameLine();
             ImGui::SetNextItemWidth(logBiasSliderW);
-            if ( ::MMM::UI::FeedbackSliderFloat(
-                     "##log_bias", &m_logBias, 0.01f, 20.0f, "%.4f") ) {
-                if ( ImGui::IsItemDeactivatedAfterEdit() ) {
-                    // 合并连续滑块帧，只提交最终偏置配置。
-                    requestRecalculate();
-                }
+            ::MMM::UI::FeedbackSliderFloat(
+                "##log_bias", &m_logBias, 0.01f, 20.0f, "%.4f");
+            if ( ImGui::IsItemDeactivatedAfterEdit() ) {
+                // 连续调整只在编辑结束时安排一次 FFT。
+                requestRecalculate();
             }
         });
     // 同步效果按钮使用当前主音轨 EQ 显式重建完整频谱。
@@ -1023,24 +998,33 @@ void AudioSpectrumView::requestRecalculate()
     if ( m_calcFuture.valid() ) m_calcStopSource.request_stop();
 }
 
-/// @brief 来源变化后隐藏旧图像和几何，推迟活动纹理释放。
-/// @param generation 时间线提交时分配的代次，同一音轨重新安装也可能变化。
-/// @param available 是否存在可分析的音轨，项目过渡视为不可用。
-/// @details 旧任务仍独享其写入的缓存，当前帧只清理 UI 和上传状态。
+/// @brief 刷新时间线绑定，只在音轨变更后清除旧图像和未发布纹理。
+/// @param generation 时间线提交时分配的代次，每次安装都可能变化。
+/// @param track 当前发布的分析音轨，卸载或项目过渡期为空。
+/// @details FFT 在音轨源坐标内计算。时间线长度及偏移由当前帧单独读入，
+/// 即使混音调度重建，仍可复用同一源音轨的频谱和正在进行的分析。
 /// @warning UI 每帧调用，稳定来源仅比较两个值，禁止等待后台 future。
-void AudioSpectrumView::retarget(std::uint64_t generation, bool available)
+void AudioSpectrumView::retarget(std::uint64_t generation,
+                                 const std::shared_ptr<ice::AudioTrack>& track)
 {
+    const bool available = static_cast<bool>(track);
     if ( m_sourceGeneration == generation && m_sourceAvailable == available )
         return;
 
-    // 文件路径和长度都可能重合，不能用二者判定同一调度。
-    // 代次还能识别两次 UI 帧之间从 A 切回 A 的情况。
     m_sourceGeneration = generation;
-    m_sourceAvailable  = available;
-    // 收尾仍带旧谱面实例标识，切换后的目标只能从新的触摸或鼠标手势产生。
-    // 清除本地拖动中心，避免新曲沿用上一首的视野定位状态。
+    // 定位手势仍绑定时间线。调度更新后，重新开始的手势才能使用新坐标。
     m_touchNavigation.suspend();
     m_seekDragOwnerChannel = -1;
+
+    // 调度代次变化也可能只涉及长度或偏移。比较所有权身份可识别同路径
+    // 重新解码后的新对象，也避免将已释放地址误判为旧音轨。
+    if ( !m_sourceTrack.owner_before(track) &&
+         !track.owner_before(m_sourceTrack) )
+        return;
+
+    m_sourceTrack     = track;
+    m_sourceAvailable = available;
+    // 匹配失败才撤回旧任务；工作者在退出前仍独占其候选频谱。
     requestRecalculate();
     m_spectrumReady = false;
     // 取消 CPU 上传队列时同时复位索引，避免下一批从旧块位置继续。
@@ -1071,7 +1055,7 @@ void AudioSpectrumView::pollCalculation()
 
     // future 提供结果字段的内存同步。停止令牌也覆盖“完成后、消费前”的来源变化。
     // 每次派发使用独立 stop_source，旧任务返回后才可能建立下一份令牌。
-    // 这使 ABA 切换即使回到相同音轨，也不会复活已撤销的结果。
+    // 音轨一旦切走，即使之后切回，已撤销的结果仍不能覆盖新请求。
     const bool completed = m_calcFuture.get();
     // 失败不自动重试，避免损坏媒体造成每帧重复探测或分析。
     if ( !completed || m_calcStopSource.stop_requested() ) return;
@@ -1082,7 +1066,7 @@ void AudioSpectrumView::pollCalculation()
     prepareFullGlobalTextures();
 }
 
-/// @brief 将同一代次的原始音轨交给独立文件任务。
+/// @brief 将当前原始分析音轨交给独立文件任务。
 /// @param track 已发布音轨，工作者保留其所有权直到所有子任务退出。
 /// @details 只在后台读取已解码帧数，谱面时长仅用于前端导航。
 /// @note 文件池在解码池之前关闭。FFT 子任务由仍可运行的通用池推进。

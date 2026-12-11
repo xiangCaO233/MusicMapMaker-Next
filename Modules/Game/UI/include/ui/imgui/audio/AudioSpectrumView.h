@@ -79,11 +79,12 @@ private:
     /// @brief 记录下一帧重算请求，连续控件事件合并为最新设置。
     void requestRecalculate();
 
-    /// @brief 同步显示资格，来源切换时撤回旧任务和未发布纹理。
-    /// @warning 每帧调用，来源不变时只比较代次，不访问磁盘或等待。
-    void retarget(std::uint64_t generation, bool available);
+    /// @brief 同步时间线坐标，仅在分析音轨变化时撤回任务和未发布纹理。
+    /// @warning 每帧调用，代次不变时只比较轻量状态，不访问磁盘或等待。
+    void retarget(std::uint64_t                           generation,
+                  const std::shared_ptr<ice::AudioTrack>& track);
 
-    /// @brief 尝试消费已返回的后台任务，只提交当前代次结果。
+    /// @brief 尝试消费已返回的后台任务，只提交当前分析音轨的结果。
     /// @warning UI 每帧只进行零超时观察，允许就绪帧整批迁移结果。
     void pollCalculation();
 
@@ -184,6 +185,10 @@ private:
 
     /// @brief 当前 UI 看到的来源代次，由音频管理器固定分配。
     std::uint64_t m_sourceGeneration{ 0 };
+
+    /// @brief 用音轨的所有权身份匹配频谱缓存，不延长源 PCM 的生命周期。
+    /// @warning 只在代次变化时更新弱引用，普通帧不复制所有权。
+    std::weak_ptr<ice::AudioTrack> m_sourceTrack;
 
     /// @brief 普通帧仅观察此布尔值，用于区分项目过渡和可分析来源。
     bool m_sourceAvailable{ false };
