@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <sol/sol.hpp>
@@ -87,6 +88,39 @@ std::optional<std::filesystem::path> resolveSkinOverridePath(
     }
     return candidate;
 }
+
+/// @brief 读取指定皮肤的已解析纹理倍率，缺省为原始尺寸。
+/// @warning 可在逻辑线程逐图元调用，只查调用方保证存活的完整配置。
+float textureScale(const SkinData& data, const std::string& key)
+{
+    // 解析器与渲染器使用相同的缺省值，构建阶段仅查看候选皮肤。
+    const auto it = data.textureScales.find(key);
+    return it == data.textureScales.end() ? 1.0F : it->second;
+}
+
+/// @brief 在加载线程隔离构建下一份皮肤，Lua 表的结果不直接写入现用配置。
+/// @details 翻译器仍由 SkinManager 持有，内部独立同步并保留已发出的译文地址。
+struct SkinBuilder {
+    /// @brief 解析完成后交换给 SkinManager；失败时随构建器销毁。
+    SkinData m_data;
+    /// @brief 正在使用的翻译器，加载过程由其自身保护各语言字典。
+    Translation::Translator& m_translator;
+    /// @brief 解析皮肤资源、默认译文和皮肤覆盖，产出可完整发布的数据。
+    bool load(const std::string&           luaFilePath,
+              const std::filesystem::path& translationsRoot);
+
+private:
+    /// @brief 把嵌套资源和序列展开到当前构建器的资产字典。
+    void parseAssetsRecursive(const sol::table&, const std::string&);
+    /// @brief 展开音效文件路径与起音延迟。
+    void parseAudiosRecursive(const sol::table&, const std::string&);
+    /// @brief 将调色板按点分键转成运行时颜色。
+    void parseColorsRecursive(const sol::table&, const std::string&);
+    /// @brief 将布局值展平为运行时文本配置。
+    void parseLayoutRecursive(const sol::table&, const std::string&);
+    /// @brief 解析数值叶子节点，忽略不支持的值类型。
+    void parseValuesRecursive(const sol::table&, const std::string&);
+};
 }  // namespace
 
 /// @brief 获取进程内唯一的皮肤管理器。
@@ -109,13 +143,42 @@ bool SkinManager::loadSkin(const std::string& luaFilePath)
     return loadSkin(luaFilePath, AppPaths::translationsRootPath());
 }
 
-/// @brief 使用显式翻译根加载并发布皮肤数据。
+/// @brief 在活跃逻辑会话存在时热切换皮肤。
+/// @note 仅发布数据需要与 Session::update 串行，磁盘读取和 Lua 解析仍在锁外。
+bool SkinManager::loadSkin(const std::string&    luaFilePath,
+                           std::recursive_mutex& readers)
+{
+    return loadSkin(luaFilePath, AppPaths::translationsRootPath(), &readers);
+}
+
+/// @brief 解析完成后交换整份皮肤配置，避免读者访问半成品。
+/// @warning 仅显式换肤时可能等待正在进行的会话更新，不增加每帧锁。
+bool SkinManager::loadSkin(const std::string&           luaFilePath,
+                           const std::filesystem::path& translationsRoot,
+                           std::recursive_mutex*        readers)
+{
+    SkinBuilder next{ {}, m_translator };
+    if ( !next.load(luaFilePath, translationsRoot) ) return false;
+    if ( readers ) {
+        // 与逻辑线程的纹理倍率、颜色和动画序列读取共用会话锁。
+        const std::lock_guard lock(*readers);
+        std::swap(m_data, next.m_data);
+    } else {
+        // 启动和单线程测试没有其他读者。
+        std::swap(m_data, next.m_data);
+    }
+    // 旧容器由 next 持有，在解锁后再释放原资源映射。
+    XINFO("Skin loaded: " + m_data.themeName);
+    return true;
+}
+
+/// @brief 使用显式翻译根构建下一份皮肤数据。
 /// @param luaFilePath 皮肤入口 Lua 文件的 UTF-8 路径。
 /// @param translationsRoot 默认语言文件所在目录。
 /// @return 所有必要资源描述成功解析时返回 true。
 /// @warning 低频重载事务会清空当前翻译缓存并遍历皮肤全部配置表。
-bool SkinManager::loadSkin(const std::string&           luaFilePath,
-                           const std::filesystem::path& translationsRoot)
+bool SkinBuilder::load(const std::string&           luaFilePath,
+                       const std::filesystem::path& translationsRoot)
 {
     // 每次加载使用独立 Lua 状态，旧皮肤脚本全局变量不会泄漏到新皮肤。
     sol::state lua;
@@ -169,8 +232,7 @@ bool SkinManager::loadSkin(const std::string&           luaFilePath,
     sol::table skinTable = result;
     XINFO("Skin Lua table extracted successfully");
 
-    // 脚本成功后才清空旧数据；随后任何必要资源失败都会返回加载失败。
-    m_data          = SkinData();
+    // 从新配置的空表开始填充，旧皮肤仍可供逻辑线程借用。
     m_data.skinPath = skinPath;
     // 翻译器清空保留稳定字符串池，但移除旧皮肤字典和热缓存。
     m_translator.clear();
@@ -432,7 +494,7 @@ bool SkinManager::loadSkin(const std::string&           luaFilePath,
                   frameCount);
             // 在低频分配阶段展开倍率，渲染每帧只查询当前帧 ID。
             // 仅缓存非默认项，旧皮肤不会因新功能增加逐帧映射容量。
-            const float scale = getTextureScale(key);
+            const float scale = textureScale(m_data, key);
             if ( scale != 1.0F ) {
                 for ( std::uint32_t frame = 0; frame < frameCount; ++frame ) {
                     m_data.effectTextureScales.emplace(currentId + frame,
@@ -592,7 +654,6 @@ bool SkinManager::loadSkin(const std::string&           luaFilePath,
     // 升序保证工具栏展示及后续查找不依赖 Lua 表顺序。
     std::sort(m_data.commonDivisors.begin(), m_data.commonDivisors.end());
 
-    XINFO("Skin loaded: " + m_data.themeName);
     // 成功返回前所有 SkinData 字段已脱离 Lua 状态，可安全销毁局部 state。
     return true;
 }
@@ -602,7 +663,7 @@ bool SkinManager::loadSkin(const std::string&           luaFilePath,
 /// @param prefix 键前缀。
 /// @note 字符串叶子表示路径，含 path 字段的表可额外声明起音延迟。
 /// @warning 皮肤加载路径递归遍历 Lua 表并分配字符串，不可在音频回调调用。
-void SkinManager::parseAudiosRecursive(const sol::table&  currentTable,
+void SkinBuilder::parseAudiosRecursive(const sol::table&  currentTable,
                                        const std::string& prefix)
 {
     // 每层键通过点号拼接，形成与 getAudioPath 使用一致的稳定 ID。
@@ -656,7 +717,7 @@ void SkinManager::parseAudiosRecursive(const sol::table&  currentTable,
 /// @param prefix 当前点分键前缀。
 /// @note 字符串中的 [start .. end] 语法展开为有序特效帧列表。
 /// @warning 皮肤加载路径会使用正则并分配路径，不可在渲染热路径调用。
-void SkinManager::parseAssetsRecursive(const sol::table&  currentTable,
+void SkinBuilder::parseAssetsRecursive(const sol::table&  currentTable,
                                        const std::string& prefix)
 {
     // 每个叶子生成普通资产或特效序列，子表只扩展键命名空间。
@@ -746,7 +807,7 @@ void SkinManager::parseAssetsRecursive(const sol::table&  currentTable,
 /// @param prefix 当前点分键前缀，例如 preview。
 /// @note 数字数组至少需要 RGB 三项，第四项 Alpha 缺失时默认为一。
 /// @warning 皮肤加载路径会创建临时向量，不可在渲染热路径调用。
-void SkinManager::parseColorsRecursive(const sol::table&  currentTable,
+void SkinBuilder::parseColorsRecursive(const sol::table&  currentTable,
                                        const std::string& prefix)
 {
     // 每个表项只可能成为颜色叶子或继续递归的命名空间。
@@ -786,7 +847,7 @@ void SkinManager::parseColorsRecursive(const sol::table&  currentTable,
 /// @param prefix 当前点分键前缀，例如 side_bar。
 /// @note 字符串、数字和布尔值统一进入 layoutConfigs 文本字典。
 /// @warning 皮肤加载路径会递归和格式化数值，不可在 UI 每帧调用。
-void SkinManager::parseLayoutRecursive(const sol::table&  currentTable,
+void SkinBuilder::parseLayoutRecursive(const sol::table&  currentTable,
                                        const std::string& prefix)
 {
     // 扁平字典让下游无需持有 Lua 状态即可按稳定键读取布局。
@@ -829,7 +890,7 @@ void SkinManager::parseLayoutRecursive(const sol::table&  currentTable,
 /// @param prefix 当前点分键前缀。
 /// @note 仅 double 叶子进入 values，其他标量类型按未声明处理。
 /// @warning 只允许皮肤加载阶段调用，会递归遍历完整 values 表。
-void SkinManager::parseValuesRecursive(const sol::table&  currentTable,
+void SkinBuilder::parseValuesRecursive(const sol::table&  currentTable,
                                        const std::string& prefix)
 {
     // 子表扩展命名空间，数值叶子转换为运行时直接读取的 float。
@@ -918,8 +979,7 @@ std::filesystem::path SkinManager::getAssetPath(const std::string& key)
 float SkinManager::getTextureScale(const std::string& key) const
 {
     // find 不创建缺失项，未知扩展键与旧皮肤都保持单位倍率。
-    const auto it = m_data.textureScales.find(key);
-    return it == m_data.textureScales.end() ? 1.0F : it->second;
+    return textureScale(m_data, key);
 }
 
 /// @brief 查询序列帧的预展开视觉倍率。

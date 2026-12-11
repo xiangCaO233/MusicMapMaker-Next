@@ -8,9 +8,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <latch>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace
 {
@@ -71,6 +75,75 @@ bool writeTestSkin(const std::filesystem::path& path,
          << themeExpression << "\n}\n";
     // 流状态同时捕获写入和刷新阶段的失败。
     return file.good();
+}
+
+/// @brief 模拟逻辑更新借用皮肤的同时从 UI 线程切换皮肤。
+/// @param directory 本轮测试的临时夹具目录。
+/// @param translationsRoot 由 CTest 提供的默认译文路径。
+/// @return 读线程始终取得完整旧版或完整新版倍率时为真。
+/// @details 使用与 EditorEngine::loop 相同的现有会话锁契约。
+/// 一个读临界区内多次查询，覆盖逻辑生成一批几何时的借用范围。
+/// 不使用时间阈值推断正确性；读取必须落在任一已完整发布的配置上。
+/// 夹具使用真实箭头键，复用逻辑线程读取倍率时的查询路径。
+/// 读取两种倍率可区分完整代际与分别发布字段的情况。
+/// 仅加载配置和译文，无需构造窗口、图集或图形设备。
+/// 读线程保留的检查结果在回收后才由主线程读取。
+bool verifyConcurrentSkinPublication(
+    const std::filesystem::path& directory,
+    const std::filesystem::path& translationsRoot)
+{
+    const auto oldPath = directory / "skin-reload-old.lua";
+    const auto newPath = directory / "skin-reload-new.lua";
+    // 两份配置共用键但不共用倍率；默认值或扁平化后的半成品不能通过断言。
+    if ( !writeTestSkin(
+             oldPath,
+             "'Old'",
+             "{ ['note.arrowleft'] = 2, ['note.arrowright'] = 3 }") ||
+         !writeTestSkin(newPath,
+                        "'New'",
+                        "{ ['note.arrowleft'] = 4, ['note.arrowright'] = 5 }") )
+        return check(false, "并发换肤夹具写入失败");
+    const auto oldName = MMM::Config::pathToUtf8(oldPath);
+    const auto newName = MMM::Config::pathToUtf8(newPath);
+    auto&      manager = MMM::Config::SkinManager::instance();
+    // 首次载入与应用启动一致，完成后才启动任何借用者。
+    if ( !manager.loadSkin(oldName, translationsRoot) ) return false;
+    // 读线程先完成一次正常借用，再允许写线程切换；不依赖固定睡眠。
+    std::latch           started(1);
+    std::recursive_mutex sessionMutex;
+    bool                 coherent = true;
+    std::jthread         reader([&](std::stop_token stop) {
+        const auto readCompleteData = [&] {
+            // 锁作用域限制到本批查询，下一批重新读取已经发布的数据。
+            // 单次逻辑更新持有此锁直到读完所有字段，换肤只能在两次更新之间发布。
+            const std::lock_guard lock(sessionMutex);
+            const auto left  = manager.getTextureScale("note.arrowleft");
+            const auto right = manager.getTextureScale("note.arrowright");
+            return (left == 2.0F && right == 3.0F) ||
+                   (left == 4.0F && right == 5.0F);
+        };
+        coherent = readCompleteData();
+        started.count_down();
+        while ( coherent && !stop.stop_requested() ) {
+            coherent = readCompleteData();
+            // 释放会话锁后给换肤线程发布机会，测试不以线程速度作为判断依据。
+            std::this_thread::yield();
+        }
+    });
+    started.wait();
+    // 每次往返使用同一把锁，覆盖连续发布后旧表依次销毁的路径。
+    bool loaded = true;
+    for ( int iteration = 0; iteration < 4; ++iteration ) {
+        loaded = loaded &&
+                 manager.loadSkin(newName, translationsRoot, &sessionMutex) &&
+                 manager.loadSkin(oldName, translationsRoot, &sessionMutex);
+    }
+    // 读线程在解析 Lua 和读翻译的过程也持续运行。
+    // join 完成后才能从用例线程读取只由逻辑模拟线程更新的结果。
+    // 锁和读线程都留在当前作用域，后续单线程用例无需同步。
+    reader.request_stop();
+    reader.join();
+    return check(loaded && coherent, "并发换肤须完整发布纹理倍率");
 }
 
 /// @brief 验证任意纹理键、非法倍率和跨皮肤重载时的缓存隔离。
@@ -291,9 +364,9 @@ bool verifyLegacyAppConfigSemantics()
     // 插件主题同时携带禁用插件 ID，验证两个相关字段独立往返。
     MMM::Config::EditorSettings pluginSettings;
     const nlohmann::json        pluginJson{
-               { "theme", "example.twilight" },
-               { "disabledPluginIds",
-                 nlohmann::json::array({ "themes/example.lua" }) },
+        { "theme", "example.twilight" },
+        { "disabledPluginIds",
+          nlohmann::json::array({ "themes/example.lua" }) },
     };
     from_json(pluginJson, pluginSettings);
     // 禁用列表与主题值在同一 EditorSettings 读取中独立恢复。
@@ -397,8 +470,8 @@ bool verifyDraftPalette(const std::filesystem::path& skinPath,
     // 每套内置皮肤分别调用该 helper，确保两者都满足草稿视觉契约。
     auto& skinManager = MMM::Config::SkinManager::instance();
     bool  ok = check(skinManager.loadSkin(MMM::Config::pathToUtf8(skinPath),
-                                         translationsRoot),
-                    "内置皮肤草稿配色检查前应成功加载");
+                                          translationsRoot),
+                     "内置皮肤草稿配色检查前应成功加载");
     // 键清单覆盖六类草稿物件和五类草稿轨道呈现。
     constexpr std::array<std::string_view, 11> DRAFT_COLOR_KEYS{
         "draft_notes.note_tap",      "draft_notes.note_head",
@@ -649,8 +722,8 @@ bool verifyDefaultSkinEffectFrameRate(
     // 通过生产加载入口解析默认皮肤，避免测试直接读取 Lua 文本。
     auto& skinManager = MMM::Config::SkinManager::instance();
     bool  ok = check(skinManager.loadSkin(MMM::Config::pathToUtf8(skinPath),
-                                         translationsRoot),
-                    "默认内置皮肤应成功加载");
+                                          translationsRoot),
+                     "默认内置皮肤应成功加载");
     // 帧率值来自 meta.effectbasefps 或加载器默认契约。
     ok &= check(skinManager.getEffectBaseFps() == 120.0F,
                 "默认内置皮肤序列帧动画必须以 120 FPS 播放");
@@ -865,6 +938,8 @@ int main(int argc, char* argv[])
     // 缩放解析使用独立夹具，后续内置皮肤检查继续验证生产资源配置。
     ok &= verifyTextureScales(outputDirectory / "texture-scales.lua",
                               translationsRoot);
+    // 此用例的逻辑读线程已经退出，后续可以继续单线程加载其他夹具。
+    ok &= verifyConcurrentSkinPublication(outputDirectory, translationsRoot);
     // 临时旧 IVM 检查完成后，后续 helper 会继续替换单例皮肤状态。
     // 皮肤解析之后独立验证应用级主题偏好和默认皮肤特效契约。
     ok &= verifyLegacyAppConfigSemantics();

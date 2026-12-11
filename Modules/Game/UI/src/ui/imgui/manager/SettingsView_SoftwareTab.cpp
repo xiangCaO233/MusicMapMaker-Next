@@ -453,9 +453,10 @@ bool SettingsView::applySkinSelection(const std::string& skinDirectoryName,
         return false;
     }
 
-    // SkinManager 负责解析 skin.lua 并建立新的运行态 SkinData。
+    // 逻辑会话会在更新中借用皮肤数据；锁只用于发布已完整解析的配置。
     if ( !Config::SkinManager::instance().loadSkin(
-             Config::pathToUtf8(skinLuaPath)) ) {
+             Config::pathToUtf8(skinLuaPath),
+             Logic::EditorEngine::instance().getSessionMutex()) ) {
         if ( auto ctx = Graphic::VKContext::get() ) {
             // 加载失败保持原皮肤，不执行后续资源清理。
             ctx->get().showCenterNotification("皮肤加载失败");
