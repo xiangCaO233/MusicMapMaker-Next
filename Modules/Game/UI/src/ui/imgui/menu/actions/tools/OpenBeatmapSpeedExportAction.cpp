@@ -465,7 +465,8 @@ public:
     {
         // 启用条件来自编辑器全局状态，不需要菜单上下文字段。
         (void)context;
-        return MenuUtil::hasActiveBeatmap(true) && !m_running;
+        return Logic::EditorEngine::instance().currentGalleryPostId() == 0 &&
+               MenuUtil::hasActiveBeatmap(true) && !m_running;
     }
 
     /// @brief 消费谱面倍速制作后台任务消息。
@@ -550,6 +551,8 @@ private:
             // 同步 ECS 与读取当前谱面必须共享同一会话锁。
             std::lock_guard<std::recursive_mutex> sessionLock(
                 engine.getSessionMutex());
+            // 已打开的倍速弹窗可能跨项目保留；提交前必须按本次会话判断。
+            if ( engine.currentGalleryPostId() > 0 ) return;
             auto session = engine.getActiveSession();
             if ( !session ) {
                 // 项目存在不保证已经打开某张谱面。

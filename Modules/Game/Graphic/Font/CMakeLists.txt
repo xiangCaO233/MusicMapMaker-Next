@@ -62,8 +62,12 @@ elseif(APPLE)
   # CoreText 负责系统字体匹配，CoreFoundation 管理其字符串与 URL 元数据。
   find_library(MMM_CORE_FOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
   find_library(MMM_CORE_TEXT_FRAMEWORK CoreText REQUIRED)
-  target_link_libraries(Font PRIVATE "${MMM_CORE_FOUNDATION_FRAMEWORK}"
-                                     "${MMM_CORE_TEXT_FRAMEWORK}")
+  # Apple 彩色表情使用系统位图绘制，预编译 FreeType 无需增加 PNG 依赖。
+  find_library(MMM_CORE_GRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
+  target_sources(Font PRIVATE src/EmojiRasterizerApple.cpp)
+  target_link_libraries(
+    Font PRIVATE "${MMM_CORE_FOUNDATION_FRAMEWORK}"
+                 "${MMM_CORE_TEXT_FRAMEWORK}" "${MMM_CORE_GRAPHICS_FRAMEWORK}")
 elseif(UNIX AND NOT ANDROID)
   # 其余 Unix 平台统一依赖 Fontconfig 返回实际字体文件和集合索引。
   find_package(Fontconfig REQUIRED)

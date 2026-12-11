@@ -33,6 +33,8 @@ constexpr std::uint64_t DIRECTORY_PROTOCOL_VERSION = 1;
 constexpr std::string_view SIGNALING_PATH = "/mmm-collaboration";
 /// @brief 账户协议与旧协作信令共享监听地址，使用不同的 WebSocket 路径。
 constexpr std::string_view ACCOUNT_PATH = "/mmm-account";
+/// @brief 展览仅通过独立路径接收文件及社区请求。
+constexpr std::string_view GALLERY_PATH = "/mmm-gallery";
 /// @brief 账户帧允许一个 Base64 头像分片和 JSON 包装，独立于旧信令协议。
 /// @details 8 KiB 头像分片加元数据须保持在 TLS 单记录发送边界内。
 constexpr std::size_t ACCOUNT_MAX_BYTES = 12U * 1024U;
@@ -273,6 +275,8 @@ public:
         ClientRole role = ClientRole::Unknown;
         /// @brief 每条账户连接只允许一个在途请求，保持请求与响应顺序。
         bool accountPending = false;
+        /// @brief 在握手时绑定账户或展览端点，业务消息不能改变路由。
+        AccountEndpoint* rpcEndpoint = nullptr;
         /// @brief 所属公开房间 ID。
         std::string roomId;
         /// @brief 等待配对的请求 ID。
@@ -370,7 +374,7 @@ public:
     /// @param config 监听地址、端口、TLS、容量和 ICE 列表配置。
     /// @return 服务句柄与实际端口均有效时返回 true。
     bool start(CollaborationSignalingServerConfig config,
-               AccountEndpoint*                   accounts)
+               AccountEndpoint* accounts, AccountEndpoint* gallery)
     {
         // 服务必须处于停止态，且房间与连接容量都至少允许一个对象。
         if ( m_running.load(std::memory_order_acquire) ||
@@ -421,7 +425,9 @@ public:
             return false;
         }
         // 账户端点由独立实例持有，监听线程仅在开始服务后进行队列交接。
-        m_accounts      = accounts;
+        m_accounts = accounts;
+        // 两个端点由入口持有，停止监听前指针保持稳定。
+        m_gallery       = gallery;
         m_serverId      = serverId;
         m_listeningPort = static_cast<std::uint16_t>(actualPort);
         m_running.store(true, std::memory_order_release);
@@ -471,6 +477,7 @@ public:
         m_retiredWebSockets.clear();
         m_clients.clear();
         m_accounts = nullptr;
+        m_gallery  = nullptr;
         m_rooms.clear();
         m_pendingJoins.clear();
         m_listeningPort  = 0;
@@ -534,7 +541,8 @@ public:
             }
         }
 
-        drainAccounts();
+        drainRpc(m_accounts);
+        drainRpc(m_gallery);
         expireIdleClientsAndJoins();
         // 低频维护集中在事件批次后，避免修改正在遍历的容器。
         deleteRetiredWebSockets();
@@ -739,13 +747,19 @@ private:
         // 无账户端点时，旧部署不接受新路径；只依据握手路径分配协议。
         // 角色在消息处理前确定，后续 JSON 不允许更改路径所选协议。
         const std::string_view route(path.data());
-        if ( pathLength <= 0 || (route != SIGNALING_PATH &&
-                                 !(m_accounts && route == ACCOUNT_PATH)) ) {
+        AccountEndpoint*       rpc = nullptr;
+        if ( route == ACCOUNT_PATH ) rpc = m_accounts;
+        if ( route == GALLERY_PATH ) rpc = m_gallery;
+        if ( pathLength <= 0 || (route != SIGNALING_PATH && !rpc) ) {
             retireWebSocket(websocketId, generation);
             return;
         }
         Client client;
-        if ( route == ACCOUNT_PATH ) client.role = ClientRole::Account;
+        // 独立端点绑定于握手，收到后续 JSON 不能改变连接用途。
+        if ( rpc ) {
+            client.role        = ClientRole::Account;
+            client.rpcEndpoint = rpc;
+        }
         // 保存回调 generation，后续每条事件都必须匹配同一连接生命期。
         client.generation = generation;
         m_clients.emplace(websocketId, std::move(client));
@@ -771,7 +785,12 @@ private:
 
         if ( client.role == ClientRole::Account ) {
             // 账户帧不进入协作 JSON 解析，过大帧或并发请求没有复用语义。
-            if ( !textMessage || payload.size() > ACCOUNT_MAX_BYTES ||
+            // 旧账户连接保留小帧边界；展览的二进制分块沿用信令的物理上限。
+            const auto cap =
+                client.rpcEndpoint == m_gallery
+                    ? static_cast<std::size_t>(MAX_SIGNALING_MESSAGE_BYTES)
+                    : ACCOUNT_MAX_BYTES;
+            if ( !textMessage || payload.size() > cap ||
                  client.accountPending ) {
                 closeClient(websocketId);
                 return;
@@ -779,7 +798,7 @@ private:
             // 后台线程只持有句柄和代次，不借用会随断线销毁的 Client 地址。
             // 账户线程在返回后可能进入慢速数据库 I/O 或 SMTP 投递。
             // 当它积压时只拒绝本次账户消息，协作事件继续在当前线程推进。
-            client.accountPending = m_accounts->submit(
+            client.accountPending = client.rpcEndpoint->submit(
                 { websocketId, generation, std::move(payload) });
             if ( !client.accountPending ) {
                 static_cast<void>(
@@ -1501,17 +1520,17 @@ private:
 
     /// @brief 取出账户响应，只有连接代次和协议角色都匹配才下发。
     /// @warning 信令循环每轮调用，队列交换不得等待邮件或数据库操作。
-    void drainAccounts()
+    void drainRpc(AccountEndpoint* endpoint)
     {
-        // 不启用账户的旧部署仍在此处常量时间返回。
-        if ( !m_accounts ) return;
+        // 未配置的路由仍在常量时间返回，展览和账户各自限制并发量。
+        if ( !endpoint ) return;
         std::deque<AccountFrame> ready;
-        m_accounts->drain(ready);
+        endpoint->drain(ready);
         for ( const auto& frame : ready ) {
             const auto it = m_clients.find(frame.m_socket);
             if ( it == m_clients.end() ||
                  it->second.generation != frame.m_generation ||
-                 it->second.role != ClientRole::Account )
+                 it->second.rpcEndpoint != endpoint )
                 continue;
             // 只有本代次连接的应答才能清除等待状态。
             // 清除后发送响应；对端的新消息仍在下一轮批量处理。
@@ -1537,9 +1556,15 @@ private:
         // 同一连接理论上只属于一个集合，closeClient 幂等处理仍防御重复 ID。
         std::vector<int> clientsToClose;
         for ( const auto& [websocketId, client] : m_clients ) {
+            // 正在完成远端存储上传时允许展览等待一次有界对象事务。
+            // 空闲展览连接和原账户连接仍沿用旧的回收时间。
+            const auto timeout = m_gallery && client.rpcEndpoint == m_gallery &&
+                                         client.accountPending
+                                     ? std::chrono::seconds(120)
+                                     : UNKNOWN_CLIENT_TIMEOUT;
             if ( (client.role == ClientRole::Unknown ||
                   client.role == ClientRole::Account) &&
-                 now - client.lastActivity > UNKNOWN_CLIENT_TIMEOUT ) {
+                 now - client.lastActivity > timeout ) {
                 clientsToClose.push_back(websocketId);
             }
         }
@@ -1717,6 +1742,8 @@ private:
     /// @brief WebSocketServer 句柄。
     /// @brief 可选账户端点，由进程入口持有，与信令网络线程交换帧。
     AccountEndpoint* m_accounts = nullptr;
+    /// @brief 可选展览服务。文件传输与其他 RPC 各自排队。
+    AccountEndpoint* m_gallery  = nullptr;
     int              m_serverId = -1;
     /// @brief 实际监听端口。
     std::uint16_t m_listeningPort = 0;
@@ -1768,9 +1795,10 @@ CollaborationSignalingServer::~CollaborationSignalingServer() = default;
 /// @param config 服务监听、TLS、容量和 ICE 配置。
 /// @return 实现完成监听并发布有效端口时返回 true。
 bool CollaborationSignalingServer::start(
-    CollaborationSignalingServerConfig config, AccountEndpoint* accounts)
+    CollaborationSignalingServerConfig config, AccountEndpoint* accounts,
+    AccountEndpoint* gallery)
 {
-    return m_impl->start(std::move(config), accounts);
+    return m_impl->start(std::move(config), accounts, gallery);
 }
 
 /// @brief 停止信令服务并释放全部房间和连接状态。

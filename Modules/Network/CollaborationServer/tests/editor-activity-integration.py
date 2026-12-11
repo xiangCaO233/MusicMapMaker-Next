@@ -245,7 +245,7 @@ def run(service):
     # 请求成功只代表中继接受投递；验证码必须从真实生成的邮件中恢复。
     assert "challenge" in signup, signup
     code = service.mailbox.code("注册测试")
-    rival = service.request("register", username="race_writer", email="rival@example.test")
+    rival = service.request("register", username="Race_Writer", email="rival@example.test")
     # 两个申请相互独立。地址不同使它们不共享单地址的发送冷却。
     assert "challenge" in rival, rival
     rival_code = service.mailbox.code("注册测试")
@@ -258,7 +258,7 @@ def run(service):
     assert service.request("verify", challenge=signup["challenge"],
                            code=code)["error"] == "invalid_password"
     assert service.request("verify", challenge=signup["challenge"], code=code,
-                           password="2345")["token"]
+                           password="2345")["username"] == "Race_Writer"
     # 此时第一个已验证账户占用用户名。第二个申请即使持有正确验证码也不能覆盖。
     assert service.request("verify", challenge=rival["challenge"],
                            code=rival_code, password="3456")["error"] == "account_unavailable"
@@ -267,6 +267,21 @@ def run(service):
     # 已消费挑战不得再次签发会话。后续注册也不能重复占用该用户名。
     assert service.request("register", username="Race_Writer",
                            email="next@example.test")["error"] == "account_unavailable"
+    # 登录按原拼写查找，可用另一个邮箱注册只差大小写的名称。
+    # 在变体注册前后各验证一次：空名字或另一个账号都不能接受原密码。
+    assert service.request("login", username="race_writer",
+                           password="2345")["error"] == "invalid_credentials"
+    variant = service.request("register", username="race_writer", email="variant@example.test")
+    variant_code = service.mailbox.code("注册测试")
+    assert service.request("verify", challenge=variant["challenge"], code=variant_code,
+                           password="4567")["username"] == "race_writer"
+    assert service.request("login", username="race_writer",
+                           password="2345")["error"] == "invalid_credentials"
+    for name, password in (("Race_Writer", "2345"), ("race_writer", "4567")):
+        # 两种拼写登录后均返回本账号的名称和独立的创作时间归属。
+        # 注册应答正常仍可能遗漏登录或统计查找中的大小写折叠。
+        logged_in = service.request("login", username=name, password=password)
+        assert logged_in["username"] == name and logged_in["activityName"] == name
     # 创建一个真实旧账户状态。无密码账户只有从早期数据库迁移才会出现。
     database = service.root / "accounts.sqlite3"
     with sqlite3.connect(database) as legacy:
@@ -274,14 +289,17 @@ def run(service):
         legacy.execute("INSERT INTO account(username,email) VALUES(?,?)",
                        ("writer_1", "Writer@example.test"))
     # 邮件域名允许大小写不同，本地部分须匹配注册时的写法。
-    assert service.request("login", username="Writer_1",
+    # 分开传错邮箱和用户名，确保两个字段的大小写要求分别生效。
+    assert service.request("login", username="writer_1",
                            email="writer@example.test")["error"] == "account_unavailable"
-    old_login = service.request("login", username="Writer_1", email="Writer@EXAMPLE.TEST")
+    assert service.request("login", username="Writer_1",
+                           email="Writer@EXAMPLE.TEST")["error"] == "account_unavailable"
+    old_login = service.request("login", username="writer_1", email="Writer@EXAMPLE.TEST")
     # 用兼容会话积累活动，迁移后可以精确对账。
     old_code = service.mailbox.code("注册测试")
     token = service.request("verify", challenge=old_login["challenge"], code=old_code)["token"]
     # 匹配原地址的第二次请求仍受刚发邮件的冷却时间约束。
-    assert service.request("login", username="Writer_1",
+    assert service.request("login", username="writer_1",
                            email="Writer@EXAMPLE.TEST")["error"] == "mail_rate_limited"
 
     # 取过去的分钟边界，构造跨本地日边界和跨平台重叠。回放同帧验证幂等。
@@ -343,7 +361,7 @@ def run(service):
     with sqlite3.connect(database) as preparation:
         # 仅将已存在的无密码账户、其会话和活动放入模拟的历史数据库。
         preparation.execute("PRAGMA foreign_keys=ON")
-        preparation.execute("DELETE FROM account WHERE username='race_writer'")
+        preparation.execute("DELETE FROM account WHERE username IN ('Race_Writer','race_writer')")
         # 模拟已经度过发送冷却期，避免在自动回归中等满一分钟。
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61")
         # 将只包含旧版业务数据的库还原为 v1 布局。重启须在原文件上执行增量迁移。
@@ -386,8 +404,10 @@ def run(service):
     # 已设密码的账户不再接受旧版邮箱登录，原活动仍归属于同一个账户主键。
     assert service.request("login", username="writer_1",
                            email="Writer@example.test")["error"] == "account_unavailable"
-    # 大写拼写仍匹配数据库里的小写名字，切换登录方式后身份保持一致。
-    password_login = service.request("login", username="Writer_1", password="1111")
+    # 切换登录方式后仍须使用原用户名拼写，创作统计仍从原账号读取。
+    assert service.request("login", username="Writer_1",
+                           password="1111")["error"] == "invalid_credentials"
+    password_login = service.request("login", username="writer_1", password="1111")
     assert password_login["username"] == "writer_1"
     refreshed = service.request("activity_week", token=password_login["token"], dayBoundaries=days)
     assert dict_without_server_clock(refreshed) == dict_without_server_clock(summary)
@@ -573,7 +593,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (6,)
+        assert check.execute("PRAGMA user_version").fetchone() == (7,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -796,6 +816,32 @@ def run_sliding_session_and_avatar_display(service):
     assert service.request("profile", token=second)["error"] == "unauthorized"
 
 
+def restore_v6_username_schema(database):
+    """将两张用户名表恢复为 v6 的查重规则，保留真实会话和活动记录。
+
+    仅修改版本号无法覆盖约束迁移。夹具实际将比较规则恢复为 NOCASE，
+    并保留密码、头像和账号编号，以便升级前签发的令牌仍可读取原账号。
+    """
+    # 临时表只在此连接存活；替换旧表时暂停级联，保留账号和曾用名主键。
+    # 返回后由调用方提交，确保服务启动时读到的版本与表结构一致。
+    database.execute("PRAGMA foreign_keys=OFF")
+    database.execute("BEGIN")
+    for table in ("account", "account_username_history"):
+        # 复用列和约束定义，只逆转用户名规则，邮箱的唯一性仍使用 NOCASE。
+        schema = database.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
+        assert "COLLATE BINARY" in schema
+        database.execute(f"CREATE TEMP TABLE saved_username_rows AS SELECT * FROM {table}")
+        database.execute(f"DROP TABLE {table}")
+        database.execute(schema.replace("COLLATE BINARY", "COLLATE NOCASE"))
+        database.execute(f"INSERT INTO {table} SELECT * FROM saved_username_rows")
+        database.execute("DROP TABLE saved_username_rows")
+    # 恢复按账号及插入顺序读取历史用户名的索引，使测试从完整的 v6 布局开始。
+    database.execute("CREATE INDEX account_username_history_owner "
+                     "ON account_username_history(account_id,id)")
+    database.execute("PRAGMA user_version=6")
+    assert not database.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def run_username_change(service):
     """在已有账号、创作时间和两个有效令牌上验证改名及重启恢复。
 
@@ -819,18 +865,43 @@ def run_username_change(service):
     assert service.request("change_username", token=first,
                            username="writer_1")["error"] == "username_unavailable"
 
-    # 模拟部署前的 v5 数据库，验证增表后仍保留原账号、时间与设备令牌。
+    # 先产生旧版服务已经改过名的账户，升级必须保留其历史归属。
+    # 使用旧版可以保存的小写名称，再用正常改名请求验证仅改变大小写。
+    initial_name = "new_writer"
+    assert service.request("change_username", token=first,
+                           username=initial_name)["activityName"] == current
     service.stop()
-    with sqlite3.connect(service.root / "accounts.sqlite3") as database:
-        database.executescript("DROP TABLE account_username_history; PRAGMA user_version=5;")
+    path = service.root / "accounts.sqlite3"
+    with sqlite3.connect(path) as database:
+        restore_v6_username_schema(database)
+        # 用全大写查询验证旧规则生效，升级后改按历史主键比对整行。
+        account = database.execute("SELECT * FROM account WHERE username='NEW_WRITER'").fetchone()
+        history = database.execute("SELECT * FROM account_username_history WHERE account_id=?",
+                                   (account[0],)).fetchall()
+        # 按摘要排序，迁移是否保留设备令牌和到期时间可逐行核对。
+        session_query = "SELECT * FROM session WHERE account_id=? ORDER BY digest"
+        sessions = database.execute(session_query, (account[0],)).fetchall()
     service.start("用户名迁移测试")
-    # 后续查询仍使用迁移前签发的令牌，测试不会重新注册来重建状态。
+    with sqlite3.connect(path) as database:
+        # 校验真实主键、表行和关联约束，账号历史仍指向同一个账户。
+        # 独立的展览库也保存账号编号，仅比对显示名无法覆盖这一关联。
+        # 在发出资料请求之前检查，避免客户端续期改变现场后再判断迁移结果。
+        assert database.execute("PRAGMA user_version").fetchone() == (7,)
+        assert not database.execute("PRAGMA foreign_key_check").fetchall()
+        assert database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone() == account
+        assert database.execute("SELECT * FROM account_username_history WHERE account_id=?",
+                                (account[0],)).fetchall() == history
+        assert database.execute(session_query, (account[0],)).fetchall() == sessions
+        # 至少包含本轮登录的两个设备，避免对比因夹具为空而形同虚设。
+        assert len(sessions) >= 2
 
-    # 请求中的 ASCII 大写使用与登录一致的规范化，旧名继续标识离线批次。
-    changed = service.request("change_username", token=first, username="New_Writer")
-    assert changed == {"version": 1, "username": "new_writer", "activityName": current}
+    # 使用迁移前签发的令牌，只改变当前用户名的大小写。
+    # 第二台设备使用另一有效令牌查询，覆盖先前登录后刷新资料的路径。
+    new_name = "New_Writer"
+    changed = service.request("change_username", token=first, username=new_name)
+    assert changed == {"version": 1, "username": new_name, "activityName": current}
     profile = service.request("profile", token=second)
-    assert profile["username"] == "new_writer" and profile["activityName"] == current
+    assert profile["username"] == new_name and profile["activityName"] == current
     # 忽略运行耗时造成的 serverNow 变化，检查已聚合的统计内容。
     assert dict_without_server_clock(
         service.request("activity_week", token=second, dayBoundaries=days)
@@ -845,14 +916,25 @@ def run_username_change(service):
     # 活跃账户也不能利用自己的有效令牌接管别人已经改掉的名称。
     assert service.request("change_username", token=other,
                            username=current)["error"] == "username_unavailable"
+    # 迁移前与迁移后保存的曾用名均须继续阻止其他账号占用相同拼写。
+    assert service.request("change_username", token=other,
+                           username=initial_name)["error"] == "username_unavailable"
+    # 当前名和历史名的大小写变体可归另一账户，固定统计名仍独立。
+    # 两次改名分别覆盖当前名字和历史名字的比较规则。
+    for name in ("NEW_WRITER", "Recovery_Writer"):
+        changed_other = service.request("change_username", token=other, username=name)
+        assert changed_other["username"] == name and changed_other["activityName"] == "writer_1"
 
     service.stop()
     service.start("用户名恢复测试")
-    # 从实际磁盘重启后，用规范化规则重新登录，避免只验证进程内状态。
-    fresh = service.request("login", username="NEW_WRITER", password=password)
-    assert fresh["username"] == "new_writer" and fresh["activityName"] == current
+    # 实际磁盘重启后，保留原始拼写并用相同规则认证。
+    # 单独验证旧名无法继续认证，曾用名仍由上述归属与查重断言覆盖。
+    assert service.request("login", username=initial_name,
+                           password=password)["error"] == "invalid_credentials"
+    fresh = service.request("login", username=new_name, password=password)
+    assert fresh["username"] == new_name and fresh["activityName"] == current
     # 账号可以改回自己的旧名。再改名后，固定名仍然来自第一次改名。
-    # 包含非 ASCII 名称，确认大小写规范化不会改写 Unicode。
+    # 包含非 ASCII 名称，确认 Unicode 原样存储。
     for name in (current, "谱师乙"):
         # 两次请求沿用最早的令牌，覆盖已有多条历史记录时的固定名选择。
         updated = service.request("change_username", token=first, username=name)

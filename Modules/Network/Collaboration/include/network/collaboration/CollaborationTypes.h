@@ -26,6 +26,9 @@ inline constexpr std::size_t MIN_COLLABORATION_PARTICIPANTS = 2;
 inline constexpr std::size_t MAX_COLLABORATION_PARTICIPANTS = 8;
 /// @brief 单条协作聊天消息允许的最大 UTF-8 字节数。
 inline constexpr std::size_t MAX_COLLABORATION_CHAT_MESSAGE_BYTES = 1024;
+/// @brief 限制单条聊天附件在可靠 DataChannel 中占用的字节数。
+/// @details 图片与文字共用房间连接，附件不得挤占普通消息的整个负载预算。
+inline constexpr std::size_t MAX_COLLABORATION_CHAT_IMAGE_BYTES = 512 * 1024;
 
 /// @brief 房主可分配给协作者的权限位。
 enum class CollaborationPermission : std::uint32_t {
@@ -189,14 +192,17 @@ struct PlaybackClockProbe {
     double repliedAt = 0.0;
 };
 
-/// @brief 协作房间内由房主验证并转发的一条文字消息。
+/// @brief 由房主验证并转发的单条协作聊天消息。
 struct CollaborationChatMessage {
     /// @brief 原始发送者的临时路由槽位。
     PeerId peerId = 0;
     /// @brief 原始发送者在本次连接内严格递增的消息序号。
     std::uint64_t sequence = 0;
-    /// @brief 单行 UTF-8 消息正文。
+    /// @brief 单行 UTF-8 正文，附图片时允许为空。
     std::string text;
+    /// @brief 独立聊天图片帧承载的有界 PNG、JPEG 或 GIF。
+    /// @details 空缓冲表示普通文字消息，继续使用原有 wire 格式。
+    ByteBuffer image{};
 };
 
 /// @brief 房主发布的一名参与者权限快照。

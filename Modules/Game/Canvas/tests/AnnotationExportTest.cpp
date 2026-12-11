@@ -34,7 +34,8 @@ MMM::Canvas::AnnotationExportLabels makeLabels()
              .positionHeader  = "位置",
              .targetHeader    = "目标",
              .authorHeader    = "作者",
-             .contentHeader   = "内容" };
+             .contentHeader   = "内容",
+             .anonymousAuthor = "匿名" };
 }
 
 /// @brief 读取构建树中的导出文本，失败时返回空串供断言识别。
@@ -143,6 +144,12 @@ bool testRecords(const MMM::Canvas::AnnotationExportLabels& labels)
           .targetKind    = MMM::BeatmapAnnotationTargetKind::PLAYER_OBJECT,
           .targetMissing = true,
           .content       = "物件已删除" });
+    // 展览匿名记录使用本地化作者字段；前面的空作者记录留空，兼容旧谱面。
+    // 是否属于当前账号与能否显示实名无关，自己的匿名批注也必须隐藏身份。
+    rows.push_back({ .timestamp      = 61.0,
+                     .content        = "展览批注",
+                     .galleryEntryId = 4,
+                     .galleryOwned   = true });
     MMM::UI::Utils::CanvasTimeFormatContext context;
     context.bpmPoints   = { { 0.0, 120.0 } };
     context.beatDivisor = 8;
@@ -151,13 +158,15 @@ bool testRecords(const MMM::Canvas::AnnotationExportLabels& labels)
     // 按时间导出使用累计分钟及四位秒小数，正文保留完整 Markdown 原文。
     const auto timed = buildAnnotationExportRecords(
         rows, context, AnnotationExportPosition::Timestamp, labels);
-    if ( timed.size() != 8 || timed[0].position != "00:13.7489" ||
+    if ( timed.size() != 9 || timed[0].position != "00:13.7489" ||
          timed[1].position != "00:54.3210" ||
          timed[1].target != "轨道4＞1滑键" ||
          timed[2].target != "轨道1＞2折线" || timed[3].target != "轨道3长条" ||
          timed[4].target != "轨道1单键" ||
          timed[5].target != "轨道2＞4折线子段滑键" ||
          timed[6].target != "BGM轨道1采样" || timed[7].target != "目标已丢失" ||
+         !timed.front().author.empty() ||
+         timed.back().author != labels.anonymousAuthor ||
          timed[1].content.find("💩 & <说明>\n第二行") == std::string::npos ) {
         return false;
     }

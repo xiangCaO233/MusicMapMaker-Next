@@ -62,6 +62,8 @@ public:
 
         /// @brief 被关闭项目实例，用于调用方执行音频卸载等副作用。
         std::unique_ptr<Project> m_project;
+        /// @brief 等到调用方卸载音频资源后再释放暂存展览目录。
+        std::unique_ptr<StagedGalleryProject> m_gallery;
     };
 
     /// @brief 保留原嵌套类型名，兼容现有项目控制器调用方。
@@ -115,6 +117,8 @@ public:
         ProjectOpenMode m_projectOpenMode{ ProjectOpenMode::Normal };
         /// @brief 随项目切换传递的用户入口。
         Event::ProjectOpenOrigin m_origin{ Event::ProjectOpenOrigin::Unknown };
+        /// @brief 仅展览请求携带已准备的本机临时谱面及其所有权。
+        std::unique_ptr<StagedGalleryProject> m_gallery;
     };
 
     /// @brief 获取当前项目。
@@ -136,6 +140,15 @@ public:
     void requestOpenTemporaryProjectPackage(
         const std::filesystem::path& packagePath,
         Event::ProjectOpenOrigin origin = Event::ProjectOpenOrigin::Unknown);
+
+    /// @brief 请求通过正常的旧项目保存确认流程进入只读展览。
+    /// @param stagedBeatmapPath 独占暂存目录中的入口谱面绝对路径。
+    /// @param stagedRoot 文件准备任务创建的独占项目目录绝对路径。
+    /// @param postId 经过验证的展览帖子编号。
+    /// @return 成功调度时接管项目暂存根；拒绝时由调用方回收。
+    bool requestOpenGalleryProject(
+        const std::filesystem::path& stagedBeatmapPath,
+        const std::filesystem::path& stagedRoot, std::int64_t postId);
 
     /// @brief 请求创建并打开项目，必要时等待 UI 完成旧画布关闭。
     /// @param projectPath 要创建的项目根目录。
@@ -187,8 +200,8 @@ public:
         const std::filesystem::path&                 projectPath,
         const std::optional<ProjectCreationOptions>& creationOptions =
             std::nullopt,
-        const std::optional<TemporaryProjectInfo>& temporaryInfo =
-            std::nullopt);
+        const std::optional<TemporaryProjectInfo>& temporaryInfo = std::nullopt,
+        std::unique_ptr<StagedGalleryProject>      gallery       = {});
 
     /// @brief 解压谱面包并作为临时只读项目打开。
     /// @param packagePath 要打开的谱面包路径。
@@ -205,6 +218,10 @@ public:
     /// @brief 当前是否打开了临时项目。
     /// @return 当前项目是临时项目时返回 true。
     bool isCurrentProjectTemporary() const;
+
+    /// @brief 当前打开的只读展览帖子编号；零表示其他项目。
+    /// @warning UI 每帧只读独立原子标量，不借用项目对象或取得会话锁。
+    [[nodiscard]] std::int64_t currentGalleryPostId() const;
 
     /// @brief 获取当前临时项目信息。
     /// @return 当前临时项目源文件与缓存路径；非临时项目时返回默认值。
@@ -329,6 +346,13 @@ private:
     /// @brief 构造项目控制器并订阅项目请求事件。
     ProjectController();
 
+    /// @brief 统一排队普通目录、谱包和已暂存的展览打开请求。
+    /// @param gallery 仅展览请求携带暂存目录所有权。
+    void enqueueOpenProjectPath(const std::filesystem::path&          path,
+                                Event::ProjectOpenOrigin              origin,
+                                ProjectOpenMode                       mode,
+                                std::unique_ptr<StagedGalleryProject> gallery);
+
     /// @brief 发布项目切换需要关闭旧画布的事件。
     /// @param projectPathToOpen 旧画布关闭后需要打开的项目路径。
     /// @param closeOnly 是否只关闭当前项目而不打开新项目。
@@ -357,6 +381,10 @@ private:
 
     /// @brief 当前项目直接持有，热路径查询不经过私有状态间接访问。
     std::unique_ptr<Project> m_currentProject;
+    /// @brief 已发布的展览身份；逻辑项目接管时写入，UI 用它同步讨论栏状态。
+    /// @warning UI 热路径读，逻辑线程低频写。只传递独立编号，relaxed
+    /// 访问不读取项目字段。
+    std::atomic<std::int64_t> m_currentGalleryPostId{};
     /// @brief 监听器直接持有，逐次消费变更标记保持原访问路径。
     ProjectDirectoryWatcher m_projectDirectoryWatcher;
     /// @brief 隔离低频服务和受锁保护的请求字段。

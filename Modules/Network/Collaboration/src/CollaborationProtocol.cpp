@@ -2,6 +2,7 @@
 #include "config/CreatorIdentity.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -317,6 +318,38 @@ private:
            std::abs(visibleMaximum) <= MAX_TIME_MAGNITUDE &&
            visibleMaximum - visibleMinimum <= MAX_VISIBLE_SPAN &&
            std::abs(viewport.horizontalOffsetRatio) <= MAX_OFFSET_RATIO;
+}
+
+/// @brief 检查聊天附件的编码签名及会话负载预算。
+/// @param image 完整的压缩字节，不含外部资源地址或文件名。
+/// @param maxOperationBytes 协作者的单帧负载限制。
+/// @return 长度与签名均合法时返回 true。
+/// @note 网络层只检查固定头和长度；完整图片解码由低频后台任务执行。
+[[nodiscard]] bool isChatImageValid(std::span<const std::uint8_t> image,
+                                    std::size_t maxOperationBytes)
+{
+    // 使用原负载预算，保证图片也服从房间更严格的配置。
+    if ( image.size() > MAX_COLLABORATION_CHAT_IMAGE_BYTES ||
+         !isOperationSizeValid(image.size(), maxOperationBytes) ) {
+        return false;
+    }
+    // 探测只查看受支持格式的标准前缀，整个消息无需逐字节扫描。
+    // 允许空标题的图片消息也必须命中签名，防止空帧被识别为有效聊天。
+    // 图片长度由完整帧的正文长度推导，前缀之后仍有编码体才有效。
+    // 底层转发不把媒体识别为文件路径或请求其他资源，所有字节来自当前房间。
+    // GIF 的两个历史签名都有效，PNG 与 JPEG 沿用各自固定魔数。
+    // 像素尺寸与动画帧的解压上限由接收客户端后台解码阶段进一步校验。
+    constexpr std::array<std::uint8_t, 8> png{ 0x89U, 'P',   'N',   'G',
+                                               0x0DU, 0x0AU, 0x1AU, 0x0AU };
+    constexpr std::array<std::uint8_t, 3> jpeg{ 0xFFU, 0xD8U, 0xFFU };
+    constexpr std::array<std::uint8_t, 6> gif87{ 'G', 'I', 'F', '8', '7', 'a' };
+    constexpr std::array<std::uint8_t, 6> gif89{ 'G', 'I', 'F', '8', '9', 'a' };
+    const auto startsWith = [image](const auto& signature) {
+        return image.size() > signature.size() &&
+               std::equal(signature.begin(), signature.end(), image.begin());
+    };
+    return startsWith(png) || startsWith(jpeg) || startsWith(gif87) ||
+           startsWith(gif89);
 }
 
 /// @brief 校验单行聊天文本的 UTF-8、控制字符和长度边界。
@@ -661,18 +694,22 @@ std::expected<ByteBuffer, ProtocolError> encodeCollaborationMessage(
         // 不附带文档或资源数据，探测消息大小始终为常量。
     } else if ( const auto* chat =
                     std::get_if<CollaborationChatMessage>(&message) ) {
-        // 聊天要求非零发送者、单调序号和完整 UTF-8 可见文本。
-        if ( chat->peerId == 0 || chat->sequence == 0 ||
-             !isChatTextValid(chat->text) ) {
+        const bool hasImage = !chat->image.empty();
+        const bool validText =
+            (hasImage && chat->text.empty()) || isChatTextValid(chat->text);
+        if ( chat->peerId == 0 || chat->sequence == 0 || !validText ||
+             (hasImage && !isChatImageValid(chat->image, maxOperationBytes)) ) {
             return std::unexpected(ProtocolError::InvalidChatMessage);
         }
-        kind = CollaborationMessageKind::ChatMessage;
-        // 固定身份和序号 16 字节，另含两字节文本长度。
-        body.reserve(18U + chat->text.size());
+        // 文字专用帧的类型和正文布局保持不变。图片使用同版本新类型，
+        // 原样附在短字符串之后，无需重复编码长度或引入资源 URL。
+        kind = hasImage ? CollaborationMessageKind::ChatImage
+                        : CollaborationMessageKind::ChatMessage;
+        body.reserve(18U + chat->text.size() + chat->image.size());
         appendUint64(body, chat->peerId);
         appendUint64(body, chat->sequence);
-        // 已验证文本长度受 uint16_t 上限约束，可使用短字符串布局。
         appendShortString(body, chat->text);
+        body.insert(body.end(), chat->image.begin(), chat->image.end());
     } else if ( const auto* permissions =
                     std::get_if<ParticipantPermissions>(&message) ) {
         // 权限位掩码必须只包含当前协议定义的位。
@@ -1097,30 +1134,39 @@ std::expected<CollaborationMessage, ProtocolError> decodeCollaborationMessage(
         // 是否为当前未完成请求由 Peer 判定，编解码器不保存会话状态。
         return CollaborationMessage(probe);
     }
-    case CollaborationMessageKind::ChatMessage: {
-        // 聊天正文为发送者、序号、16 位字节长度和 UTF-8 文本。
+    case CollaborationMessageKind::ChatMessage:
+    case CollaborationMessageKind::ChatImage: {
+        // 两类消息共用前缀；旧文字帧必须准确耗尽正文。
+        // 正文是声明的完整帧范围。未消耗部分必须要么为空，要么构成整张有界图像。
+        // 采用并行消息类型而非给旧文字帧追加字段，旧版的剩余长度校验仍成立。
+        // 旧端跳过不认识的类型后保持连接，可继续处理同一房间后续文字和文档消息。
+        // 新端先按实际类型决定是否允许空说明，再验证传输身份字段。
+        const bool hasImage = kind == CollaborationMessageKind::ChatImage;
         CollaborationChatMessage chat;
         std::uint16_t            textBytes = 0;
         if ( !reader.readUint64(chat.peerId) ||
              !reader.readUint64(chat.sequence) ||
              !reader.readUint16(textBytes) ) {
-            // 固定前缀不足时统一报告截断消息。
             return std::unexpected(ProtocolError::TruncatedMessage);
         }
-        // 空文本和超产品上限文本在分配前拒绝。
-        if ( textBytes == 0 ||
+        if ( chat.peerId == 0 || chat.sequence == 0 ||
+             (!hasImage && textBytes == 0) ||
              textBytes > MAX_COLLABORATION_CHAT_MESSAGE_BYTES ||
-             !reader.readString(textBytes, chat.text) ) {
-            // 聊天长度与内容是单一语义，短读也归为无效聊天。
+             !reader.readString(textBytes, chat.text) ||
+             (!chat.text.empty() && !isChatTextValid(chat.text)) ) {
+            // 空文字仅对图片有效，非空说明沿用单行 UTF-8 限制。
             return std::unexpected(ProtocolError::InvalidChatMessage);
         }
-        // 读取后同时验证正文耗尽、身份序号和完整 UTF-8 可见内容。
-        if ( reader.remaining() != 0 || chat.peerId == 0 ||
-             chat.sequence == 0 || !isChatTextValid(chat.text) ) {
-            // 二次内容校验覆盖 UTF-8、控制字符和纯空格输入。
+        const auto imageBytes = reader.remaining();
+        if ( hasImage ) {
+            // 先验证相同的类型和大小限制，再从原始帧复制图片。
+            if ( !isChatImageValid(bytes.last(imageBytes), maxOperationBytes) ||
+                 !reader.readBytes(imageBytes, chat.image) ) {
+                return std::unexpected(ProtocolError::InvalidChatMessage);
+            }
+        } else if ( imageBytes != 0 ) {
             return std::unexpected(ProtocolError::InvalidChatMessage);
         }
-        // 合法文本按值移动，避免复制聊天字符串。
         return CollaborationMessage(std::move(chat));
     }
     case CollaborationMessageKind::ParticipantPermissions: {

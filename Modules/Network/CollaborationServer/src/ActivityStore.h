@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct sqlite3;
 
@@ -99,6 +100,9 @@ public:
         std::string& canonical);
     /// @brief 读取已认证账户的规范名称，供密码重试限流使用。
     [[nodiscard]] std::string accountName(std::int64_t user) const;
+    /// @brief 返回当前用户名及可用于核验历史展览归属的旧名，当前名排在首位。
+    [[nodiscard]] std::vector<std::string> accountNames(
+        std::int64_t user) const;
     /// @brief 按已经认证的当前名读取本机创作时间所属的固定名称。
     [[nodiscard]] std::string activityName(std::string_view username) const;
     /// @brief 保留当前名的历史归属，并在同一事务中启用新用户名。
@@ -116,6 +120,12 @@ public:
     /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
     [[nodiscard]] std::optional<AccountProfile> profile(
         std::int64_t user) const;
+    /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
+    /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
+    /// @param username 发布时的规范署名，使用逐字节匹配。
+    /// @return 头像 Base64，当前或历史名称无法证明归属时无结果。
+    [[nodiscard]] std::optional<std::string> avatarForPublishedAuthor(
+        std::int64_t user, std::string_view username) const;
     /// @brief 将服务端已校验的 Base64 PNG 按账户主键写入；空值删除头像。
     [[nodiscard]] bool setAvatar(std::int64_t user, std::string_view avatar);
     /// @brief 只更新请求涉及的外观属性，保留其他设备已修改的字段。

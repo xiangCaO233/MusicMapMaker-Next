@@ -316,6 +316,12 @@ public:
         auto& skin        = Config::SkinManager::instance();
         chart.m_asciiFont = skin.getFontPath("ascii");
         if ( !author.empty() ) chart.m_cjkFont = skin.getFontPath("cjk");
+        // 只取属于谱面作者的已确认头像，在本次预览与保存间固定同一代像素。
+        // 取得引用时已离开会话锁，因此不会和导出范围的捕获耦合。
+        if ( context.sourceManager )
+            chart.m_avatar = context.sourceManager->creatorAvatarFor(author);
+        chart.m_avatarCircular =
+            Config::AppConfig::instance().creatorAvatarCircular();
         m_atlas = loadBeatmapScreenshotAtlas();
         if ( context.sourceManager && !m_previewTexture ) {
             // 只在第一次打开时注册；更新图像不影响视图的所有权和绘制顺序。
@@ -442,7 +448,10 @@ private:
             end,
             m_columnSeconds,
             m_zoomPercent,
-            m_showMmm + (m_showAuthor && !m_author.empty()));
+            screenshotWatermarkLines(
+                m_showMmm,
+                m_showAuthor && !m_author.empty(),
+                m_showAvatar && m_chart.m_avatar != nullptr));
         if ( !estimate ) {
             const auto* message =
                 !validZoom ? "ui.long_screenshot.invalid_zoom"
@@ -560,6 +569,12 @@ private:
         changed |= FeedbackCheckbox(TR("ui.long_screenshot.creator").data(),
                                     &m_showAuthor);
         ImGui::EndDisabled();
+        // 头像和文本署名独立开关；没有归属匹配的头像时不预留导出空间。
+        // 和其他选项一起标脏，防止改动后仍展示上一份缩略图。
+        ImGui::BeginDisabled(!m_chart.m_avatar);
+        changed |= FeedbackCheckbox(
+            TR("ui.long_screenshot.creator_avatar").data(), &m_showAvatar);
+        ImGui::EndDisabled();
         return changed;
     }
 
@@ -628,6 +643,7 @@ private:
         m_chart.m_drawBeatLines       = m_drawBeatLines;
         m_chart.m_showMmm             = m_showMmm;
         m_chart.m_author              = m_showAuthor ? m_author : std::string{};
+        m_chart.m_showAvatar          = m_showAvatar;
     }
 
     /// @brief 丢弃在途预览，下一轮只提交最新草稿。
@@ -877,8 +893,10 @@ private:
     int m_columnSeconds{ DEFAULT_SCREENSHOT_COLUMN_SECONDS };
     /// @brief 仅控制图像中的横向网格，不更改会话显示配置。
     bool m_drawBeatLines{ true };
-    /// @brief 两个独立的水印会话选项。
+    /// @brief 品牌和作者名称各自控制是否写入成品。
     bool m_showMmm{ true }, m_showAuthor{ true };
+    /// @brief 用户显式勾选后才把账号头像加入导出图片。
+    bool m_showAvatar{};
     /// @brief 是否使用指定时段。
     bool m_custom{};
     /// @brief 模态请求与可见性分别保存。

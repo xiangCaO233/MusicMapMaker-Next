@@ -9,6 +9,8 @@
 
 namespace MMM::UI
 {
+struct ImagePixels;
+
 /// @brief 处理账户头像的文件转换和界面预览。
 /// @details
 /// 文件编码是无状态的后台任务。待上传像素和已提交纹理均由界面线程独占，
@@ -32,6 +34,9 @@ public:
     /// @param encoded 服务端提供的头像，空串表示清除。
     /// @return 非法图片返回 false，保留已经确认的预览。
     [[nodiscard]] bool receive(std::string_view encoded);
+    /// @brief 冻结已确认的头像像素，离线导出时无需访问纹理或账户服务。
+    /// @warning 仅在明确开始导出时复制引用；后台任务可只读使用。
+    [[nodiscard]] std::shared_ptr<const ImagePixels> snapshot() const;
     /// @brief 仅在收到新的预览状态时为真。
     /// @warning 渲染准备每帧检查，只读取 UI 所有的脏位。
     [[nodiscard]] bool needsUpload() const;

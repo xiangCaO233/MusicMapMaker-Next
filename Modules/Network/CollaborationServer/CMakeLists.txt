@@ -25,12 +25,15 @@ if(MMM_SERVER_ACCOUNTS)
   endif()
   # 套件还需要单独嵌入信令库；保持账户编译产物与信令测试的边界。 邮件和 SQLite 都是不传播到 Room 客户端的实现细节。
   add_library(
-    NetworkServerAccounts STATIC src/AccountEndpoint.cpp src/ActivityStore.cpp
-                                 src/RegistrationMailer.cpp)
+    NetworkServerAccounts STATIC
+    src/AccountEndpoint.cpp src/ActivityStore.cpp src/RegistrationMailer.cpp
+    src/GalleryEndpoint.cpp src/GalleryStore.cpp src/GalleryAssetStore.cpp)
+  # 展览和账户分别持有数据库连接，两者的证书及 curl 生命周期由入口统一管理。
   target_link_libraries(
     NetworkServerAccounts PRIVATE 3rd_sqlite 3rd_curl 3rd_mbedtls
                                   3rd_nlohmann_json Log)
-  # 账户配置存在时，未编入功能的服务器拒绝启动，避免悄悄忽略启用请求。
+  # 账户配置存在时，未编入功能的服务器拒绝启动，避免悄悄忽略启用请求。 该宏只定义到进程入口，不传播到其他信令调用方。
+
   target_compile_definitions(MusicMapMaker-Server PRIVATE MMM_SERVER_ACCOUNTS)
   # 入口只在编入账户组件后调用其工厂，旧配置仍走纯信令模式。
   target_link_libraries(MusicMapMaker-Server PRIVATE NetworkServerAccounts)
@@ -55,6 +58,29 @@ if(MMM_SERVER_ACCOUNTS)
         OUTPUT_QUIET ERROR_QUIET)
       # 缺少夹具依赖时保留协作回归。可在具备依赖的环境手动运行脚本。
       if(MMM_ACTIVITY_TEST_WEBSOCKETS EQUAL 0)
+        # 展览夹具复用同一个账户测试依赖，资源对象后端与客户端都在回环运行。 探针合并到测试套件并以固定入口名被 Python 调用。
+
+        mmm_add_test_executable(CollaborationServer GalleryClientProbe
+                                tests/GalleryClientProbe.cpp)
+        # 探针直接链接生产客户端，分块协议只维护一份。
+        target_link_libraries(GalleryClientProbe PRIVATE Network)
+        # 真实资源 probe 合入网络套件，调用时以稳定的测试入口名区分。
+        get_target_property(MMM_GALLERY_TEST_SUITE GalleryClientProbe
+                            MMM_TEST_SUITE)
+        # 仅当账户和展览编入真实服务时注册这项集成回归。
+        add_test(
+          NAME GalleryIntegrationTest
+          COMMAND
+            "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/gallery-integration.py"
+            "$<TARGET_FILE:MusicMapMaker-Server>"
+            "$<TARGET_FILE:${MMM_GALLERY_TEST_SUITE}>"
+            "${CMAKE_BINARY_DIR}/test_output")
+        # 文件落盘、对象回环和服务器重启均计入这一条回归的超时。
+        set_tests_properties(GalleryIntegrationTest PROPERTIES TIMEOUT 90)
+
+        # 周报集成测试维持原有证书、测试探针和独立账户服务路径。
+
         # 调用现有网络测试套件的探针，共用生产客户端 WSS 实现。
         get_target_property(MMM_ACTIVITY_TEST_SUITE EditorActivityClientProbe
                             MMM_TEST_SUITE)

@@ -12,6 +12,8 @@
 #include "common/render/RenderSnapshot.h"
 #include "config/skin/translation/Translation.h"
 #include "presentation/CanvasInteractionPresentation.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
+#include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/UIWidgetUtils.h"
 #include <algorithm>
@@ -158,9 +160,14 @@ bool Basic2DCanvasInteraction::renderMouseAnnotationMenu(
                     // 切换条目复用同一个子窗口
                     // ID，必须清除上一条长正文的滚动位置。
                     if ( previous || next ) ImGui::SetScrollY(0);
-                    ImGui::PushTextWrapPos(0);
-                    ImGui::TextWrapped("%s", item.content.c_str());
-                    ImGui::PopTextWrapPos();
+                    // 菜单阅读复用详情卡的 Emoji
+                    // 和内嵌纹理查询，正文不包含图片载荷。
+                    // 阅读层不用下载路径，图片也不能抢占编辑菜单的点击。
+                    UI::renderMarkdown(item.content,
+                                       UI::annotationMarkdownOptions(
+                                           m_annotationManager,
+                                           item.document(),
+                                           { .interactiveLinks = false }));
                 }
                 ImGui::EndChild();
                 ImGui::Separator();
@@ -187,10 +194,12 @@ bool Basic2DCanvasInteraction::renderMouseAnnotationMenu(
                     m_annotationEditor.timestamp = marker->timestamp;
                     m_annotationEditor.content.fill('\0');
                     // 固定缓冲区始终保留终结符，历史超长文本不能写出边界。
+                    const auto text = m_annotationEditor.images.open(
+                        edit ? item.document() : std::string_view{});
                     if ( edit )
                         std::copy_n(
-                            item.content.data(),
-                            std::min(item.content.size(),
+                            text.data(),
+                            std::min(text.size(),
                                      m_annotationEditor.content.size() - 1),
                             m_annotationEditor.content.data());
                     m_annotationEditor.requestOpen = true;

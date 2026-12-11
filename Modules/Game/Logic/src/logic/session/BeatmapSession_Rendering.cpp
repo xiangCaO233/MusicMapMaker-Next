@@ -165,7 +165,15 @@ void rebuildAnnotationRenderCacheIfNeeded(SessionContext& ctx)
         entry.item.id         = annotation.m_id;
         entry.item.targetKind = annotation.m_targetKind;
         entry.item.author     = annotation.m_author;
-        entry.item.content    = annotation.m_content;
+        // 两部分共享同一索引版本，压缩包不为每个相机重新物化。
+        // 快照不依赖图片文件与 UI 解码器，持久化内容仍由原谱面拥有。
+        const auto plain   = beatmapAnnotationMarkdown(annotation.m_content);
+        entry.item.content = plain;
+        if ( plain.size() != annotation.m_content.size() ) {
+            // 只在批注索引重建时复制压缩负载，各相机的显示快照只共享所有权。
+            entry.item.attachmentDocument =
+                std::make_shared<const std::string>(annotation.m_content);
+        }
         if ( annotation.m_targetKind ==
              ::MMM::BeatmapAnnotationTargetKind::PLAYER_OBJECT ) {
             const auto target = playerObjects.find(annotation.m_targetId);
@@ -221,30 +229,38 @@ void rebuildAnnotationRenderCacheIfNeeded(SessionContext& ctx)
 }
 
 /// @brief 将已解析的渲染批注投影为不引用 ECS 的导出行。
-/// @param context 对应一张已载入谱面，渲染标记及实体来自同一代逻辑更新。
+/// @param context 对应一张已载入谱面，普通标记及实体来自同一代逻辑更新。
+/// @param markers 已按时间组织的标记。本地缓存或对应展览的远端不可变快照。
+/// @param reserveHint 依据当前来源估算的行数，只影响容量。
 /// @return 与时间标记顺序一致的平坦行；每行自持标识、作者和正文。
 /// @pre 调用者在本会话逻辑更新内，渲染缓存已就绪。
 /// @note 画布保留分组以便裁剪可见范围，批注表需要包括屏幕外的全部标记。
 /// @note 缺失目标不会阻止正文导出；相关对象信息沿用空类型和无效轨道哨兵。
 /// @warning 仅按请求且在批注修订变化时执行；遍历批注缓存而非完整 ECS。
-std::vector<AnnotationTableRow> annotationRows(const SessionContext& context)
+std::vector<AnnotationTableRow> annotationRows(
+    const SessionContext&                                      context,
+    const std::vector<Common::Render::AnnotationRenderMarker>& markers,
+    std::size_t                                                reserveHint)
 {
     std::vector<AnnotationTableRow> refreshedRows;
-    // 原始批注数是上界。无效时间的批注已从渲染缓存过滤，不在这里二次解析。
-    refreshedRows.reserve(context.currentBeatmap->m_annotations.size());
+    // 展览标记以时间分组，组数只是容量参考，不能忽略同一毫秒的其余批注。
+    // 无效时间已由各自来源过滤，这里用同一遍历处理普通批注和远端批注。
+    refreshedRows.reserve(reserveHint);
     // 渲染缓存已经按实际时间组织 marker；同一时间戳下的多个批注仍要
     // 各自成为独立表格行，不能把正文或目标信息折叠到 marker 层级。
-    for ( const auto& marker : context.annotationRenderCache ) {
+    for ( const auto& marker : markers ) {
         for ( const auto& item : marker.items ) {
             AnnotationTableRow row{
-                .timestamp     = marker.timestamp,
-                .id            = item.id,
-                .targetKind    = item.targetKind,
-                .track         = item.track,
-                .exportTrack   = item.track,
-                .targetMissing = item.targetMissing,
-                .author        = item.author,
-                .content       = item.content,
+                .timestamp      = marker.timestamp,
+                .id             = item.id,
+                .targetKind     = item.targetKind,
+                .track          = item.track,
+                .exportTrack    = item.track,
+                .targetMissing  = item.targetMissing,
+                .author         = item.author,
+                .content        = std::string(item.document()),
+                .galleryEntryId = item.m_galleryEntryId,
+                .galleryOwned   = item.m_galleryOwned,
             };
             // 缓存保存父折线实体和子段索引；在逻辑线程投影时读取
             // 目标类型与终轨，导出时不再访问可能变化的 Registry。
@@ -878,8 +894,8 @@ void syncPreviewDragHoverTime(SessionContext&             ctx,
     double currentAbsY = cache->getAbsY(ctx.animateTime);
     // 先把压缩后的屏幕距离还原成滚动距离，再逆映射到时间。
     // 不能直接将鼠标 Y 当作毫秒或线性时间差。
-    double deltaY = (judgmentLineY - ctx.lastMousePos.y) /
-                    static_cast<double>(renderScaleY);
+    double deltaY        = (judgmentLineY - ctx.lastMousePos.y) /
+                           static_cast<double>(renderScaleY);
     ctx.previewHoverTime = cache->getTime(currentAbsY + deltaY);
 }
 }  // namespace
@@ -1244,9 +1260,9 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             std::filesystem::path bgPath;
             // 协作项目优先使用其独立资源根。
             // 没有项目时才回退到谱面父目录，支持单文件载入。
-            auto*                 project      = m_ctx->collaborationProject
-                                                     ? m_ctx->collaborationProject.get()
-                                                     : engine.getCurrentProject();
+            auto* project = m_ctx->collaborationProject
+                                ? m_ctx->collaborationProject.get()
+                                : engine.getCurrentProject();
             std::filesystem::path resourcePath = metadata.main_cover_path;
             const auto resourceKey = Config::pathToUtf8(resourcePath);
             // 协作资源映射可能改变本地文件位置。
@@ -1271,7 +1287,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             static_cast<double>(metadata.video_starttime) / 1000.0;
         snapshotBeatmapPathKey = Config::pathToUtf8(metadata.map_path);
         snapshotBeatmapName    = metadata.name;
-        snapshotIsDirty        = m_ctx->actionStack.isDirty();
+        // 副本仍保留撤销历史；文件脏标记只供可持久化画布显示和关闭确认。
+        snapshotIsDirty = !m_galleryComparison && m_ctx->actionStack.isDirty();
     }
 
     // 先给状态栏可用默认值，再从缓存取当前位置的 Timing。
@@ -1291,6 +1308,15 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             snapshotCurrentSv = timingState.sv;
         }
     }
+
+    // @warning 仅展览借用一次远端快照，保证逻辑与 UI 并行替换数据时，
+    // 当前所有视口的可见切片仍来自同一份不可变数据。
+    const bool isGallery = m_galleryReadOnly.load(std::memory_order_relaxed);
+    const auto galleryMarkers =
+        isGallery ? m_galleryAnnotationMarkers.load() : nullptr;
+    // 独立的展览会话只绘制其远端批注，载入期间不回退到谱面内嵌批注。
+    const auto* annotationMarkers =
+        isGallery ? galleryMarkers.get() : &m_ctx->annotationRenderCache;
 
     // 2. 遍历所有注册的视口 (Camera) 进行独立的视口剔除和坐标映射
     // 每个相机有独立几何与同步缓冲。
@@ -1437,8 +1463,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 note && note->m_collaborationId == practice.collaborationId,
                 note && note->m_collaborationId == practice.collaborationId &&
                         note->m_type == ::MMM::NoteType::POLYLINE
-                                ? static_cast<std::uint32_t>(note->m_subNotes.size())
-                                : 0U
+                    ? static_cast<std::uint32_t>(note->m_subNotes.size())
+                    : 0U
             };
             if ( state.alive ) {
                 // 四个教学句柄是固定上限；只复制根与前 32 个子段的值。
@@ -1495,10 +1521,11 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 snapshotBackgroundVideoStartTime;
             // 来源布局须先于几何生成发布，轨道标题不再访问活动谱面。
             // 与路径和标题来自同一批会话状态，避免切换相机时混用旧来源。
-            snapshot->bmsKeysPerSide = snapshotBmsKeysPerSide;
-            snapshot->beatmapPathKey = snapshotBeatmapPathKey;
-            snapshot->beatmapName    = snapshotBeatmapName;
-            snapshot->isDirty        = snapshotIsDirty;
+            snapshot->bmsKeysPerSide      = snapshotBmsKeysPerSide;
+            snapshot->beatmapPathKey      = snapshotBeatmapPathKey;
+            snapshot->beatmapName         = snapshotBeatmapName;
+            snapshot->isDirty             = snapshotIsDirty;
+            snapshot->isGalleryComparison = m_galleryComparison;
         }
 
         // 计算可见时间范围 (基于动画时间)
@@ -1531,7 +1558,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 cache->getTime(currentAbsY + judgmentLineY / scale);
         }
         if ( SessionUtils::isMainCanvasCameraId(cameraId) &&
-             !m_ctx->annotationRenderCache.empty() ) {
+             annotationMarkers && !annotationMarkers->empty() ) {
             // 批注可见时间窗两端额外扩展少量余量。
             // 该数值只扩大候选范围，不延迟交互或阻塞等待。
             const double visibleStart =
@@ -1543,17 +1570,16 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             // 缓存按时间排序，从可见起点二分定位。
             // 只复制窗口附近的分组，不每帧传输整张批注表。
             const auto first = std::lower_bound(
-                m_ctx->annotationRenderCache.begin(),
-                m_ctx->annotationRenderCache.end(),
+                annotationMarkers->begin(),
+                annotationMarkers->end(),
                 visibleStart,
                 [](const AnnotationRenderMarker& marker, double timestamp) {
                     return marker.timestamp < timestamp;
                 });
             // 达到可见末端后停止扫描。
             // 复制分组值使 UI 文本不借用仍可能编辑的逻辑缓存。
-            for ( auto marker = first;
-                  marker != m_ctx->annotationRenderCache.end() &&
-                  marker->timestamp <= visibleEnd;
+            for ( auto marker = first; marker != annotationMarkers->end() &&
+                                       marker->timestamp <= visibleEnd;
                   ++marker ) {
                 snapshot->annotationMarkers.push_back(*marker);
             }
@@ -1593,7 +1619,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                                        m_ctx->mouseCameraId == "Preview" ||
                                        m_ctx->dragCameraId == "AudioWaveform" ||
                                        m_ctx->dragCameraId == "AudioSpectrum");
-        snapshot->previewHoverTime = m_ctx->previewHoverTime;
+        snapshot->previewHoverTime  = m_ctx->previewHoverTime;
 
         // --- 注入框选状态 ---
         snapshot->isSelecting = m_ctx->isSelecting;
@@ -2083,10 +2109,10 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                             inspect.body = makeBeatPoint(note.m_timestamp,
                                                          note.m_trackIndex);
                         } else {
-                            inspect.kind      = HoverInspectKind::FlickHead;
-                            inspect.head      = makeBeatPoint(note.m_timestamp,
-                                                         note.m_trackIndex);
-                            inspect.track     = note.m_trackIndex;
+                            inspect.kind  = HoverInspectKind::FlickHead;
+                            inspect.head  = makeBeatPoint(note.m_timestamp,
+                                                          note.m_trackIndex);
+                            inspect.track = note.m_trackIndex;
                             inspect.showTrack = true;
                         }
                         inspect.showDtrack = true;
@@ -2491,12 +2517,19 @@ BeatmapSession::requestAnnotationTableSnapshot()
 /// @warning 每轮逻辑更新可调用。无请求时只读一个 relaxed 原子；
 /// 修订未变时不复制整表或 BPM。已发布数据由 UI 共享保活以跨过会话关闭。
 void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
-    const SessionContext& context)
+    const SessionContext& context, const BeatmapSession& session)
 {
     if ( !m_annotationTableRequested.load(std::memory_order_relaxed) ) return;
     const auto* beatmap = context.currentBeatmap.get();
+    // 展览只读标记由逻辑线程初始化一次；发布请求之外不额外读取该标记。
+    const bool gallery =
+        beatmap && session.m_galleryReadOnly.load(std::memory_order_relaxed);
+    const auto galleryPostId =
+        gallery ? EditorEngine::instance().currentGalleryPostId() : 0;
+    // 项目过渡中还没有稳定的帖子身份，保持待处理请求且不交付上一个帖子的行。
+    if ( gallery && galleryPostId == 0 ) return;
     // 等待已有渲染缓存完成该修订。此时请求仍在，下次更新会继续处理。
-    if ( beatmap && context.isAnnotationRenderCacheDirty ) return;
+    if ( beatmap && !gallery && context.isAnnotationRenderCacheDirty ) return;
     // 交换消费本代请求，UI 在投影期间提交的新请求会保留到下一轮。
     m_annotationTableRequested.exchange(false, std::memory_order_relaxed);
 
@@ -2508,15 +2541,26 @@ void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
             m_annotationTableSnapshot.store(
                 std::make_shared<AnnotationTableSnapshot>());
         m_annotationTableBeatmap = nullptr;
+        m_annotationTableGalleryMarkers.reset();
         return;
     }
 
     // 无发布或实例更换时全部重建。缓存修订只在一张谱面内具有可比性。
-    const bool newBeatmap = !previous || beatmap != m_annotationTableBeatmap;
+    const bool newBeatmap = !previous || beatmap != m_annotationTableBeatmap ||
+                            galleryPostId != previous->galleryPostId;
+    // 表格不依赖主画布被绘制。按请求借用服务器已经发布的全部标记，并在复制
+    // 期间保活该数据；不读取本地嵌入的批注作为展览加载时的替代。
+    const auto galleryMarkers =
+        gallery ? session.m_galleryAnnotationMarkers.load() : nullptr;
     // 跨谱面即使修订数相同也必须替换全部数据，旧批注正文不能串到新标签。
+    // 展览不推进普通谱面修订。按共享对象所有权比较远端代数，避免地址复用。
     const bool rowsChanged =
         newBeatmap ||
-        context.annotationRenderCacheRevision != m_annotationTableRevision;
+        (gallery
+             ? galleryMarkers.owner_before(m_annotationTableGalleryMarkers) ||
+                   m_annotationTableGalleryMarkers.owner_before(galleryMarkers)
+             : context.annotationRenderCacheRevision !=
+                   m_annotationTableRevision);
     const auto* scrollCache =
         context.timelineRegistry.ctx().find<System::ScrollCache>();
     const int beatDivisor =
@@ -2543,11 +2587,18 @@ void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
         static std::atomic<std::uintptr_t> nextInstance{ 1 };
         next->instanceId = nextInstance.fetch_add(1, std::memory_order_relaxed);
         m_annotationTableBeatmap = beatmap;
+        next->galleryPostId      = galleryPostId;
     }
     if ( rowsChanged ) {
+        const auto* source =
+            gallery ? galleryMarkers.get() : &context.annotationRenderCache;
+        const auto reserveHint = gallery ? (source ? source->size() : 0U)
+                                         : beatmap->m_annotations.size();
         next->rows = std::make_shared<const std::vector<AnnotationTableRow>>(
-            annotationRows(context));
-        m_annotationTableRevision = context.annotationRenderCacheRevision;
+            source ? annotationRows(context, *source, reserveHint)
+                   : std::vector<AnnotationTableRow>{});
+        m_annotationTableRevision       = context.annotationRenderCacheRevision;
+        m_annotationTableGalleryMarkers = galleryMarkers;
     }
     if ( timingChanged ) {
         // 新锚点与当前分拍值通过同一个不可变对象发布。

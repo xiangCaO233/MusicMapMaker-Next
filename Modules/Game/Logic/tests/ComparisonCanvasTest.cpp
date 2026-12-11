@@ -19,6 +19,8 @@
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/metadata/MapMetadata.h"
+#include "mmm/note/Hold.h"
+#include "mmm/note/Polyline.h"
 #include "mmm/timing/TimingEffect.h"
 
 #include <algorithm>
@@ -392,10 +394,129 @@ int runComparisonCanvasTest()
     return 0;
 }
 
+/// @brief 验证展览对比有独立模型、可撤销编辑和持久化门禁。
+/// @details 原始与副本保留相同资源路径，但同一折线引用必须重新绑定。
+/// 原画布和副本收到相同编辑指令时，只有副本可以变化；副本完成编辑后
+/// 再验证保存、另存、打包和内部保存回调都不能接管其 dirty 状态。
+/// @details
+/// 若只复制 BeatMap 的成员，deque 获得独立地址而 reference_wrapper
+/// 仍指向原节点；容器初始值相同，必须修改节点再观察引用。
+/// 对应事件通过常规队列抵达各自 ECS。只读门禁和模型隔离是两个不同约束，
+/// 任一失效都不能被另一约束掩盖。
+/// 脏状态来自正常撤销栈而非手工设置，保证关闭用的状态与实际编辑一致。
+/// 清除缓存或丢弃副本时不会接触磁盘，测试也不要求录入账号、下载展览或联机。
+/// 使用资源相对路径能反映真实可解析基线，不依赖默认空路径拒绝保存。
+/// 直接文件命令、内部持久化、编辑撤销分别验证，避免通过单一门禁掩盖旁路。
+/// 即便没有文件或网络设备，验证仍通过实际的会话分派和动作栈。
+/// 关闭后的标签、讨论栏与焦点状态由工作区层管理，不以无窗口回归代替实机验收。
+/// 重新打开时的模型取自原谱面，此处用两个同时存在的对象验证互不污染。
+/// @return 内存和持久化契约均成立时返回零。
+int runGalleryComparisonTest()
+{
+    using namespace MMM::Logic;
+    BeatmapSession origin;
+    auto&          sourceContext = origin.getContextMutable();
+    sourceContext.currentBeatmap = std::make_shared<MMM::BeatMap>();
+    auto& base       = sourceContext.currentBeatmap->m_baseMapMetadata;
+    base.name        = "Exhibition";
+    base.author      = "Anonymous";
+    base.track_count = 4;
+    // 仅验证资源基准不会因为避开保存而被抹去，无需向测试资源目录写文件。
+    base.map_path = "charts/gallery.mmm";
+    // 选取携带内部引用的最小折线，而非仅普通值对象组成的谱面。
+    // 分类引用与统一节点序列指向同一实体，便于在复制后判断所有权。
+    auto& originalNotes          = sourceContext.currentBeatmap->m_noteData;
+    auto& originalHold           = originalNotes.holds.emplace_back();
+    originalHold.m_timestamp     = 1000.0;
+    originalHold.m_duration      = 500.0;
+    auto& originalPolyline       = originalNotes.polylines.emplace_back();
+    originalPolyline.m_timestamp = originalHold.m_timestamp;
+    originalPolyline.m_subHolds.emplace_back(originalHold);
+    originalPolyline.m_subNotes.emplace_back(originalHold);
+    // 只读身份由真实展览打开时安装；本测试不允许普通谱面冒充来源。
+    origin.makeGalleryReadOnly();
+
+    // 先核对资源和对象结构，再单独通过修改验证引用有实际独立生命周期。
+    auto model = origin.cloneGalleryBeatmap();
+    if ( !model || model->m_baseMapMetadata.map_path != base.map_path ||
+         model->m_noteData.holds.size() != 1 ||
+         model->m_noteData.polylines.size() != 1 ||
+         &model->m_noteData.polylines.front().m_subNotes.front().get() !=
+             &model->m_noteData.holds.front() ) {
+        XERROR(
+            "Temporary comparison did not clone independent model references");
+        return 1;
+    }
+    // 修改副本的持有对象，再通过折线视图观察，原对象不能看到变化。
+    // 读回通过引用包装器而非按相同索引直接取容器，从而验证修正后的读取路径。
+    // 源时间和新时间使用不同合法值，防止错误地把钳制结果当成独立修改。
+    model->m_noteData.holds.front().m_timestamp = 1500.0;
+    if ( originalHold.m_timestamp != 1000.0 ||
+         model->m_noteData.polylines.front()
+                 .m_subNotes.front()
+                 .get()
+                 .m_timestamp != 1500.0 ) {
+        XERROR("Temporary comparison leaked a local note change");
+        return 1;
+    }
+
+    // 模拟标签加载后的同类编辑请求，验证只读展览不能因添加副本而放开写入。
+    // 源会话已经锁定只读，副本没有沿用这个标志，也未取得源会话的画布 ID。
+    BeatmapSession comparison(true);
+    origin.pushCommand(CmdCreateTimelineEvent{
+        .time = 2.5, .type = MMM::TimingEffect::SCROLL, .value = 1.5 });
+    if ( origin.hasPendingCommands() ) {
+        XERROR("Original exhibition accepted an edit");
+        return 1;
+    }
+    // 通过真实载图命令建立 ECS 和保存基线，避免手工初始化跳过必要状态。
+    comparison.pushCommand(CmdLoadBeatmap{ model });
+    auto&      context = comparison.getContextMutable();
+    const auto config  = context.lastConfig;
+    comparison.update(0.0, config, true);
+    // 加载器可规范化内部 Track 数据，比较轨道应仍以其本次加载结果为基准。
+    comparison.pushCommand(CmdCreateTimelineEvent{
+        .time = 2.5, .type = MMM::TimingEffect::SCROLL, .value = 1.5 });
+    comparison.update(0.0, config, true);
+    if ( !context.currentBeatmap || !context.actionStack.isDirty() ||
+         !sourceContext.timelineRegistry.view<TimelineComponent>().empty() ) {
+        XERROR("Temporary comparison edit did not stay on its own session");
+        return 1;
+    }
+
+    // 每个可从 UI 和工具直达的落盘命令在入队时都必须拒绝。
+    // 即使资源名称仍指向同一文件，门禁也要在检查输出格式和覆盖前生效。
+    // 没有启动文件线程的测试仍能区分从未入队和处理到半途才失败。
+    comparison.pushCommand(CmdSaveBeatmap{});
+    comparison.pushCommand(CmdSaveBeatmapAs{});
+    comparison.pushCommand(CmdPackBeatmap{});
+    comparison.pushCommand(CmdExportImdPackage{});
+    comparison.pushCommand(
+        CmdReplaceBeatmapData{ .sourceBeatmap = sourceContext.currentBeatmap });
+    // 关闭、打包前的内部补保存入口不能移除当前副本的编辑状态。
+    if ( comparison.hasPendingCommands() ||
+         !comparison.flushPendingMetadataAutoSave() ||
+         !comparison.saveDirtyBeatmapForPackaging() ||
+         !context.actionStack.isDirty() ) {
+        XERROR("Temporary comparison reached the chart persistence path");
+        return 1;
+    }
+
+    // 保存门禁不能把本地 Undo 误归类为持久化，无论是否拥有源文件路径。
+    // 前面的持久化调用不能把新动作标为已保存，否则撤销后将反而变脏。
+    comparison.pushCommand(CmdUndo{});
+    comparison.update(0.0, config, true);
+    if ( context.actionStack.isDirty() ) {
+        XERROR("Temporary comparison stopped accepting undo");
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
-/// @brief 执行对比相机回归，不启动应用窗口或访问真实音频设备。
+/// @brief 执行对比相机及展览内存副本回归，不启动窗口或访问真实音频设备。
 int main()
 {
-    return runComparisonCanvasTest();
+    return runComparisonCanvasTest() || runGalleryComparisonTest();
 }

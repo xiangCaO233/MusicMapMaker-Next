@@ -11,6 +11,7 @@
 #include "logic/session/context/SessionContext.h"
 #include "mmm/annotation/BeatmapAnnotation.h"
 #include "ui/imgui/ShortcutUtils.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
@@ -214,6 +215,7 @@ public:
             m_resetTarget = false;
             // 新目标不得继承前一个实体尚未提交的 Markdown 内容。
             m_content.fill('\0');
+            m_images.open();
         }
 
         // 自动采样没有 NoteComponent，因此向选择器传递空指针显示固定目标。
@@ -279,9 +281,15 @@ public:
                                 submitWithShiftEnter,
                                 keyboardSubmit);
 
-        // 提交需要权限、有效身份和至少一个非空首字节。
+        // 图片草稿独立于文本，选图预检完成后允许只提交图片。
+        // 权限在异步选择期间也可能变化，与提交按钮每帧共同复核。
+        // 选图完成只更新当前目标的附件草稿，不产生独立编辑步骤。
+        ImGui::BeginDisabled(!canAnnotate);
+        m_images.render();
+        ImGui::EndDisabled();
         const bool canSubmit =
-            canAnnotate && !creator.empty() && m_content.front() != '\0';
+            canAnnotate && !creator.empty() && !m_images.pending() &&
+            (m_content.front() != '\0' || m_images.hasImage());
         ImGui::BeginDisabled(!canSubmit);
         const bool addClicked =
             ::MMM::UI::FeedbackButton(TR("ui.annotation.add").data());
@@ -303,7 +311,7 @@ public:
                 .subIndex = m_subIndex,
                 .author   = creator,
                 // 从空字符结尾缓冲区构造拥有所有权的 UTF-8 字符串。
-                .content = std::string(m_content.data()),
+                .content = m_images.build(m_content.data()),
             });
             // 命令成功入队后关闭弹窗，避免重复提交相同批注。
             ImGui::CloseCurrentPopup();
@@ -462,6 +470,9 @@ private:
     /// @note 容量比协议内容上限多一个字节，用于空字符结尾。
     std::array<char, ::MMM::MAX_BEATMAP_ANNOTATION_CONTENT_BYTES + 1U>
         m_content{};
+
+    /// @brief 包装一次用户确认的图片附件，重换目标时与正文一起清除。
+    AnnotationImageDraft m_images;
 
     /// @brief 当前帧快捷键显示缓存。
     /// @note 只为 shortcut 返回值提供稳定存储。

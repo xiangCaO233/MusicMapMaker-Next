@@ -11,8 +11,12 @@
 namespace MMM::UI
 {
 
+/// @brief 展览讨论子视图的稳定注册键，随展览会话显示。
+inline constexpr char GALLERY_DISCUSSION_SUB_VIEW_ID[] =
+    "title.gallery_discussion";
+
 /// @brief 侧边栏可激活的管理器页签。
-/// @note Settings 只打开独立设置窗口，不映射到 SideBarManager 子视图。
+/// @note 展览和设置只打开独立窗口，不映射到 SideBarManager 子视图。
 enum class SideBarTab {
     /// @brief 内容管理器收起，没有选中页签。
     None,
@@ -27,7 +31,11 @@ enum class SideBarTab {
     /// @brief 协作房间管理器。
     Collaboration,
     /// @brief 独立设置窗口入口。
-    Settings
+    Settings,
+    /// @brief 独立展览馆入口，与当前内容侧栏状态无关。
+    Gallery,
+    /// @brief 当前展览会话的临时讨论页。
+    GalleryDiscussion
 };
 
 /// @brief 将页签映射为 FloatingManagerUI 使用的稳定翻译键 ID。
@@ -42,7 +50,8 @@ static std::string TabToSubViewId(SideBarTab tab)
     case SideBarTab::AudioExplorer: return "title.audio_manager";
     case SideBarTab::BeatMapExplorer: return "title.beatmap_manager";
     case SideBarTab::Collaboration: return "title.collaboration_manager";
-    // Settings 与 None 均不属于侧栏浮动管理器的子视图。
+    case SideBarTab::GalleryDiscussion: return GALLERY_DISCUSSION_SUB_VIEW_ID;
+    // 展览、设置和 None 均不属于侧栏浮动管理器的子视图。
     default: return "";
     }
 }
@@ -63,6 +72,9 @@ static std::string TabToTooltip(SideBarTab tab)
         return TR("ui.sidebar.beatmap_explorer").toString();
     case SideBarTab::Collaboration:
         return TR("ui.sidebar.collaboration").toString();
+    case SideBarTab::Gallery: return TR("ui.gallery.sidebar").toString();
+    case SideBarTab::GalleryDiscussion:
+        return TR(GALLERY_DISCUSSION_SUB_VIEW_ID).toString();
     case SideBarTab::Settings: return TR("ui.sidebar.settings").toString();
     // 收起状态没有可见按钮，不应显示提示。
     default: return "";
@@ -92,6 +104,10 @@ static std::string TabToShortLabel(SideBarTab tab)
     case SideBarTab::Collaboration:
         label = TR("ui.sidebar.collaboration.short").data();
         break;
+    case SideBarTab::Gallery: label = TR("ui.gallery.short").data(); break;
+    case SideBarTab::GalleryDiscussion:
+        label = TR("ui.gallery.discussion.short").data();
+        break;
     case SideBarTab::Settings:
         label = TR("ui.sidebar.settings.short").data();
         break;
@@ -117,13 +133,15 @@ static SideBarTab SubViewIdToTab(const std::string& subViewId)
         return SideBarTab::BeatMapExplorer;
     if ( subViewId == "title.collaboration_manager" )
         return SideBarTab::Collaboration;
+    if ( subViewId == GALLERY_DISCUSSION_SUB_VIEW_ID )
+        return SideBarTab::GalleryDiscussion;
     // Settings 不在 SideBarManager 中，因此不会从子视图 ID 恢复。
     return SideBarTab::None;
 }
 
 /// @brief 绘制主视口左侧管理器页签条并同步内容管理器可见状态。
 /// @details 侧栏监听 UISubViewToggleEvent 以跟随其他入口的显示变化；用户点击
-/// 内容页签时发布同类事件，设置页签则直接打开独立窗口。
+/// 内容页签时发布同类事件，展览和设置则直接打开独立窗口。
 class SideBarUI : virtual public IUIView
 {
 public:
@@ -149,6 +167,13 @@ public:
     /// @param sourceManager 当前 UI 管理器。
     /// @warning UI 热路径：每帧构造固定数量 Clay 节点并提交按钮绘制。
     void update(UIManager* sourceManager) override;
+
+    /// @brief 同步展览侧栏页的生命周期，桌面和移动抽屉共用。
+    /// @param sourceManager 当前 UI 管理器。
+    /// @details 展览进入时选中讨论；离开时若仍在讨论则恢复之前的普通页。
+    /// 用户手动切换到其他管理器后，离开展览时保持他们的选择。
+    /// @warning UI 热路径：只有展览的可用状态发生变化时才修改管理器。
+    void syncGalleryDiscussion(UIManager& sourceManager);
 
     /// @brief 将侧边栏页签转换为项目工作区保存的稳定文本。
     /// @param tab 侧边栏页签。
@@ -179,6 +204,10 @@ private:
     uint64_t m_subId = 0;
     /// @brief 当前激活页签，初始显示文件浏览器。
     SideBarTab m_activeTab = SideBarTab::FileExplorer;
+    /// @brief 进入展览前记录的活动普通页，退出时只在仍显示讨论页的情况下恢复。
+    SideBarTab m_tabBeforeGallery = SideBarTab::None;
+    /// @brief 上一次观察的展览讨论可用状态，避免阻止手动切换页签。
+    bool m_galleryDiscussionAvailable = false;
 };
 
 }  // namespace MMM::UI

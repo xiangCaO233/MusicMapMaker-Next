@@ -1,6 +1,7 @@
 #include "font/SystemFontResolver.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -831,6 +832,68 @@ std::vector<SystemFontFace> resolvePreferredSystemFonts()
 
     // 所有平台句柄已在局部作用域内转换为值语义描述。
     return fonts;
+}
+
+/// @brief 从本机查找彩色表情字体，不修改正文采用的字体优先级。
+/// @return 成功时返回系统字体来源；不可用时返回空。
+/// @details 每个系统都返回现有字体安装位置和集合索引。
+/// 此解析不会调整应用已选中的中文和正文字体顺序。
+/// 成功只表示配置中的文件能被定位，实际码点覆盖由 FreeType 检查。
+/// Fontconfig 的色彩偏好允许只安装了单色字体的环境回退。
+/// @warning 文件池后台查询，不允许为逐帧的文本布局同步调用。
+std::optional<SystemFontFace> resolveSystemEmojiFont()
+{
+#ifdef _WIN32
+    // 由 Win32 查询安装目录，支持系统不在 C 盘和含非 ASCII 的路径。
+    std::array<wchar_t, MAX_PATH> directory{};
+    const auto                    length = GetSystemWindowsDirectoryW(
+        directory.data(), static_cast<UINT>(directory.size()));
+    // Win32 缓冲不足时返回需要的长度，不可用部分路径参与后面的拼接。
+    if ( length == 0 || length >= directory.size() ) return std::nullopt;
+    return SystemFontFace{ std::filesystem::path(directory.data()) / L"Fonts" /
+                               L"seguiemj.ttf",
+                           0,
+                           "Segoe UI Emoji" };
+#elif defined(__APPLE__)
+    // CoreText 可返回 TTC 中的字体，必须沿用 PostScript 名解析集合索引。
+    UniqueCoreFoundation<CTFontRef> font(
+        CTFontCreateWithName(CFSTR("AppleColorEmoji"), 0.0, nullptr));
+    return resolveCoreTextFont(font.get());
+#elif defined(__ANDROID__)
+    // Android 没有 Fontconfig，不通过 Java UI 线程查询系统字体目录。
+    // Android 系统的 Noto Color Emoji 为单 face，后续文件读取会验证可用性。
+    return SystemFontFace{ "/system/fonts/NotoColorEmoji.ttf",
+                           0,
+                           "Noto Color Emoji" };
+#else
+    // 使用系统的 emoji 别名，而不是假定按发行版安装到固定目录。
+    UniqueFontConfig  config(FcInitLoadConfigAndFonts());
+    UniqueFontPattern request(FcNameParse(
+        reinterpret_cast<const FcChar8*>("emoji:color=true:charset=1f600")));
+    if ( !config || !request ||
+         !FcConfigSubstitute(config.get(), request.get(), FcMatchPattern) )
+        return std::nullopt;
+    // 优先查找彩色字体；后续仍验证格式和具体字形，防止别名回退到普通字体。
+    FcDefaultSubstitute(request.get());
+    FcResult          status = FcResultNoMatch;
+    UniqueFontPattern match(FcFontMatch(config.get(), request.get(), &status));
+    FcChar8*          filePath = nullptr;
+    if ( !match || status != FcResultMatch ||
+         FcPatternGetString(match.get(), FC_FILE, 0, &filePath) !=
+             FcResultMatch ||
+         !filePath )
+        return std::nullopt;
+
+    // match 释放会使文件名失效，路径成员复制该数据以独立持有。
+    // FC_INDEX 的高位编码可变实例；彩色表情图集只需要集合槽位。
+    int index = 0;
+    // 未报告集合索引的普通 TTF 默认使用 face 0。
+    FcPatternGetInteger(match.get(), FC_INDEX, 0, &index);
+    return SystemFontFace{ std::filesystem::path(
+                               reinterpret_cast<const char*>(filePath)),
+                           index & 0xFFFF,
+                           {} };
+#endif
 }
 
 }  // namespace MMM::Font

@@ -1,12 +1,15 @@
 #include "ui/imgui/CanvasTabManager.h"
 
 #include "common/ComparisonCanvas.h"
+#include "config/AppConfig.h"
+#include "config/EditorSettings.h"
 #include "config/skin/translation/Translation.h"
 #include "event/core/EventBus.h"
 #include "event/project/ProjectEvents.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "log/colorful-log.h"
+#include "logic/EditorEngine.h"
 #include "mmm/project/ProjectWorkspaceState.h"
 #include "ui/ICanvasView.h"
 #include "ui/ICanvasWorkspaceService.h"
@@ -331,6 +334,7 @@ bool CanvasTabManager::hasVisibleComparison(UIManager&       manager,
 /// 释放或分配离屏资源，不能在标签之间切换时重新建立谱面会话。
 void CanvasTabManager::syncComparisonCanvases(UIManager& manager)
 {
+    // 展览副本在会话注册表中维护；下列旧视图清理只处理复用同一模型的对比。
     auto&      workspace = *manager.getCanvasWorkspaceService();
     const auto hasOwner  = [this](std::string_view owner) {
         // Logo 原位复用时相机 ID 仍在，必须额外检查谱面身份。
@@ -359,6 +363,23 @@ void CanvasTabManager::syncComparisonCanvases(UIManager& manager)
     // 运行期序号不随其他标签移除而复用，延迟的 Resize 不会落入新窗口。
     for ( const auto& owner : m_pendingComparisons ) {
         if ( !hasOwner(owner) ) continue;
+        auto& engine = Logic::EditorEngine::instance();
+        if ( engine.currentGalleryPostId() > 0 ) {
+            // 此分支不能向原画布登记额外相机，副本需要自己的可写命令目标。
+            // 展览源画布只能浏览；对比请求在这里建立拥有自己撤销栈的本机副本。
+            // 管理器下一帧按常规 Session
+            // 创建窗口，避免在绘制标签时更改视图集合。
+            const bool chinese =
+                Config::AppConfig::instance().getEditorSettings().language ==
+                "zh_cn";
+            const auto prefix =
+                MMM::Translation::getActiveTranslator().translate(
+                    MMM::Hash::hashString("canvas.comparison.gallery_prefix"),
+                    chinese ? "临时对比-" : "Temporary comparison-");
+            engine.createGalleryComparisonSession(owner, prefix.view());
+            continue;
+        }
+
         const auto index = ++m_nextComparisonIndex;
         auto       id    = fmt::format(
             "{}{}{}", owner, Common::COMPARISON_CANVAS_SUFFIX, index);
@@ -497,8 +518,20 @@ void CanvasTabManager::update(UIManager* sourceManager)
                     // 清空目标允许下一帧请求关闭下一个真实画布。
                     m_projectSwitchClosingCanvas.clear();
                 }
-                // 用户关闭需要保存工作区，项目切换关闭已在流程开始时保存。
-                workspace->closeSession(i, !isProjectSwitchClose);
+                const auto& engine  = Logic::EditorEngine::instance();
+                const bool  gallery = engine.currentGalleryPostId() > 0;
+                // 在移除条目前保留身份，临时副本关闭不触发展览或工作区写入。
+                // 这里必须先读取身份，移除后索引将重排且旧会话从快照中消失。
+                const bool closeGallery =
+                    gallery && !isProjectSwitchClose &&
+                    !entry.isLogoPlaceholder &&
+                    !engine.isGalleryComparisonSession(entry.cameraId);
+                workspace->closeSession(i, !isProjectSwitchClose && !gallery);
+                // 原画布关闭后由上层切换流程清理副本；不逐个重新保存工程。
+                if ( closeGallery ) {
+                    Event::EventBus::instance().publish(
+                        Event::ProjectCloseRequestedEvent{});
+                }
 
                 // 空工作区必须恢复 Logo 占位，维持中心区始终有稳定会话条目。
                 if ( workspace->getEntryCount() == 0 ) {

@@ -2,6 +2,7 @@
 #include "config/AppConfig.h"
 #include "event/core/EventBus.h"
 #include "event/ui/GLFWNativeEvent.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "graphic/mobile/MobileTouchInput.h"
 #include "graphic/window/BackNavigation.h"
 #include "graphic/window/InputDevices.h"
@@ -193,7 +194,19 @@ void NativeWindow::pollEvents() const
             back.hasStateChange = true;
             Event::EventBus::instance().publish(back);
         }
-        if ( ImGui::GetCurrentContext() ) ImGui_ImplSDL3_ProcessEvent(&event);
+        if ( ImGui::GetCurrentContext() ) {
+            // SDL3 后端默认的 UTF-8 入口会按 ImWchar 上限截断码点。
+            // 只接管本窗口的已提交文字，预编辑与所有非文本事件仍走原后端。
+            // 与 SDL3 适配器一样验证窗口 ID，避免投递属于其他窗口的字符。
+            // 队列仍归 ImGui 所有，焦点和软键盘沿用原生控件机制。
+            if ( event.type == SDL_EVENT_TEXT_INPUT &&
+                 event.text.windowID == SDL_GetWindowID(m_window) &&
+                 event.text.text ) {
+                queueUtf8TextInput(event.text.text);
+            } else {
+                ImGui_ImplSDL3_ProcessEvent(&event);
+            }
+        }
         // 关闭请求保留到既有未保存工程确认流程处理。
         if ( event.type == SDL_EVENT_QUIT ||
              event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED )

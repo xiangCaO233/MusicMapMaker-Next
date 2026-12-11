@@ -24,6 +24,7 @@
 #include "network/collaboration/CollaborationRoom.h"
 #include "platform/StartupCommandLinePath.h"
 #include "runtime/AppThreadPool.h"
+#include "ui/ISubView.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/CanvasTabManager.h"
 #include "ui/imgui/FloatingManagerUI.h"
@@ -40,6 +41,7 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <nfd.h>
 #include <system_error>
 #include <thread>
@@ -63,6 +65,24 @@ constexpr auto FRAME_LIMIT_SLEEP_MARGIN = std::chrono::microseconds(250);
 ///
 /// 看门狗只覆盖退出阶段，用于在逻辑、音频或图形后端永久卡住时终止进程。
 constexpr auto APPLICATION_SHUTDOWN_TIMEOUT = std::chrono::seconds(45);
+
+/// @brief 将当前展览会话的讨论面板接入现有侧栏容器。
+/// @details 容器独占这个适配器；讨论和网络状态仍由展览会话维护。
+class GalleryDiscussionSubView final : public UI::ISubView
+{
+public:
+    /// @brief 使用与按钮和翻译相同的身份注册子视图。
+    GalleryDiscussionSubView() : ISubView(UI::GALLERY_DISCUSSION_SUB_VIEW_ID) {}
+
+    /// @brief 在侧栏内容区域提交讨论列表和评论输入框。
+    /// @param sourceManager 拥有展览会话的 UI 管理器。
+    /// @warning UI 热路径：只转发当前帧的绘制，不访问网络或转移所有权。
+    void onUpdate(UI::LayoutContext&, UI::UIManager* sourceManager) override
+    {
+        // 管理器按当前会话检查可用性，离开展览后不再渲染旧评论。
+        sourceManager->drawGalleryDiscussion();
+    }
+};
 
 /// @brief 等待到目标帧时间点，避免用 yield 反复忙等。
 /// @param deadline 单调时钟上的下一帧绝对目标时间。
@@ -167,6 +187,10 @@ GameLoop::GameLoop() : g_vkContext(Graphic::VKContext::get())
         "title.collaboration_manager",
         std::make_unique<UI::CollaborationView>("title.collaboration_manager",
                                                 collaborationRoom));
+    // 预注册讨论宿主，避免进出展览时改变侧栏子视图所有权和停靠结构。
+    sidebar_manager->registerSubView(
+        UI::GALLERY_DISCUSSION_SUB_VIEW_ID,
+        std::make_unique<GalleryDiscussionSubView>());
     m_uiManager.registerView("CollaborationLogWindow",
                              std::make_unique<UI::CollaborationLogWindow>(
                                  "CollaborationLogWindow", collaborationRoom));

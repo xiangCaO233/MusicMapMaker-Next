@@ -5,9 +5,17 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
+
+namespace MMM::Network
+{
+struct GallerySession;
+}
 
 namespace MMM::UI
 {
+struct ImagePixels;
+
 /// @brief 创作者会话、创作时间采集及设置内嵌的统计视图。
 class EditorActivityPanel
 {
@@ -19,6 +27,9 @@ public:
     /// @brief 当前是否已有创作者会话。
     /// @warning UI 每帧调用，只读当前会话，无磁盘或网络访问。
     [[nodiscard]] bool isSignedIn() const;
+    /// @brief 冻结已登录会话及其签发入口，供后台展览请求使用。
+    /// @return 未登录时为空，调用方可使用公开浏览配置。
+    [[nodiscard]] std::optional<Network::GallerySession> gallerySession() const;
     /// @brief 返回本地今天的确认时长，未登录、未加载或已跨日时为空。
     /// @warning 状态栏每帧调用，只读已解析的秒数。
     [[nodiscard]] std::optional<int> todaySeconds() const;
@@ -38,6 +49,10 @@ public:
     /// @return 本帧用户请求打开资料时为真。
     /// @warning 每帧只绘制现有头像，导航标记仅在激活时更新。
     [[nodiscard]] bool drawAvatar(float side);
+    /// @brief 供导出冻结与谱面作者同名的已确认头像。
+    /// @warning 仅在打开导出时调用，不请求远端资料。
+    [[nodiscard]] std::shared_ptr<const ImagePixels> avatarFor(
+        std::string_view author) const;
     /// @brief 查询待上传或待清除的预览。
     /// @warning 资源准备每帧仅检查脏位，不读取文件。
     [[nodiscard]] bool needsAvatarUpload() const;

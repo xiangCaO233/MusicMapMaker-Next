@@ -1556,6 +1556,9 @@ void FileManagerView::renderFileBackgroundContextMenu(UIManager* sourceManager)
         return;
     }
 
+    // 展览的文件树使用普通资源列表，写入入口随项目身份禁用。
+    ImGui::BeginDisabled(
+        Logic::EditorEngine::instance().currentGalleryPostId() > 0);
     if ( ::MMM::UI::FeedbackMenuItem(
              TR("ui.file_manager.context.new_beatmap").data()) ) {
         // 新谱面属于当前项目，与具体目录条目无关。
@@ -1577,6 +1580,7 @@ void FileManagerView::renderFileBackgroundContextMenu(UIManager* sourceManager)
         pasteFileClipboardInto(m_currentRoot);
     }
 
+    ImGui::EndDisabled();
     ImGui::Separator();
     if ( ::MMM::UI::FeedbackMenuItem(
              TR("ui.file_manager.context.refresh").data()) ) {
@@ -1646,6 +1650,9 @@ void FileManagerView::renderFileEntryContextMenu(
         }
     }
 
+    // 展览的文件树使用普通资源列表，写入入口随项目身份禁用。
+    ImGui::BeginDisabled(
+        Logic::EditorEngine::instance().currentGalleryPostId() > 0);
     // 新谱面仍由项目级向导创建，不依赖条目类型。
     if ( ::MMM::UI::FeedbackMenuItem(
              TR("ui.file_manager.context.new_beatmap").data()) ) {
@@ -1684,6 +1691,7 @@ void FileManagerView::renderFileEntryContextMenu(
         requestDelete(entry.path);
     }
 
+    ImGui::EndDisabled();
     ImGui::Separator();
     if ( entry.isDirectory &&
          ::MMM::UI::FeedbackMenuItem(
@@ -1829,6 +1837,8 @@ bool FileManagerView::hasPasteableFileClipboard() const
 void FileManagerView::pasteFileClipboardInto(
     const std::filesystem::path& targetDirectory)
 {
+    // 确认弹窗可能跨项目切换；执行磁盘操作前重新应用展览只读门禁。
+    if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 ) return;
     // 新操作开始时清除上一次错误提示。
     m_fileOperationError.clear();
     if ( !hasPasteableFileClipboard() ) {
@@ -1930,6 +1940,8 @@ void FileManagerView::pasteFileClipboardInto(
 /// @warning 低频用户确认路径：执行一次文件系统 rename 和可能的项目保存。
 void FileManagerView::confirmRename()
 {
+    // 确认弹窗可能跨项目切换；执行磁盘操作前重新应用展览只读门禁。
+    if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 ) return;
     // 每次确认重新计算错误，不沿用上一次尝试。
     m_fileOperationError.clear();
     const std::string newName = m_fileOperationInput.data();
@@ -2002,6 +2014,8 @@ void FileManagerView::confirmRename()
 /// @warning 低频用户确认路径：只执行一次 create_directory。
 void FileManagerView::confirmNewFolder()
 {
+    // 确认弹窗可能跨项目切换；执行磁盘操作前重新应用展览只读门禁。
+    if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 ) return;
     // 新尝试先清除旧错误。
     m_fileOperationError.clear();
     const std::string folderName = m_fileOperationInput.data();
@@ -2053,6 +2067,8 @@ void FileManagerView::confirmNewFolder()
 /// @warning 低频用户确认路径：目录检查和 remove_all 可能递归访问文件系统。
 void FileManagerView::confirmDelete()
 {
+    // 确认弹窗可能跨项目切换；执行磁盘操作前重新应用展览只读门禁。
+    if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 ) return;
     // 新确认尝试清除前一次错误。
     m_fileOperationError.clear();
     if ( !filesystemPathExists(m_pendingDeletePath) ||

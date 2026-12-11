@@ -1104,9 +1104,7 @@ inline BeatMap loadMMMMap(const std::filesystem::path& path)
                      MAX_BEATMAP_ANNOTATION_ID_BYTES ||
                  annotation.m_author.size() >
                      MAX_BEATMAP_ANNOTATION_AUTHOR_BYTES ||
-                 annotation.m_content.empty() ||
-                 annotation.m_content.size() >
-                     MAX_BEATMAP_ANNOTATION_CONTENT_BYTES ||
+                 !validBeatmapAnnotationContent(annotation.m_content) ||
                  !annotationIds.insert(annotation.m_id).second ||
                  (annotation.m_targetKind !=
                       BeatmapAnnotationTargetKind::TIMESTAMP &&

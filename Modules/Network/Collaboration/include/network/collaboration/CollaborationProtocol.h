@@ -32,6 +32,8 @@ enum class CollaborationMessageKind : std::uint8_t {
     PlaybackClockProbe = 14,
     /// @brief 房主串行确认的无环跟随关系，与高频视口发布分离。
     ParticipantFollowState = 15,
+    /// @brief 同一版本的可选聊天扩展，旧客户端只会忽略该消息。
+    ChatImage = 16,
 };
 
 /// @brief 访客确认已经连续应用到的版本。

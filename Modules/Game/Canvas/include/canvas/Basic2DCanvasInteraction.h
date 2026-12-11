@@ -1,6 +1,7 @@
 #pragma once
 #include "config/visual/NoteSizeConfig.h"
 
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/interaction/EditorInteraction.h"
 
 #include "canvas/HoverLayerSelection.h"
@@ -450,6 +451,8 @@ private:
         /// @brief Markdown 正文编辑缓冲区。
         std::array<char, ::MMM::MAX_BEATMAP_ANNOTATION_CONTENT_BYTES + 1U>
             content{};
+        /// @brief 图像草稿独立于输入框的固定文本容量。
+        UI::AnnotationImageDraft images;
     };
 
     /// @brief 纯鼠标菜单绑定当前谱面和批注 ID，不持有快照指针。
@@ -463,6 +466,8 @@ private:
     };
     /// @brief 菜单跨帧只保存轻量身份，文本在点击编辑时才复制。
     AnnotationMenuState m_annotationMenu;
+    /// @brief 本次画布更新借用的 UI 纹理宿主，不传给后台任务。
+    UI::UIManager* m_annotationManager{ nullptr };
     /// @brief 在气泡或详情卡右键打开纯鼠标阅读与编辑入口。
     /// @warning 每帧只校验当前快照，不访问会话或文件系统。
     bool renderMouseAnnotationMenu(

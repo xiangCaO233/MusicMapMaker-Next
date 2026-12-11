@@ -379,6 +379,8 @@ void submitBeatmapSettingsCommand(const BeatmapSettingsSnapshot& snapshot,
                                   LogicCommand                   command)
 {
     // 只有交互时提升弱所有权，按原会话入队，切换标签不会重定向命令。
+    // 只读项目不提交元数据差量，避免依赖渲染控件是否正确禁用。
+    if ( snapshot.readOnly ) return;
     auto session = snapshot.session.lock();
     if ( !session || snapshot.beatmap.expired() ) return;
     // 活动谱面可能在队列消费前重载，三类动作都携带原载图身份再次校验。

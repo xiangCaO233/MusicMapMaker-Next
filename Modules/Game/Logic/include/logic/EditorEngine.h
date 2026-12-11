@@ -62,6 +62,7 @@ struct SampleClipboardItem;
 struct TimelineClipboardItem;
 using BeatmapSyncBuffer = Common::Render::RenderSnapshotBuffer;
 class ProjectController;
+struct StagedGalleryProject;
 struct SessionContext;
 
 /**
@@ -114,6 +115,10 @@ public:
     /// @brief 获取当前临时项目的运行时路径信息。
     /// @return 当前临时项目源包与缓存目录；非临时项目时返回默认值。
     TemporaryProjectInfo currentTemporaryProjectInfo() const;
+
+    /// @brief 正在浏览的展览帖子编号；非展览项目返回零。
+    /// @warning UI 每帧只读已发布的编号，不取得会话锁。
+    [[nodiscard]] std::int64_t currentGalleryPostId() const;
 
     /// @brief 按命令类型路由到项目、编辑器或活动会话。
     /// @param cmd 待转移给对应队列的命令。
@@ -279,6 +284,19 @@ public:
                           bool               isLogoPlaceholder        = false,
                           const std::string& preferredCameraId        = "",
                           bool               restoreDockFromWorkspace = false);
+
+    /// @brief 从指定展览画布创建一张独立的本机可编辑对比谱面。
+    /// @param sourceCameraId 原展览画布的稳定相机 ID。
+    /// @param displayPrefix 当前语言的临时对比标题前缀。
+    /// @return 仍在展览中且原谱面已载入时成功。
+    bool createGalleryComparisonSession(std::string_view sourceCameraId,
+                                        std::string_view displayPrefix);
+
+    /// @brief 按相机身份区分临时对比标签与展览原谱面标签。
+    /// @param cameraId 即将关闭的主画布相机 ID。
+    /// @return 关闭此标签无需离开展览项目时返回 true。
+    [[nodiscard]] bool isGalleryComparisonSession(
+        std::string_view cameraId) const;
 
     /**
      * @brief 关闭指定索引的画布 Session
@@ -622,6 +640,15 @@ public:
     /// 注册表锁并同步写入多个谱面。
     bool saveDirtyBeatmapsForPackaging();
 
+    /// @brief 使用指定持久化策略注册一个画布会话。
+    /// @param galleryComparison 仅展览的独立可编辑副本为 true。
+    int32_t createSessionImpl(std::shared_ptr<MMM::BeatMap> beatmap,
+                              const std::string&            displayName,
+                              bool                          isLogoPlaceholder,
+                              const std::string&            preferredCameraId,
+                              bool restoreDockFromWorkspace,
+                              bool galleryComparison);
+
 private:
     /// @brief 从已稳定的活动上下文发布三个手势位，空指针清空状态。
     /// @pre 调用者持有会话注册表锁。
@@ -697,6 +724,11 @@ private:
     void openTemporaryProjectPackage(
         const std::filesystem::path& packagePath,
         Event::ProjectOpenOrigin origin = Event::ProjectOpenOrigin::Unknown);
+
+    /// @brief 切换到已准备的展览项目，沿用旧项目的保存确认结果。
+    /// @param staged 由项目请求持有的暂存目录。
+    /// @warning 仅逻辑线程低频调用，校验和加载包含文件访问。
+    void openGalleryProject(std::unique_ptr<StagedGalleryProject> staged);
 
     /// @brief 应用项目控制器打开项目后的逻辑副作用。
     /// @param openResult 项目控制器返回的打开结果。

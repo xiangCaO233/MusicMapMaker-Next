@@ -726,14 +726,14 @@ void pumpPeers(CollaborationPeer&                               host,
         return false;
     }
 
-    // 合法中文文本覆盖多字节 UTF-8 聊天消息往返。
-    CollaborationChatMessage chat{ 7, 23, "协作消息" };
+    // 中文和表情的原始 UTF-8 都随旧格式文字消息往返。
+    CollaborationChatMessage chat{ 7, 23, "协作消息 👩🏽‍💻" };
     const auto               chatEncoded = encodeCollaborationMessage(chat, 4U);
     const auto               chatDecoded =
         chatEncoded
-                          ? decodeCollaborationMessage(*chatEncoded, 4U)
-                          : std::expected<MMM::Network::Collaboration::CollaborationMessage,
-                                          ProtocolError>(
+            ? decodeCollaborationMessage(*chatEncoded, 4U)
+            : std::expected<MMM::Network::Collaboration::CollaborationMessage,
+                            ProtocolError>(
                   std::unexpected(ProtocolError::InvalidChatMessage));
     const auto* decodedChat =
         chatDecoded ? std::get_if<CollaborationChatMessage>(&*chatDecoded)
@@ -743,6 +743,44 @@ void pumpPeers(CollaborationPeer&                               host,
          decodedChat->text != chat.text ) {
         return false;
     }
+    // 明确断言旧文字帧类型和负载长度，避免有图扩展改变旧客户端收到的布局。
+    if ( (*chatEncoded)[6] != 12U ||
+         chatEncoded->size() != 30U + chat.text.size() ) {
+        return false;
+    }
+
+    constexpr auto CHAT_GIF_HEADER = std::to_array<std::uint8_t>(
+        { 'G', 'I', 'F', '8', '9', 'a', 1U, 0U, 1U, 0U });
+    // 协议层只校验媒体签名，完整解码由 UI 后台负责。
+    const auto gif = ByteBuffer(CHAT_GIF_HEADER.begin(), CHAT_GIF_HEADER.end());
+    const auto imageEncoded = encodeCollaborationMessage(
+        CollaborationChatMessage{ 7, 24, {}, gif }, 16U);
+    if ( !imageEncoded || (*imageEncoded)[6] != 16U ) return false;
+    // 保留 GIF 原始字节和空标题，避免客户端把纯图片误判为空消息。
+    // 旧格式编码中长度继续以 UTF-8 字节计算，因此无须迁移表情文本。
+    // 枚举值 16 只对新增媒体帧分派，既有文字和资源帧不变。
+    const auto  imageDecoded = decodeCollaborationMessage(*imageEncoded, 16U);
+    const auto* decodedImage =
+        imageDecoded ? std::get_if<CollaborationChatMessage>(&*imageDecoded)
+                     : nullptr;
+    if ( !decodedImage || decodedImage->sequence != 24U ||
+         !decodedImage->text.empty() || decodedImage->image != gif ) {
+        return false;
+    }
+
+    // 强制降低负载上限及提交伪图片时，收发双方都不能接受附件。
+    // 把已编码的合法帧放入更低限额的房间模拟两端配置不同。
+    // 签名错误则由本机编码器直接拒绝，可以避免上传无效字节。
+    const auto imageTooLarge = decodeCollaborationMessage(*imageEncoded, 4U);
+    const auto imageInvalid  = encodeCollaborationMessage(
+        CollaborationChatMessage{ 7, 25, {}, { 1U, 2U, 3U } }, 16U);
+    if ( imageTooLarge ||
+         imageTooLarge.error() != ProtocolError::InvalidChatMessage ||
+         imageInvalid ||
+         imageInvalid.error() != ProtocolError::InvalidChatMessage ) {
+        return false;
+    }
+
     // 仅含空格和制表符的聊天没有可见内容，编码必须拒绝。
     chat.text            = " \t";
     const auto emptyChat = encodeCollaborationMessage(chat, 4U);
@@ -1128,14 +1166,23 @@ void pumpPeers(CollaborationPeer&                               host,
              SubmitChatMessageResult::Accepted ) {
         return false;
     }
+    // 图片共用同一转发与去重水位，访客给附件同时附带表情文本。
+    const ByteBuffer image{ 'G', 'I', 'F', '8', '9', 'a', 1U, 0U, 1U, 0U };
+    if ( guests[0]->submitChatMessage("🎵", image) !=
+         SubmitChatMessageResult::Accepted ) {
+        return false;
+    }
     pumpPeers(host, guests, 8U);
-    // 每个收件箱恰有两条，重复统计在房主和发送访客侧均增加。
+    // 三端都收到相同的两条旧消息与一条新图片消息。
+    // 对原发送者同样使用房主回传，而不是额外插入第二条本地记录。
     if ( std::any_of(messages.begin(),
                      messages.end(),
-                     [](const auto& inbox) {
-                         return inbox.size() != 2U ||
+                     [&image](const auto& inbox) {
+                         return inbox.size() != 3U ||
                                 inbox[0].text != "房主消息" ||
-                                inbox[1].text != "Guest message";
+                                inbox[1].text != "Guest message" ||
+                                inbox[2].text != "🎵" ||
+                                inbox[2].image != image;
                      }) ||
          host.stats().duplicateChatMessages == 0U ||
          guests[0]->stats().duplicateChatMessages == 0U ) {
@@ -1143,8 +1190,11 @@ void pumpPeers(CollaborationPeer&                               host,
     }
 
     // 关闭重复后，由 Guest A 传输伪造声称来自 Guest B 的聊天。
+    // 新类型即使具有合法文件头、大小和序号，也走原有传输身份绑定检查。
+    // 拒绝后不推进其他 Peer 的序号水位，也不能给其他访客增加一条消息。
+    // 伪造帧从访客 A 的底层端口注入，真实路由身份和声明发送者显式不相同。
     hub.setDuplicatePackets(false);
-    CollaborationChatMessage spoofed{ GUEST_B_ID, 99U, "spoofed" };
+    CollaborationChatMessage spoofed{ GUEST_B_ID, 99U, "spoofed", image };
     const auto encodedSpoof = encodeCollaborationMessage(spoofed, 1024U);
     // 绕过 submitChatMessage 才能验证房主的传输身份绑定检查。
     if ( !encodedSpoof || !rawGuestATransport->send(HOST_ID, *encodedSpoof) ) {
@@ -1155,7 +1205,7 @@ void pumpPeers(CollaborationPeer&                               host,
     pumpPeers(host, guests, 2U);
     if ( host.stats().invalidMessages != invalidMessagesBefore + 1U ||
          std::any_of(messages.begin(), messages.end(), [](const auto& inbox) {
-             return inbox.size() != 2U;
+             return inbox.size() != 3U;
          }) ) {
         return false;
     }
@@ -1495,10 +1545,10 @@ void pumpPeers(CollaborationPeer&                               host,
     hostConfig.limits.maxJournalOperations = 2;
     // 房主模型记录五条普通操作，用于建立当前 revision 5。
     CollaborationPeer   host(hostConfig,
-                           hub.createEndpoint(HOST_ID),
-                           [&hostModel](const CommittedOperation& operation) {
+                             hub.createEndpoint(HOST_ID),
+                             [&hostModel](const CommittedOperation& operation) {
                                hostModel.push_back(operation.payload);
-                           });
+                             });
     ParticipantViewport hostViewport;
     // 加入前发布视口，验证新访客初始同步不仅包含文档快照。
     hostViewport.playbackTime          = 4.0;
@@ -2126,7 +2176,7 @@ bool testDefaultParticipantPermissions()
     setTestPeerIdentity(hostConfig, HOST_ID);
     hostConfig.creator = "Host";
     hostConfig.isHost  = true;
-    CollaborationPeer                               host(hostConfig,
+    CollaborationPeer host(hostConfig,
                            hub.createEndpoint(HOST_ID),
                            [](const CommittedOperation&) {});
     std::vector<std::unique_ptr<CollaborationPeer>> guests;

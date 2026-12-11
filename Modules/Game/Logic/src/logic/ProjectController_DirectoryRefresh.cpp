@@ -219,6 +219,8 @@ bool ProjectController::saveProject()
 {
     // 同步保存仍保留原调用方的错误处理，关闭工程可据失败保留打开状态。
     if ( !m_currentProject ) return false;
+    // 展览没有待保存的本机状态；外部保存入口不得写出全套项目分片。
+    if ( currentGalleryPostId() > 0 ) return true;
     // UI 按内存实际内容刷新，即使磁盘保存失败也不能继续使用旧资源 ID。
     publishUiSnapshot();
     const auto& order = m_state->m_directorySaveOrder;

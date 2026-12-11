@@ -47,7 +47,7 @@ MusicMapMaker-Server --config /path/to/config.json
 
 操作失败返回 `error`。时段使用半开区间，单段最多 120 秒。批量补传接受更久的离线历史，旧单段接口接受 31 天内的区间。
 
-用户名允许 1–32 个 UTF-8 字符，ASCII 大小写按原有规则统一为小写。新注册必须在 `verify` 提交密码，至少四个字符，最多 256 个 UTF-8 字节。服务端按账户独立加盐存储 PBKDF2-SHA256 摘要，并限制连续登录尝试。
+用户名允许 1–32 个 UTF-8 字符，按输入保留大小写。登录、注册查重和历史用户名保留均按原始拼写匹配，因此 `Bassor` 和 `bassor` 可以属于不同账号。升级保留已有用户名的存储拼写。新注册必须在 `verify` 提交密码，至少四个字符，最多 256 个 UTF-8 字节。服务端按账户独立加盐存储 PBKDF2-SHA256 摘要，并限制连续登录尝试。
 
 已有无密码账户可通过 `login {username,email,passwordRequired:true}` 取得邮箱验证码，再通过带密码的 `verify` 完成升级。旧客户端的无密码邮箱流程仍适用于无密码账户。已设置密码的账户使用密码登录。旧账号首次设密时保留该账户的创作记录。
 
@@ -97,3 +97,31 @@ python3 Modules/Network/CollaborationServer/tests/editor-activity-integration.py
 `deploy/musicmapmaker-coturn.service` 固定使用已经通过长期凭据 Allocate、ChannelBind 和双向 relay 验证的 `coturn/coturn:4.15.0-r0`。不要把生产 unit 改回浮动的 `latest`；升级 Coturn 时必须先在外网执行完整 TURN 认证与 relay 数据测试。Coturn 4.17 改变了 nonce 默认行为，不能只用 STUN Binding 成功作为升级验收。
 
 把 `deploy/turnserver.conf.example` 复制到 `~/.config/coturn/turnserver.conf` 后，替换公网地址、私网地址、realm 和随机长期凭据。相同用户名与密码需要写入协作服务器 JSON；凭据不得提交到仓库或输出到进程诊断日志，诊断完成后应立即轮换。
+
+## 谱面展览馆
+
+使用账户功能构建服务（`MMM_SERVER_ACCOUNTS=ON`）。部署时保留现有 `accounts` 配置，在同一 JSON 的顶层加入独立的 `gallery` 对象。公网反代将 WebSocket 路径 `/mmm-gallery` 转发到现有服务。协作路径、账户路径和监听端口继续按原配置运行。遗漏 `gallery` 时不开放展览服务。
+
+```json
+{
+  "gallery": {
+    "database": "/srv/mmm/gallery/gallery.sqlite3",
+    "spoolPath": "/srv/mmm/gallery/spool",
+    "storage": {
+      "path": "/mnt/nas/mmm-exhibits"
+    }
+  }
+}
+```
+
+`storage` 统一存放展览资产，包括谱面、音频、封面和其他附件。`database` 保存帖子、批注、评论与资产引用；它必须与账户库分开。`spoolPath` 收纳未完成的分块上传及回收日志，应使用本地可写目录。备份时同时保存展览数据库和资产存储。
+
+也可以将整个 `storage` 对象设为 `{"url":"https://objects.example.net/mmm-gallery","tokenEnv":"MMM_GALLERY_OBJECT_TOKEN"}`。对象服务在基础地址后接收 MMM 生成的对象键，须支持 `PUT`、带字节范围及 `Content-Range` 的 `GET`，以及回收用的 `DELETE`。`tokenEnv` 可省略；设置时由服务进程从该环境变量读取 Bearer 凭据。客户端通过 MMM 服务传输展览资产，既无需访问存储地址也无需持有存储凭据。这里的远端使用 HTTP 对象接口。若已有 Git LFS 存储，可在其后端另设这个对象入口或单独挂载目录。
+
+访客可以进入只读展览并浏览谱面及配套资源。客户端将展览作为临时项目打开，沿用普通项目的未保存确认。展览画布与侧栏讨论共享同一篇帖子，登录创作者可新增评论和时间批注，并编辑本人条目或调整匿名状态。条目写入支持以 `baseRevision` 比较共享修订。发生冲突时，客户端重新读取当前记录再提交。两台设备编辑同一条目时，客户端保留未提交的输入。
+
+匿名展览只公开去除 Creator 和来源扩展字段的谱面副本，服务端保留原始字节与所有权。匿名副本使用独立对象键，原始资产即使已知 ID 也无法通过展览接口下载。匿名副本在客户端以 AES-256-GCM 认证加密持久缓存。发表者自行填写的标题、音频标签、图片像素和附件名称仍可以包含署名。已向读者公开过的原谱字节无法撤回。
+
+旧匿名帖缺少公开副本时可读取讨论和附件，重新发布生成匿名副本后才能打开谱面。升级前同时备份展览数据库及资产目录，回退到旧版服务时需要使用迁移前的数据库。
+
+客户端按已发表资产的字节数和 SHA-256 校验本机副本。命中时只取摘要，无需重新传输资产。按需下载的谱面、音频、封面和其他资产共享 MMM 配置目录下的 `gallery-cache/objects-v1`，持久文件及写入暂存合计最多 512 MiB。写入前淘汰最久未使用的缓存。用户另外保存的文件不参与淘汰，也不计入这项上限。

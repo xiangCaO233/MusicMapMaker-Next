@@ -47,6 +47,20 @@ public:
     /// @return 按实际时间排序的批注行只读引用。
     [[nodiscard]] const std::vector<AnnotationTableRow>& rows() const;
 
+    /// @brief 展览的批注列表支持按服务端已确认的归属筛选。
+    /// @warning 只读当前表格已消费的快照，不访问活动会话。
+    [[nodiscard]] bool gallery() const;
+    /// @brief 当前展览表是否只显示本人批注。
+    [[nodiscard]] bool ownOnly() const { return m_ownOnly; }
+    /// @brief 变更低频筛选条件，并更新桌面、触屏与导出共用的可见行。
+    void setOwnOnly(bool enabled);
+    /// @brief 某一行是否可请求进入远端的批注编辑。
+    /// @note 最终提交仍需服务端以当前会话重新校验权限。
+    [[nodiscard]] bool canEditGalleryAnnotation(
+        const AnnotationTableRow&) const;
+    /// @brief 从表格进入和画布批注共用的编辑入口。
+    void editGalleryAnnotation(const AnnotationTableRow&) const;
+
     /// @brief 获取独立时间格式上下文。
     /// @return 当前谱面的 BPM 和分拍数据只读引用。
     [[nodiscard]] const UI::Utils::CanvasTimeFormatContext&
@@ -66,6 +80,10 @@ public:
     bool writable() const { return m_writable; }
 
 private:
+    /// @brief 仅在筛选打开并且行修订发生变化时复制匹配行。
+    /// @warning 按需重建有限来源快照，不从逐行绘制路径调用。
+    void rebuildOwnRows();
+
     /// @brief 实例重置与显示数据发布共同推进，不与后台缓存版本混用。
     std::uint64_t m_displayRevision{};
     bool          m_writable{};  ///< 播放或离线只读时保留阅读，禁止发起修改。
@@ -77,6 +95,10 @@ private:
 
     /// @brief UI 整体保活不可变快照，绘制与导出不借用会话。
     std::shared_ptr<const Logic::AnnotationTableSnapshot> m_snapshot;
+    /// @brief UI 自持筛选结果，在切换谱面或关闭表格时撤回。
+    std::vector<AnnotationTableRow> m_ownRows;
+    /// @brief 只影响展览批注表，不改变画布上可见的批注。
+    bool m_ownOnly{};
 
     /// @brief 与 Timeline 渲染快照无关的时间格式上下文。
     UI::Utils::CanvasTimeFormatContext m_timeFormatContext;

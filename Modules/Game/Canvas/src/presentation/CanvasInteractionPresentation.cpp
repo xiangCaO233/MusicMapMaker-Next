@@ -141,6 +141,7 @@ void CanvasInteractionPresentation::requestAnnotation(
     c.m_annotationEditor.author.clear();
     c.m_annotationEditor.timestamp = std::max(0.0, time);
     c.m_annotationEditor.content.fill('\0');
+    c.m_annotationEditor.images.open();
     c.m_annotationEditor.requestOpen = true;
 }
 }  // namespace MMM::Canvas

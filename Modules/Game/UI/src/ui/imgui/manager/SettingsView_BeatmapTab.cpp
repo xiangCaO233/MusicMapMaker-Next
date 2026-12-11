@@ -451,6 +451,9 @@ void SettingsView::drawBeatmapSettings()
         auto DrawInput = [&](const char*  labelPtr,
                              std::string& valRef,
                              bool         enabled = true) {
+            // 普通和匿名展览都只读；Creator
+            // 显示由谱面投影提供，绝不使用账号回填。
+            enabled = enabled && !snapshot.readOnly;
             addSettingItem(
                 *sec,
                 rowIndex,

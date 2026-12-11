@@ -24,6 +24,7 @@
 #include "event/logic/BeatmapCreateInteractionEvent.h"
 #include "event/logic/EditorConfigChangedEvent.h"
 #include "event/logic/LogicCommandEvent.h"
+#include "event/project/GalleryAnnotationSnapshotEvent.h"
 #include "event/project/ProjectEvents.h"
 #include "event/project/ProjectOpenInteractionEvent.h"
 #include "event/ui/menu/ProjectLoadedEvent.h"
@@ -1224,6 +1225,28 @@ EditorEngine::EditorEngine() : m_impl(std::make_unique<Impl>())
                             e.m_playbackGeneration);
             }
         });
+
+    // 批注的网络数据属于展览画布的渲染快照，不流入普通谱面命令队列。
+    // 该路由与账号、讨论页的可见性无关，只跟随实际打开的展览。
+    Event::EventBus::instance()
+        .subscribe<Event::GalleryAnnotationSnapshotEvent>(
+            [this](const Event::GalleryAnnotationSnapshotEvent& event) {
+                // 先核对活动编号，避免已关闭展览的轮询结果接触本地项目。
+                // 打开时尚无活动会话的结果可丢弃，讨论页会继续取得完整快照。
+                if ( event.m_postId <= 0 ||
+                     event.m_postId != currentGalleryPostId() )
+                    return;
+                // 焦点可能正在可编辑副本上；原画布仍需取得远端批注。
+                // 复用已发布的独立会话身份，不等待持有整轮更新的注册表锁。
+                const auto snapshot =
+                    impl().m_sessionRegistry.publishedSnapshot();
+                for ( const auto& entry : snapshot->sessions ) {
+                    // 项目可能在领取快照时发生切换。会话入口也会独立拒绝副本。
+                    if ( event.m_postId != currentGalleryPostId() ) break;
+                    entry.session->updateGalleryAnnotations(
+                        event.m_annotations);
+                }
+            });
 }
 
 /// @brief 析构前结束逻辑线程，避免线程继续借用引擎成员。
@@ -1430,12 +1453,21 @@ bool EditorEngine::isTemporaryProjectOpen() const
     return ProjectController::instance().isCurrentProjectTemporary();
 }
 
+/// @brief 返回当前展览编号。
+/// @warning 每帧读取独立原子编号；不借用当前项目内容。
+std::int64_t EditorEngine::currentGalleryPostId() const
+{
+    return ProjectController::instance().currentGalleryPostId();
+}
+
 /// @brief 在拒绝写入临时项目时发出统一提示。
 /// @warning 低频编辑命令调用；项目实例访问必须与替换或关闭串行化。
 bool EditorEngine::rejectTemporaryProjectEdit() const
 {
     const auto info = currentTemporaryProjectInfo();
     if ( !info.m_isTemporary ) return false;
+    // 展览不能另存为正式工程，也不触发临时谱包专属的另存引导。
+    if ( info.m_galleryPostId > 0 ) return true;
     // 提示需要源包和缓存两项身份，供界面解释只读原因及引导保存为正式目录。
     Event::TemporaryProjectEditBlockedEvent event;
     event.m_sourcePackagePath = Config::pathToUtf8(info.m_sourcePackagePath);
@@ -1564,8 +1596,9 @@ void EditorEngine::captureProjectWorkspaceState(bool queryFilesystem)
 
     for ( int32_t i = 0; i < static_cast<int32_t>(sessions.size()); ++i ) {
         const auto& entry = sessions[i];
-        // Logo 和异常空条目只服务运行时布局，不属于可恢复的谱面工作区。
-        if ( entry.isLogoPlaceholder || !entry.session ) {
+        // Logo 和本机对比稿只属于运行期；不能作为可恢复的谱面工作区。
+        if ( entry.isLogoPlaceholder || !entry.session ||
+             entry.session->isGalleryComparison() ) {
             continue;
         }
 
@@ -1994,6 +2027,41 @@ void EditorEngine::openTemporaryProjectPackage(
     Event::EventBus::instance().publish(event);
 }
 
+/// @brief 通过项目控制器将暂存展览变成正常但只读的编辑画布。
+/// @param staged 展览清单验证完成后创建的临时文件所有权。
+/// @details
+/// 进入此函数前已经完成旧画布的未保存确认；无效入口不会继续关闭旧项目。
+/// 打开成功后文件改由当前项目持有；失败或销毁请求时自动回收。
+void EditorEngine::openGalleryProject(
+    std::unique_ptr<StagedGalleryProject> staged)
+{
+    // 复核入口文件，避免等待保存确认期间被移动或删除时关闭原项目。
+    const auto      chart = staged->m_chartPath;
+    std::error_code error;
+    publishProjectOpenStarted(chart, true);
+    if ( !std::filesystem::is_regular_file(chart, error) || error ) {
+        publishProjectOpenFailed(chart, "本机展览谱面暂存不可用", true);
+        return;
+    }
+    publishProjectOpenProgress(
+        Event::ProjectOpenProgressStage::ClosingCurrentProject,
+        0.08F,
+        projectOpenProgressPathDetail(chart));
+    if ( !closeProject() ) {
+        publishProjectOpenFailed(chart, "当前项目保存失败，未进入展览", true);
+        return;
+    }
+
+    auto opened = ProjectController::instance().openProject(
+        chart, std::nullopt, std::nullopt, std::move(staged));
+    if ( !opened.m_opened ) return;
+    if ( !finishOpenProject(opened) ) {
+        // 谱面解析失败时销毁空项目，不把“讨论可见”误当作画布加载成功。
+        static_cast<void>(closeProject());
+        publishProjectOpenFailed(chart, "无法打开展览谱面", true);
+    }
+}
+
 /// @brief 应用项目控制器打开项目后的逻辑副作用。
 /// @param openResult 项目控制器返回的打开结果。
 /// @return 显式目标谱面是否创建了会话；工作区恢复不计入此返回值。
@@ -2111,9 +2179,26 @@ bool EditorEngine::finishOpenProject(const OpenProjectResult& openResult)
                    Config::pathToUtf8(openResult.m_targetBeatmapPath));
         } else {
             // shared_ptr 覆盖命令队列异步载图期间的谱面生命周期。
-            auto map = std::make_shared<BeatMap>(std::move(loadedMap));
-            beatmapOpened =
-                createSession(map, map->m_baseMapMetadata.name) >= 0;
+            auto       map  = std::make_shared<BeatMap>(std::move(loadedMap));
+            auto&      meta = map->m_baseMapMetadata;
+            const bool gallery = currentGalleryPostId() > 0;
+            if ( gallery ) {
+                // 渲染快照使用派生展示名。保留原始 title/title_unicode
+                // 字段和文件字节；帖子主题只属于展览目录和讨论。
+                const auto& title = !meta.title_unicode.empty()
+                                        ? meta.title_unicode
+                                    : !meta.title.empty() ? meta.title
+                                                          : meta.name;
+                const bool  zh    = Config::AppConfig::instance()
+                                        .getEditorSettings()
+                                        .language == "zh_cn";
+                meta.name         = (zh ? "展览-" : "Exhibition-") + title;
+            }
+            const auto index = createSession(map, meta.name);
+            beatmapOpened    = index >= 0;
+            // 展览通常复用现有画布。必须显式将它带到前台，避免切换项目期间显示的
+            // 欢迎页继续占据中央区域。普通打开仍遵循原工作区焦点策略。
+            if ( gallery && beatmapOpened ) requestSessionFocus(index);
         }
     } else {
         // 没有显式目标才恢复整组标签，避免用户请求被旧活动谱面抢占。
@@ -2148,16 +2233,18 @@ bool EditorEngine::closeProject()
 {
     // 无项目关闭是幂等成功，调用者可统一执行“先关闭再打开”流程。
     if ( !ProjectController::instance().currentProject() ) return true;
-    // 先落盘待保存的谱面元数据，再捕获工作区；失败时保留当前项目供用户处理。
-    if ( !flushPendingMetadataAutoSaves() ) {
+    // 展览只持有远端已发布的快照，退出时无需产生项目配置或回写谱面。
+    // 旧项目的元数据保存失败仍必须阻止切换。
+    if ( currentGalleryPostId() == 0 && !flushPendingMetadataAutoSaves() ) {
         // 元数据保存失败时不捕获或覆盖工作区，当前会话保持原状供用户修复。
         XERROR(
             "EditorEngine: pending metadata save failed; project close "
             "cancelled");
         return false;
     }
-    captureProjectWorkspaceState();
-    if ( !ProjectController::instance().saveProject() ) {
+    if ( currentGalleryPostId() == 0 ) captureProjectWorkspaceState();
+    if ( currentGalleryPostId() == 0 &&
+         !ProjectController::instance().saveProject() ) {
         // 项目配置保存失败同样取消所有资源卸载，避免磁盘状态未知时丢失会话。
         XERROR(
             "EditorEngine: project configuration save failed; project "
@@ -2191,6 +2278,8 @@ bool EditorEngine::closeProject()
     // 释放项目数据后再回收无引用轨道缓存与空闲堆页，避免频繁播放时抖动。
     closeResult.m_project.reset();
     static_cast<void>(audio.releaseUnusedTrackCache());
+    // 文件回收晚于音频卸载，仍被异步解码引用的资源不从正常工程中删除。
+    closeResult.m_gallery.reset();
     releaseUnusedHeapPages();
 
     XINFO("Project '{}' closed.", closeResult.m_projectTitle);
@@ -2678,7 +2767,8 @@ void EditorEngine::syncProjectWithFile(const std::filesystem::path& mapPath)
     /// @brief 当前注册的 Session 列表，调用者已持有注册表锁。
     auto& sessions = impl().m_sessionRegistry.entriesUnsafe();
     for ( auto& entry : sessions ) {
-        if ( !entry.session ) {
+        // 临时副本保留资源相对路径，但不会被作为该文件的打开会话登记。
+        if ( !entry.session || entry.session->isGalleryComparison() ) {
             continue;
         }
 
@@ -2742,6 +2832,18 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
         return;
     }
 
+    // 展览原谱面的只读规则由目标会话执行，临时副本仍可接收内存编辑。
+    // 文件输出及远端替换对整个展览均无效，也不读取同路径副本的数据打包。
+    const bool isGallery = currentGalleryPostId() > 0;
+    if ( isGallery && (std::holds_alternative<CmdSaveTemporaryProject>(cmd) ||
+                       std::holds_alternative<CmdSaveBeatmap>(cmd) ||
+                       std::holds_alternative<CmdSaveBeatmapAs>(cmd) ||
+                       std::holds_alternative<CmdPackBeatmap>(cmd) ||
+                       std::holds_alternative<CmdExportImdPackage>(cmd) ||
+                       std::holds_alternative<CmdReplaceBeatmapData>(cmd) ||
+                       std::holds_alternative<CmdLoadBeatmap>(cmd)) )
+        return;
+
     // 路由顺序本身属于权限契约：临时项目另存必须先于写命令门禁，项目级
     // 命令必须先于活动会话查找，全局状态命令则需要广播全部会话。
     if ( std::holds_alternative<CmdSaveTemporaryProject>(cmd) ) {
@@ -2755,9 +2857,21 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
         return;
     }
 
-    // 临时项目以只读方式查看；具有潜在写能力的命令即使最终可能无操作，
-    // 也必须在进入任何控制器或会话队列前拒绝。
-    if ( isTemporaryProjectOpen() && isTemporaryProjectMutationCommand(cmd) &&
+    // 普通临时项目仍完全只读。展览允许内存会话编辑通过这里，但工程文件
+    // 的变更仍须在进入项目控制器前拒绝；原谱面在会话命令入口保持只读。
+    if ( isGallery &&
+         (std::holds_alternative<CmdImportAudio>(cmd) ||
+          std::holds_alternative<CmdUpdateAudioResource>(cmd) ||
+          std::holds_alternative<CmdRenameAudioResource>(cmd) ||
+          std::holds_alternative<CmdUpdateAudioResourceConfig>(cmd) ||
+          std::holds_alternative<CmdRemoveAudioResource>(cmd) ||
+          std::holds_alternative<CmdRemoveBeatmap>(cmd)) )
+        return;
+    // 精确相机路由仍使用原目标身份；不能用另一已聚焦标签的权限代替。
+    // 普通临时工程继续使用既有只读提示，展览的剩余权限由会话入口执行。
+    // 只有通过当前层的工程级门禁，才可进入资源控制器或会话队列。
+    if ( !isGallery && isTemporaryProjectOpen() &&
+         isTemporaryProjectMutationCommand(cmd) &&
          rejectTemporaryProjectEdit() )
         return;
 
@@ -3093,7 +3207,8 @@ std::optional<std::string> EditorEngine::captureUnsavedExitMapName() const
     // 后台标签也可能有改动，先汇总需要确认的状态，再读取活动谱面用于提示。
     const bool anyUnsaved =
         std::ranges::any_of(sessions, [](const auto& entry) {
-            return entry.session &&
+            // 对比稿保留独立撤销栈，退出时应直接释放其内存。
+            return entry.session && !entry.session->isGalleryComparison() &&
                    entry.session->getContext().actionStack.isDirty();
         });
     if ( !anyUnsaved ) return std::nullopt;
@@ -3749,20 +3864,105 @@ void EditorEngine::syncSameMainAudioCanvasesFromIndex(int32_t sourceIndex)
     }
 }
 
-/// @brief 创建谱面会话，或复用符合条件的 Logo 占位会话。
-/// @param beatmap 初始谱面；为空时创建未载图画布。
-/// @param displayName 标签展示名；为空时从谱面元数据或默认名称推导。
-/// @param isLogoPlaceholder 新会话是否仅作为欢迎 Logo 占位。
-/// @param preferredCameraId 工作区恢复期希望复用的稳定画布 ID。
-/// @param restoreDockFromWorkspace 是否由 UI 按已保存停靠身份恢复窗口。
-/// @return 已存在、复用或新建会话的注册表索引；重复谱面返回原索引。
-/// @warning 打开谱面的低频路径：持有 SessionRegistry 递归锁，可能规范化
-/// 文件路径、分配 shared_ptr 并向命令队列投递载入任务，不得从每帧路径调用。
+/// @brief 从原展览画布创建内存对比稿，并请求显示新标签。
+/// @param sourceCameraId 触发请求的画布身份，相机已经失效时拒绝创建。
+/// @param displayPrefix 当前语言的副本标题前缀。
+/// @return 成功登记并请求聚焦时为 true，原谱面未加载或窗口失效时为 false。
+/// @details
+/// 在同一临界区解析来源、复制并登记，以免项目切换后继续用旧路径解析资源。
+/// 使用原展览的数据投影而非从磁盘再加载，匿名身份及相对路径与原画布一致。
+/// 副本与源模型共享格式和资源解释规则，但不共用谱面存储、相机或撤销历史。
+/// @warning 显式菜单操作；持锁复制完整模型，不能从每帧路径调用。
+bool EditorEngine::createGalleryComparisonSession(
+    std::string_view sourceCameraId, std::string_view displayPrefix)
+{
+    auto&                 registry = impl().m_sessionRegistry;
+    const std::lock_guard lock(registry.mutex());
+    // 菜单请求跨帧消费，用户在此期间可能已退出展览，不能落到当前本地项目。
+    if ( currentGalleryPostId() <= 0 ) return false;
+    const auto& entries = registry.entriesUnsafe();
+    const auto  origin =
+        std::ranges::find(entries, sourceCameraId, &SessionEntry::cameraId);
+    if ( origin == entries.end() || !origin->session ) return false;
+
+    // 从现有副本请求新建时仍以展览基线为准，已经编辑的状态留在原副本。
+    // 在展览过程中可能短暂无原会话，此时不能把任意本地谱面当作来源。
+    const auto source =
+        origin->session->isGalleryComparison()
+            ? std::ranges::find_if(
+                  entries,
+                  [](const SessionEntry& entry) {
+                      return entry.session && !entry.isLogoPlaceholder &&
+                             !entry.session->isGalleryComparison();
+                  })
+            : origin;
+    if ( source == entries.end() ) return false;
+
+    // 模型保留原文件的资源解析基准；折线内节点与远端批注不能借用给副本。
+    auto beatmap = source->session->cloneGalleryBeatmap();
+    if ( !beatmap ) return false;
+    auto&       metadata = beatmap->m_baseMapMetadata;
+    const auto& title = !metadata.title_unicode.empty() ? metadata.title_unicode
+                        : !metadata.title.empty()       ? metadata.title
+                                                        : metadata.name;
+    // 标签名和会话登记名使用同一标题；独立副本仍保留原始歌曲元数据字段。
+    metadata.name          = std::string(displayPrefix) + title;
+    const auto displayName = metadata.name;
+    // 不能恢复缓存中的原作者。不论来源当前是否匿名，此身份仍由展览基线决定。
+    // 专用创建模式确保相同资源路径不会被当作已经打开的展览，造成错误聚焦。
+    const auto index = createSessionImpl(
+        std::move(beatmap), displayName, false, {}, false, true);
+    requestSessionFocus(index);
+    return true;
+}
+
+/// @brief 关闭标签时区分真实展览与本机副本，不等待会话更新。
+/// @param cameraId UI 仍持有的相机 ID，索引重排不会改变该身份。
+/// @return 条目尚存在且为本机副本时返回 true。
+/// @details 必须在移除条目前查询，否则无法区分已经退场的两种画布。
+/// @warning 仅在 UI 确认标签销毁时读取发布快照。
+bool EditorEngine::isGalleryComparisonSession(std::string_view cameraId) const
+{
+    const auto snapshot = impl().m_sessionRegistry.publishedSnapshot();
+    const auto entry    = std::ranges::find(
+        snapshot->sessions, cameraId, &SessionSnapshotEntry::cameraId);
+    return entry != snapshot->sessions.end() &&
+           entry->session->isGalleryComparison();
+}
+
+/// @brief 通过普通持久化策略打开谱面或建立欢迎画布。
+/// @details 普通调用方无法借助相同资源路径进入展览本机对比的专用创建模式。
+/// 原展览仍由当前项目身份决定为只读，其他项目沿用原有保存和查重行为。
 int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
                                     const std::string&            displayName,
                                     bool               isLogoPlaceholder,
                                     const std::string& preferredCameraId,
                                     bool               restoreDockFromWorkspace)
+{
+    return createSessionImpl(std::move(beatmap),
+                             displayName,
+                             isLogoPlaceholder,
+                             preferredCameraId,
+                             restoreDockFromWorkspace,
+                             false);
+}
+
+/// @brief 以指定持久化模式初始化并注册画布会话。
+/// @param beatmap 初始谱面；为空时创建未载图画布。
+/// @param displayName 标签展示名；为空时从谱面元数据或默认名称推导。
+/// @param isLogoPlaceholder 新会话是否仅作为欢迎 Logo 占位。
+/// @param preferredCameraId 工作区恢复期希望复用的稳定画布 ID。
+/// @param restoreDockFromWorkspace 是否由 UI 按已保存停靠身份恢复窗口。
+/// @param galleryComparison 临时副本必须取得独立的标签身份和命令队列。
+/// @return 已存在、复用或新建会话的注册表索引；重复谱面返回原索引。
+/// @warning 打开谱面的低频路径：持有 SessionRegistry 递归锁，可能规范化
+/// 文件路径、分配 shared_ptr 并向命令队列投递载入任务，不得从每帧路径调用。
+int32_t EditorEngine::createSessionImpl(std::shared_ptr<MMM::BeatMap> beatmap,
+                                        const std::string& displayName,
+                                        bool               isLogoPlaceholder,
+                                        const std::string& preferredCameraId,
+                                        bool restoreDockFromWorkspace,
+                                        bool galleryComparison)
 {
     std::lock_guard<std::recursive_mutex> lock(
         impl().m_sessionRegistry.mutex());
@@ -3787,9 +3987,10 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
 
     /// @brief 本次请求打开的谱面稳定路径键。
     const std::string requestedBeatmapKey =
-        beatmap ? makeBeatmapPathKey(currentProject,
-                                     beatmap->m_baseMapMetadata.map_path)
-                : std::string{};
+        beatmap && !galleryComparison
+            ? makeBeatmapPathKey(currentProject,
+                                 beatmap->m_baseMapMetadata.map_path)
+            : std::string{};
     /// @brief 新 Session 在处理载入指令后发布完整时间线指纹。
     const std::string requestedAudioTimelineFingerprint;
     /// @brief 新 Session 在处理载入指令后发布 Main 音轨同步指纹。
@@ -3804,7 +4005,8 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
             for ( int32_t i = 0; i < static_cast<int32_t>(sessions.size());
                   ++i ) {
                 const auto& entry = sessions[static_cast<size_t>(i)];
-                if ( entry.isLogoPlaceholder || !entry.session ) {
+                if ( entry.isLogoPlaceholder || !entry.session ||
+                     entry.session->isGalleryComparison() ) {
                     continue;
                 }
 
@@ -3834,8 +4036,9 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
         }
     }
 
-    // 真实谱面优先复用 Logo 占位，保持启动布局中的首个画布和停靠节点稳定。
-    if ( !isLogoPlaceholder && beatmap ) {
+    // 临时对比从现有展览创建，必须分配独立会话而不能接管通用占位身份。
+    // 其余真实谱面沿用 Logo 占位以稳定初始停靠节点。
+    if ( !isLogoPlaceholder && beatmap && !galleryComparison ) {
         for ( int32_t i = 0; i < static_cast<int32_t>(sessions.size()); ++i ) {
             if ( sessions[i].isLogoPlaceholder ) {
                 if ( !preferredCameraId.empty() &&
@@ -3870,6 +4073,9 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
                 restoreBrushAudioResourceUnsafe(*sessions[i].session);
                 sessions[i].session->pushCommand(
                     LogicCommand(CmdLoadBeatmap{ beatmap }));
+                // 载入属于逻辑侧初始化；此后任何直接投递都按展览读权限处理。
+                if ( currentGalleryPostId() > 0 )
+                    sessions[i].session->makeGalleryReadOnly();
                 // 后台占位可能从未显示，不能依赖首次 Resize 才建立主相机。
                 // 缓存尺寸不存在时使用单位视口，真实窗口尺寸到达后正常覆盖。
                 const auto viewport =
@@ -3927,7 +4133,7 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
     // 新会话的 shared_ptr 同时由注册表快照和 UI 查询短暂持有，保证关闭与
     // 渲染读取交错时对象生命周期覆盖当前操作。
     /// @brief 新创建的谱面逻辑 Session。
-    auto newSession = std::make_shared<BeatmapSession>();
+    auto newSession = std::make_shared<BeatmapSession>(galleryComparison);
 
     // Preview、Timeline 等共享视口可能早于谱面会话创建，先补发缓存尺寸，
     // 使第一次 update 就能生成正确投影而不必等待下一次窗口 Resize。
@@ -3968,6 +4174,8 @@ int32_t EditorEngine::createSession(std::shared_ptr<MMM::BeatMap> beatmap,
     if ( beatmap ) {
         // shared_ptr 随命令复制到队列，在调用方释放局部引用后仍覆盖异步处理。
         newSession->pushCommand(LogicCommand(CmdLoadBeatmap{ beatmap }));
+        if ( !galleryComparison && currentGalleryPostId() > 0 )
+            newSession->makeGalleryReadOnly();
     }
 
     // 所有条目元数据在 append 前一次性准备，发布快照不会观察到半初始化项。
@@ -4864,8 +5072,10 @@ void EditorEngine::loop()
         }
         if ( projectCloseSucceeded &&
              !projectAction.m_projectPathToOpen.empty() ) {
-            if ( projectAction.m_projectOpenMode ==
-                 ProjectController::ProjectOpenMode::TemporaryPackage ) {
+            if ( projectAction.m_gallery ) {
+                openGalleryProject(std::move(projectAction.m_gallery));
+            } else if ( projectAction.m_projectOpenMode ==
+                        ProjectController::ProjectOpenMode::TemporaryPackage ) {
                 // 临时谱包使用独立准备和只读生命周期，不能走普通目录打开入口。
                 openTemporaryProjectPackage(projectAction.m_projectPathToOpen,
                                             projectAction.m_origin);

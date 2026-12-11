@@ -1530,6 +1530,18 @@ bool testMMMBeatmapAnnotationsRoundTrip(
             .m_content    = "`sample` 音量过大",
         },
     };
+    // 此条正文刚好用满纯文本预算，图片尾部单独计入原生及协作序列化预算。
+    // GIF 和摘要均为固定的测试字节，无需从测试数据目录读取跨平台资源。
+    // 其余两条保留普通 UTF-8 Markdown，确认旧谱面仍走原有加载路径。
+    const std::string digest =
+        "ef1955ae757c8b966c83248350331bd3a30f658ced11f387f8ebf05ab3368629";
+    auto& imageAnnotation = source.m_annotations.front().m_content;
+    // 满额普通正文可捕捉误用旧单字段上限导致附件记录被拒绝的回归。
+    imageAnnotation.assign(MMM::MAX_BEATMAP_ANNOTATION_CONTENT_BYTES, 'x');
+    imageAnnotation += "\n\n![Image](mmm-annotation-image:" + digest + ")";
+    imageAnnotation += MMM::BEATMAP_ANNOTATION_IMAGE_TAIL;
+    imageAnnotation +=
+        digest + ":R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7-->";
     // sync 后按编辑器实际索引状态保存，覆盖稳定身份的完整业务路径。
     source.sync();
 

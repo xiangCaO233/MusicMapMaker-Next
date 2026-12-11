@@ -24,8 +24,10 @@ constexpr const char* ICON_MMM_FOLDER_OPEN =
     "\xef\x81\xbc";  ///< \uf07c folder-open
 constexpr const char* ICON_MMM_PEN =
     "\xef\x81\x80";  ///< \uf040 pencil (Draw Tool) - NerdFont Safe
-constexpr const char* ICON_MMM_FILE     = "\xef\x85\x9b";  ///< \uf15b file
-constexpr const char* ICON_MMM_MUSIC    = "\xef\x80\x81";  ///< \uf001 music
+constexpr const char* ICON_MMM_FILE  = "\xef\x85\x9b";  ///< \uf15b file
+constexpr const char* ICON_MMM_MUSIC = "\xef\x80\x81";  ///< \uf001 music
+/// @brief 展览入口采用展馆字形，与文件、协作和设置按钮区分。
+constexpr const char* ICON_MMM_GALLERY  = "\xef\x86\x9c";  ///< \uf19c landmark
 constexpr const char* ICON_MMM_COG      = "\xef\x80\x93";  ///< \uf013 cog
 constexpr const char* ICON_MMM_KEYBOARD = "\xef\x84\x9c";  ///< \uf11c keyboard
 constexpr const char* ICON_MMM_SEARCH   = "\xef\x80\x82";  ///< \uf002 search

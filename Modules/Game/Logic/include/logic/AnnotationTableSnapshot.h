@@ -50,6 +50,11 @@ struct AnnotationTableRow {
 
     /// @brief Markdown 正文。
     std::string content;
+
+    /// @brief 展览的远端楼层编号，本地谱面批注为零。
+    std::int64_t galleryEntryId{};
+    /// @brief 服务器判定当前账号拥有此条批注，匿名时仍保留。
+    bool galleryOwned{};
 };
 
 /// @brief 批位文本需要的标准化 BPM 锚点。
@@ -78,6 +83,8 @@ struct AnnotationTableSnapshot {
     std::shared_ptr<const AnnotationTableTiming> timing;
     /// @brief 当前谱面是否处于播放状态，播放期间只允许查看。
     bool playing{};
+    /// @brief 展览帖子编号，普通谱面为零；与展览批注行同代发布。
+    std::int64_t galleryPostId{};
 };
 
 /// @brief 从同一代注册表选取的活动谱面及其最后一次批注表发布。

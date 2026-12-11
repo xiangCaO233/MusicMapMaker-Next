@@ -34,6 +34,8 @@ add_library(
   src/imguivk/context/VKContextDebugFeats.cpp
   src/imguivk/context/VKContextInfos.cpp
   src/imguivk/context/VKContextImguiImpl.cpp
+  # 表情文本在当前图集放置独立字图，复用既有纹理生命周期。
+  src/imguivk/EmojiText.cpp
   # GPU 缓冲、离屏目标与固定渲染对象。
   src/imguivk/mem/VKMemBuffer.cpp
   src/imguivk/VKOffScreenRenderer.cpp

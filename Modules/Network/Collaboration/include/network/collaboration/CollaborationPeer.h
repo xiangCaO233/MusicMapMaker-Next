@@ -205,10 +205,12 @@ public:
         std::span<const std::uint8_t>  payload,
         CollaborationHistoryCorrection correction);
 
-    /// @brief 向当前房间发送一条单行 UTF-8 文字消息。
-    /// @param text 不超过协议上限的非空单行正文。
-    /// @return 消息被房主接收队列接受或成功发送给房主时返回 Accepted。
-    [[nodiscard]] SubmitChatMessageResult submitChatMessage(std::string text);
+    /// @brief 向当前房间发送一条文字或带图片的聊天消息。
+    /// @param text 不超过协议上限的单行正文，附图片时可以为空。
+    /// @param image 已完成本地验证的图片编码，仅随房间可靠连接传输。
+    /// @return 消息被房主接收或成功发送给房主时返回 Accepted。
+    [[nodiscard]] SubmitChatMessageResult submitChatMessage(
+        std::string text, ByteBuffer image = {});
 
     /// @brief 发布当前客户端最新的主画布视口状态。
     /// @param viewport 不含客户端标识和序号的本地主画布状态。
@@ -284,7 +286,8 @@ private:
     /// @brief 根据角色和发送方分派一条已解析消息。
     /// @param senderId 传输层确认的发送方。
     /// @param message 已解析消息。
-    void handleMessage(PeerId senderId, const CollaborationMessage& message);
+    void handleMessage(PeerId senderId, const CollaborationMessage& message,
+                       std::span<const std::uint8_t> frame);
 
     /// @brief 房主校验并接收访客编辑请求。
     /// @param senderId 传输层确认的发送方。
@@ -329,7 +332,8 @@ private:
     /// @param senderId 传输层确认的直接发送方。
     /// @param chat 消息声明的原始发送者和正文。
     void handleChatMessage(PeerId                          senderId,
-                           const CollaborationChatMessage& chat);
+                           const CollaborationChatMessage& chat,
+                           std::span<const std::uint8_t>   frame);
 
     /// @brief 访客接收房主发布的参与者权限快照。
     /// @param senderId 传输层确认的直接发送方。

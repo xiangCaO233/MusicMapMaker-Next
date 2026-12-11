@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace MMM::Config
 {
@@ -18,6 +19,14 @@ struct AutoBackupConfig;
 struct AutoSaveConfig;
 struct EditorConfig;
 }  // namespace MMM::Config
+namespace MMM::Common::Render
+{
+struct AnnotationRenderMarker;
+}
+namespace MMM::Event
+{
+struct GalleryCanvasAnnotation;
+}
 namespace MMM
 {
 class BeatMap;
@@ -40,7 +49,8 @@ class BeatmapSession
 {
 public:
     /// @brief 构造函数，初始化上下文与各控制器
-    BeatmapSession();
+    /// @param galleryComparison 是否为只能在内存中编辑的展览对比副本。
+    explicit BeatmapSession(bool galleryComparison = false);
     ~BeatmapSession();
 
     // 禁用拷贝与移动
@@ -58,6 +68,29 @@ public:
     /// @warning UI/逻辑跨线程低频调用；原子标志在命令入队入口读取，状态变化时
     /// 额外排队一次取消交互命令。
     void setCollaborationOfflineReadOnly(bool readOnly);
+
+    /// @brief 载入命令排队后，将展览会话固定为只读直至关闭。
+    /// @warning 只在创建展览时写入，提交命令可并发读取。
+    void makeGalleryReadOnly();
+
+    /// @brief 查询会话是否只允许在本机内存中编辑。
+    /// @warning 命令入队和快照热路径；读取构造后固定的值，不获取锁。
+    [[nodiscard]] bool isGalleryComparison() const
+    {
+        return m_galleryComparison;
+    }
+
+    /// @brief 复制已载入的展览谱面，以供临时对比画布独立编辑。
+    /// @return 不与原谱面共享物件的副本，原谱面未就绪时为空。
+    /// @warning 创建画布的低频操作；调用者须持有会话注册表锁。
+    [[nodiscard]] std::shared_ptr<MMM::BeatMap> cloneGalleryBeatmap() const;
+
+    /// @brief 一次性替换展览的远端批注标记。
+    /// @param annotations 已通过展览接口投影并确认会话编号的批注。
+    /// @warning
+    /// 仅在取得服务端数据后调用，排序及文本分配不得进入逻辑更新热路径。
+    void updateGalleryAnnotations(
+        const std::vector<Event::GalleryCanvasAnnotation>& annotations);
 
     /// @brief 查询协作访客谱面是否处于离线只读状态。
     /// @return 离线只读时返回 true。
@@ -313,6 +346,21 @@ private:
     /// 写入；权威命令消费路径读取，用于阻止旧快照覆盖未确认编辑。
     std::atomic_uint64_t m_latestAcceptedLocalObjectMutationSequence{ 0 };
 
+
+    /// @brief 只读展览会话禁止走本机谱面写入队列。
+    /// @warning 逻辑线程创建时写一次，UI/逻辑命令提交者读；仅比较自身布尔值，用
+    /// relaxed。
+    std::atomic_bool m_galleryReadOnly{ false };
+
+    /// @brief 构造时固定的副本身份，关闭前不会升级为可写文件会话。
+    const bool m_galleryComparison;
+
+    /// @brief 按谱面时间预分组的展览批注，与可编辑谱面数据完全独立。
+    /// @warning UI 在远端返回时发布；逻辑线程仅在绘制展览时借用一份共享快照，
+    /// 以保证切换内容时旧文字在可见窗口投影结束前有效。
+    PublishedSharedPtr<
+        const std::vector<Common::Render::AnnotationRenderMarker>>
+        m_galleryAnnotationMarkers;
 
     /// @brief 协作访客谱面断线后的入队级只读门闩。
     /// @warning UI 线程写、所有命令生产线程读；只在协作连接状态变化时写入，

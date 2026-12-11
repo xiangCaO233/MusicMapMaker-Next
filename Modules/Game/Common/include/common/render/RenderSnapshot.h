@@ -337,7 +337,7 @@ struct RenderSnapshot {
     double  hoveredNoteTime{ 0.0 };  // 悬浮物件的精确时间戳
     int32_t hoveredNoteTrack{ 0 };   ///< 悬浮物件精确部件所在轨道
     int     hoveredBeatIndex{
-        0
+            0
     };  // 当前悬浮时间点所在的拍序 (从首个BPMTiming开始)
     int hoveredNoteBeatIndex{ 0 };  // 悬浮物件所在的拍序
     /// @brief 当前悬浮物件的结构化检视信息
@@ -405,6 +405,8 @@ struct RenderSnapshot {
     std::string beatmapPathKey;
     std::string beatmapName;
     bool        isDirty{ false };
+    /// @brief 内存对比稿使用本机批注，关闭前不读写远端展览。
+    bool        isGalleryComparison{ false };
     std::string lastActionMessage;
 
     /// @brief 静态布局绘制指令数量 (轨道底板 + 轨道边框 + 判定区)
@@ -610,6 +612,8 @@ struct RenderSnapshot {
         beatmapPathKey.clear();
         beatmapName.clear();
         isDirty = false;
+        // 快照槽可供其他会话复用，不得继承上一个副本的交互模式。
+        isGalleryComparison = false;
         lastActionMessage.clear();
         // 几何分层计数必须与已清空的顶点和指令数组同步归零。
         staticCmdCount     = 0;

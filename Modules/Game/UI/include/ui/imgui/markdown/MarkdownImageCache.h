@@ -32,6 +32,18 @@ MarkdownImagePixels decodeUpdateImage(
     std::span<const unsigned char> bytes, unsigned animatedEdge = 320U,
     std::size_t sourceFrameBudget = 128U * 1024U * 1024U);
 
+/// @brief 文本附件仅接受 PNG、JPEG、GIF；损坏或超预算的数据返回空布局。
+/// @param staticEdge 静态图最长边。动画使用更小的帧以限制单图集显存。
+/// @warning 仅文件线程调用；预扫描 GIF 帧数且不回退到磁盘或外部解码。
+MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
+                                      unsigned staticEdge = 640U);
+
+/// @brief 从单页附件图集选取当前帧，返回供 Markdown 和按钮共用的 UV。
+/// @param elapsedSeconds 自纹理展示起的单调秒数，静态图忽略。
+/// @warning 渲染热路径，无分配和文件访问。
+MarkdownImage inlineMediaFrame(const MarkdownImagePixels& layout,
+                               ImTextureID texture, double elapsedSeconds);
+
 /// @brief 更新日志专用图片缓存，生命周期由 UIManager 管理。
 class MarkdownImageCache final : public ITextureLoader, public IMarkdownImages
 {

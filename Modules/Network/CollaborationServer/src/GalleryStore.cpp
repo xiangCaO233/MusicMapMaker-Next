@@ -1,0 +1,1689 @@
+#include "GalleryStore.h"
+
+#include "GalleryAssetStore.h"
+
+#include <nlohmann/json.hpp>
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <expected>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace MMM::Network::CollaborationServer
+{
+namespace
+{
+/// @brief 元数据请求、响应和原始字段皆使用既有服务端 JSON 类型。
+using Json = nlohmann::json;
+
+/// @brief 元数据读写时借用的可信账号身份。无账户或规范名时不授予作者能力。
+/// @details 账户表使用普通 INTEGER PRIMARY KEY，管理员删除行后编号可能被重用。
+/// 将规范名作为第二道匹配条件，防止新账户继承同编号但使用其它名字的历史作品。
+/// 账号改名后可使用服务端保存的旧名校验，匿名属性只控制最终呈现。
+struct Actor {
+    std::int64_t m_id;  ///< @brief 服务端验证得到的账户编号，访客为零。
+    std::string_view
+        m_username;  ///< @brief 账户库查出的规范名，只借用到请求结束。
+    std::span<const std::string>
+        m_names;  ///< @brief 当前名和可核验的历史名称，均来自服务端。
+
+    /// @brief 查看此身份是否同时取得账户库分配的编号与规范名。
+    /// @return 填写两个非空身份值时才允许筛选和写入。
+    [[nodiscard]] bool authenticated() const
+    {
+        return m_id > 0 && !m_username.empty();
+    }
+
+    /// @brief 对公开展示明确分离的拥有标志执行双字段匹配。
+    /// @param ownerId 发表时持久化到展览库的账户编号。
+    /// @param ownerName 发表时的规范名，比较不受内容匿名状态影响。
+    /// @return 当前身份与当初提交的身份一致时为真。
+    [[nodiscard]] bool owns(std::int64_t     ownerId,
+                            std::string_view ownerName) const
+    {
+        return authenticated() && m_id == ownerId &&
+               std::ranges::find(m_names, ownerName) != m_names.end();
+    }
+
+    /// @brief 将服务器确认的名称绑定成单个 SQL 参数，避免拼接动态查询条件。
+    [[nodiscard]] std::string nameSet() const { return Json(m_names).dump(); }
+};
+
+/// @brief SQLite 展览库文件类型 MMMG，用于防止误将账户库作为展览库使用。
+constexpr int APPLICATION_ID = 0x4D4D4D47;
+/// @brief 当前展览库模式版本，允许评论在同一事务中发表若干图片。
+constexpr int SCHEMA_VERSION = 5;
+/// @brief 该版本已安装回复串字段、索引和计数触发器，无需重新回填。
+constexpr int THREAD_SCHEMA_VERSION = 4;
+/// @brief 此版本已支持展览的条目修订号与匿名资产。
+constexpr int ENTRY_REVISION_SCHEMA_VERSION = 3;
+/// @brief 已上线的旧版模式。该版本已有资源摘要，可原地迁移。
+constexpr int DIGEST_SCHEMA_VERSION = 2;
+/// @brief 资源引用按帖聚合。二进制文件永远不进入 SQLite。
+/// @note 仅限制已发表的引用数，大小、上传期限与并发额度由资源服务控制。
+constexpr std::size_t MAX_ASSETS = 64;
+/// @brief 单条评论最多携带四张图，投影和源上传各自遵守同一有界数量。
+constexpr std::size_t MAX_COMMENT_IMAGES = 4;
+/// @brief 列表每页最多十六条，另读取一条判断是否仍可翻页。
+/// @note 此上限和标题、作者、封面 ID 的预算共同限制公开列表的帧大小。
+constexpr std::size_t POST_PAGE_SIZE = 16;
+/// @brief 标题按字节限制，给列表预留稳定的响应空间并兼容多字节 UTF-8。
+constexpr std::size_t MAX_TITLE_BYTES = 192;
+/// @brief 当前帐号系统允许的最大规范名称小于此容量。
+/// @note 校验发生在建立署名快照时，避免后台调用者给定空身份。
+constexpr std::size_t MAX_AUTHOR_BYTES = 192;
+/// @brief 保存整条相对路径的预算，保持清单序列化与下载映射的成本有界。
+constexpr std::size_t MAX_ASSET_PATH_BYTES = 255;
+/// @brief 公开句柄长度与存储后端实现解耦，只约定有限的 ASCII 载荷。
+/// @note 文件对象由真实存储授权，格式合法的句柄本身不赋予读取权限。
+constexpr std::size_t MAX_ASSET_ID_BYTES = 128;
+/// @brief SHA-256 的 32 字节按十六进制保存，一个字节对应两个字符。
+constexpr std::size_t SHA256_HEX_BYTES = 64;
+/// @brief 正文按 UTF-8 字节限长，允许提交换行的短文。
+/// @details 单帖正文和条目共用容量。讨论批注使用与本地谱面批注相同的字节预算。
+constexpr std::size_t MAX_BODY_BYTES = 8192;
+/// @brief 八条回复加上主楼即使均达到正文上限并转义，仍低于 256 KiB。
+constexpr std::size_t ENTRY_PAGE_SIZE = 8;
+/// @brief 时间戳支持一周长作品，单位为毫秒；拒绝无法显示的荒谬数值。
+/// @details UTC 发布时间始终为整数秒，批注时间点独立允许毫秒小数。
+constexpr double MAX_TIMESTAMP_MS = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// @brief 模式把稳定的匿名状态、帖子顺序与讨论顺序分别维护。
+/// @details 作者的内部账户主键用于所有权过滤，作者名仅在非匿名时从快照公开。
+/// 计数和最新活动由写入事务一起更新，列表无需按帖重复扫描批注与回复。
+/// 外键要求父回复与子回复同帖同类型，且注释只能记录时间戳。
+/// 部分唯一索引保证每帖最多一个封面，列表读取封面时无需枚举附件。
+/// 同帖附件文件名按 ASCII 大小写去重，适应常用文件系统的路径规则。
+/// 账户是另一个 SQLite 文件，展览库只记录当前服务分配的身份与显示名。
+/// 这也允许删除账号后保留历史讨论，不会因为对外显示名改变而改写整帖。
+/// 同一对象 ID 不允许二次发布，防止独立清理策略误删另一个帖子的附件。
+/// 内容摘要随资源的引用一起原子提交，客户端缓存的对照依据跨重启保持有效。
+/// gallery_entry 的联合约束同时用作全量浏览索引及同帖引用的外键目标。
+/// 按本人筛选使用编号与规范名的第二个索引，代价与他人的回复数量无关。
+/// 即使同一个账户编号被再次分配，查询也能在 B 树里直接隔离不同作者。
+constexpr char SCHEMA[] = R"sql(
+CREATE TABLE gallery_post (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL CHECK(account_id > 0),
+    author TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    anonymous INTEGER NOT NULL CHECK(anonymous IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    comments INTEGER NOT NULL DEFAULT 0,
+    annotations INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE gallery_entry (
+    id INTEGER PRIMARY KEY,
+    post_id INTEGER NOT NULL REFERENCES gallery_post(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('comment', 'annotation')),
+    account_id INTEGER NOT NULL CHECK(account_id > 0),
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    anonymous INTEGER NOT NULL CHECK(anonymous IN (0, 1)),
+    parent_id INTEGER,
+    time_ms REAL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(post_id, kind, id),
+    FOREIGN KEY(post_id, kind, parent_id)
+        REFERENCES gallery_entry(post_id, kind, id),
+    CHECK((kind = 'comment' AND time_ms IS NULL)
+        OR (kind = 'annotation' AND parent_id IS NULL AND time_ms >= 0 AND time_ms IS NOT NULL))
+);
+CREATE INDEX gallery_entry_author ON gallery_entry(post_id, kind, account_id, author, id);
+)sql";
+
+/// @brief 资产清单同时保留原件与匿名访客可读取的谱面副本。
+/// @details 独立定义便于新建与迁移复用相同的索引、引用和校验约束。
+/// 匿名谱面的旧原件保持原引用，可见性由查询选择可对外提供的谱面类型。
+/// 每帖只能登记一个匿名副本。非匿名场景仍可按现有格式引用原始谱面。
+constexpr char ASSET_SCHEMA[] = R"sql(
+CREATE TABLE gallery_asset (
+    id TEXT PRIMARY KEY NOT NULL,
+    post_id INTEGER NOT NULL REFERENCES gallery_post(id) ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL CHECK(kind IN ('chart','anonymous_chart','cover','audio','resource')),
+    size INTEGER NOT NULL CHECK(size > 0),
+    sha256 TEXT NOT NULL CHECK(length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    UNIQUE(post_id, name)
+);
+CREATE UNIQUE INDEX gallery_asset_cover ON gallery_asset(post_id)
+    WHERE kind = 'cover';
+CREATE UNIQUE INDEX gallery_asset_anonymous_chart ON gallery_asset(post_id)
+    WHERE kind = 'anonymous_chart';
+)sql";
+
+/// @brief 匿名副本在清单中的名称前缀，与普通资源的可见名称隔离。
+/// @details
+/// 上传接口只接受没有起始斜线的相对名称，因此普通资源无权占用此名称空间。
+constexpr char ANONYMOUS_ASSET_NAME_PREFIX = '/';
+
+/// @brief 为已有展览和新库安装条目修订号。
+/// @details 已存在的条目从修订零作为同步基线，既有条目及原始资产保持原样。
+/// 插入和更新使用同一递增计数。触发器与条目写入共享事务，回滚时修订号一起回滚。
+/// 帖子本身的匿名状态不属于讨论修订；条目的署名标志与正文使用同一个版本。
+/// 序列化条目时只公开已提交的帖内计数，不能据此外推账户或跨帖活动。
+constexpr char ENTRY_REVISION_SCHEMA[] = R"sql(
+ALTER TABLE gallery_post ADD COLUMN entry_revision INTEGER NOT NULL DEFAULT 0
+    CHECK(typeof(entry_revision) = 'integer' AND entry_revision >= 0);
+CREATE TRIGGER gallery_entry_insert_revision AFTER INSERT ON gallery_entry
+BEGIN
+    UPDATE gallery_post SET entry_revision=entry_revision+1 WHERE id=NEW.post_id;
+END;
+CREATE TRIGGER gallery_entry_update_revision AFTER UPDATE OF body,time_ms,anonymous ON gallery_entry
+BEGIN
+    UPDATE gallery_post SET entry_revision=entry_revision+1 WHERE id=NEW.post_id;
+END;
+)sql";
+
+/// @brief 一次回填历史回复归属，并为后续分页与楼层计数建立索引和同步触发器。
+/// @details 旧版允许回复任意子回复。按帖号和父编号从根向下遍历，保留已有的
+/// parent_id 供旧客户端使用，同时使新的回复串读取有统一索引。
+/// 回填临时索引防止每个父节点查询扫描同一帖；完成后只保留按根分页的索引。
+/// 旧写入要求父楼层先存在，且只支持删除整帖，因此合法记录的父链最终到根。
+/// SQLite 物化回填表后按条目编号定位，每条旧回复只计算一次所属串。
+/// 通过根与当前条目分别单独定位，按游标读取回复时无需运行递归查询或排序。
+/// 计数随新建回复的同一事务更新；删除整个展览时条目和计数一并清理。
+/// 把整串计数建在主楼上，轮询讨论列表的工作量与单个回复串的长度无关。
+/// 这次模式迁移不改正文及匿名状态，也不会触发旧版条目修订计数。
+constexpr char THREAD_SCHEMA[] = R"sql(
+ALTER TABLE gallery_entry ADD COLUMN thread_root_id INTEGER
+    CHECK(thread_root_id IS NULL OR (kind='comment' AND thread_root_id > 0));
+ALTER TABLE gallery_entry ADD COLUMN thread_reply_count INTEGER NOT NULL DEFAULT 0
+    CHECK(typeof(thread_reply_count) = 'integer' AND thread_reply_count >= 0);
+CREATE INDEX gallery_thread_backfill_parent ON gallery_entry(post_id, parent_id)
+    WHERE kind='comment';
+WITH RECURSIVE threads(post_id, id, root_id) AS MATERIALIZED (
+    SELECT post_id,id,id FROM gallery_entry WHERE kind='comment' AND parent_id IS NULL
+    UNION ALL
+    SELECT child.post_id,child.id,threads.root_id
+    FROM threads JOIN gallery_entry child INDEXED BY gallery_thread_backfill_parent
+      ON child.post_id=threads.post_id AND child.parent_id=threads.id
+    WHERE child.kind='comment'
+)
+UPDATE gallery_entry SET thread_root_id=(SELECT root_id FROM threads WHERE threads.id=gallery_entry.id)
+    WHERE kind='comment' AND parent_id IS NOT NULL;
+DROP INDEX gallery_thread_backfill_parent;
+CREATE INDEX gallery_thread_page ON gallery_entry(post_id, thread_root_id, id)
+    WHERE kind='comment';
+UPDATE gallery_entry SET thread_reply_count=(
+    SELECT count(*) FROM gallery_entry child
+    WHERE child.post_id=gallery_entry.post_id AND child.kind='comment'
+      AND child.thread_root_id=gallery_entry.id
+) WHERE kind='comment' AND thread_root_id IS NULL;
+CREATE TRIGGER gallery_entry_insert_thread AFTER INSERT ON gallery_entry
+WHEN NEW.kind='comment' AND NEW.thread_root_id IS NOT NULL
+BEGIN
+    UPDATE gallery_entry SET thread_reply_count=thread_reply_count+1
+    WHERE id=NEW.thread_root_id AND post_id=NEW.post_id AND kind='comment';
+END;
+)sql";
+
+/// @brief 保存评论、批注与对象后端的不可变绑定，原始文件名不会入库。
+/// @details
+/// 复合外键确保只能给同帖对应条目关联附件，并在整帖删除时解除所有引用。
+/// 唯一顺序键也为列表读图提供索引。ID 主键供资产读取和暂存清理点查。
+/// 这是独立附表，版本四已有正文、匿名和回复关系无需参与此次迁移。
+/// 讨论及批注图片不进入谱面清单，恢复展览工程时不会复制到用户项目。
+/// JPEG、PNG 和 GIF 都位于相同资产后端，表中不储存文件内容或可控制的 URL。
+/// 引用在条目发布成功后保持不变，以免旧客户端编辑正文时孤立已经提交的对象。
+/// 位置和大小的 SQL 约束对应应用层的发布上限，离线检查数据库也可发现违规引用。
+constexpr char COMMENT_IMAGE_SCHEMA[] = R"sql(
+CREATE TABLE gallery_comment_image (
+    id TEXT PRIMARY KEY NOT NULL,
+    post_id INTEGER NOT NULL,
+    entry_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('comment', 'annotation')),
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 3),
+    size INTEGER NOT NULL CHECK(size > 0 AND size <= 8388608),
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    UNIQUE(entry_id,position),
+    FOREIGN KEY(post_id,kind,entry_id)
+        REFERENCES gallery_entry(post_id,kind,id) ON DELETE CASCADE
+);
+)sql";
+
+/// @brief 执行没有参数或结果行的固定 SQL。
+/// @param db 当前工作线程操作的连接。
+/// @param sql 编译期或配置入口提供的固定语句，不接收用户文本。
+/// @return SQLite 成功完成命令时为真。
+/// @note 只向上层返回状态，错误内容不携带文件名、账号名或请求正文。
+bool execute(sqlite3* db, const char* sql)
+{
+    return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+/// @brief 作用域内开启写事务，失败或提前返回时撤销期间写入。
+/// @details 发布时多个资源引用与帖同时提交；插楼时计数与楼层同时提交。
+/// 可查询的发布 ID 不能引用仍处在暂存状态的文件，由调用方在入库前负责。
+/// @pre 每个连接同一时刻只允许本模块开启一个事务，析构不能跨线程。
+class Transaction
+{
+public:
+    /// @brief 使用 IMMEDIATE 提前获取唯一写权限，避免检查与写入间出现竞态。
+    /// @param db 归当前工作线程所有的连接，事务作为非拥有观察者。
+    explicit Transaction(sqlite3* db)
+        : m_db(execute(db, "BEGIN IMMEDIATE") ? db : nullptr)
+    {
+    }
+
+    /// @brief 在连接仍处于活动事务时撤销未提交的记录。
+    ~Transaction()
+    {
+        // 未取得写锁时无活动事务；写入失败的情况则删除事务产生的全部暂态。
+        if ( m_db ) execute(m_db, "ROLLBACK");
+    }
+
+    /// @brief 查询写事务是否已成功开启。
+    /// @return 未取得写权限时为假，调用者必须停止接下来的 SQL。
+    [[nodiscard]] bool started() const { return m_db != nullptr; }
+
+    /// @brief 只有 COMMIT 成功才释放回滚责任。
+    /// @return 未开启、连接忙或写入失败时返回假。
+    /// @note COMMIT 返回忙时事务可能仍活动，析构会继续用一条 ROLLBACK 收尾。
+    [[nodiscard]] bool commit()
+    {
+        if ( !m_db || !execute(m_db, "COMMIT") ) return false;
+        m_db = nullptr;
+        return true;
+    }
+
+private:
+    /// @brief 非空时观察同一工作线程独占的事务连接。
+    sqlite3* m_db;
+};
+
+/// @brief 在固定 SQL 上绑定请求参数，禁止把用户填写的内容写入语句文本。
+/// @details 字符串按长度绑定，SQLite 持有副本；读取的文本视图在当前行有效。
+/// 查询不需要可变 SQL 文本。跨函数提取出的 DTO 应在 SQLite
+/// 推进时保留独立字符串。 写入失败时，SQLite
+/// 的状态由调用者映射为当前操作的公开错误。
+class Statement
+{
+public:
+    /// @brief 准备持久化或查询语句，SQLite 拒绝时保留空句柄。
+    /// @param db 在语句整个生命周期内有效的展览连接。
+    /// @param sql 不含外部文本的单条 NUL 终止 SQL。
+    Statement(sqlite3* db, const char* sql)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        // 只有完成编译的语句进入所有权成员，step 保留准备失败后的查询错误。
+        if ( sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK )
+            m_stmt.reset(stmt);
+    }
+
+    /// @brief 按 SQL 参数顺序绑定全部值，首次失败后停止绑定。
+    /// @param values 与占位符长度及次序一致的受校验参数。
+    /// @return 句柄可用且每个参数成功绑定时为真。失败后主调不执行语句。
+    [[nodiscard]] bool bind(const auto&... values)
+    {
+        // SQLite 参数编号从一开始。折叠式的逻辑与保持绑定顺序与短路语义。
+        int index = 0;
+        return m_stmt && (bindOne(++index, values) && ...);
+    }
+
+    /// @brief 推进查询，保留 SQLite 结果以区分无记录和读取失败。
+    /// @return SQLite 原始状态。SQLITE_ROW 时才允许读取结果列。
+    [[nodiscard]] int step()
+    {
+        return m_stmt ? sqlite3_step(m_stmt.get()) : SQLITE_ERROR;
+    }
+
+    /// @brief 复用单次插入语句处理同一事务的多份资源。
+    /// @pre 本次 step 已成功返回 SQLITE_DONE。
+    /// @return 游标已归位且旧参数清除时为真。
+    [[nodiscard]] bool reset()
+    {
+        // 此方法只在成功插入后调用，因此当前句柄已由 bind() 验证。
+        // 清除绑定会释放 SQLite 先前复制的文本，下一份资源只能使用新参数。
+        return sqlite3_reset(m_stmt.get()) == SQLITE_OK &&
+               sqlite3_clear_bindings(m_stmt.get()) == SQLITE_OK;
+    }
+
+    /// @brief 读取当前行的整数列。
+    /// @param column 查询投影的零基列下标。
+    /// @pre 查询产生了有效行且该列定义为非空整数。
+    [[nodiscard]] std::int64_t number(int column) const
+    {
+        return sqlite3_column_int64(m_stmt.get(), column);
+    }
+
+    /// @brief 读取当前行中可空的父楼层值，不以零代替 SQL NULL。
+    /// @param column 指向可空整数列。
+    /// @return 适合直接放入公开 DTO 的 JSON null 或原整数。
+    [[nodiscard]] Json nullableId(int column) const
+    {
+        return sqlite3_column_type(m_stmt.get(), column) == SQLITE_NULL
+                   ? Json(nullptr)
+                   : Json(number(column));
+    }
+
+    /// @brief 读取当前行中的时间戳。评论没有时间位置。
+    /// @param column 指向可空 REAL 列。
+    /// @return 有效注释位置保留小数毫秒，确保不改变当时记录的谱面位置。
+    [[nodiscard]] Json nullableTime(int column) const
+    {
+        return sqlite3_column_type(m_stmt.get(), column) == SQLITE_NULL
+                   ? Json(nullptr)
+                   : Json(sqlite3_column_double(m_stmt.get(), column));
+    }
+
+    /// @brief 借用当前结果行的文本字节。构造响应时在推进查询前复制到 JSON。
+    /// @param column 指向文本列。外连接中没有封面时会读到 SQL NULL。
+    /// @return 包含准确长度的 UTF-8 视图，空列映射为空视图。
+    /// @warning 视图的生命周期早于下一次 step、reset 或语句销毁。
+    [[nodiscard]] std::string_view text(int column) const
+    {
+        // 先声明 UTF-8 表示再询问字节数，避免依赖 SQLite 隐式表示当前缓存。
+        const auto* bytes = sqlite3_column_text(m_stmt.get(), column);
+        if ( !bytes ) return {};
+        return { reinterpret_cast<const char*>(bytes),
+                 static_cast<std::size_t>(
+                     sqlite3_column_bytes(m_stmt.get(), column)) };
+    }
+
+private:
+    /// @brief 按值绑定签名身份、行号、计数和时间等整数。
+    /// @param index SQLite 占位符的一基下标。
+    /// @param value 与 SQLite INTEGER 位宽一致的已校验值。
+    [[nodiscard]] bool bindOne(int index, std::int64_t value)
+    {
+        return sqlite3_bind_int64(m_stmt.get(), index, value) == SQLITE_OK;
+    }
+
+    /// @brief 将有界文本完整写入参数，空字符串保持为 TEXT。
+    /// @param index SQLite 占位符的一基下标。
+    /// @param value 可能为空而且不保证末尾有终止符的 UTF-8 字节视图。
+    /// @details SQLITE_TRANSIENT 让绑定无需依赖请求 JSON 或配置字符串的存活。
+    [[nodiscard]] bool bindOne(int index, std::string_view value)
+    {
+        // SQLite 把 null 指针解释为 SQL NULL；空的正文仍须映射为空文本。
+        return sqlite3_bind_text64(m_stmt.get(),
+                                   index,
+                                   value.empty() ? "" : value.data(),
+                                   value.size(),
+                                   SQLITE_TRANSIENT,
+                                   SQLITE_UTF8) == SQLITE_OK;
+    }
+
+    /// @brief 可空类型只用于父楼层和时间点。缺省值直接绑定为 SQL NULL。
+    /// @tparam T 父楼层的整数或时间点的 double，选择相应的 SQLite 表示。
+    /// @return SQLite 接受参数及当前值时返回真。
+    template<typename T>
+    [[nodiscard]] bool bindOne(int index, const std::optional<T>& value)
+    {
+        // 根楼层与无时间点是数据库关系状态，不能用数值零替代。
+        if ( !value )
+            return sqlite3_bind_null(m_stmt.get(), index) == SQLITE_OK;
+        if constexpr ( std::is_same_v<T, double> )
+            return sqlite3_bind_double(m_stmt.get(), index, *value) ==
+                   SQLITE_OK;
+        else
+            return bindOne(index, *value);
+    }
+
+    /// @brief 析构时提前释放语句，始终由底层连接保活。
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> m_stmt{
+        nullptr, &sqlite3_finalize
+    };
+};
+
+/// @brief 返回可在客户端本地化的通用失败结构。
+/// @param code 服务约定的稳定短标识，不传 SQLite 错误正文。
+/// @return 总是仅包含一个错误字段，禁止附带账号或对象内部路径。
+Json error(std::string_view code)
+{
+    return { { "error", code } };
+}
+
+/// @brief 借用字符串字段，不复制用户提交的正文。
+/// @param value 已检查为对象的请求或清单项，生命周期覆盖结果使用期。
+/// @param key 协议约定的字段名。
+/// @return 类型错误或字段缺失时为空视图；必填项仍由业务层检查。
+std::string_view textField(const Json& value, std::string_view key)
+{
+    const auto item = value.find(key);
+    return item != value.end() && item->is_string()
+               ? item->get_ref<const std::string&>()
+               : std::string_view{};
+}
+
+/// @brief 读取非负且可安全写入 SQLite 的整数。
+/// @details JSON 无符号整数可能大于 SQLite 有符号上界，转换前先拒绝。
+/// 禁止浮点数、负数和布尔值转换为身份、游标或资源大小。
+/// @param value 请求对象或附件记录。
+/// @param key 目标协议字段。
+/// @return 成功时返回原值，零的缺省语义由各操作解释。
+std::optional<std::int64_t> numberField(const Json& value, std::string_view key)
+{
+    const auto item = value.find(key);
+    if ( item == value.end() || !item->is_number_integer() ) return {};
+    // 某些解析器为大正整数保持无符号类型，转换前不能允许其回绕。
+    if ( item->is_number_unsigned() &&
+         item->get<std::uint64_t>() >
+             static_cast<std::uint64_t>(
+                 std::numeric_limits<std::int64_t>::max()) )
+        return {};
+    // 负数不参与任何主键语义，避免与访客或缺省字段的哨兵冲突。
+    const auto number = item->get<std::int64_t>();
+    return number >= 0 ? std::optional(number) : std::nullopt;
+}
+
+/// @brief 读取同帖批注与讨论共享的同步基线。
+/// @param db 当前展览连接。写入调用方已开启事务以固定读写间的版本。
+/// @param id 展览帖 ID，不使用条目的全局 ID 查询。
+/// @return 已提交或当前事务中可见的修订号，或者公开错误码。
+std::expected<std::int64_t, std::string_view> entryRevision(sqlite3*     db,
+                                                            std::int64_t id)
+{
+    Statement post(db, "SELECT entry_revision FROM gallery_post WHERE id=?");
+    if ( !post.bind(id) ) return std::unexpected("storage_error");
+    const int status = post.step();
+    if ( status != SQLITE_ROW )
+        return std::unexpected(status == SQLITE_DONE ? "not_found"
+                                                     : "storage_error");
+    return post.number(0);
+}
+
+/// @brief 检查待提交条目的客户端基线，允许未实现同步的旧客户端继续工作。
+/// @param db 展览连接，所属写事务声明为 BEGIN IMMEDIATE。
+/// @param request 写请求；若携带 baseRevision 则必须为非负整数。
+/// @param id 目标展览帖。
+/// @return 成功时返回写入前的版本；失败时返回完整业务应答。
+/// @note 冲突响应仅包含公开可查询的修订号，不附带账户或正文。
+/// 修订号不充当身份凭据，调用方仍须验证会话和目标作者。
+/// 版本比较与最终写入位于同一事务，客户端无法用分开的读写绕过并发检查。
+std::expected<std::int64_t, Json> checkEntryRevision(sqlite3*     db,
+                                                     const Json&  request,
+                                                     std::int64_t id)
+{
+    const auto current = entryRevision(db, id);
+    if ( !current ) return std::unexpected(error(current.error()));
+    // 缺少字段表示旧协议；显式 null、溢出和负数都不能绕过版本比较。
+    if ( request.contains("baseRevision") ) {
+        const auto base = numberField(request, "baseRevision");
+        if ( !base ) return std::unexpected(error("invalid_revision"));
+        if ( *base != *current )
+            return std::unexpected(Json{ { "error", "revision_conflict" },
+                                         { "revision", *current } });
+    }
+    // 防止计算应答修订号时出现有符号溢出，避免将 SQLite 整数提升为 REAL。
+    if ( *current == std::numeric_limits<std::int64_t>::max() )
+        return std::unexpected(error("storage_error"));
+    return *current;
+}
+
+/// @brief 按批注时间轴约束读取毫秒位置。
+/// @param request 新建或移动批注请求。
+/// @return 有限且处于谱面容许范围的时间点，缺失或非法时返回空。
+std::optional<double> entryTimestamp(const Json& request)
+{
+    const auto time = request.find("timeMs");
+    // 文本或无限数无法定位，不能把非法输入静默归零。
+    if ( time == request.end() || !time->is_number() ) return std::nullopt;
+    const auto value = time->get<double>();
+    if ( !std::isfinite(value) || value < 0 || value > MAX_TIMESTAMP_MS )
+        return std::nullopt;
+    return value;
+}
+
+/// @brief 对可选游标或回复父楼层兼容未填写、JSON null 和零。
+/// @param value 请求对象。
+/// @param key 游标或父楼层协议字段。
+/// @return 非整数或超范围返回空值，合法缺省值返回整数零。
+std::optional<std::int64_t> optionalId(const Json& value, std::string_view key)
+{
+    const auto item = value.find(key);
+    // 对称接收响应中的空游标，允许客户端直接续传返回值。
+    if ( item == value.end() || item->is_null() ) return 0;
+    return numberField(value, key);
+}
+
+/// @brief 检查 UTF-8 文本字段在存储层占用的容量和可显示控制字符。
+/// @pre 字符串字节由协议 JSON 解析器保证为合法 UTF-8。
+/// @details 标题和文件名必须单行，正文允许制表符与换行。
+/// 详情和分页响应的转义开销最多是原始受限文本的两倍。
+/// @param value JSON 解码后的字节，不修改 Unicode 规范形式。
+/// @param limit 单字段的原始字节限制；转义预留由分页策略统一处理。
+/// @param multiline 仅正文允许制表符和行结束符。
+/// @return 许用字符、长度皆满足时返回真。空文本是否有效由调用者决定。
+bool validText(std::string_view value, std::size_t limit, bool multiline)
+{
+    if ( value.size() > limit ) return false;
+    // 高位字节由上游 UTF-8 校验保证；这里仅处理影响填写或编码预算的 ASCII。
+    return std::ranges::all_of(value, [multiline](unsigned char byte) {
+        return (byte >= 32 && byte != 127) ||
+               (multiline && (byte == '\r' || byte == '\n' || byte == '\t'));
+    });
+}
+
+/// @brief 拒绝全部为空格或普通换行的必填输入。
+/// @details 不裁剪用户提交的 Markdown，保留对排版有含义的首尾空白。
+/// 此处只判断可见文本的基本下限，不覆盖各语言的显示规则。
+bool hasContent(std::string_view value)
+{
+    return value.find_first_not_of(" \t\r\n") != value.npos;
+}
+
+/// @brief 验证匿名标志，不接受把数值或字符串隐式转换为布尔值。
+/// @param request 创作或切换匿名操作对象。
+/// @return 只有明确的 JSON 布尔值有效，防止调用方漏传后默认为公开。
+std::optional<bool> anonymity(const Json& request)
+{
+    const auto item = request.find("anonymous");
+    // 错误的调用应显式失败，否则缺失字段可能让预期匿名的帖子公开。
+    if ( item == request.end() || !item->is_boolean() ) return {};
+    return item->get<bool>();
+}
+
+/// @brief 验证资源对象的可公开句柄。路径、地址和身份信息不作为句柄格式。
+/// @param value 服务资产传输生成的字符串。
+/// @return 仅限单段 URL 可直接编码的受限格式；实际存在性由存储查询判断。
+bool validAssetId(std::string_view value)
+{
+    if ( value.empty() || value.size() > MAX_ASSET_ID_BYTES ) return false;
+    return std::ranges::all_of(value, [](unsigned char character) {
+        return (character >= 'a' && character <= 'z') ||
+               (character >= 'A' && character <= 'Z') ||
+               (character >= '0' && character <= '9') || character == '-' ||
+               character == '_';
+    });
+}
+
+/// @brief 保存普通文件名或相对资源路径，禁止改变下载所处的路径根。
+/// @details 不接受绝对路径、反斜线、盘符和空或可回退的路径段；
+/// 文件系统操作仍由调用方以配置的资源根为准。
+/// @param name 客户端用来展示的资源相对路径。
+/// @return 合法的路径片段原样保存。对象后端寻址不使用此值。
+bool validAssetName(std::string_view name)
+{
+    // Windows 读取这些标点时赋予路径或通配符含义，不放入跨平台资源清单。
+    if ( !validText(name, MAX_ASSET_PATH_BYTES, false) ||
+         name.find_first_of("\\:*?\"<>|") != name.npos )
+        return false;
+    // 逐个分段而不是搜索 ".."，允许歌曲和画师名内的连续点号。
+    while ( true ) {
+        const auto separator = name.find('/');
+        const auto part      = name.substr(0, separator);
+        // Windows 会折叠末尾的点或空格，防止同一路径在别的平台得到另一解释。
+        if ( !hasContent(part) || part.ends_with('.') || part.ends_with(' ') )
+            return false;
+        // 分隔符终止时下一轮校验会拒绝空段，不默认解释为目录。
+        if ( separator == name.npos ) return true;
+        name.remove_prefix(separator + 1);
+    }
+}
+
+/// @brief 验证 SHA-256 文本的固定长度和规范字符。
+/// @param value 上传完成后由传输入口核对过的对象摘要。
+/// @details 传输层保证摘要来自实际写入的对象，此处保证存入格式一致。
+/// @return 只有六十四个小写十六进制字符才构成有效的摘要表示。
+bool validAssetHash(std::string_view value)
+{
+    return value.size() == SHA256_HEX_BYTES &&
+           std::ranges::all_of(value, [](unsigned char character) {
+               return (character >= '0' && character <= '9') ||
+                      (character >= 'a' && character <= 'f');
+           });
+}
+
+/// @brief 校验资源引用清单的格式和数量，文件所有者及完成状态由传输层验证。
+/// @param anonymous 为真时必须随稿保存可独立公开的匿名谱面。
+/// @note 原谱与公开副本必须分别通过完整上传，不能用同一个存储键冒充两个版本。
+/// @param assets 即将入库的已完成对象引用，顺序用于客户端呈现。
+/// @return 一张谱面、任意允许附属项及零或一个封面时返回真。
+/// @details
+/// 文件数和名称长度与详情响应预算相配套，避免选择过多附件后无法打开帖子。
+bool validAssets(const Json& assets, bool anonymous)
+{
+    if ( !assets.is_array() || assets.empty() || assets.size() > MAX_ASSETS )
+        return false;
+    std::size_t charts          = 0;
+    std::size_t anonymousCharts = 0;
+    std::size_t covers          = 0;
+    // 按协议字段落库，避免透传未知的后端参数或用户数据到公开对象。
+    for ( const auto& asset : assets ) {
+        if ( !asset.is_object() ) return false;
+        // 仅当上传阶段已测得非零字节数才有可下载的资源对象。
+        const auto size = numberField(asset, "size").value_or(0);
+        if ( size == 0 || !validAssetId(textField(asset, "id")) ||
+             !validAssetName(textField(asset, "name")) ||
+             !validAssetHash(textField(asset, "sha256")) )
+            return false;
+        const auto kind = textField(asset, "kind");
+        // 类型属于服务存储路由协议，拒绝无法分配后端的自定义值。
+        if ( kind == "chart" )
+            ++charts;
+        else if ( kind == "anonymous_chart" )
+            ++anonymousCharts;
+        else if ( kind == "cover" )
+            ++covers;
+        else if ( kind != "audio" && kind != "resource" )
+            return false;
+    }
+    // 一份展览对应一个谱面版本。重复的对象标识和资源名由唯一索引隔离。
+    // 新匿名帖必须有可独立读取的副本。旧匿名帖的原谱仍可保留在远端。
+    return charts == 1 && covers <= 1 && anonymousCharts <= 1 &&
+           (!anonymous || anonymousCharts == 1);
+}
+
+/// @brief 原谱与匿名副本共享同一套公开规则，用于列表清单、摘要和分片准入。
+/// @details 私有对象仍属于持久化展览。匿名态绝不在公有协议中返回原谱 ID。
+/// @note 历史匿名展览没有副本时只显示其他附件，保留原谱供迁移。
+/// 同一次查询只允许一个谱面版本出现在该帖资源列表中。
+constexpr auto PUBLIC_ASSET_SQL =
+    " AND (a.kind NOT IN ('chart','anonymous_chart') "
+    "OR (p.anonymous=0 AND a.kind='chart') "
+    "OR (p.anonymous=1 AND a.kind='anonymous_chart'))";
+
+/// @brief 资产授权和缓存清单共用公开查找，任一入口都不能读取未发表对象。
+/// @details 所有评论是公共内容，匿名只隐藏署名与原始名称，不改变图片可见性。
+/// 评论图片使用独立的对象键前缀，不会与帖子清单的同名资源冲突。
+/// 两种引用按同一占位符查找，调用者不能分别指定匿名版本和评论的资源名。
+/// 缓存摘要查询和分片授权使用这份投影，避免匿名谱面旧键经图片入口绕过权限检查。
+const std::string PUBLIC_ASSET_LOOKUP_SQL =
+    std::string(
+        "SELECT a.size,a.sha256,a.kind FROM gallery_asset a "
+        "JOIN gallery_post p ON p.id=a.post_id WHERE a.id=?1") +
+    PUBLIC_ASSET_SQL +
+    " UNION ALL SELECT size,sha256,'comment_image' "
+    "FROM gallery_comment_image WHERE id=?1";
+
+/// @brief 优先返回明确登记的封面，旧帖只在恰有一张图片附件时使用该图片。
+/// @details 列表和详情共享同一段投影。仅扫描当前帖受上限约束的普通资源，
+/// 不把隐藏的谱面原件、音轨或多个可能的图片中的任意一张标记为封面。
+/// 超过客户端图像解码上限的资源仍保留在附件清单，不触发封面请求。
+/// @pre 外层查询的 p 是帖子行，c 是通过部分唯一索引命中的显式封面。
+constexpr char POST_COVER_SQL[] = R"sql(
+COALESCE(c.id, (
+    SELECT CASE WHEN count(*) = 1 AND min(a.size) <= 16777216
+        THEN min(a.id) END
+    FROM gallery_asset a
+    WHERE a.post_id = p.id AND a.kind = 'resource'
+      AND (lower(a.name) LIKE '%.png'
+        OR lower(a.name) LIKE '%.jpg'
+        OR lower(a.name) LIKE '%.jpeg')
+))
+)sql";
+
+/// @brief 以同一套字段读取列表和帖子详情，确保两处匿名显示一致。
+/// @details 真实作者只在公开时放入响应；还未登录的读者不匹配任何已发表账户。
+/// @param row 固定选择列顺序下的帖子行，末尾可附带详情需要的正文。
+/// @param viewer 当前会话解析出的读取者，公开访问使用无身份值。
+/// @return 只保留允许公开的投影，存储作者 ID 不进入 JSON 或客户端缓存键。
+Json postRow(const Statement& row, Actor viewer)
+{
+    const bool anonymous = row.number(4) != 0;
+    Json       post{ { "id", row.number(0) },
+                     { "title", row.text(1) },
+                     { "author", anonymous ? std::string_view{} : row.text(2) },
+                     { "own", viewer.owns(row.number(3), row.text(2)) },
+                     { "anonymous", anonymous },
+                     { "createdAt", row.number(5) },
+                     { "updatedAt", row.number(6) },
+                     { "comments", row.number(7) },
+                     { "annotations", row.number(8) } };
+    // 无封面的展览没有对象引用，客户端可直接选用默认占位图。
+    const auto cover = row.text(9);
+    if ( !cover.empty() ) post["coverId"] = cover;
+    return post;
+}
+
+/// @brief 从稳定的帖子主键向过去分页，不受回复和匿名切换影响。
+/// @param db 展览线程连接；仅读取少量公开字段及可选封面索引。
+/// @param request 可选上一页末尾 ID，零表示从最新发表帖开始。
+/// @param viewer 当前查看者，用于每行的本人操作标识。
+/// @return 至多 POST_PAGE_SIZE 项及下一页游标；尽头返回 JSON null。
+Json listPosts(sqlite3* db, const Json& request, Actor viewer)
+{
+    const auto cursor = optionalId(request, "cursor");
+    if ( !cursor ) return error("invalid_cursor");
+    // 封面兼容查询只读取该帖子下的公开资源，不依赖客户端逐条请求详情。
+    const auto query =
+        std::string(
+            "SELECT "
+            "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
+            "p.updated_at,p.comments,p.annotations,") +
+        POST_COVER_SQL +
+        " FROM gallery_post p "
+        "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
+        "WHERE p.id<? ORDER BY p.id DESC LIMIT ?";
+    Statement select(db, query.c_str());
+    // 首屏也使用索引范围；插入新帖不会产生 OFFSET 分页带来的重复行。
+    const auto before =
+        *cursor == 0 ? std::numeric_limits<std::int64_t>::max() : *cursor;
+    // 单一索引范围和固定上限约束每次跨页需要访问的数据库行。
+    if ( !select.bind(before, static_cast<std::int64_t>(POST_PAGE_SIZE + 1)) )
+        return error("storage_error");
+    Json         items = Json::array();
+    Json         next  = nullptr;
+    std::int64_t last  = 0;
+    // 多读的一条仅判断后续页，不返回它，也不占用响应字节额度。
+    for ( int status = select.step(); status != SQLITE_DONE;
+          status     = select.step() ) {
+        if ( status != SQLITE_ROW ) return error("storage_error");
+        if ( items.size() == POST_PAGE_SIZE ) {
+            next = last;
+            break;
+        }
+        last = select.number(0);
+        items.push_back(postRow(select, viewer));
+    }
+    return { { "posts", std::move(items) }, { "nextCursor", std::move(next) } };
+}
+
+/// @brief 取帖子正文和已发布资源的清单，楼层与批注通过独立分页读取。
+/// @param db 展览线程连接。
+/// @param id 经验证的帖子 ID。
+/// @param viewer 当前查看者，用于计算是否可显示作者本人的修改入口。
+/// @return 详情含全部有界资源名和对象 ID，可用下一步的资源接口读取对应正文。
+Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
+{
+    // 正文列仍位于封面投影之后，与列表共享前十列的解释顺序。
+    const auto query =
+        std::string(
+            "SELECT "
+            "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
+            "p.updated_at,p.comments,p.annotations,") +
+        POST_COVER_SQL +
+        ",p.body FROM gallery_post p "
+        "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
+        "WHERE p.id=?";
+    Statement select(db, query.c_str());
+    if ( !select.bind(id) ) return error("storage_error");
+    const int status = select.step();
+    if ( status != SQLITE_ROW )
+        return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+    // 列表和详情通过同一字段构造方式，匿名状态不能由旧实体字段覆盖。
+    auto post    = postRow(select, viewer);
+    post["body"] = select.text(10);
+
+    // 在首条查询仍有当前行时读取附件，两个查询共享当前连接的读取快照。
+    // 文件名和原谱摘要也可用于识别作者，隐藏行必须从 SQL 结果中排除。
+    // 读取采用 SQLite 快照，使匿名标志和选择的资源版本属于同一帖状态。
+    const auto assetQuery =
+        std::string(
+            "SELECT a.id,a.name,a.kind,a.size,a.sha256 FROM gallery_asset a "
+            "JOIN gallery_post p ON p.id=a.post_id WHERE a.post_id=?") +
+        PUBLIC_ASSET_SQL + " ORDER BY a.rowid";
+    // SQL 由本地常量拼成。请求只能绑定帖子编号，不能改变筛选或排序。
+    Statement assets(db, assetQuery.c_str());
+    if ( !assets.bind(id) ) return error("storage_error");
+    Json items = Json::array();
+    // 查询行数违背已发布清单上限时，拒绝产生可能超出报文限制的响应。
+    for ( int result = assets.step(); result != SQLITE_DONE;
+          result     = assets.step() ) {
+        if ( result != SQLITE_ROW || items.size() == MAX_ASSETS )
+            return error("storage_error");
+        // 两种公开投影在客户端都是同一用途的谱面，ID 和摘要始终相互独立。
+        const auto kind = assets.text(2);
+        auto       name = assets.text(1);
+        // 副本在临时项目中仍使用标准文件名。旧版本写入的副本未带前缀，可直接读取。
+        if ( kind == "anonymous_chart" &&
+             name.starts_with(ANONYMOUS_ASSET_NAME_PREFIX) )
+            name.remove_prefix(1);
+        items.push_back(
+            { { "id", assets.text(0) },
+              { "name", name },
+              { "kind", kind == "anonymous_chart" ? "chart" : kind },
+              { "anonymousProjection", kind == "anonymous_chart" },
+              { "size", assets.number(3) },
+              { "sha256", assets.text(4) } });
+    }
+    post["assets"] = std::move(items);
+    return { { "post", std::move(post) } };
+}
+
+/// @brief 读取公开的缓存校验清单，访问对象后端前即可按摘要确定是否已缓存。
+/// @param db 展览数据库连接，整个请求由单工作线程处理。
+/// @param id 资源对象的稳定标识，不能以名称或文件路径查询。
+/// @return 已发布资源的 ID、字节长度与 SHA-256，其余情况返回错误。
+/// @details
+/// 仅访问已发布资源表，不会暴露暂存文件，也不会为缓存查询读取对象内容。
+Json readAssetInfo(sqlite3* db, std::string_view id)
+{
+    if ( !validAssetId(id) ) return error("not_found");
+    // 不复用 hasAsset，原谱未公开时仍有有效引用并应得到备份与回收保护。
+    Statement asset(db, PUBLIC_ASSET_LOOKUP_SQL.c_str());
+    if ( !asset.bind(id) ) return error("storage_error");
+    const auto status = asset.step();
+    if ( status != SQLITE_ROW )
+        return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+    // 该清单不包含存储位置与上传者身份，可以在访客下载流程中直接使用。
+    return { { "asset",
+               { { "id", id },
+                 { "size", asset.number(0) },
+                 { "sha256", asset.text(1) },
+                 { "encryptedCache", asset.text(2) == "anonymous_chart" } } } };
+}
+
+/// @brief 回复串和旧列表使用相同的列布局与匿名投影。
+/// @details 末尾两个字段不参与普通批注的协议输出。
+constexpr char ENTRY_COLUMNS[] =
+    "id,author,account_id,anonymous,body,parent_id,time_ms,created_at,"
+    "thread_root_id,thread_reply_count";
+
+/// @brief 主楼预览借用每个回复串开头的两个可公开楼层。
+/// @details SQLite substr 对 TEXT 按完整 UTF-8 字符截断，避免破坏 JSON 编码。
+/// 每条最多 512 个字符。即使均为四字节字符或需要双字节转义，八个主楼及
+/// 十六条预览也能留出充分的协议与头像摘要空间。详情页仍读取完整正文。
+/// 固定评论类型配合分页部分索引；帖子和根楼层编号仍以参数传入。
+constexpr char ENTRY_PREVIEW_SQL[] = R"sql(
+SELECT id,author,account_id,anonymous,
+    substr(body,1,512) || CASE WHEN length(body)>512 THEN char(8230) ELSE '' END,
+    parent_id,time_ms,created_at,thread_root_id,thread_reply_count
+FROM gallery_entry WHERE post_id=? AND kind='comment' AND thread_root_id=?
+ORDER BY id LIMIT 2
+)sql";
+
+/// @brief 返回能显示被查看者权限的匿名楼层模型。
+/// @param row 楼层查询返回的当前行。类型各自有一个空的位置字段。
+/// @param viewer 当前查看者的内部身份，用来计算 own 而不公开作者账号。
+/// @param comment 只有讨论包含回复串数据，批注沿用原有导出形状。
+/// @return 原始正文与允许公开的有限字段。父楼层 ID 不携带署名。
+Json entryRow(const Statement& row, Actor viewer, bool comment)
+{
+    // 即使查看者是作者自己也遮住匿名名字，避免共享客户端的对象缓存泄露署名。
+    const bool anonymous = row.number(3) != 0;
+    Json entry{ { "id", row.number(0) },
+                { "author", anonymous ? std::string_view{} : row.text(1) },
+                { "own", viewer.owns(row.number(2), row.text(1)) },
+                { "anonymous", anonymous },
+                { "body", row.text(4) },
+                { "parentId", row.nullableId(5) },
+                { "timeMs", row.nullableTime(6) },
+                { "createdAt", row.number(7) } };
+    if ( comment ) {
+        // 分页根据根 ID 归组；parentId 继续保留用户实际回复的楼层。
+        // 两者都是公开 ID，无须额外暴露被回复账号的内部身份即可展示引用。
+        const auto thread     = row.number(8);
+        entry["threadRootId"] = thread ? thread : row.number(0);
+        if ( !thread ) entry["replyCount"] = row.number(9);
+    }
+    return entry;
+}
+
+/// @brief 为当前快照的条目读取有界图片清单，预览只返回数量。
+/// @param select 当前页共用的图片查询，按条目编号点查并按上传顺序排序。
+/// @param entryId 归属于当前帖、即将进入公开投影的条目编号。
+/// @param entry 待扩展的公开条目，不包含真实作者凭据或本地名称。
+/// @param preview 预览不发布完整引用，避免展开之前加载隐藏的回复图像。
+/// @return 是否已清理查询状态并完整读取；失败时由调用方拒绝整页。
+/// @details 当前游标所在的楼层查询仍活动，附件列表与正文来自同一读快照。
+/// 图片均按声明顺序返回，因此摘要相同的不同对象也不改变作者选择的排序。
+bool projectEntryImages(Statement& select, std::int64_t entryId, Json& entry,
+                        bool preview = false)
+{
+    if ( !select.bind(entryId) ) return false;
+    auto        images = Json::array();
+    std::size_t count  = 0;
+    // 复用现有游标的绑定状态，在推进主查询之前读完当前楼层的引用。
+    for ( int result = select.step(); result != SQLITE_DONE;
+          result     = select.step() ) {
+        // 对损坏或人工改写的数据库维持线上同样的数量上限。投影只复制必要字段。
+        if ( result != SQLITE_ROW || ++count > MAX_COMMENT_IMAGES )
+            return false;
+        if ( !preview )
+            // PNG/JPEG 判断在上传完成前执行。公开响应无须重新访问对象后端。
+            images.push_back({ { "id", select.text(0) },
+                               { "size", select.number(1) },
+                               { "sha256", select.text(2) },
+                               { "kind", GALLERY_COMMENT_IMAGE_KIND } });
+    }
+    // 没有附件时维持旧版响应字段形状。编辑已发表正文不会移除绑定。
+    if ( count != 0 ) {
+        if ( preview )
+            entry["imageCount"] = count;
+        else
+            entry["images"] = std::move(images);
+    }
+    return select.reset();
+}
+
+/// @brief 分页读楼层或批注，作者过滤使用已认证用户自己的账户编号和规范名。
+/// @param db 展览线程连接。
+/// @param request 类型、可选本人筛选与游标。评论可选择主楼列表或单个回复串。
+/// @param id 要分页查看的帖子。
+/// @param viewer 当前请求的可信身份，访客没有规范名。
+/// @return 返回最多 ENTRY_PAGE_SIZE 个条目，可以根据当前游标继续追加。
+/// @note 帖内楼层 ID 与回复层级的全局标识保持一致，翻页不会重编号。
+/// 指定回复串时主楼使用独立字段，游标始终以该页最后一个子项为准。
+/// 作用域可与本人条件同时查询，楼层计数仍反映全串公开条目数量。
+/// 主楼页另外为每项返回一小段预览，预览属于该串的公开内容上下文。
+Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
+                 Actor viewer)
+{
+    const auto kind    = textField(request, "kind");
+    const bool comment = kind == "comment";
+    if ( !comment && kind != "annotation" ) return error("invalid_kind");
+    const auto filter = textField(request, "filter");
+    if ( request.contains("filter") && filter != "all" && filter != "mine" )
+        return error("invalid_filter");
+    // 客户端不能按任意作者查找匿名内容，只能通过会话验证自己的发表记录。
+    const bool mine = filter == "mine";
+    if ( mine && !viewer.authenticated() ) return error("unauthorized");
+    const auto cursor = optionalId(request, "cursor");
+    if ( !cursor ) return error("invalid_cursor");
+    // 讨论筛选明确区分根列表与串内回复，零 ID 不能意外退回旧版全量查询。
+    // 未指定讨论筛选的客户端继续沿用全量顺序和此前的游标语义。
+    const auto rootsFlag    = request.find("rootsOnly");
+    const bool hasRootsFlag = rootsFlag != request.end();
+    const bool hasThread    = request.contains("threadId");
+    if ( (!comment && (hasRootsFlag || hasThread)) ||
+         (hasRootsFlag && !rootsFlag->is_boolean()) )
+        return error("invalid_thread");
+    const bool rootsOnly = hasRootsFlag && rootsFlag->get<bool>();
+    const auto thread    = numberField(request, "threadId").value_or(0);
+    if ( hasThread && (thread == 0 || rootsOnly) )
+        return error("invalid_thread");
+
+    // 将该语句保持在当前行直到分页读取结束，在同一 SQLite
+    // 快照内观察修订号与内容。
+    // 已删除或从未发布的帖不能混同成暂时没有讨论的有效帖。
+    Statement post(db, "SELECT entry_revision FROM gallery_post WHERE id=?");
+    if ( !post.bind(id) ) return error("storage_error");
+    const int postStatus = post.step();
+    if ( postStatus != SQLITE_ROW )
+        return error(postStatus == SQLITE_DONE ? "not_found" : "storage_error");
+
+    // 每页只准备一次语句。评论和批注使用相同的全局条目编号与附件查询。
+    Statement images(db,
+                     "SELECT id,size,sha256 FROM gallery_comment_image "
+                     "WHERE entry_id=? ORDER BY position");
+
+    // 详情每页带同一快照的主楼。主键点查同时限定帖号、类型与根状态，避免用
+    // 其他帖的楼层 ID 读取正文，也不会把子楼层当成另一条可展开的回复串。
+    Json root;
+    if ( hasThread ) {
+        const auto query = std::string("SELECT ") + ENTRY_COLUMNS +
+                           " FROM gallery_entry WHERE id=? AND post_id=? "
+                           "AND kind='comment' AND thread_root_id IS NULL";
+        Statement  selectRoot(db, query.c_str());
+        if ( !selectRoot.bind(thread, id) ) return error("storage_error");
+        const auto status = selectRoot.step();
+        if ( status != SQLITE_ROW )
+            return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+        root = entryRow(selectRoot, viewer, true);
+        // 主楼作为完整评论显示，与随后分页的子评论采用同样的图片投影。
+        if ( !projectEntryImages(images, thread, root) )
+            return error("storage_error");
+    }
+
+    // 只拼固定谓词，让普通遍历和回复串分别使用各自复合索引。
+    // 部分索引需要固定评论类型谓词；ID 与作者等数据仍统一绑定。
+    auto query = std::string("SELECT ") + ENTRY_COLUMNS +
+                 " FROM gallery_entry WHERE post_id=? AND id>? AND ";
+    if ( hasThread )
+        query += "kind='comment' AND thread_root_id=?";
+    else if ( rootsOnly )
+        query += "kind='comment' AND thread_root_id IS NULL";
+    else
+        query += "kind=?";
+    if ( mine )
+        query +=
+            " AND account_id=? AND author IN (SELECT value FROM json_each(?))";
+    query += " ORDER BY id LIMIT ?";
+    Statement select(db, query.c_str());
+    // 查询只取固定页长加一，可区分刚好满页与后面还有内容。
+    constexpr auto limit       = static_cast<std::int64_t>(ENTRY_PAGE_SIZE + 1);
+    const auto     authorNames = mine ? viewer.nameSet() : std::string{};
+    const auto     bind        = [&](const auto&... scope) {
+        // 作用域参数在游标和作者参数之间，可能是楼层编号、类型或省略。
+        return mine
+                   ? select.bind(
+                         id, *cursor, scope..., viewer.m_id, authorNames, limit)
+                   : select.bind(id, *cursor, scope..., limit);
+    };
+    if ( !(hasThread ? bind(thread) : rootsOnly ? bind() : bind(kind)) )
+        return error("storage_error");
+    // 复用同一预览语句逐根索引读取。旧列表和回复详情不需要再次查询子项。
+    std::optional<Statement> preview;
+    if ( rootsOnly ) preview.emplace(db, ENTRY_PREVIEW_SQL);
+    Json         items = Json::array();
+    Json         next  = nullptr;
+    std::int64_t last  = 0;
+    // 升序回复在各页内保留楼层顺序，追加新回复不会使已读页发生位移。
+    for ( int status = select.step(); status != SQLITE_DONE;
+          status     = select.step() ) {
+        if ( status != SQLITE_ROW ) return error("storage_error");
+        if ( items.size() == ENTRY_PAGE_SIZE ) {
+            next = last;
+            break;
+        }
+        last = select.number(0);
+        items.push_back(entryRow(select, viewer, comment));
+        if ( !projectEntryImages(images, last, items.back()) )
+            return error("storage_error");
+        if ( preview ) {
+            Json children = Json::array();
+            // 零计数的主楼直接附加空数组。这里读取的计数与预览同属一个读快照。
+            if ( select.number(9) > 0 ) {
+                if ( !preview->bind(id, last) ) return error("storage_error");
+                for ( int child = preview->step(); child != SQLITE_DONE;
+                      child     = preview->step() ) {
+                    if ( child != SQLITE_ROW ) return error("storage_error");
+                    // 仍走正常公开投影，预览不会额外返回匿名作者的身份。
+                    children.push_back(entryRow(*preview, viewer, true));
+                    if ( !projectEntryImages(images,
+                                             preview->number(0),
+                                             children.back(),
+                                             true) )
+                        return error("storage_error");
+                }
+                if ( !preview->reset() ) return error("storage_error");
+            }
+            items.back()["previews"] = std::move(children);
+        }
+    }
+    Json result{ { "entries", std::move(items) },
+                 { "nextCursor", std::move(next) },
+                 { "revision", post.number(0) } };
+    if ( hasThread ) result["root"] = std::move(root);
+    return result;
+}
+
+/// @brief 将标题、正文和资源引用作为一个已发表的公开帖提交。
+/// @pre 二进制对象完成状态与请求者归属由传输入口核对。
+/// @param db 展览线程连接。
+/// @param request 帖子标题、正文、匿名设置与装配完成后的资源引用。
+/// @param user 经过认证的创建者。
+/// @param username 创建时的服务端规范名，匿名时仍内部保留。
+/// @param now 服务端对外显示的发表秒数。
+/// @return 只有所有引用一起提交之后才返回新帖 ID。
+Json publish(sqlite3* db, const Json& request, std::int64_t user,
+             std::string_view username, std::int64_t now)
+{
+    const auto title     = textField(request, "title");
+    const auto body      = textField(request, "body");
+    const auto anonymous = anonymity(request);
+    const auto assets    = request.find("assets");
+    // 正文可省略。传了非文本时拒绝，不把其他类型转换为可见帖子内容。
+    const auto bodyField = request.find("body");
+    if ( !validText(title, MAX_TITLE_BYTES, false) || !hasContent(title) ||
+         (bodyField != request.end() && !bodyField->is_string()) ||
+         !validText(body, MAX_BODY_BYTES, true) || !anonymous ||
+         assets == request.end() || !validAssets(*assets, *anonymous) )
+        return error("invalid_post");
+    // 服务端至少保证清单包含一份已上传的音频，旧客户端也不能发布无声展览。
+    // 具体格式的主音轨引用在客户端按谱面校验，音频类型不能由普通附件替代。
+    if ( std::ranges::none_of(*assets, [](const auto& asset) {
+             return textField(asset, "kind") == "audio";
+         }) )
+        return error("missing_main_audio");
+
+    Transaction transaction(db);
+    if ( !transaction.started() ) return error("storage_error");
+    Statement post(db,
+                   "INSERT INTO gallery_post(account_id,author,title,body,"
+                   "anonymous,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
+    // 时间由服务端决定，创建首行时最新活动与发表时间相等。
+    if ( !post.bind(user,
+                    username,
+                    title,
+                    body,
+                    static_cast<std::int64_t>(*anonymous),
+                    now,
+                    now) ||
+         post.step() != SQLITE_DONE )
+        return error("storage_error");
+    // 主键在同一连接内获得，附件不能使用请求者预先指定的帖子标识。
+    const auto id = static_cast<std::int64_t>(sqlite3_last_insert_rowid(db));
+    // 所有附件共用一个预编译 INSERT，重复名称和句柄由库内唯一约束兜底。
+    Statement asset(
+        db,
+        "INSERT INTO gallery_asset(id,post_id,name,kind,size,sha256) "
+        "VALUES(?,?,?,?,?,?)");
+    for ( const auto& input : *assets ) {
+        const auto kind = textField(input, "kind");
+        auto       name = std::string(textField(input, "name"));
+        // 原谱与匿名副本互斥地投影成同一张谱面，允许共享用户可见名称。
+        // 只改数据库内名称，资产对象键仍用上传时的
+        // ID；普通附件的重名保护保持有效。
+        // 前缀是普通资源校验拒绝的字符位置，SQLite
+        // 的不区分大小写索引仍有确定结果。
+        if ( kind == "anonymous_chart" )
+            name.insert(name.begin(), ANONYMOUS_ASSET_NAME_PREFIX);
+        // 大小与摘要在发布前已由传输入口核对，这里一并纳入回滚边界。
+        if ( !asset.bind(textField(input, "id"),
+                         id,
+                         name,
+                         kind,
+                         numberField(input, "size").value_or(0),
+                         textField(input, "sha256")) )
+            return error("storage_error");
+        const int status = asset.step();
+        // 外层协议只公开资源重复，SQLite 原始诊断可能含文件名，不能直接返回。
+        if ( status != SQLITE_DONE )
+            return error(status == SQLITE_CONSTRAINT ? "asset_conflict"
+                                                     : "storage_error");
+        if ( !asset.reset() ) return error("storage_error");
+    }
+    // 只在引用全部登记后公布帖子 ID；失败时析构撤回前面插入的所有行。
+    return transaction.commit() ? Json{ { "id", id } } : error("storage_error");
+}
+
+/// @brief 向谱面添加时间点批注或楼层回复，和帖子计数同时生效。
+/// @param db 展览线程连接。
+/// @param request 新条目的正文、匿名状态及可选的回复父项或谱面位置。
+/// @param kind 上层分派固定的评论或批注类型，不接受客户端覆盖。
+/// @param id 目标展览帖 ID。
+/// @param user 已验证的实际作者身份。
+/// @param username 作者在发表时的规范名字。
+/// @param now 服务端 UTC 秒，与谱面内部时间轴独立。
+/// @return 新楼层或批注 ID，或者后续可本地化的错误。
+/// @details 允许匿名与实名的回复处于同一串。对任意层的回复均归入主楼，
+/// 同时保留用户实际选中的直接引用，用于显示被回复内容或跳到原楼层。
+/// 根归属由服务端同帖数据算出，不采信客户端提供的根编号。
+Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
+              std::int64_t id, std::int64_t user, std::string_view username,
+              std::int64_t now)
+{
+    const bool comment = kind == "comment";
+    const auto images  = request.find("images");
+    // 批注附件沿用楼层草稿机制，仍必须通过独立的时间坐标验证。
+    if ( images != request.end() && !GalleryStore::validCommentImages(*images) )
+        return error("invalid_images");
+    const auto bodyField = request.find("body");
+    const auto body      = textField(request, "body");
+    const auto anonymous = anonymity(request);
+    // 纯图片允许省略正文；显式提交非字符串不能被转换为清空正文。
+    if ( (bodyField != request.end() && !bodyField->is_string()) ||
+         !validText(body, MAX_BODY_BYTES, true) ||
+         (!hasContent(body) && (images == request.end() || images->empty())) ||
+         !anonymous )
+        return error("invalid_entry");
+
+    std::optional<std::int64_t> parent;
+    std::optional<std::int64_t> thread;
+    std::optional<double>       timestamp;
+    if ( comment ) {
+        // 楼层使用同帖父项，省略时是主帖的直接回复。
+        const auto value = optionalId(request, "parentId");
+        if ( !value ) return error("invalid_parent");
+        if ( *value > 0 ) parent = *value;
+    } else {
+        timestamp = entryTimestamp(request);
+        if ( !timestamp ) return error("invalid_time");
+    }
+
+    Transaction transaction(db);
+    if ( !transaction.started() ) return error("storage_error");
+    const auto revision = checkEntryRevision(db, request, id);
+    if ( !revision ) return revision.error();
+    // 先更新确定存在的帖子。后续任意校验或插入失败都会回滚这次计数。
+    // 评论与批注分别维护展示数量，但它们读写同一个同步基线。
+    Statement update(db,
+                     comment
+                         ? "UPDATE gallery_post SET comments=comments+1,"
+                           "updated_at=max(updated_at,?) WHERE id=?"
+                         : "UPDATE gallery_post SET annotations=annotations+1,"
+                           "updated_at=max(updated_at,?) WHERE id=?");
+    if ( !update.bind(now, id) || update.step() != SQLITE_DONE )
+        return error("storage_error");
+    if ( sqlite3_changes(db) == 0 ) return error("not_found");
+
+    if ( parent ) {
+        // 必须引用同一个帖的评论。直接目标为主楼时自身就是根；
+        // 对已有子回复，借助已保存的根编号，一次点查即可归并。
+        Statement check(db,
+                        "SELECT coalesce(thread_root_id,id) FROM gallery_entry "
+                        "WHERE id=? AND post_id=? AND kind='comment'");
+        if ( !check.bind(*parent, id) ) return error("storage_error");
+        const int status = check.step();
+        if ( status != SQLITE_ROW )
+            return error(status == SQLITE_DONE ? "invalid_parent"
+                                               : "storage_error");
+        thread = check.number(0);
+    }
+
+    Statement insert(
+        db,
+        "INSERT INTO gallery_entry(post_id,kind,account_id,author,"
+        "body,anonymous,parent_id,time_ms,created_at,thread_root_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)");
+    // 主楼和批注的根留空，不触发子回复计数。直接父编号独立保留作串内引用。
+    // 将时间点和父楼层写为各自的原始类型，外键再次检查帖内引用关系。
+    if ( !insert.bind(id,
+                      kind,
+                      user,
+                      username,
+                      body,
+                      static_cast<std::int64_t>(*anonymous),
+                      parent,
+                      timestamp,
+                      now,
+                      thread) ||
+         insert.step() != SQLITE_DONE )
+        return error("storage_error");
+    // 计数、活动时间与楼层一并提交，避免列表出现无法查看的回复。
+    const auto entryId =
+        static_cast<std::int64_t>(sqlite3_last_insert_rowid(db));
+    if ( images != request.end() && !images->empty() ) {
+        Statement    attach(db,
+                            "INSERT INTO gallery_comment_image"
+                            "(id,post_id,entry_id,kind,position,size,sha256) "
+                            "VALUES(?,?,?,?,?,?,?)");
+        std::int64_t position = 0;
+        // 图片引用和修订、计数均归同一个事务。任何一个对象写不进去都不会留下半条评论。
+        // 不存客户端填写的文件名。匿名评论的关联和公开清单不会因此泄露本地路径。
+        for ( const auto& image : *images ) {
+            // 到这里类型和容量已通过检查，位置仅由顺序生成，不受客户端索引控制。
+            if ( !attach.bind(textField(image, "id"),
+                              id,
+                              entryId,
+                              kind,
+                              position++,
+                              *numberField(image, "size"),
+                              textField(image, "sha256")) ||
+                 attach.step() != SQLITE_DONE || !attach.reset() )
+                return error("storage_error");
+        }
+    }
+    if ( !transaction.commit() ) return error("storage_error");
+    Json result{ { "id", entryId }, { "revision", *revision + 1 } };
+    // 新发布的主楼返回自身编号，客户端可以立即定位；子项返回已验证的主楼。
+    if ( comment ) result["threadRootId"] = thread.value_or(entryId);
+    return result;
+}
+
+/// @brief 更新自己发表的楼层正文，或修改批注的正文和时间。
+/// @param db 展览线程连接。调用者尚未开启事务。
+/// @param request 类型、条目编号、新正文与可选批注时间和同步基线。
+/// @param id 展览帖稳定编号。条目 ID 必须属于同一帖子和同一类型。
+/// @param actor 经账户服务验证后的身份，不依赖公开署名。
+/// @param now 服务端 UTC 秒，供列表显示这次内容更新。
+/// @return 写入成功后的修订号；找不到或不属于本人均返回同一错误。
+/// @details 父楼层、匿名状态、图片引用和发表时间不随正文修改。
+/// 发布人和其他作者适用同一所有权规则。
+Json editEntry(sqlite3* db, const Json& request, std::int64_t id, Actor actor,
+               std::int64_t now)
+{
+    const auto entry = numberField(request, "entryId").value_or(0);
+    const auto kind  = textField(request, "kind");
+    const auto body  = textField(request, "body");
+    if ( entry == 0 ) return error("invalid_id");
+    if ( kind != "comment" && kind != "annotation" )
+        return error("invalid_kind");
+    // 旧协议只更新正文。忽略陌生的更新字段会导致误认为图片已经移除或替换。
+    if ( request.contains("images") ) return error("invalid_images");
+    const auto bodyField = request.find("body");
+    // 编辑仍要求提交合法的字符串，兼容旧客户端只变更文字的请求形状。
+    if ( bodyField == request.end() || !bodyField->is_string() ||
+         !validText(body, MAX_BODY_BYTES, true) )
+        return error("invalid_entry");
+
+    // 仅编辑文字时继续使用数据库中已有的时间，不依赖客户端重新编码浮点值。
+    std::optional<double> timestamp;
+    if ( request.contains("timeMs") ) {
+        timestamp = entryTimestamp(request);
+        if ( kind != "annotation" || !timestamp ) return error("invalid_time");
+    }
+    Transaction transaction(db);
+    if ( !transaction.started() ) return error("storage_error");
+    const auto revision = checkEntryRevision(db, request, id);
+    if ( !revision ) return revision.error();
+    if ( !hasContent(body) ) {
+        // 已发表的图片仍是正文内容的一部分。没有附图的条目不能借此被清空。
+        Statement attachment(db,
+                             "SELECT 1 FROM gallery_comment_image "
+                             "WHERE entry_id=? AND post_id=? LIMIT 1");
+        if ( !attachment.bind(entry, id) ) return error("storage_error");
+        const auto status = attachment.step();
+        // 编辑纯图片仍须经过下方属主检查。附件存在只说明该条目可含空正文。
+        if ( status != SQLITE_ROW )
+            return error(status == SQLITE_DONE ? "invalid_entry"
+                                               : "storage_error");
+    }
+    // 原子校验条目归属，展览发布者也不能改写其他参与者的内容。
+    Statement update(
+        db,
+        "UPDATE gallery_entry SET body=?,time_ms=coalesce(?,time_ms) "
+        "WHERE post_id=? AND id=? AND kind=? AND account_id=? AND "
+        "author IN (SELECT value FROM json_each(?))");
+    if ( !update.bind(
+             body, timestamp, id, entry, kind, actor.m_id, actor.nameSet()) ||
+         update.step() != SQLITE_DONE )
+        return error("storage_error");
+    if ( sqlite3_changes(db) == 0 ) return error("not_found");
+    // 内容发生更新才改变主帖活动时间，和修订号在同一事务生效。
+    Statement touch(db,
+                    "UPDATE gallery_post SET updated_at=max(updated_at,?) "
+                    "WHERE id=?");
+    if ( !touch.bind(now, id) || touch.step() != SQLITE_DONE )
+        return error("storage_error");
+    return transaction.commit()
+               ? Json{ { "updated", true }, { "revision", *revision + 1 } }
+               : error("storage_error");
+}
+
+/// @brief 变更一条由当前账户发表的帖、批注或回复的公开署名状态。
+/// @param db 展览线程连接。
+/// @param request 目标类型、新匿名状态。条目额外需要自己的稳定标识。
+/// @param id 目标所在的展览帖。
+/// @param actor 会话验证过的请求者，请求不得自行选择内容所有者。
+/// @return 只有原作者找到其可变更对象时才确认成功。变更条目同时返回新版修订号。
+/// @details 编号与规范名在同一条 UPDATE 核对，保护人为删除并重建时的归属。
+/// @note 切换只改展示标志，不移动讨论位置，也不重写另一个人的回复引用。
+Json setAnonymous(sqlite3* db, const Json& request, std::int64_t id,
+                  Actor actor)
+{
+    const auto flag   = anonymity(request);
+    const auto target = textField(request, "target");
+    if ( !flag ||
+         (target != "post" && target != "comment" && target != "annotation") )
+        return error("invalid_target");
+    // 标志入库为 INTEGER，与两个数据表的 CHECK 约束一致。
+    const auto value = static_cast<std::int64_t>(*flag);
+    // 帖子和条目的数字 ID 独立分配，必须通过目标类型选择正确的表。
+    // 旧帖需已有匿名副本才允许从公开切到匿名，避免切换后画布立即不可打开。
+    const bool post  = target == "post";
+    const auto entry = post ? 0 : numberField(request, "entryId").value_or(0);
+    if ( !post && entry == 0 ) return error("invalid_id");
+
+    Transaction transaction(db);
+    if ( !transaction.started() ) return error("storage_error");
+    std::int64_t updatedRevision = 0;
+    if ( !post ) {
+        // 帖子有独立的署名设置；仅条目更新参与讨论与批注同步。
+        const auto revision = checkEntryRevision(db, request, id);
+        if ( !revision ) return revision.error();
+        updatedRevision = *revision + 1;
+    }
+    // 判断归属与更新以一条 UPDATE 完成。错误不区分未找到或权限不足，
+    // 防止请求者利用匿名切换入口枚举其它人的作者归属。
+    Statement  update(db,
+                      post ? "UPDATE gallery_post SET anonymous=? "
+                             "WHERE id=? AND account_id=? AND "
+                             "author IN (SELECT value FROM json_each(?)) AND "
+                             "(?=0 OR EXISTS(SELECT 1 FROM gallery_asset a "
+                             "WHERE a.post_id=gallery_post.id "
+                             "AND a.kind='anonymous_chart'))"
+                           : "UPDATE gallery_entry SET anonymous=? "
+                             "WHERE post_id=? AND account_id=? AND "
+                             "author IN (SELECT value FROM json_each(?)) AND "
+                             "id=? AND kind=?");
+    const auto authorNames = actor.nameSet();
+    if ( !(post ? update.bind(value, id, actor.m_id, authorNames, value)
+                : update.bind(
+                      value, id, actor.m_id, authorNames, entry, target)) ||
+         update.step() != SQLITE_DONE )
+        return error("storage_error");
+    // 只有实际匹配该账户已有记录才公开成功；条目触发器在同一事务记录更新。
+    // 匿名切换从不改写条目作者和时间，便于随后继续验证所有权或保持谱面锚点。
+    if ( sqlite3_changes(db) == 0 ) return error("not_found");
+    if ( !transaction.commit() ) return error("storage_error");
+    if ( post ) return { { "updated", true } };
+    return { { "updated", true }, { "revision", updatedRevision } };
+}
+
+/// @brief 验证展览数据库标识和版本，空库时准备初始模式。
+/// @details 专用标识确保旧的账户库也绝不会被当成新库初始化。
+/// @param db 新打开的 SQLite 连接，未对外服务。
+/// @return 已有受支持结构或完成初始化时返回真。
+/// @note 独立检查文件身份和模式版本，两者都准确匹配才继续使用。
+bool prepareSchema(sqlite3* db)
+{
+    // 外层在识别成功后才设置 WAL，误传其它库的路径只进行只读查询。
+    std::int64_t application = 0;
+    std::int64_t version     = 0;
+    {
+        // 两个只读 PRAGMA 必须在准备写事务前释放语句，避免遗留读游标。
+        Statement readApplication(db, "PRAGMA application_id");
+        Statement readVersion(db, "PRAGMA user_version");
+        if ( readApplication.step() != SQLITE_ROW ||
+             readVersion.step() != SQLITE_ROW )
+            return false;
+        application = readApplication.number(0);
+        version     = readVersion.number(0);
+    }
+    // 仅已知版本允许顺序迁移。其它应用或未来版本均保持原样。
+    if ( application == APPLICATION_ID && version == SCHEMA_VERSION )
+        return true;
+    const bool fresh = application == 0 && version == 0;
+    if ( !fresh &&
+         (application != APPLICATION_ID || version < DIGEST_SCHEMA_VERSION ||
+          version > THREAD_SCHEMA_VERSION) )
+        return false;
+
+    Transaction transaction(db);
+    if ( !transaction.started() ) return false;
+    if ( fresh ) {
+        Statement existing(db,
+                           "SELECT 1 FROM sqlite_schema "
+                           "WHERE substr(name,1,7) <> 'sqlite_' LIMIT 1");
+        // 无标识且有既有用户表时拒绝初始化，避免改动其他模块的数据库。
+        if ( existing.step() != SQLITE_DONE ) return false;
+        if ( !execute(db, SCHEMA) ) return false;
+    } else if ( version == DIGEST_SCHEMA_VERSION ) {
+        // SQLite 不支持原地扩展 CHECK
+        // 的取值。先改旧清单表名，再通过同一模板重建。
+        // 旧版只有帖子表作为资产的外键目标，资产表自身没有其它外键引用。
+        if ( !execute(db,
+                      "ALTER TABLE gallery_asset RENAME TO gallery_asset_v2;"
+                      "DROP INDEX gallery_asset_cover;") )
+            return false;
+    }
+    // 只有新库和版本二需要准备匿名资产与修订号；版本三原有修订继续使用。
+    if ( version < ENTRY_REVISION_SCHEMA_VERSION &&
+         (!execute(db, ASSET_SCHEMA) ||
+          (!fresh &&
+           !execute(
+               db,
+               "INSERT INTO gallery_asset(id,post_id,name,kind,size,sha256) "
+               "SELECT id,post_id,name,kind,size,sha256 FROM gallery_asset_v2;"
+               "DROP TABLE gallery_asset_v2;")) ||
+          !execute(db, ENTRY_REVISION_SCHEMA)) )
+        return false;
+    // 清单、修订、回复串、附件以及文件标识单次提交，启动中断也不会留下半套表。
+    // 版本三已启用同步触发器，此处只回填新字段，不产生虚假的讨论变更通知。
+    // 迁移失败时仍保留旧应用标识与原有资产键，数据库可按旧版本继续识别。
+    // PRAGMA 赋值不支持绑定参数，文本只由编译期常量生成。
+    const auto identity =
+        std::string("PRAGMA application_id=") + std::to_string(APPLICATION_ID) +
+        "; PRAGMA user_version=" + std::to_string(SCHEMA_VERSION);
+    // 版本四已安装这些列和触发器，升级只创建附件表，历史回复无需再次回填。
+    if ( version < THREAD_SCHEMA_VERSION && !execute(db, THREAD_SCHEMA) )
+        return false;
+    // 旧模式从未有图片引用，创建空表即可。下次启动以模式标记跳过所有迁移。
+    return execute(db, COMMENT_IMAGE_SCHEMA) && execute(db, identity.c_str()) &&
+           transaction.commit();
+}
+}  // namespace
+
+/// @brief 在连接 RAII 所有权释放时调用 SQLite。
+/// @param db SQLite 返回且现在由 Close 拥有的非空句柄。
+/// @details 常规路径先销毁语句。close_v2 也覆盖打开后初始化失败的情况。
+void GalleryStore::Close::operator()(sqlite3* db) const
+{
+    sqlite3_close_v2(db);
+}
+
+/// @brief 验证配置路径后开启存储，初始化成功才发布连接成员。
+/// @param database 来自运营者配置的数据库路径，不处理客户端传来的文件名。
+/// @return 状态可接收请求时返回真；连接失败会释放候选句柄。
+/// @details 只有一个展览线程使用连接。短忙等待仅发生在启动或后台处理。
+bool GalleryStore::open(const std::filesystem::path& database)
+{
+    if ( m_db || database.empty() ) return false;
+    sqlite3* raw = nullptr;
+    // 即使打开失败，SQLite 也可能返回应关闭的句柄，用局部所有权收尾。
+    const int status = sqlite3_open_v2(
+        database.string().c_str(),
+        &raw,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+        nullptr);
+    // 文件身份确认之前不修改连接的日志模式，避免碰到误配置的其它服务库。
+    std::unique_ptr<sqlite3, Close> candidate(raw);
+    if ( status != SQLITE_OK || sqlite3_busy_timeout(raw, 1000) != SQLITE_OK ||
+         !prepareSchema(raw) || !execute(raw, "PRAGMA foreign_keys=ON") ||
+         !execute(raw, "PRAGMA journal_mode=WAL") )
+        return false;
+    // 备份读与写事务共享 WAL 快照；外键保持讨论和附件不脱离帖子。
+    m_db = std::move(candidate);
+    return true;
+}
+
+/// @brief 检查已上传图片的待发表清单，不消费客户端文件名、路径或外部地址。
+/// @details 每项对象类型固定，单个 ID 只能在本次清单出现一次。
+/// @note 此处不读取文件，实际草稿归属、类型、字节数和 SHA-256 由端点复核。
+/// 对象的实际内容来自服务端已经完成的上传，合法清单仍无法直接取得公开读取权限。
+/// 文件名可以由旧版上传器附带，但对存储与投影没有任何影响。
+bool GalleryStore::validCommentImages(const nlohmann::json& images)
+{
+    if ( !images.is_array() || images.size() > MAX_COMMENT_IMAGES )
+        return false;
+    std::array<std::string_view, MAX_COMMENT_IMAGES> previous{};
+    std::size_t                                      count = 0;
+    for ( const auto& image : images ) {
+        if ( !image.is_object() ) return false;
+        const auto id   = textField(image, "id");
+        const auto size = numberField(image, "size").value_or(0);
+        // 使用固定集排除重复。清单引用数有界，不为外部请求分配集合或访问文件。
+        if ( !validAssetId(id) || size == 0 ||
+             static_cast<std::uint64_t>(size) >
+                 GALLERY_COMMENT_IMAGE_MAX_BYTES ||
+             textField(image, "kind") != GALLERY_COMMENT_IMAGE_KIND ||
+             !validAssetHash(textField(image, "sha256")) ||
+             std::ranges::find(previous, id) != previous.end() )
+            return false;
+        // 借用已确认字段。数组在验证期间不会修改，不需要为四条句柄跨阶段保存副本。
+        previous[count++] = id;
+    }
+    return true;
+}
+
+/// @brief 将有限协议操作交给查询或事务入口。
+/// @param request 解析成功的外层对象，动态字段仍需按类型取值。
+/// @param user 由账户服务验证的当前身份。匿名展示不清空此身份。
+/// @param names 经过账户库校验的当前名和历史名，用于署名和归属校验。
+/// @param now 后台线程获得的 UTC 时间，与录谱的本地时间无关。
+/// @return 入库结果或不泄露真实身份的公开表示。
+Json GalleryStore::handle(const Json& request, std::int64_t user,
+                          std::span<const std::string> names, std::int64_t now)
+{
+    if ( !m_db ) return error("gallery_unavailable");
+    if ( !request.is_object() ) return error("invalid_request");
+    auto*      db     = m_db.get();
+    const auto action = textField(request, "type");
+    const auto username =
+        names.empty() ? std::string_view{} : std::string_view(names.front());
+    const Actor actor{ user, username, names };
+    // 只识别协议中规定的操作，正文允许忽略未来新增字段以便独立演进入口。
+
+    // 访客只能读取，已登录身份只用于自己的过滤和响应中的 own 标志。
+    if ( action == "gallery_list" ) return listPosts(db, request, actor);
+    if ( action == "gallery_asset_info" )
+        return readAssetInfo(db, textField(request, "assetId"));
+    const auto id = numberField(request, "id").value_or(0);
+    if ( action == "gallery_entry_revision" ) {
+        // 轮询修订只能取得变化标记，不需要读正文、编解码附件或扩展账户查询。
+        if ( id == 0 ) return error("invalid_id");
+        const auto revision = entryRevision(db, id);
+        if ( !revision ) return error(revision.error());
+        return { { "id", id }, { "revision", *revision } };
+    }
+    if ( action == "gallery_get" || action == "gallery_entries" ) {
+        if ( id == 0 ) return error("invalid_id");
+        return action == "gallery_get" ? readPost(db, id, actor)
+                                       : listEntries(db, request, id, actor);
+    }
+
+    // 认证后端冻结署名快照，不读取请求的 username、owner 或 author 字段。
+    if ( !actor.authenticated() ) return error("unauthorized");
+    if ( action == "gallery_publish" || action == "gallery_add_comment" ||
+         action == "gallery_add_annotation" ) {
+        if ( !hasContent(username) ||
+             !validText(username, MAX_AUTHOR_BYTES, false) )
+            return error("unauthorized");
+        if ( action == "gallery_publish" )
+            return publish(db, request, user, username, now);
+        if ( id == 0 ) return error("invalid_id");
+        // 评论和批注共享署名与事务模型，具体位置字段由各自的类型确定。
+        const auto kind =
+            action == "gallery_add_comment" ? "comment" : "annotation";
+        return addEntry(db, request, kind, id, user, username, now);
+    }
+    if ( action == "gallery_edit_entry" ) {
+        if ( id == 0 ) return error("invalid_id");
+        return editEntry(db, request, id, actor, now);
+    }
+    // 变更可见性只需要存储的所有者匹配。名称快照不随改名或会话更新而改写。
+    if ( action == "gallery_set_anonymous" ) {
+        if ( id == 0 ) return error("invalid_id");
+        return setAnonymous(db, request, id, actor);
+    }
+    return error("unknown_action");
+}
+
+/// @brief 读取实时匿名状态并取得公开署名，头像查询不能用旧列表跳过校验。
+/// @param post 访客当前阅读的展览。
+/// @param entry 评论及批注共用的稳定标识。
+/// @return 仅供进程内部匹配账号库的主键和名称快照。
+/// @details 按楼层主键点查并核对帖编号，不读取楼层正文或父楼层。
+/// 匿名记录和其他帖的记录外部行为一致，不通过错误码区分存在性。
+std::expected<GalleryStore::PublicEntryAuthor, std::string_view>
+GalleryStore::publicEntryAuthor(std::int64_t post, std::int64_t entry) const
+{
+    if ( !m_db ) return std::unexpected("gallery_unavailable");
+    Statement row(m_db.get(),
+                  "SELECT account_id,author FROM gallery_entry "
+                  "WHERE id=? AND post_id=? AND anonymous=0");
+    if ( !row.bind(entry, post) ) return std::unexpected("storage_error");
+    const auto status = row.step();
+    if ( status == SQLITE_DONE ) return std::unexpected("not_found");
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    // SQLite 文本视图随语句释放，账号库匹配必须使用独立的发表时署名。
+    return PublicEntryAuthor{ row.number(0), std::string(row.text(1)) };
+}
+
+/// @brief 确认存储对象已随帖子提交，可供外层下载。
+/// @param id 不依赖文件名或帐号的对象句柄。
+/// @return 查到引用为真、确定不存在为假，异常为空。
+/// @details 读取错误不能证明文件未发布，外层清理只能消费确定的假值。
+/// 该接口描述持久引用，即使原谱当前处于匿名隐藏状态也要保护。
+std::optional<bool> GalleryStore::hasAsset(std::string_view id) const
+{
+    if ( !m_db ) return std::nullopt;
+    // 非法句柄不能通过发布校验，因此确实不可能在合法清单中。
+    if ( !validAssetId(id) ) return false;
+    // 使用主键做常量响应的存在性检查，不尝试读取实际附件内容。
+    // 评论与帖子分表，已发表的图片也必须保护崩溃残留的上传日志。
+    Statement asset(
+        m_db.get(),
+        "SELECT 1 FROM gallery_asset WHERE id=?1 "
+        "UNION ALL SELECT 1 FROM gallery_comment_image WHERE id=?1");
+    if ( !asset.bind(id) ) return std::nullopt;
+    const int result = asset.step();
+    if ( result == SQLITE_ROW ) return true;
+    if ( result == SQLITE_DONE ) return false;
+    // 例如并发维护或磁盘错误，不得以查询失败推断孤儿对象。
+    return std::nullopt;
+}
+/// @brief 校验当前公开版本。旧的原谱 ID 不能绕过发表者的匿名切换。
+/// @param id 来自分片请求的不透明对象标识。
+/// @return 允许读取为真，隐藏或不存在为假，数据库错误为空。
+/// @details 评论附图属于已发表正文，是否展示作者身份不会影响其下载授权。
+std::optional<bool> GalleryStore::hasPublicAsset(std::string_view id) const
+{
+    if ( !m_db ) return std::nullopt;
+    if ( !validAssetId(id) ) return false;
+    Statement row(m_db.get(), PUBLIC_ASSET_LOOKUP_SQL.c_str());
+    if ( !row.bind(id) ) return std::nullopt;
+    // 只有确认可见后才请求文件后端；数据库失败按拒绝处理。
+    const auto status = row.step();
+    if ( status == SQLITE_ROW ) return true;
+    if ( status == SQLITE_DONE ) return false;
+    return std::nullopt;
+}
+
+}  // namespace MMM::Network::CollaborationServer

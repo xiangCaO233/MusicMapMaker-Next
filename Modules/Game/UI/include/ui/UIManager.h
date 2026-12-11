@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -31,6 +32,11 @@ namespace MMM::Event
 {
 enum class SettingsTab;
 }  // namespace MMM::Event
+
+namespace MMM::Network
+{
+struct GallerySession;
+}
 
 namespace MMM::Network::Collaboration
 {
@@ -53,6 +59,9 @@ class IEditorApplicationService;
 class IRenderableView;
 class ITextureLoader;
 class IParallelUiPreparable;
+class IMarkdownImages;
+class AnnotationImageCache;
+struct ImagePixels;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
 {
@@ -83,6 +92,27 @@ public:
     /// @brief 在已登录账号的工作区栏位内绘制头像。
     /// @warning 每帧只借用当前头像资源，不读取文件、创建纹理或发起请求。
     void drawEditorAccountAvatar(float side);
+    /// @brief 冻结谱面作者的本机已确认头像，供导出预览与成品共用。
+    /// @warning 仅在导出启动时调用，不访问文件、网络或 GPU。
+    [[nodiscard]] std::shared_ptr<const ImagePixels> creatorAvatarFor(
+        std::string_view author) const;
+    /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
+    void openGalleryWindow();
+    /// @brief 活动项目为展览会话时，展示专用侧栏页。
+    /// @warning 每帧只读活动展览的会话标识。
+    [[nodiscard]] bool isGalleryDiscussionAvailable() const;
+    /// @brief 在已打开的侧栏区域绘制展览讨论。
+    void drawGalleryDiscussion();
+    /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
+    /// @warning 只查已注册纹理视图，不发起解码或上传。
+    [[nodiscard]] AnnotationImageCache* annotationImages();
+    /// @brief 借用活动展览的共享批注附件纹理提供器。
+    /// @warning UI 可见路径，只查已注册视图，不复制所有权。
+    [[nodiscard]] const IMarkdownImages* galleryAnnotationImages();
+    /// @brief 为一次显式展览操作冻结入口与会话，未登录时可匿名读取。
+    /// @warning 仅在 UI 线程准备后台任务时调用，不在绘制循环反复复制凭据。
+    [[nodiscard]] std::optional<Network::GallerySession>
+    creatorGallerySession() const;
     /// @brief 取得不依赖视图开关的演练服务。
     Walkthrough::Service& walkthroughService();
     /// @brief 取得用于任意控件上报屏幕矩形的突出引导层。

@@ -143,6 +143,13 @@ add_library(
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityCalendar.cpp
+  # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
+  # 封面、头像和评论附件共用有界位图解码。
+  src/ui/imgui/manager/GalleryImages.cpp
+  src/ui/imgui/manager/GalleryPublishResources.cpp
+  # 资产进度快照只依赖现有传输通知，渲染不等待文件线程。
+  src/ui/imgui/manager/GalleryTransferProgress.cpp
+  src/ui/imgui/manager/GalleryView.cpp
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
@@ -163,6 +170,8 @@ add_library(
   src/ui/imgui/menu/MainMenuView.cpp
   src/ui/imgui/menu/MainMenuNavigationController.cpp
   src/ui/imgui/menu/MainMenuRegistry.cpp
+  # 本机批注附件只解码有界内嵌数据，并由 UIManager 统一接管纹理回收。
+  src/ui/imgui/markdown/AnnotationImageCache.cpp
   src/ui/imgui/markdown/MarkdownRenderer.cpp
   src/ui/imgui/markdown/MarkdownImageCache.cpp
   # 导出与项目文件共用的图片查看器。
@@ -262,6 +271,8 @@ add_library(
   src/ui/imgui/manager/BeatMapManagerView.cpp
   src/ui/imgui/manager/CollaborationLogWindow.cpp
   src/ui/imgui/manager/CollaborationRoomCoverImage.cpp
+  # 聊天附件的文件读取、图集准备与 GPU 缓存各有独立的使用阶段。
+  src/ui/imgui/manager/CollaborationChatMedia.cpp
   src/ui/imgui/manager/CollaborationView.cpp
   src/ui/imgui/manager/NewBeatmapWizard.cpp
   # 向导的资源改名只在确认后执行事务，与普通逐帧表单绘制分开维护。
@@ -502,7 +513,7 @@ mmm_add_test_executable(UI MarkdownRendererTest tests/MarkdownRendererTest.cpp
                         src/ui/imgui/markdown/MarkdownRenderer.cpp)
 target_include_directories(MarkdownRendererTest
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(MarkdownRendererTest PRIVATE 3rd_imgui)
+target_link_libraries(MarkdownRendererTest PRIVATE 3rd_imgui Graphic)
 mmm_register_test_case(NAME MarkdownRendererTest COMMAND MarkdownRendererTest)
 
 # cmake-format: off

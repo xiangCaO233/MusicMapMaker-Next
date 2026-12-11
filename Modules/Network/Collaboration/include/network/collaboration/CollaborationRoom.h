@@ -79,8 +79,10 @@ struct CollaborationChatEntry {
     ParticipantId participantId;
     /// @brief 原始发送者的 Creator 展示身份。
     std::string creator;
-    /// @brief 已通过协议校验的单行 UTF-8 正文。
+    /// @brief 已通过协议校验的单行 UTF-8 正文，纯图片消息可为空。
     std::string text;
+    /// @brief 随当前房间聊天历史一起释放的压缩图片字节。
+    ByteBuffer image;
 };
 
 /// @brief 房主按稳定身份保留的成员编辑历史摘要。
@@ -300,9 +302,11 @@ public:
     [[nodiscard]] const std::string& memberHistoryError() const;
 
     /// @brief 向当前房间发送一条聊天消息。
-    /// @param text 单行 UTF-8 正文。
+    /// @param text 单行 UTF-8 正文，附带图片时可以为空。
+    /// @param image 有界 PNG、JPEG 或 GIF 编码字节。
     /// @return 房间未连接或消息不合法时返回对应失败原因。
-    [[nodiscard]] SubmitChatMessageResult sendChatMessage(std::string text);
+    [[nodiscard]] SubmitChatMessageResult sendChatMessage(
+        std::string text, ByteBuffer image = {});
 
     /// @brief 更新等待节流发布的本地主画布视口状态。
     /// @param viewport 当前主画布的时间范围和横向偏移比例。
@@ -403,6 +407,9 @@ public:
     /// @brief 获取当前联机会话内的有界聊天记录。
     [[nodiscard]] const std::vector<CollaborationChatEntry>&
     chatMessages() const;
+
+    /// @brief 本地临时聊天历史的代次，切换房间、重新加入或关闭时失效。
+    [[nodiscard]] std::uint64_t chatGeneration() const;
     /// @brief 获取最近错误；没有错误时为空。
     [[nodiscard]] const std::string& lastError() const;
     /// @brief 获取资源同步进度快照。
@@ -523,6 +530,8 @@ private:
     std::uint64_t m_nextChatSequence = 1;
     /// @brief 当前联机会话内的有界聊天记录。
     std::vector<CollaborationChatEntry> m_chatMessages;
+    /// @brief 每次房间历史复位时递增，让媒体缓存能区分重用的聊天序号。
+    std::uint64_t m_chatGeneration = 0;
     /// @brief 尚未获准建立 P2P 连接的访客请求。
     std::vector<CollaborationPendingJoinRequest> m_pendingJoinRequests;
     /// @brief 无 Peer 时返回的空参与者表。

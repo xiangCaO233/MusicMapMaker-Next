@@ -49,9 +49,11 @@ public:
     /// @brief 启动服务。
     /// @param config 监听、容量和 ICE 配置。
     /// @param accounts 可选的独立账户服务，必须活到 stop 返回之后。
+    /// @param gallery 可选展览端点，独立处理文件与讨论请求且活到 stop 返回。
     /// @return 成功创建 WebSocketServer 时返回 true。
     [[nodiscard]] bool start(CollaborationSignalingServerConfig config,
-                             AccountEndpoint* accounts = nullptr);
+                             AccountEndpoint* accounts = nullptr,
+                             AccountEndpoint* gallery  = nullptr);
 
     /// @brief 停止服务；可重复调用。
     void stop();

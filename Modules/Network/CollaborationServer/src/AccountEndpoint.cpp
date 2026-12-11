@@ -80,14 +80,14 @@ std::int64_t nonnegative(const nlohmann::json& value)
     return value.get<std::int64_t>();
 }
 
-/// @brief 转换用户名或地址大小写，规则与 SQLite NOCASE 的 ASCII 部分一致。
-/// @param text 用户名或邮箱域名；邮箱本地部分不能通过此函数归一化。
+/// @brief 将邮箱域名的 ASCII 字母转换为小写。
+/// @param text 邮箱域名；邮箱本地部分须保持原来的拼写。
 /// @return 独立字符串，调用端可在协议对象销毁后交给持久化层。
 std::string asciiLower(std::string_view text)
 {
     std::string result(text);
     for ( auto& c : result ) {
-        // 显式限定 ASCII，使账户键不受进程区域设置或高位 UTF-8 字节影响。
+        // 显式限定 ASCII，使域名不受进程区域设置或高位 UTF-8 字节影响。
         if ( c >= 'A' && c <= 'Z' ) c = static_cast<char>(c + ('a' - 'A'));
     }
     return result;
@@ -103,8 +103,8 @@ std::size_t characters(std::string_view text)
 }
 
 /// @brief 验证可供客户端直接作为谱师署名展示的用户名。
-/// @details ASCII 仍按旧版归一化；其他文字使用已校验的 UTF-8 原样存储。
-/// @param username 经服务端 ASCII 归一化后的名字。
+/// @details 合法的 UTF-8 名称按输入原样存储，ASCII 字母保留大小写。
+/// @param username 客户端提交的原始名字。
 /// @return 单行非空且不会被 Creator 首尾裁剪再次改变时为真。
 bool validUsername(std::string_view username)
 {
@@ -477,10 +477,9 @@ private:
         const bool resetPassword =
             purpose == AccountChallengePurpose::ResetPassword;
         // 规范身份由已验证邮箱决定。找回时忽略请求中的可选用户名输入。
-        const auto username = resetPassword
-                                  ? std::string{}
-                                  : asciiLower(field(input, "username"));
-        const auto address  = field(input, "email");
+        const auto username =
+            resetPassword ? std::string_view{} : field(input, "username");
+        const auto address = field(input, "email");
         // 不合约束的标识无需查询账户，也不能消耗 SMTP 投递额度。
         if ( (!resetPassword && !validUsername(username)) ||
              !validAccountEmail(address) ) {
@@ -591,7 +590,7 @@ private:
     }
 
     /// @brief 限制登录尝试；全局额度限制后台派生负荷，名字额度限制连续猜测。
-    /// @param username 规范用户名，大小写变体共用额度。
+    /// @param username 区分大小写的用户名，每种拼写独立计入名字额度。
     /// @param now 与当前认证请求共享的 UTC 秒。
     /// @return 可以执行一次检查时，同时在有限窗口内保留该尝试。
     /// @warning 队列由唯一的账户工作线程管理，信令回调不触碰该状态。
@@ -622,7 +621,7 @@ private:
     /// @return 成功时签发新设备凭据，拒绝时返回稳定错误码。
     nlohmann::json login(const nlohmann::json& input, std::int64_t now)
     {
-        const auto username = asciiLower(field(input, "username"));
+        const auto username = field(input, "username");
         const auto password = field(input, "password");
         if ( !validUsername(username) || !validPassword(password) )
             return error("invalid_credentials");
@@ -644,14 +643,14 @@ private:
                    : error(result);
     }
 
-    /// @brief 只修改已认证账号的登录名，使用与注册相同的规范化和长度约束。
+    /// @brief 只修改已认证账号的登录名，按注册时的约束校验原始拼写。
     /// @param input 仅接受新用户名；客户端提交的身份字段不参与账号选择。
     /// @param user 由当前设备会话认证得到的账号编号。
     /// @return 成功后返回规范名及本机统计的固定名称，继续使用当前令牌。
     nlohmann::json changeUsername(const nlohmann::json& input,
                                   std::int64_t          user)
     {
-        const auto username = asciiLower(field(input, "username"));
+        const auto username = field(input, "username");
         if ( !validUsername(username) ) return error("invalid_username");
         // 身份只由会话提供，客户端的请求仅包含想使用的新名称。
         const auto result = m_store.changeUsername(user, username);

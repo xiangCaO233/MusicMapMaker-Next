@@ -1,4 +1,5 @@
 #include "ui/imgui/manager/CollaborationView.h"
+#include "CollaborationChatMedia.h"
 #include "config/EditorSettings.h"
 
 #include "config/AppConfig.h"
@@ -7,6 +8,7 @@
 #include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
 #include "event/ui/UISettingsTabEvent.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -44,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace MMM::UI
 {
@@ -657,6 +660,7 @@ CollaborationView::CollaborationView(
     : ISubView(subViewName)
     , m_room(std::move(room))
     , m_roomCoverPickerLifetime(std::make_shared<const bool>(true))
+    , m_chatImages(std::make_unique<ChatImages>())
 {
     if ( m_room ) {
         // UI 整数值以服务当前配置为真实初值。
@@ -706,12 +710,16 @@ void CollaborationView::onUpdate(LayoutContext&, UIManager* sourceManager)
     if ( touch ) ImGui::PushTextWrapPos(0);
     advancePendingHostStart();
     advancePendingGuestJoin(sourceManager);
+    // 即使聊天折叠或房间已退出，也要推进附件的释放和后台结果隔离。
+    // 判定时机早于活动分支，防止上一个房间的草稿进入新会话。
+    pollChatImages();
 
     if ( m_room->isActive() ) {
         // 活动房间先绘制可改变连接状态的主区。
         drawActiveRoom(sourceManager);
         // drawActiveRoom 可能处理断开按钮，因此聊天前复查。
         if ( m_room->isActive() ) drawChatSection();
+        renderChatImagePicker();
         drawLogSection(sourceManager);
         // 活动房间路径也恢复正文换行栈，不能泄漏到其他管理器窗口。
         if ( touch ) ImGui::PopTextWrapPos();
@@ -740,17 +748,22 @@ ImVec2 CollaborationView::getMinContentSize(float dpiScale) const
     return ImVec2(std::ceil(340.0f * scale), std::ceil(420.0f * scale));
 }
 
-/// @brief 查询房卡纹理是否有待上传或待删除工作。
+/// @brief 查询房卡及聊天纹理是否有待上传或待删除工作。
 /// @return 任一队列非空时返回 true。
 ///
 /// 只读取 UI 线程维护的内存容器，不执行 Base64 解码或 GPU 操作。
 bool CollaborationView::needsTextureReload() const
 {
     return !m_pendingRoomCoverTextures.empty() ||
-           !m_roomCoverTextureRemovals.empty();
+           !m_roomCoverTextureRemovals.empty() ||
+           m_chatImages->m_resetTextures ||
+           m_chatImages->m_pendingPixels.has_value() ||
+           (!m_chatImages->m_textures.empty() &&
+            m_chatImages->m_textures.begin()->first <
+                m_chatImages->m_firstSequence);
 }
 
-/// @brief 在渲染资源阶段应用房卡纹理删除并上传新图片。
+/// @brief 在渲染资源阶段上传聊天和房卡图片，并回收被标记的旧纹理。
 /// @param physicalDevice Vulkan 物理设备。
 /// @param logicalDevice Vulkan 逻辑设备。
 /// @param commandPool 纹理上传命令池。
@@ -770,6 +783,7 @@ void CollaborationView::reloadTextures(vk::PhysicalDevice& physicalDevice,
                                        vk::CommandPool&    commandPool,
                                        vk::Queue&          queue)
 {
+    reloadChatImages(physicalDevice, logicalDevice, commandPool, queue);
     // 删除请求同时清除成功缓存与失败节流状态。
     for ( const auto& key : m_roomCoverTextureRemovals ) {
         m_roomCoverTextures.erase(key);
@@ -891,8 +905,8 @@ void CollaborationView::openRoomCoverFilePicker()
     dialogConfig.path              = defaultPath;
     dialogConfig.countSelectionMax = 1;
     dialogConfig.flags             = ImGuiFileDialogFlags_Modal |
-                         ImGuiFileDialogFlags_HideColumnType |
-                         ImGuiFileDialogFlags_ReadOnlyFileNameField;
+                                     ImGuiFileDialogFlags_HideColumnType |
+                                     ImGuiFileDialogFlags_ReadOnlyFileNameField;
     // 只在从关闭变为打开时播放音效，重复请求不重复反馈。
     const bool wasOpen =
         ImGuiFileDialog::Instance()->IsOpened(ROOM_COVER_FILE_DIALOG_ID);
@@ -2200,6 +2214,7 @@ void CollaborationView::drawChatSection()
         return;
     }
 
+    auto& chat = *m_chatImages;
     // 时间显示偏好只影响本地历史，切换后已有消息立即按所选方式重绘。
     // 下拉框紧贴标题，保持聊天内容和输入区的固定布局。
     auto& settings = Config::AppConfig::instance().getEditorSettings();
@@ -2223,6 +2238,8 @@ void CollaborationView::drawChatSection()
     }
 
     // 消息快照由房间服务拥有，历史区固定八行便于侧栏滚动。
+    // 附件区域先预留宽高，再交给缓存按可见性异步展开。
+    // 绘制正文只读取字符串和字形图集，文件路径不参与聊天历史展示。
     const auto& messages      = m_room->chatMessages();
     const float historyHeight = ImGui::GetTextLineHeightWithSpacing() * 8.0F;
     if ( ImGui::BeginChild("CollaborationChatHistory",
@@ -2260,8 +2277,15 @@ void CollaborationView::drawChatSection()
                     ImGui::GetStyleColorVec4(ImGuiCol_TextSelectedBg),
                     "%s:",
                     message.creator.c_str());
-                ImGui::SameLine();
-                ImGui::TextWrapped("%s", message.text.c_str());
+                if ( !message.text.empty() ) {
+                    // 表情以系统字形或可读回退文字显示，保留原消息的 UTF-8。
+                    ImGui::SameLine();
+                    Graphic::drawEmojiText(message.text);
+                }
+                // 纯图片也保留作者和时间，并从下一行开始预览以腾出整列宽度。
+                // 图集缺少时仅绘制相同大小的占位；文本和作者不随任务闪动。
+                if ( !message.image.empty() )
+                    drawChatImage(message.sequence, message.image);
                 ImGui::PopID();
             }
             if ( messages.back().sequence != m_lastRenderedChatSequence ) {
@@ -2273,16 +2297,25 @@ void CollaborationView::drawChatSection()
     }
     ImGui::EndChild();
 
-    // 发送按钮按本地化文本测量，输入框吸收剩余宽度。
+    // 按钮宽度包含本地化标签和统一内边距，输入框只占剩余空间。
+    const auto  sendLabel  = TR("ui.collaboration.chat.send");
+    const auto  imageLabel = TR("ui.collaboration.chat.image_select");
+    const auto& style      = ImGui::GetStyle();
     const float sendButtonWidth =
-        ImGui::CalcTextSize(TR("ui.collaboration.chat.send").data()).x +
-        ImGui::GetStyle().FramePadding.x * 2.0F;
+        ImGui::CalcTextSize(sendLabel.data()).x + style.FramePadding.x * 2.0F;
+    const float imageButtonWidth =
+        ImGui::CalcTextSize(imageLabel.data()).x + style.FramePadding.x * 2.0F;
+    // 下限保证极窄的侧栏依旧保有可操作的 ImGui 输入控件，
+    // 使用相同边距计算后，附图和发送也不会引入额外的空白列。
     const float inputWidth =
         std::max(1.0F,
                  ImGui::GetContentRegionAvail().x - sendButtonWidth -
-                     ImGui::GetStyle().ItemSpacing.x);
+                     imageButtonWidth - style.ItemSpacing.x * 2.0F);
     // 未分配本地 PeerId 时房间尚不能发送消息。
     const bool canSend = m_room->localPeerId() != 0;
+    // 预检期间保留输入文本，只限制重复选择和发送，避免附件尚未准备好
+    // 时把单纯文字提前发出。下方提交仍要复查本帧按钮带来的新状态。
+    const bool preparingImage = chat.m_pickerPending || chat.m_draftJob.valid();
     ImGui::BeginDisabled(!canSend);
     ImGui::SetNextItemWidth(inputWidth);
     // 发送发生在输入框绘制后，因此延迟到下一帧请求焦点。
@@ -2290,27 +2323,61 @@ void CollaborationView::drawChatSection()
         ImGui::SetKeyboardFocusHere();
         m_shouldFocusChatInput = false;
     }
+    // 单行包装器保留 IME 或粘贴带来的 Unicode 标量，保留 Enter 提交语义。
+    // 原始 UTF-8 交给协议校验，按长度分配时不会转成 16 位字形索引。
     const bool enterPressed =
-        ImGui::InputTextWithHint("##CollaborationChatInput",
-                                 TR("ui.collaboration.chat.hint").data(),
-                                 m_chatInput.data(),
-                                 m_chatInput.size(),
-                                 ImGuiInputTextFlags_EnterReturnsTrue);
+        Graphic::emojiInputTextWithHint("##CollaborationChatInput",
+                                        TR("ui.collaboration.chat.hint").data(),
+                                        m_chatInput.data(),
+                                        m_chatInput.size(),
+                                        ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    const bool buttonPressed = FeedbackButton(
-        TR("ui.collaboration.chat.send").data(), ImVec2(sendButtonWidth, 0.0F));
+    ImGui::BeginDisabled(preparingImage);
+    if ( FeedbackButton(imageLabel.data(), ImVec2(imageButtonWidth, 0.0F)) )
+        openChatImagePicker();
+    ImGui::SameLine();
+    const bool buttonPressed =
+        FeedbackButton(sendLabel.data(), ImVec2(sendButtonWidth, 0.0F));
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
 
-    if ( canSend && (enterPressed || buttonPressed) ) {
+    // 文件确认结果独立于消息输入：取消草稿或解码失败不清空已有正文。
+    if ( !chat.m_draftImage.empty() ) {
+        // 草稿名称只显示在本机，网络只传校验后的图片字节。
+        ImGui::PushID("CollaborationChatImageDraft");
+        if ( FeedbackSmallButton(ICON_MMM_CLOSE) ) {
+            chat.m_draftImage.clear();
+            chat.m_draftName.clear();
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(chat.m_draftName.c_str());
+        ImGui::PopID();
+    }
+    if ( chat.m_draftJob.valid() )
+        ImGui::TextDisabled("%s",
+                            TR("ui.collaboration.chat.image_loading").data());
+    if ( chat.m_draftFailed )
+        ImGui::TextDisabled("%s",
+                            TR("ui.collaboration.chat.image_invalid").data());
+
+    if ( canSend && !chat.m_pickerPending && !chat.m_draftJob.valid() &&
+         (enterPressed || buttonPressed) ) {
         // 无论发送是否被拒绝，都让用户可以连续输入或修正后重试。
         m_shouldFocusChatInput = true;
         // 房间服务负责验证空白、长度和连接状态。
-        const auto result = m_room->sendChatMessage(m_chatInput.data());
+        // 这里按值交给 Peer；如果可靠通道拒绝，原始压缩字节仍供重试。
+        // 发送成功和否由房间的网络确认结果决定，与预览纹理是否就绪无关。
+        const auto result =
+            m_room->sendChatMessage(m_chatInput.data(), chat.m_draftImage);
         m_chatSendFailed =
             result != Network::Collaboration::SubmitChatMessageResult::Accepted;
         if ( !m_chatSendFailed ) {
             // 只有服务接受后才清空输入，拒绝时保留用户文本。
             m_chatInput.fill('\0');
+            // 只有文本和所选附件同时被接受后才解除草稿，失败可以原样重试。
+            chat.m_draftImage.clear();
+            chat.m_draftName.clear();
+            chat.m_draftFailed = false;
         }
     }
     if ( m_chatSendFailed ) {

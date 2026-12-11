@@ -1,0 +1,60 @@
+#include "network/GalleryClient.h"
+
+#include <nlohmann/json.hpp>
+
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+/// @brief 用真实客户端传输展览资源，供隔离服务集成测试调用。
+/// @details 测试令牌从 stdin 读入，输出只保留待发表的资源编号或错误。
+/// 路径以完整命令行参数传入，不调用 shell，不接触生产配置。
+int main(int argc, char** argv)
+{
+    if ( argc != 5 ) return 2;
+    // 端口零只在服务启动前可用，探针需要实际的回环监听端口。
+    // 使用 from_chars 避免区域设置和非法数值尾缀影响参数解析。
+    const std::string_view portText = argv[1];
+    std::uint16_t          port     = 0;
+    const auto             result   = std::from_chars(
+        portText.data(), portText.data() + portText.size(), port);
+    if ( result.ec != std::errc{} || result.ptr != portText.end() || port == 0 )
+        return 2;
+
+    // 只允许回环；从 stdin 接收的凭据不会出现在测试失败的命令行。
+    std::string token;
+    // 访客下载传空字符串，复用真实传输但不创建新的账户会话。
+    std::getline(std::cin, token);
+    const MMM::Network::GallerySession session{
+        "127.0.0.1", port, false, token
+    };
+    // 单个子进程只发送一种事务，失败可由脚本定位到上传或下载。
+    const auto operation = std::string_view(argv[2]);
+    // 资源名由客户端从待上传路径提取，覆盖 UTF-8 文件名。
+    const auto path = std::filesystem::path(argv[3]);
+    // 上传最后一个参数是资源类别，下载则是已发布的对象键。
+    // 下载输入使用真实数据库发表的引用，不通过替身绕过确认协议。
+    nlohmann::json reply;
+    // 上传结束后保留返回对象，从脚本发表到 SQLite 后才检查下载。
+    if ( operation == "upload" )
+        reply = MMM::Network::uploadGalleryAsset(session, path, argv[4]);
+    else if ( operation == "download" )
+        reply = MMM::Network::downloadGalleryAsset(session, argv[4], path);
+    // 除两种已知传输方向外拒绝其他参数，防止脚本误执行空操作。
+    else
+        return 2;
+    // 结果 JSON 由夹具验证。这里不输出任何凭据或文件数据。
+    // 夹具同时校验进程退出码和磁盘字节，连接成功不代表传输成功。
+    // 将单个 JSON 值写给夹具，stdout 上不混入服务日志或文件数据。
+    const auto serialized = reply.dump();
+    // 短写意味着管道失效，退出码必须与普通业务错误区分。
+    if ( std::fwrite(serialized.data(), 1, serialized.size(), stdout) !=
+         serialized.size() )
+        return 2;
+    return reply.contains("error") ? 1 : 0;
+}

@@ -18,13 +18,14 @@ extern "C" {
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace MMM::Network::CollaborationServer
 {
 namespace
 {
 /// @brief 应用当前模式。每分钟使用 60 位整数容纳该分钟内的有效秒。
-/// @details 账户表保存长期身份，用户名和邮箱查重依赖 SQLite NOCASE。
+/// @details 初始布局保存开库所需的表，后续迁移统一应用当前用户名比较规则。
 /// 账户仅在邮件验证成功时建立，未完成申请不占用用户名。
 /// 活动表用自然键范围查询一周，里程碑独立聚合以避免扫描全部历史。
 /// 邮件额度和短期挑战按服务时钟管理，退出后不丢失限流状态。
@@ -134,6 +135,47 @@ CREATE TABLE account_username_history (
 );
 CREATE INDEX account_username_history_owner ON account_username_history(account_id,id);
 PRAGMA user_version=6;
+)sql";
+
+/// @brief 当前用户名和历史用户名均按 UTF-8 字节区分大小写。
+/// @details
+/// 保留账号和历史记录主键。会话、活动、里程碑及展览仍按原账号编号关联，
+/// 历史记录顺序继续决定客户端统计队列的固定名称。
+/// 保留已存储名称的字节。旧版已转换成小写的名字须由用户重新改名。
+/// 当前和历史名称须使用同一比较规则，以便注册和改名判定相同的占用范围。
+/// 曾用名原本按记录编号确定先后，插入新表时必须保留该编号。
+/// 保留的匹配范围也包括离线端使用的首个用户名，防止旧批次归给同拼写的新账号。
+/// 邮箱继续沿用原来的唯一性规则，因为它仍是验证码和找回密码的身份凭据。
+/// 旧账号表保留原名直至被替换，避免让 SQLite 把其他表的外键改写为临时表名。
+/// 待兑换验证码本来就按字节保存用户名，无需重写其匹配值或到期时间。
+/// @pre 调用方在事务前关闭外键以防删除旧账号表触发级联，并在提交前检查外键。
+constexpr auto MIGRATE_CASE_SENSITIVE_USERNAMES = R"sql(
+CREATE TABLE account_v7 (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL COLLATE BINARY UNIQUE,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL DEFAULT '',
+    avatar_base64 TEXT NOT NULL DEFAULT '',
+    avatar_placement INTEGER NOT NULL DEFAULT 0 CHECK(avatar_placement BETWEEN 0 AND 4),
+    avatar_circular INTEGER NOT NULL DEFAULT 0 CHECK(avatar_circular IN (0, 1))
+);
+INSERT INTO account_v7 (id,username,email,password_hash,avatar_base64,avatar_placement,avatar_circular)
+SELECT id,username,email,password_hash,avatar_base64,avatar_placement,avatar_circular FROM account;
+DROP TABLE account;
+ALTER TABLE account_v7 RENAME TO account;
+
+CREATE TABLE account_username_history_v7 (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    owner_email TEXT NOT NULL,
+    username TEXT NOT NULL COLLATE BINARY UNIQUE
+);
+INSERT INTO account_username_history_v7 (id,account_id,owner_email,username)
+SELECT id,account_id,owner_email,username FROM account_username_history;
+DROP TABLE account_username_history;
+ALTER TABLE account_username_history_v7 RENAME TO account_username_history;
+CREATE INDEX account_username_history_owner ON account_username_history(account_id,id);
+PRAGMA user_version=7;
 )sql";
 
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
@@ -423,6 +465,42 @@ bool backfillLifetime(sqlite3* db)
     return status == SQLITE_DONE && publish();
 }
 
+/// @brief 在一个事务内把空库或旧版本升级到当前账户模式。
+/// @param db 启动阶段由当前线程独占操作的 SQLite 连接。
+/// @param version 当前持久化模式版本，零表示尚未初始化。
+/// @pre 连接已暂时关闭外键，调用方须在本函数返回后恢复外键检查。
+/// @return 所有迁移、外键校验和提交成功时返回真。
+bool migrateSchema(sqlite3* db, int version)
+{
+    Transaction txn(db);
+    if ( !txn ) return false;
+    // 基础布局相当于 v5，空库从这一布局继续，旧库按原版本逐项补齐。
+    if ( version == 0 ) {
+        if ( !execute(db, SCHEMA) ) return false;
+        version = 5;
+    }
+    // 保留旧账户一次邮件升级的能力，已签发的旧验证码继续使用缺省用途。
+    if ( version == 1 && !execute(db, MIGRATE_PASSWORDS_AND_AVATARS) )
+        return false;
+    if ( version <= 2 && !execute(db, MIGRATE_PASSWORD_RESET) ) return false;
+    // 仅尚未维护总量的旧库需要扫描历史分钟桶，v6 升级沿用已经聚合的总量。
+    if ( version <= 3 &&
+         (!execute(db, MIGRATE_LIFETIME_ACTIVITY) || !backfillLifetime(db)) )
+        return false;
+    if ( version <= 4 && !execute(db, MIGRATE_AVATAR_DISPLAY) ) return false;
+    // v6 可能已有曾用名，复制后客户端才可继续用原归属同步未提交的统计。
+    if ( version <= 5 && !execute(db, MIGRATE_USERNAME_HISTORY) ) return false;
+    if ( !execute(db, MIGRATE_CASE_SENSITIVE_USERNAMES) ) return false;
+    {
+        // 有结果行意味着重建后存在失去所属账号的记录，提交前完整回滚。
+        // 同时复核没有参与重建的设备会话和活动表仍引用到原账号编号。
+        Statement foreignKeys(db, "PRAGMA foreign_key_check");
+        if ( !foreignKeys.bind() || foreignKeys.step() != SQLITE_DONE )
+            return false;
+    }
+    return txn.commit();
+}
+
 }  // namespace
 
 /// @brief 由连接的 RAII 所有者调用，释放在线数据库句柄。
@@ -470,35 +548,19 @@ bool ActivityStore::open(const char* path)
         if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
         version = static_cast<int>(schema.number(0));
     }
-    // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
-    // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
-    if ( version == 6 ) return true;
-    if ( version < 0 || version > 6 ) return false;
-    Transaction txn(db);
-    if ( !txn ) return false;
-    // 从版本一依次加列，但必须统一提交，备份恢复不会暴露中间版本。
-    if ( version == 0 )
-        return execute(db, SCHEMA) && execute(db, MIGRATE_USERNAME_HISTORY) &&
-               txn.commit();
-    if ( version == 1 && !execute(db, MIGRATE_PASSWORDS_AND_AVATARS) )
-        return false;
-    if ( version <= 2 && !execute(db, MIGRATE_PASSWORD_RESET) ) return false;
-    // 历史分钟聚合只在迁移做一次，以后同一事务增量维护总量。
-    // 新列从既有分钟桶聚合，不依赖旧客户端是否上传过缓存合计。
-    // 版本标记和回填事务一并提交，恢复时不存在部分账号漏计的中间状态。
-    if ( version <= 3 &&
-         (!execute(db, MIGRATE_LIFETIME_ACTIVITY) || !backfillLifetime(db)) )
-        return false;
-    // v4 已维护历史总量，只附加账号外观。重算总量会扩大启动时的 SQLite 写事务。
-    // 新字段使用隐藏和矩形确保已存在账户的首次升级不意外改变工作区布局。
-    if ( version <= 4 && !execute(db, MIGRATE_AVATAR_DISPLAY) ) return false;
-    // v5 已经具备头像和活动字段，直接附加历史名字表即可。
-    // 两个路径都在写事务内更新 schema，避免异常退出后半升级。
-    return execute(db, MIGRATE_USERNAME_HISTORY) && txn.commit();
+    if ( version == 7 ) return true;
+    if ( version < 0 || version > 7 ) return false;
+    // DROP 旧账号表期间保留所有被引用的编号，避免 SQLite 执行级联删除。
+    // 外键开关须在事务外设置，迁移返回后事务已经提交或回滚。
+    // 只有迁移完成且恢复正常外键约束后，服务才对外接受账户操作。
+    if ( !execute(db, "PRAGMA foreign_keys=OFF") ) return false;
+    const bool migrated           = migrateSchema(db, version);
+    const bool foreignKeysEnabled = execute(db, "PRAGMA foreign_keys=ON");
+    return migrated && foreignKeysEnabled;
 }
 
 /// @brief 为注册、旧登录或密码重置预扣邮件额度并保存合格挑战。
-/// @param username 协议层已规范化的用户名。
+/// @param username 协议层已校验、保留原始拼写的用户名。
 /// @param email 域名已规范化、本地部分保持原始大小写的投递地址。
 /// @param purpose 由协议入口指定用途，决定查询身份及后续认证权限。
 /// @param passwordRequired 注册、密码重置或旧账户显式设密时必须提交密码。
@@ -553,7 +615,7 @@ std::string_view ActivityStore::beginChallenge(
             if ( state == SQLITE_ROW ) return "account_unavailable";
             if ( state != SQLITE_DONE ) return "storage_error";
         }
-        // 查重大小写不敏感；派发给已验证邮箱时须精确匹配本地部分。
+        // 旧版邮箱登录须精确匹配用户名和已验证邮箱的本地部分。
         // 这也阻止输入有效用户名配其他邮箱来取得账户会话。
         // 有密码账户不发旧版邮箱登录码，避免登录方式降级。
         if ( !signup &&
@@ -798,6 +860,33 @@ std::string ActivityStore::accountName(std::int64_t user) const
     return std::string(row.string(0));
 }
 
+/// @brief 在同一查询快照内取得当前名和历史名，仅用于已验证的展览请求。
+/// @param user 已完成会话认证的账户编号，访客不存在对应记录。
+/// @return 规范名放在首位，调用者可直接用它作为新发布内容的署名。
+std::vector<std::string> ActivityStore::accountNames(std::int64_t user) const
+{
+    // 未登录的展览请求直接使用公开视图，无需读取账号库。
+    if ( user <= 0 ) return {};
+    // 编号可能由人工删除后复用。旧名称还必须属于同一个已验证邮箱。
+    // 当前账号没有历史行时，首条查询仍提供写入新发布内容所需的名称。
+    // SQL 的排序把当前名放在首位，并保持多个曾用名的持久插入顺序。
+    Statement row(
+        m_db.get(),
+        "SELECT username,0 FROM account WHERE id=? UNION ALL "
+        "SELECT h.username,h.id FROM account_username_history h "
+        "JOIN account a ON a.id=h.account_id AND a.email=h.owner_email "
+        "WHERE h.account_id=? ORDER BY 2");
+    if ( !row.bind(user, user) ) return {};
+    std::vector<std::string> names;
+    int                      status = SQLITE_OK;
+    while ( (status = row.step()) == SQLITE_ROW )
+        names.emplace_back(row.string(0));
+    // 读取中途失败不能把部分结果当作完整的已认证身份。
+    // 空结果无法通过展览作者权限校验，公开列表仍可按访客格式返回。
+    if ( status != SQLITE_DONE ) return {};
+    return names;
+}
+
 /// @brief 返回首次改名前的规范名，用于兼容以旧用户名分区的离线数据。
 /// @param username 服务端刚确认的当前名，调用方只能在认证成功后使用。
 /// @return 查询不到账号时为空；从未改名时返回当前名字。
@@ -820,7 +909,7 @@ std::string ActivityStore::activityName(std::string_view username) const
 /// @brief 一次事务内验证新名的所有权、保留旧名并切换登录名。
 /// @details 仅改账号表的名称字段，按账号编号关联的令牌和创作统计继续有效。
 /// @param user 由已认证的令牌解析的账号编号。
-/// @param username 按注册协议规范化并预检的新名称。
+/// @param username 按注册协议预检、保留原始拼写的新名称。
 /// @return 成功时为空，其他账户占用当前名或旧名时返回冲突。
 std::string_view ActivityStore::changeUsername(std::int64_t     user,
                                                std::string_view username)
@@ -988,6 +1077,27 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
                            { static_cast<int>(row.number(3)),
                              row.number(4) != 0 },
                            std::move(stableName) };
+}
+
+/// @brief 通过已校验公开状态的展览用户查询头像正文。
+/// @param user 展览记录中的账户主键。
+/// @param username 该实名记录发表时冻结的规范名称。
+/// @return 找到的头像文本，无头像时为空文本；无法关联到当前账号时为空值。
+/// @details
+/// 不读取邮箱、会话或工作区外观。调用方每次公开传输时须复核楼层匿名状态。
+std::optional<std::string> ActivityStore::avatarForPublishedAuthor(
+    std::int64_t user, std::string_view username) const
+{
+    // 逐字节核对发布时的署名；旧名命中后仍返回当前头像，历史表不存图像。
+    Statement row(m_db.get(),
+                  "SELECT avatar_base64 FROM account a WHERE id=? AND "
+                  "(a.username=? COLLATE BINARY OR EXISTS "
+                  "(SELECT 1 FROM account_username_history h WHERE "
+                  "h.account_id=a.id AND h.owner_email=a.email AND "
+                  "h.username=? COLLATE BINARY))");
+    if ( !row.bind(user, username, username) || row.step() != SQLITE_ROW )
+        return std::nullopt;
+    return std::string(row.string(0));
 }
 
 /// @brief 更新会话对应账户的头像文本，在单语句中完成替换。

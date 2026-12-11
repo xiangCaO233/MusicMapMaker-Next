@@ -15,6 +15,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "imgui.h"
 #include "log/colorful-log.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/TimeFormatUtils.h"
@@ -56,6 +57,15 @@ const char* annotationTargetLabelKey(
     case ::MMM::BeatmapAnnotationTargetKind::TIMESTAMP:
     default: return "ui.annotation.target.timestamp";
     }
+}
+
+/// @brief 匿名展览批注与没有记录作者的旧谱面批注使用各自的提示。
+/// @warning 绘制时仅借用已发布正文和翻译；不会根据账号名推断归属。
+const char* annotationAuthor(const AnnotationTableRow& row)
+{
+    if ( !row.author.empty() ) return row.author.c_str();
+    return row.galleryEntryId > 0 ? TR("ui.annotation.table.anonymous").data()
+                                  : TR("ui.annotation.unknown_author").data();
 }
 
 /// @brief 将界面序号转换为导出格式，避免未知序号进入写文件逻辑。
@@ -110,6 +120,7 @@ AnnotationExportLabels makeExportLabels()
         .targetHeader    = TR("ui.annotation.export.target").toString(),
         .authorHeader    = TR("ui.annotation.export.author").toString(),
         .contentHeader   = TR("ui.annotation.table.content").toString(),
+        .anonymousAuthor = TR("ui.annotation.table.anonymous").toString(),
     };
 }
 }  // namespace
@@ -482,6 +493,24 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
             // Pending 时保留窗口结构并显示同步状态，不把旧缓存冒充最新数据。
             ImGui::TextDisabled("%s", TR("ui.annotation.table.syncing").data());
         } else {
+            if ( m_data.gallery() ) {
+                // 筛选是展览阅览偏好，与谱面渲染和服务端存储完全独立。
+                // 普通谱面的自填作者不是账号归属，因此不提供此筛选。
+                auto ownOnly = m_data.ownOnly();
+                if ( UI::FeedbackCheckbox(
+                         TR("ui.annotation.table.own_only").data(),
+                         &ownOnly) ) {
+                    // 保存稳定 ID 再交换显示行。仍然匹配的当前项保持选中；
+                    // 若所选项被筛掉，则按表格惯例回到第一条可见批注。
+                    const auto& previous = m_data.rows();
+                    const auto  selectedId =
+                        m_selectedRow && *m_selectedRow < previous.size()
+                            ? previous[*m_selectedRow].id
+                            : std::string{};
+                    m_data.setOwnOnly(ownOnly);
+                    restoreSelection(selectedId);
+                }
+            }
             const auto& rows = m_data.rows();
             // 汇总文字与操作提示放在滚动表格外，滚动大量行时仍保持可见。
             ImGui::Text(
@@ -536,7 +565,8 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
 
             // 详情区占可用高度的固定比例，并限制上下界；表格获得剩余空间，
             // 从而在矮窗口中仍保留至少一段可滚动的行区域。
-            if ( !m_presentation->render(m_data, m_selectedRow) ) {
+            if ( !m_presentation->render(
+                     m_data, m_selectedRow, sourceManager) ) {
                 const float availableHeight = ImGui::GetContentRegionAvail().y;
                 const float detailHeight =
                     // 比例用于适配常规窗口，上下界分别保障详情可读性与表格容量。
@@ -748,11 +778,7 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                             // 空作者使用翻译后的占位文本，不把空字符串渲染成空格。
                             ImGui::TableSetColumnIndex(5);
                             ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted(
-                                // 占位键由翻译系统提供，避免在代码内固化界面语言。
-                                row.author.empty()
-                                    ? TR("ui.annotation.unknown_author").data()
-                                    : row.author.c_str());
+                            ImGui::TextUnformatted(annotationAuthor(row));
 
                             // 表格只显示 Markdown
                             // 首行作为摘要，完整正文留给详情区；
@@ -772,13 +798,22 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
 
                             // 操作列按当前单元格剩余宽度均分，窄窗口下仍保证正尺寸。
                             ImGui::TableSetColumnIndex(7);
+                            const bool canEditRemote =
+                                m_data.canEditGalleryAnnotation(row);
+                            // 外部展览只向本人开放远端编辑。其余楼层只有跳转，
+                            // 保证发布到只读展览的数据不会误送普通删除命令。
+                            const bool hasSecondAction =
+                                !m_data.gallery() || canEditRemote;
                             const float rowActionWidth =
                                 // 列被用户压缩到极窄时以 1 像素兜底，避免向
                                 // ImGui 传入负宽度后按钮反向占满可用区域。
-                                std::max(1.0F,
-                                         (ImGui::GetContentRegionAvail().x -
-                                          ImGui::GetStyle().ItemSpacing.x) /
-                                             2.0F);
+                                std::max(
+                                    1.0F,
+                                    hasSecondAction
+                                        ? (ImGui::GetContentRegionAvail().x -
+                                           ImGui::GetStyle().ItemSpacing.x) /
+                                              2.0F
+                                        : ImGui::GetContentRegionAvail().x);
                             const std::string jumpLabel =
                                 // ## 后缀只参与 ImGui ID，不会显示给用户。
                                 fmt::format(
@@ -791,7 +826,23 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                                             ImGui::GetFrameHeight())) ) {
                                 seekToRow();
                             }
+                            if ( !hasSecondAction ) continue;
                             ImGui::SameLine();
+                            if ( canEditRemote ) {
+                                // 远端编辑入口借用当前可见行，不把远端 ID
+                                // 当成本机批注键。
+                                // 打开共用弹窗之后由网络会话验证实际写入权限。
+                                const auto editLabel =
+                                    fmt::format("{}##GalleryAnnotationEdit_{}",
+                                                TR("ui.annotation.edit").view(),
+                                                index);
+                                if ( UI::FeedbackButton(
+                                         editLabel.c_str(),
+                                         { rowActionWidth,
+                                           ImGui::GetFrameHeight() }) )
+                                    m_data.editGalleryAnnotation(row);
+                                continue;
+                            }
                             // 控件 ID
                             // 包含行号，使相同的翻译标签在每行仍保持唯一。
                             const std::string deleteLabel =
@@ -824,8 +875,11 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
 
                 if ( rows.empty() ) {
                     // 空状态位于表格之后，保留列标题以帮助用户理解窗口用途。
-                    ImGui::TextDisabled("%s",
-                                        TR("ui.annotation.table.empty").data());
+                    ImGui::TextDisabled(
+                        "%s",
+                        m_data.ownOnly()
+                            ? TR("ui.annotation.table.own_empty").data()
+                            : TR("ui.annotation.table.empty").data());
                 } else if ( m_selectedRow && *m_selectedRow < rows.size() ) {
                     // 重新检查边界以防关闭或异步刷新后的过期选择进入详情绘制。
                     const auto& selected = rows[*m_selectedRow];
@@ -845,11 +899,7 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                                 timeText.c_str());
                     // 作者与时间放在同一视觉行，点号只承担元数据分隔作用。
                     ImGui::SameLine();
-                    ImGui::TextDisabled(
-                        "· %s",
-                        selected.author.empty()
-                            ? TR("ui.annotation.unknown_author").data()
-                            : selected.author.c_str());
+                    ImGui::TextDisabled("· %s", annotationAuthor(selected));
                     // 目标状态另起一行，避免作者较长时挤掉目标与轨道提示。
                     ImGui::Text(
                         "%s: %s",
@@ -874,7 +924,14 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                     ImGui::Separator();
                     // 分隔线明确区分结构化元数据与用户编写的自由格式正文。
                     // 正文保留完整 Markdown 语义，包括链接、图片和换行。
-                    UI::renderMarkdown(selected.content);
+                    // 远端正文是来自其他用户的纯文本；只有本地批注沿用可交互
+                    // Markdown。
+                    const auto options = UI::annotationMarkdownOptions(
+                        sourceManager,
+                        selected.content,
+                        { .interactiveLinks = !m_data.gallery() });
+                    UI::renderMarkdown(
+                        beatmapAnnotationMarkdown(selected.content), options);
                     // MarkdownRenderer 在当前 Child
                     // 的裁剪矩形内输出，滚动状态由 Child
                     // 自己保存，不会改变上方表格的滚动位置。

@@ -12,6 +12,7 @@
 #include "event/core/EventBus.h"
 #include "event/input/translators/ImGuiTranslator.h"
 #include "event/input/translators/UniversalCodepoint.h"
+#include "event/project/GalleryCanvasAnnotationRequestedEvent.h"
 #include "event/project/ProjectEvents.h"
 #include "event/ui/GLFWNativeEvent.h"
 #include "event/ui/UISettingsTabEvent.h"
@@ -26,6 +27,7 @@
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
 #include "mmm/project/Project.h"
+#include "network/GalleryClient.h"
 #include "network/collaboration/CollaborationRoom.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/IAuxiliaryWindowView.h"
@@ -44,8 +46,10 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
 #include "ui/imgui/manager/SettingsView.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
@@ -205,6 +209,8 @@ struct UIManager::Impl {
 
     /// @brief 原生窗口焦点状态事件订阅 ID。
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
+    /// @brief 画布选点打开当前展览侧栏表单的订阅。
+    Event::SubscriptionID m_galleryAnnotationSubId{ 0 };
 };
 
 
@@ -235,6 +241,8 @@ constexpr const char* PROJECT_AUDIO_TOOL_VIEW_NAME = "ProjectAudioTool";
 ///
 /// 设置属于应用级视图，不随项目工作区动态清理。
 constexpr const char* SETTINGS_VIEW_NAME = "SettingsWindow";
+/// @brief 展览馆的视图注册键，标题随语言变化但键保持不变。
+constexpr const char* GALLERY_VIEW_NAME = "Gallery";
 
 /// @brief 独立批注表窗口的稳定 UIManager 视图名。
 ///
@@ -598,6 +606,8 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     CLayWrapperCore::instance().setupClayTextMeasurement();
     // 工具插件视图随应用生存；脚本扫描只在构造和显式重载时发生。
     registerView("ToolPluginView", std::make_unique<ToolPluginView>());
+    // 批注内容与任意已打开谱面关联，缓存随 UI 一起创建并在 GPU 停止后回收。
+    registerView("AnnotationImages", std::make_unique<AnnotationImageCache>());
 
     // 保存所有订阅 ID，析构时逐项精确注销。
     auto& eventBus = Event::EventBus::instance();
@@ -687,6 +697,19 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
                 m_impl->m_workspace.m_pendingProjectLifecycleUpdates.enqueue(
                     std::move(update));
             });
+    // 画布或批注表只请求展览的独立编辑弹窗，不改变用户正在看的侧栏。
+    // 批注仍由远端保存；项目切换后丢弃旧画布或表格发来的迟到事件。
+    m_impl->m_galleryAnnotationSubId =
+        eventBus.subscribe<Event::GalleryCanvasAnnotationRequestedEvent>(
+            [this](const Event::GalleryCanvasAnnotationRequestedEvent& event) {
+                if ( event.m_postId == 0 ||
+                     event.m_postId != Logic::EditorEngine::instance()
+                                           .currentGalleryPostId() )
+                    return;
+                if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
+                    gallery->beginAnnotation(
+                        event.m_postId, event.m_timeMs, event.m_entryId);
+            });
     m_impl->m_nativeWindowFocusSubId =
         eventBus.subscribe<Event::GLFWNativeEvent>(
             [this](const Event::GLFWNativeEvent& event) {
@@ -743,6 +766,10 @@ UIManager::~UIManager()
         eventBus.unsubscribe<Event::GLFWNativeEvent>(
             m_impl->m_nativeWindowFocusSubId);
     }
+    // 先停止接收画布通知，再销毁响应通知的展览与侧栏视图。
+    if ( m_impl->m_galleryAnnotationSubId != 0 )
+        eventBus.unsubscribe<Event::GalleryCanvasAnnotationRequestedEvent>(
+            m_impl->m_galleryAnnotationSubId);
     // 保持原成员析构顺序，视图的析构可能访问仍存活的编辑器服务。
     m_impl->m_views.m_uiviews.clear();
 }
@@ -970,6 +997,71 @@ void UIManager::openSettingsWindow(MMM::Event::SettingsTab tab)
     }
 }
 
+/// @brief 惰性创建展览馆，重复点击只聚焦同一个停靠标签。
+/// @details 与设置页共用画布区域，不改变谱面和侧栏的当前页签。
+void UIManager::openGalleryWindow()
+{
+    // 已打开的展览保留当前帖子与滚动状态，重复入口不会创建第二份后台任务。
+    auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
+    if ( !gallery ) {
+        auto view = std::make_unique<GalleryView>();
+        gallery   = view.get();
+        registerView(GALLERY_VIEW_NAME, std::move(view));
+        PlayPopupOpenFeedback();
+    }
+    gallery->open();
+}
+
+/// @brief 以实际加载的只读项目为准，项目切换确认期间不显示新展览讨论。
+/// @warning 侧栏每帧调用；不等待项目打开或网络响应。
+/// @return 临时展览已打开后为真。旧项目的保存确认不会让新页签提前出现。
+/// @details 可用性与鼠标焦点和侧栏绘制顺序无关。
+bool UIManager::isGalleryDiscussionAvailable() const
+{
+    return Logic::EditorEngine::instance().currentGalleryPostId() != 0;
+}
+
+/// @brief 借用统一纹理阶段登记的本机批注附件缓存。
+/// @return UI 初始化尚未登记视图时返回空。
+/// @warning 可见批注按需查询；禁止复制纹理或等待后台任务。
+AnnotationImageCache* UIManager::annotationImages()
+{
+    return getView<AnnotationImageCache>("AnnotationImages");
+}
+
+/// @brief 将侧栏绘制委托给持有展览请求与草稿状态的视图。
+/// @warning 不创建额外窗口或注册新网络任务。
+/// @pre 已进入侧栏容器，视图只使用当前可见区域。
+void UIManager::drawGalleryDiscussion()
+{
+    if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
+        gallery->drawDiscussion();
+}
+
+/// @brief 让画布和批注表复用当前展览的已授权附件纹理。
+/// @warning 每帧按既有视图名查找；不创建视图或发起下载。
+const IMarkdownImages* UIManager::galleryAnnotationImages()
+{
+    return getView<GalleryView>(GALLERY_VIEW_NAME);
+}
+
+/// @brief 登录状态使用会话签发者，访客使用全局协作配置读取公开展览。
+/// @details 把入口和令牌一起冻结，改变协作设置不会把账号令牌送给另一主机。
+std::optional<Network::GallerySession> UIManager::creatorGallerySession() const
+{
+    if ( m_impl->m_editorActivity ) {
+        if ( auto session = m_impl->m_editorActivity->gallerySession() )
+            return session;
+    }
+    const auto& server =
+        Config::AppConfig::instance().getEditorSettings().collaborationServer;
+    if ( server.address.empty() || server.signalingPort == 0 )
+        return std::nullopt;
+    return Network::GallerySession{
+        server.address, server.signalingPort, server.useTls, {}
+    };
+}
+
 /// @brief 请求下一次资源准备阶段重载皮肤相关图形资源。
 ///
 /// 多次请求合并为最后一次选择，完成重载后用目录名提示用户。
@@ -1093,7 +1185,9 @@ const Project* UIManager::getAudioProject() const
 bool UIManager::isAudioReadOnly() const
 {
     // 缓存包存在时包括断线收尾帧；入房尚未收到资源时也阻止本机音轨写操作。
-    return m_collaborationAudioProject ||
+    // 展览可以播放所有公开音频。涉及文件或资源映射的控件沿用只读门禁。
+    return Logic::EditorEngine::instance().currentGalleryPostId() != 0 ||
+           m_collaborationAudioProject ||
            (m_collaborationRoom && m_collaborationRoom->isActive() &&
             !m_collaborationRoom->isHost());
 }
@@ -1477,17 +1571,18 @@ void UIManager::restoreProjectWorkspaceViews(
     const ProjectWorkspaceState&      workspace,
     const std::vector<AudioResource>& audioResources)
 {
-    // 侧栏工作区名称先转换为枚举，并同步标题栏与浮动管理器。
-    SideBarTab sideBarTab =
-        SideBarUI::workspaceNameToTab(workspace.m_sidebarActiveTab);
-    if ( auto* sideBar = getView<SideBarUI>("SideBarUI") ) {
-        sideBar->setActiveTab(sideBarTab);
-    }
-    if ( auto* sideBarManager = getView<FloatingManagerUI>("SideBarManager") ) {
-        sideBarManager->restoreSubViewState(sideBarTab == SideBarTab::None
-                                                ? std::string{}
-                                                : TabToSubViewId(sideBarTab),
-                                            sideBarTab != SideBarTab::None);
+    // 展览侧栏由会话边沿选择。临时工作区恢复可能稍晚于该边沿，不能把已
+    // 选择的讨论页覆盖为文件管理器，也不能覆盖用户刚切换的内容。
+    if ( !isGalleryDiscussionAvailable() ) {
+        const auto tab =
+            SideBarUI::workspaceNameToTab(workspace.m_sidebarActiveTab);
+        if ( auto* sideBar = getView<SideBarUI>("SideBarUI") )
+            sideBar->setActiveTab(tab);
+        if ( auto* manager = getView<FloatingManagerUI>("SideBarManager") ) {
+            manager->restoreSubViewState(
+                tab == SideBarTab::None ? std::string{} : TabToSubViewId(tab),
+                tab != SideBarTab::None);
+        }
     }
 
     for ( const auto& controllerState : workspace.m_audioControllers ) {
@@ -2137,6 +2232,15 @@ void UIManager::drawEditorAccountAvatar(float side)
     if ( m_impl->m_editorActivity &&
          m_impl->m_editorActivity->drawAvatar(side) )
         openSettingsWindow(Event::SettingsTab::Account);
+}
+
+/// @brief 提供后台导出可安全借用的创作者头像像素。
+/// @note 账号面板尚未初始化时返回空，不因打开导出对话框创建或登录账号。
+std::shared_ptr<const ImagePixels> UIManager::creatorAvatarFor(
+    std::string_view author) const
+{
+    if ( !m_impl->m_editorActivity ) return {};
+    return m_impl->m_editorActivity->avatarFor(author);
 }
 
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。

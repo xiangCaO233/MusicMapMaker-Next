@@ -142,6 +142,9 @@ constexpr std::size_t MAX_COLLABORATION_LOG_ENTRIES = 1000;
 /// @brief 当前联机会话在内存中保留的最大聊天记录数。
 /// @note 聊天只存内存，不参与谱面文档或重同步快照。
 constexpr std::size_t MAX_COLLABORATION_CHAT_ENTRIES = 200;
+/// @brief 单间历史的压缩图片预算，避免消息满额时保留上百张图片。
+constexpr std::size_t MAX_COLLABORATION_CHAT_HISTORY_IMAGE_BYTES =
+    8 * 1024 * 1024;
 /// @brief 每帧最多消费的传输生命周期事件数。
 /// @note 防止异常事件洪峰独占 UI 更新，其余事件留待下一帧。
 constexpr std::size_t MAX_TRANSPORT_EVENTS_PER_UPDATE = 256;
@@ -699,6 +702,7 @@ bool CollaborationRoom::startHost(CollaborationHostRoomConfig config)
     m_nextLogSequence = 1;
     m_logs.clear();
     m_nextChatSequence = 1;
+    ++m_chatGeneration;
     m_chatMessages.clear();
     m_impl->m_viewport.m_pendingLocalViewport.reset();
     m_impl->m_viewport.m_lastPublishedLocalViewport.reset();
@@ -835,6 +839,7 @@ bool CollaborationRoom::join(CollaborationJoinRoomConfig config)
     m_nextLogSequence = 1;
     m_logs.clear();
     m_nextChatSequence = 1;
+    ++m_chatGeneration;
     m_chatMessages.clear();
     m_impl->m_viewport.m_pendingLocalViewport.reset();
     m_impl->m_viewport.m_lastPublishedLocalViewport.reset();
@@ -1223,6 +1228,7 @@ void CollaborationRoom::resetOnlineSessionState()
     resetRemoteOperationPipeline();
     m_impl->m_resources.reset();
     m_nextChatSequence = 1;
+    ++m_chatGeneration;
     m_chatMessages.clear();
     m_impl->m_viewport.m_pendingLocalViewport.reset();
     m_impl->m_viewport.m_lastPublishedLocalViewport.reset();
@@ -1436,13 +1442,15 @@ const std::string& CollaborationRoom::memberHistoryError() const
     return m_impl->m_replication.m_memberHistoryError;
 }
 
-/// @brief 向当前房间提交聊天文本。
-/// @param text 待规范化和广播的消息。
+/// @brief 向当前房间提交聊天文本及可选图片。
+/// @param text 待校验和广播的单行内容。
+/// @param image 选择器验证的受限编码字节，提交后由房间转发。
 /// @return Peer 不存在时 InvalidPeer，否则返回协议提交结果。
-SubmitChatMessageResult CollaborationRoom::sendChatMessage(std::string text)
+SubmitChatMessageResult CollaborationRoom::sendChatMessage(std::string text,
+                                                           ByteBuffer  image)
 {
     if ( !m_peer ) return SubmitChatMessageResult::InvalidPeer;
-    return m_peer->submitChatMessage(std::move(text));
+    return m_peer->submitChatMessage(std::move(text), std::move(image));
 }
 
 /// @brief 覆盖等待发布的本地主画布状态。
@@ -1780,6 +1788,12 @@ CollaborationRoom::chatMessages() const
     return m_chatMessages;
 }
 
+/// @brief 供 UI 区分跨房间重用的本地聊天序号。
+std::uint64_t CollaborationRoom::chatGeneration() const
+{
+    return m_chatGeneration;
+}
+
 /// @brief 获取导致当前 Error 或断线的最近原因。
 /// @return 内部错误字符串引用。
 const std::string& CollaborationRoom::lastError() const
@@ -1906,13 +1920,23 @@ void CollaborationRoom::handleChatMessage(
           message.peerId,
           participant->second.participantId,
           participant->second.creator,
-          message.text });
+          message.text,
+          message.image });
     if ( m_chatMessages.size() > MAX_COLLABORATION_CHAT_ENTRIES ) {
-        m_chatMessages.erase(
-            m_chatMessages.begin(),
-            m_chatMessages.begin() +
-                static_cast<std::ptrdiff_t>(m_chatMessages.size() -
-                                            MAX_COLLABORATION_CHAT_ENTRIES));
+        // 每次仅追加一条记录，超过总条数时淘汰头部一条。
+        m_chatMessages.erase(m_chatMessages.begin());
+    }
+
+    if ( message.image.empty() ) return;
+    // 只有收到图片才核算预算。按新到旧保留完整消息，避免保留没有图片的空正文。
+    std::size_t imageBytes = 0;
+    for ( auto it = m_chatMessages.rbegin(); it != m_chatMessages.rend();
+          ++it ) {
+        imageBytes += it->image.size();
+        if ( imageBytes > MAX_COLLABORATION_CHAT_HISTORY_IMAGE_BYTES ) {
+            m_chatMessages.erase(m_chatMessages.begin(), it.base());
+            break;
+        }
     }
 }
 
