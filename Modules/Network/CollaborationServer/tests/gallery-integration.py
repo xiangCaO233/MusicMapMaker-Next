@@ -209,6 +209,9 @@ def run(executable, probe, directory, backend_port):
         assert rpc(port, "gallery_asset_chunk", assetId=chart["id"], offset=0)["error"] == "not_found"
         # 将谱面和音频作为单一发布清单；另一账户不应能冒用已上传的附件。
         post = dict(title="合奏 · 展览", body="已匿名", anonymous=True, assets=[chart, audio, projection])
+        # 旧客户端也必须提交音频资产。失败的清单不消耗同一批尚未发布的上传。
+        silent_post = dict(post, assets=[chart, projection])
+        assert rpc(port, "gallery_publish", alice, **silent_post)["error"] == "missing_main_audio"
         assert rpc(port, "gallery_publish", bob, **post)["error"] == "asset_not_ready"
         # 失败不得销毁真正作者完整的上传，Alice 仍使用同一份清单发布。
         post_id = rpc(port, "gallery_publish", alice, **post)["id"]

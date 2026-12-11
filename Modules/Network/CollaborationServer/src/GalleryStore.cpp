@@ -854,6 +854,12 @@ Json publish(sqlite3* db, const Json& request, std::int64_t user,
          !validText(body, MAX_BODY_BYTES, true) || !anonymous ||
          assets == request.end() || !validAssets(*assets, *anonymous) )
         return error("invalid_post");
+    // 服务端至少保证清单包含一份已上传的音频，旧客户端也不能发布无声展览。
+    // 具体格式的主音轨引用在客户端按谱面校验，音频类型不能由普通附件替代。
+    if ( std::ranges::none_of(*assets, [](const auto& asset) {
+             return textField(asset, "kind") == "audio";
+         }) )
+        return error("missing_main_audio");
 
     Transaction transaction(db);
     if ( !transaction.started() ) return error("storage_error");
