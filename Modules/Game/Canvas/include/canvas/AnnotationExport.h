@@ -32,6 +32,8 @@ struct AnnotationExportLabels {
     std::string targetHeader;
     std::string authorHeader;
     std::string contentHeader;
+    /// @brief 服务端隐藏了作者时使用的本地化文本。
+    std::string anonymousAuthor;
 };
 
 /// @brief 一条已选定位置表达方式并补全目标描述的导出记录。

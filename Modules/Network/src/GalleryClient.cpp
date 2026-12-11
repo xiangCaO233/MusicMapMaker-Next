@@ -100,6 +100,80 @@ nlohmann::json requestGallery(const GallerySession& session,
         });
 }
 
+/// @brief 从所有分片重建一个仍公开的头像，并验证该版本的内容摘要。
+/// @details 获取第一片也带列表快照的摘要，头像更新时等待下一页提供新摘要。
+/// 服务端重新检查每一次读取，隐藏后的条目不能用旧摘要继续下载。
+/// @warning 只在文件线程或专用探针调用。字节上限与账号上传契约一致。
+std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
+                                                  std::int64_t          postId,
+                                                  std::int64_t          entryId,
+                                                  std::string_view      digest)
+{
+    // 摘要兼作请求版本和显示键，格式错误时不建立网络连接。
+    // 帖子和楼层必须同时有效；楼层号不能替代服务端的公开性校验。
+    if ( postId <= 0 || entryId <= 0 || !Internal::validGalleryDigest(digest) )
+        return {};
+    // 接收上限与账号 PNG 的上传约定一致，缓冲不随服务端声明任意增长。
+    // 续页按 Base64 字节定位，与二进制 PNG 的长度和像素数量均无关。
+    constexpr std::size_t MAX_PNG    = 120U * 1024U;
+    constexpr auto        MAX_BASE64 = (MAX_PNG + 2U) / 3U * 4U;
+    constexpr std::size_t SLICE      = 8U * 1024U;
+    std::string           encoded;
+    const auto            complete = Internal::withGallerySocket(
+        session,
+        std::chrono::seconds(20),
+        [&](const Internal::GalleryExchange& exchange) -> nlohmann::json {
+            // 整张图只建立一次连接，但服务器仍对每一片独立检查公开状态。
+            // 后续响应若由换图或匿名切换拒绝，之前收到的部分不会成为有效头像。
+            std::size_t total = 0;
+            do {
+                const auto response =
+                    exchange({ { "type", "gallery_entry_avatar" },
+                               { "id", postId },
+                               { "entryId", entryId },
+                               { "offset", encoded.size() },
+                               { "avatarDigest", digest } });
+                const auto length = number(response, "avatarLength");
+                const auto piece  = field(response, "avatarBase64");
+                // 仅在确认整图上限后分配缓冲。摘要变化或重新声明长度时废弃全图。
+                if ( !length || *length == 0 || *length > MAX_BASE64 ||
+                     *length % 4U != 0 ||
+                     field(response, "avatarDigest") != digest )
+                    return false;
+                if ( total == 0 ) {
+                    total = static_cast<std::size_t>(*length);
+                    // 首片确认后可预留完整有效长度，后续不会为任意响应扩容。
+                    encoded.reserve(total);
+                }
+                // 确保每次响应精确推进一片协议偏移，避免无进展循环或缺片。
+                if ( *length != total ||
+                     piece.size() != std::min(SLICE, total - encoded.size()) )
+                    return false;
+                encoded.append(piece);
+            } while ( encoded.size() < total );
+            return true;
+        });
+    // 握手、网络和协议失败都保留空结果，调用方继续绘制等尺寸占位。
+    if ( complete != true ) return {};
+
+    // 在解码前校验服务端承诺的整个 Base64 文本。同一摘要不能把两张图混接。
+    const auto* input = reinterpret_cast<const unsigned char*>(encoded.data());
+    Internal::GalleryAssetDigest hash;
+    if ( !hash.update(input, encoded.size()) || !hash.matches(digest) )
+        return {};
+    // 固定容量是二进制数据的上限，不需为编码字符串的结尾保留 NUL。
+    // 输出仅交给后台图像解码，界面线程不会看到未解码的网络字符串。
+    std::vector<unsigned char> png(MAX_PNG);
+    std::size_t                decoded = 0;
+    if ( mbedtls_base64_decode(
+             png.data(), png.size(), &decoded, input, encoded.size()) != 0 )
+        return {};
+    // 保留有效字节边界，后续图片解析不能把填充空间当成输入的一部分。
+    // 调用方以这一范围检查 PNG 头部和像素数，无需再次解析 Base64。
+    png.resize(decoded);
+    return png;
+}
+
 /// @brief 顺序读取和上传文件，确认后交付可写入展览的资源元数据。
 /// 开始与结束沿用单次握手，顺序分块确认可避免每片重新进行 TLS 认证。
 /// 路径检查只用于本地输入，后端仍独立执行资源大小限制和上传配额。

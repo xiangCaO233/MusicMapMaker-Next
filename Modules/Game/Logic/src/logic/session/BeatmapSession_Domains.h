@@ -266,7 +266,8 @@ struct BeatmapSession::TableProjection {
     /// @note 表格未请求时不为额外窗口构造字符串，也不要求有可见主画布。
     /// @warning 每轮逻辑更新可调用。无请求时只读一个 relaxed 原子；
     /// 修订未变时不复制整表或 BPM。已发布数据由 UI 共享保活以跨过会话关闭。
-    void publishAnnotationTableSnapshot(const SessionContext& context);
+    void publishAnnotationTableSnapshot(const SessionContext& context,
+                                        const BeatmapSession& session);
 
     /// @brief 合并 UI 请求，并返回逻辑线程上次发布的表格。
     /// @warning 表格可见时每帧读取。共享句柄保证编辑或切换谱面后旧行仍可使用。
@@ -311,6 +312,10 @@ private:
     const ::MMM::BeatMap* m_annotationTableBeatmap{};
     /// @brief 已发布批注行的逻辑缓存修订。
     std::uint64_t m_annotationTableRevision{};
+    /// @brief 已投影的远端标记所有权身份，不延长旧正文的寿命。
+    /// @warning 仅当展览批注表提出刷新请求时比较，不进入正常绘制热路径。
+    std::weak_ptr<const std::vector<Common::Render::AnnotationRenderMarker>>
+        m_annotationTableGalleryMarkers;
     /// @brief 已发布拍位锚点的滚动缓存修订。
     std::uint64_t m_annotationTableTimingRevision{};
 };

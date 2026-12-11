@@ -221,30 +221,38 @@ void rebuildAnnotationRenderCacheIfNeeded(SessionContext& ctx)
 }
 
 /// @brief 将已解析的渲染批注投影为不引用 ECS 的导出行。
-/// @param context 对应一张已载入谱面，渲染标记及实体来自同一代逻辑更新。
+/// @param context 对应一张已载入谱面，普通标记及实体来自同一代逻辑更新。
+/// @param markers 已按时间组织的标记。本地缓存或对应展览的远端不可变快照。
+/// @param reserveHint 依据当前来源估算的行数，只影响容量。
 /// @return 与时间标记顺序一致的平坦行；每行自持标识、作者和正文。
 /// @pre 调用者在本会话逻辑更新内，渲染缓存已就绪。
 /// @note 画布保留分组以便裁剪可见范围，批注表需要包括屏幕外的全部标记。
 /// @note 缺失目标不会阻止正文导出；相关对象信息沿用空类型和无效轨道哨兵。
 /// @warning 仅按请求且在批注修订变化时执行；遍历批注缓存而非完整 ECS。
-std::vector<AnnotationTableRow> annotationRows(const SessionContext& context)
+std::vector<AnnotationTableRow> annotationRows(
+    const SessionContext&                                      context,
+    const std::vector<Common::Render::AnnotationRenderMarker>& markers,
+    std::size_t                                                reserveHint)
 {
     std::vector<AnnotationTableRow> refreshedRows;
-    // 原始批注数是上界。无效时间的批注已从渲染缓存过滤，不在这里二次解析。
-    refreshedRows.reserve(context.currentBeatmap->m_annotations.size());
+    // 展览标记以时间分组，组数只是容量参考，不能忽略同一毫秒的其余批注。
+    // 无效时间已由各自来源过滤，这里用同一遍历处理普通批注和远端批注。
+    refreshedRows.reserve(reserveHint);
     // 渲染缓存已经按实际时间组织 marker；同一时间戳下的多个批注仍要
     // 各自成为独立表格行，不能把正文或目标信息折叠到 marker 层级。
-    for ( const auto& marker : context.annotationRenderCache ) {
+    for ( const auto& marker : markers ) {
         for ( const auto& item : marker.items ) {
             AnnotationTableRow row{
-                .timestamp     = marker.timestamp,
-                .id            = item.id,
-                .targetKind    = item.targetKind,
-                .track         = item.track,
-                .exportTrack   = item.track,
-                .targetMissing = item.targetMissing,
-                .author        = item.author,
-                .content       = item.content,
+                .timestamp      = marker.timestamp,
+                .id             = item.id,
+                .targetKind     = item.targetKind,
+                .track          = item.track,
+                .exportTrack    = item.track,
+                .targetMissing  = item.targetMissing,
+                .author         = item.author,
+                .content        = item.content,
+                .galleryEntryId = item.m_galleryEntryId,
+                .galleryOwned   = item.m_galleryOwned,
             };
             // 缓存保存父折线实体和子段索引；在逻辑线程投影时读取
             // 目标类型与终轨，导出时不再访问可能变化的 Registry。
@@ -2499,12 +2507,19 @@ BeatmapSession::requestAnnotationTableSnapshot()
 /// @warning 每轮逻辑更新可调用。无请求时只读一个 relaxed 原子；
 /// 修订未变时不复制整表或 BPM。已发布数据由 UI 共享保活以跨过会话关闭。
 void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
-    const SessionContext& context)
+    const SessionContext& context, const BeatmapSession& session)
 {
     if ( !m_annotationTableRequested.load(std::memory_order_relaxed) ) return;
     const auto* beatmap = context.currentBeatmap.get();
+    // 展览只读标记由逻辑线程初始化一次；发布请求之外不额外读取该标记。
+    const bool gallery =
+        beatmap && session.m_galleryReadOnly.load(std::memory_order_relaxed);
+    const auto galleryPostId =
+        gallery ? EditorEngine::instance().currentGalleryPostId() : 0;
+    // 项目过渡中还没有稳定的帖子身份，保持待处理请求且不交付上一个帖子的行。
+    if ( gallery && galleryPostId == 0 ) return;
     // 等待已有渲染缓存完成该修订。此时请求仍在，下次更新会继续处理。
-    if ( beatmap && context.isAnnotationRenderCacheDirty ) return;
+    if ( beatmap && !gallery && context.isAnnotationRenderCacheDirty ) return;
     // 交换消费本代请求，UI 在投影期间提交的新请求会保留到下一轮。
     m_annotationTableRequested.exchange(false, std::memory_order_relaxed);
 
@@ -2516,15 +2531,26 @@ void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
             m_annotationTableSnapshot.store(
                 std::make_shared<AnnotationTableSnapshot>());
         m_annotationTableBeatmap = nullptr;
+        m_annotationTableGalleryMarkers.reset();
         return;
     }
 
     // 无发布或实例更换时全部重建。缓存修订只在一张谱面内具有可比性。
-    const bool newBeatmap = !previous || beatmap != m_annotationTableBeatmap;
+    const bool newBeatmap = !previous || beatmap != m_annotationTableBeatmap ||
+                            galleryPostId != previous->galleryPostId;
+    // 表格不依赖主画布被绘制。按请求借用服务器已经发布的全部标记，并在复制
+    // 期间保活该数据；不读取本地嵌入的批注作为展览加载时的替代。
+    const auto galleryMarkers =
+        gallery ? session.m_galleryAnnotationMarkers.load() : nullptr;
     // 跨谱面即使修订数相同也必须替换全部数据，旧批注正文不能串到新标签。
+    // 展览不推进普通谱面修订。按共享对象所有权比较远端代数，避免地址复用。
     const bool rowsChanged =
         newBeatmap ||
-        context.annotationRenderCacheRevision != m_annotationTableRevision;
+        (gallery
+             ? galleryMarkers.owner_before(m_annotationTableGalleryMarkers) ||
+                   m_annotationTableGalleryMarkers.owner_before(galleryMarkers)
+             : context.annotationRenderCacheRevision !=
+                   m_annotationTableRevision);
     const auto* scrollCache =
         context.timelineRegistry.ctx().find<System::ScrollCache>();
     const int beatDivisor =
@@ -2551,11 +2577,18 @@ void BeatmapSession::TableProjection::publishAnnotationTableSnapshot(
         static std::atomic<std::uintptr_t> nextInstance{ 1 };
         next->instanceId = nextInstance.fetch_add(1, std::memory_order_relaxed);
         m_annotationTableBeatmap = beatmap;
+        next->galleryPostId      = galleryPostId;
     }
     if ( rowsChanged ) {
+        const auto* source =
+            gallery ? galleryMarkers.get() : &context.annotationRenderCache;
+        const auto reserveHint = gallery ? (source ? source->size() : 0U)
+                                         : beatmap->m_annotations.size();
         next->rows = std::make_shared<const std::vector<AnnotationTableRow>>(
-            annotationRows(context));
-        m_annotationTableRevision = context.annotationRenderCacheRevision;
+            source ? annotationRows(context, *source, reserveHint)
+                   : std::vector<AnnotationTableRow>{});
+        m_annotationTableRevision       = context.annotationRenderCacheRevision;
+        m_annotationTableGalleryMarkers = galleryMarkers;
     }
     if ( timingChanged ) {
         // 新锚点与当前分拍值通过同一个不可变对象发布。

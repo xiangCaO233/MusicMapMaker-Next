@@ -134,9 +134,14 @@ public:
                         true);
                     if ( result != MobileReadPress::Result::None )
                         selected = static_cast<std::size_t>(i);
-                    if ( result == MobileReadPress::Result::Hold &&
-                         data.writable() )
-                        edit(row);
+                    if ( result == MobileReadPress::Result::Hold ) {
+                        // 展览长按与桌面同样进入远端编辑；普通谱面继续使用本地副本。
+                        // 服务器归属位在请求端统一复核，长按他人条目仍只选中阅读。
+                        if ( data.gallery() )
+                            data.editGalleryAnnotation(row);
+                        else if ( data.writable() )
+                            edit(row);
+                    }
                     ImGui::PopID();
                 }
         }
@@ -154,31 +159,40 @@ public:
                 UI::Interaction::dispatchCommand(Event::LogicCommandEvent(
                     Logic::CmdSeek{ row.timestamp - offset }));
             }
-            ImGui::SameLine();
-            // 许可来自独立缓存的低频发布，不在每个按钮前等待逻辑长锁。
-            // 正式会话执行命令时继续复核权限，因此 UI 的显示状态不是写入授权。
-            // 删除只传批注 ID，不连带删除关联物件或同时间戳的其他批注。
-            // 用户仍可使用一次撤销恢复该条，不在 UI 端伪造缓存删除。
-            ImGui::BeginDisabled(!data.writable());
-            if ( UI::FeedbackButton(TR("ui.annotation.edit").data()) )
-                edit(row);
-            ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.annotation.delete").data()) ) {
-                UI::Interaction::dispatchCommand(Event::LogicCommandEvent(
-                    Logic::CmdRemoveBeatmapAnnotation{ row.id }));
+            if ( data.gallery() ) {
+                // 远端记录与本机历史栈无关，只有自己的行有编辑入口。
+                // 用到的行已与上方选择来自同一份过滤缓存，不能依赖触点先前的行号。
+                if ( data.canEditGalleryAnnotation(row) ) {
+                    ImGui::SameLine();
+                    if ( UI::FeedbackButton(TR("ui.annotation.edit").data()) )
+                        data.editGalleryAnnotation(row);
+                }
+            } else {
+                ImGui::SameLine();
+                // 许可来自独立缓存的低频发布，不在每个按钮前等待逻辑长锁。
+                // 正式会话执行命令时继续复核权限，因此 UI
+                // 的显示状态不是写入授权。 删除只传批注
+                // ID，不连带删除关联物件或同时间戳的其他批注。
+                // 用户仍可使用一次撤销恢复该条，不在 UI 端伪造缓存删除。
+                ImGui::BeginDisabled(!data.writable());
+                if ( UI::FeedbackButton(TR("ui.annotation.edit").data()) )
+                    edit(row);
+                ImGui::SameLine();
+                if ( UI::FeedbackButton(TR("ui.annotation.delete").data()) ) {
+                    UI::Interaction::dispatchCommand(Event::LogicCommandEvent(
+                        Logic::CmdRemoveBeatmapAnnotation{ row.id }));
+                }
+                // 历史是正式会话的动作栈，不通过 UI 修改列表来冒充撤销成功。
+                ImGui::SameLine();
+                if ( UI::FeedbackButton(TR("ui.edit.undo").data()) )
+                    UI::Interaction::dispatchCommand(
+                        Event::LogicCommandEvent(Logic::CmdUndo{}));
+                ImGui::SameLine();
+                if ( UI::FeedbackButton(TR("ui.edit.redo").data()) )
+                    UI::Interaction::dispatchCommand(
+                        Event::LogicCommandEvent(Logic::CmdRedo{}));
+                ImGui::EndDisabled();
             }
-            ImGui::EndDisabled();
-            // 历史是正式会话的动作栈，不通过 UI 修改列表来冒充撤销成功。
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!data.writable());
-            if ( UI::FeedbackButton(TR("ui.edit.undo").data()) )
-                UI::Interaction::dispatchCommand(
-                    Event::LogicCommandEvent(Logic::CmdUndo{}));
-            ImGui::SameLine();
-            if ( UI::FeedbackButton(TR("ui.edit.redo").data()) )
-                UI::Interaction::dispatchCommand(
-                    Event::LogicCommandEvent(Logic::CmdRedo{}));
-            ImGui::EndDisabled();
             if ( ImGui::BeginChild("TouchAnnotationDetail",
                                    { 0, 0 },
                                    ImGuiChildFlags_Borders) ) {
@@ -194,11 +208,20 @@ public:
                 // 子窗口裁剪与滚动独立，不把正文滚动传给上方摘要列表。
                 // 不同批注共用阅读窗时显式回顶，同一条更新则保留阅读位置。
                 // 不将悬浮提示作为阅读正文或发现操作按钮的唯一入口。
-                UI::renderMarkdown(row.content);
+                // 展览正文来自网络，仅按文字阅读，不加载外部媒体或运行链接。
+                // 仍在相同子窗口中折行，远端正文长度不会调整上方行区域。
+                if ( data.gallery() )
+                    ImGui::TextWrapped("%s", row.content.c_str());
+                else
+                    UI::renderMarkdown(row.content);
             }
             ImGui::EndChild();
         } else
-            ImGui::TextDisabled("%s", TR("ui.annotation.table.empty").data());
+            // 空状态区分当前展览没有自己的批注和全体确实为空。
+            ImGui::TextDisabled("%s",
+                                data.ownOnly()
+                                    ? TR("ui.annotation.table.own_empty").data()
+                                    : TR("ui.annotation.table.empty").data());
         // 模态提交位于列表和正文子窗之后，二者不会成为模态的意外父窗口。
         // 同一缓存实例在这里再验证稳定 ID 与原正文，旧索引不能直接用于保存。
         // 正常返回表明已完成列表与详情呈现，外层不会重复绘制桌面八列表格。
@@ -244,8 +267,11 @@ private:
                 "{} · {}\n{}###Row",
                 UI::Utils::formatCanvasTime(row.timestamp,
                                             data.timeFormatContext()),
-                row.author.empty() ? TR("ui.annotation.unknown_author").view()
-                                   : std::string_view(row.author),
+                row.author.empty()
+                    ? (row.galleryEntryId > 0
+                           ? TR("ui.annotation.table.anonymous").view()
+                           : TR("ui.annotation.unknown_author").view())
+                    : std::string_view(row.author),
                 line);
         }
         m_labelRevision = data.displayRevision();

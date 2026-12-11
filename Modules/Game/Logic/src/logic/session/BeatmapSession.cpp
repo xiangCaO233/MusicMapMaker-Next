@@ -1381,7 +1381,7 @@ void BeatmapSession::update(double dt, const Config::EditorConfig& config,
             // 已有干净缓存时仍响应表格轮询，无需为此生成完整渲染快照。
             // 两个请求彼此独立，开启时间点表不触发额外的批注文字投影。
             if ( isActiveSession ) {
-                m_tables->publishAnnotationTableSnapshot(ctx);
+                m_tables->publishAnnotationTableSnapshot(ctx, *this);
                 m_tables->publishTimingTableSnapshot(ctx);
             }
             // 这里跳过空闲尾部工作，不丢弃此前已经消费的命令或资源状态变化。
@@ -1615,7 +1615,7 @@ void BeatmapSession::update(double dt, const Config::EditorConfig& config,
     // 主画布隐藏时仍允许独立辅助表格更新，检查请求不生成相机几何。
     // 只让活动会话发布，避免后台标签在一次切换后继续重建整份表格。
     if ( isActiveSession ) {
-        m_tables->publishAnnotationTableSnapshot(ctx);
+        m_tables->publishAnnotationTableSnapshot(ctx, *this);
         m_tables->publishTimingTableSnapshot(ctx);
     }
 }

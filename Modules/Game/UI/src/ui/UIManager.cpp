@@ -694,8 +694,8 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
                 m_impl->m_workspace.m_pendingProjectLifecycleUpdates.enqueue(
                     std::move(update));
             });
-    // 画布选点只安排界面导航，不通过谱面命令写入注释。
-    // 请求可能紧跟关闭或切换消息，所以要丢弃已过渡到其他帖的事件。
+    // 画布或批注表只请求展览的独立编辑弹窗，不改变用户正在看的侧栏。
+    // 批注仍由远端保存；项目切换后丢弃旧画布或表格发来的迟到事件。
     m_impl->m_galleryAnnotationSubId =
         eventBus.subscribe<Event::GalleryCanvasAnnotationRequestedEvent>(
             [this](const Event::GalleryCanvasAnnotationRequestedEvent& event) {
@@ -706,14 +706,6 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
                 if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
                     gallery->beginAnnotation(
                         event.m_postId, event.m_timeMs, event.m_entryId);
-                // 只有显式点击批注才重新选择讨论，普通刷新允许用户一直停在资源页。
-                // 同步实际显示的管理器子窗口及侧栏高亮，防止只移动其中一方。
-                if ( auto* sideBar = getView<SideBarUI>("SideBarUI") )
-                    sideBar->setActiveTab(SideBarTab::GalleryDiscussion);
-                if ( auto* manager =
-                         getView<FloatingManagerUI>("SideBarManager") )
-                    manager->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID,
-                                                 true);
             });
     m_impl->m_nativeWindowFocusSubId =
         eventBus.subscribe<Event::GLFWNativeEvent>(

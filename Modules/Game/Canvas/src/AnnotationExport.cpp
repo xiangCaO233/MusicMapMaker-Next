@@ -306,11 +306,15 @@ std::vector<AnnotationExportRecord> buildAnnotationExportRecords(
                                        beat.denominator);
             }
         }
-        records.push_back({ std::move(location),
-                            // 目标描述只使用已经复制的轻量元数据。
-                            formatExportTarget(row, labels),
-                            row.author,
-                            row.content });
+        records.push_back(
+            { std::move(location),
+              // 目标描述只使用已经复制的轻量元数据。
+              formatExportTarget(row, labels),
+              // 只为展览匿名条目显示匿名；普通谱面的空作者沿用原导出语义。
+              row.galleryEntryId > 0 && row.author.empty()
+                  ? labels.anonymousAuthor
+                  : row.author,
+              row.content });
     }
     return records;
 }

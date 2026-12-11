@@ -7,6 +7,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace MMM::Network
 {
@@ -49,6 +50,16 @@ using GalleryAssetProgress =
 /// @warning 由后台任务调用，生产路径使用同一主机的 /mmm-gallery。
 [[nodiscard]] nlohmann::json requestGallery(const GallerySession& session,
                                             nlohmann::json        request);
+
+/// @brief 读取一条公开讨论或批注当前显示的 PNG 头像。
+/// @param postId 帖子身份，根据服务端公开投影获取。
+/// @param entryId 非匿名条目身份，服务端在每一片重新检查可见性。
+/// @param digest 分页快照所给出的完整编码摘要，用于交叉检查续传。
+/// @return 已经验证、解码的 PNG 字节；头像变更、隐藏或请求失败时返回空。
+/// @warning 仅后台调用；一次头像复用同一个连接和固定总时限。
+[[nodiscard]] std::vector<unsigned char> readGalleryEntryAvatar(
+    const GallerySession& session, std::int64_t postId, std::int64_t entryId,
+    std::string_view digest);
 
 /// @brief 分块上传本地文件，以完整服务端确认返回 {asset:{id,name,kind,size}}。
 /// @param kind chart、audio、cover 或 resource，对应服务端配置的存储后端。

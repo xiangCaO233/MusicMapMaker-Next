@@ -22,10 +22,11 @@ public:
     /// @brief 绘制当前页面并处理完成的后台结果。
     /// @warning UI 每帧调用，无文件读写或阻塞等待。
     void update(UIManager* sourceManager) override;
-    /// @brief 在侧栏绘制当前展览的评论、批注和底部输入区。
+    /// @brief 在侧栏绘制当前展览的评论和回复输入区。
     /// @warning 每帧只消费已发布的 UI 状态。
     void drawDiscussion();
-    /// @brief 接受画布按位置提交的本地批注请求。
+    /// @brief 接受画布或批注表请求，打开独立的展览批注编辑器。
+    /// @param entryId 零表示从位置新建，其他值对应既有的服务端批注编号。
     void beginAnnotation(std::int64_t postId, std::int64_t timeMs,
                          std::int64_t entryId);
     /// @brief 是否已准备好至少一份待上传的可见封面。
