@@ -30,7 +30,11 @@
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
 
-#include <GLFW/glfw3.h>
+#ifdef MMM_MOBILE
+#    include <SDL3/SDL_video.h>
+#else
+#    include <GLFW/glfw3.h>
+#endif
 #include <fmt/format.h>
 #include <ice/thread/ThreadPool.hpp>
 #include <imgui.h>
@@ -4068,10 +4072,18 @@ void GalleryView::update(UIManager* sourceManager)
             focused = getWindowFocus(viewport);
         } else if ( auto* native = sourceManager->getNativeWindow();
                     native && native->getWindowHandle() ) {
-            // GLFW 返回当前焦点状态；AppFocusLost 只保留一帧的状态变化。
-            // 没有原生窗口的宿主继续使用 ImGui 的子窗口焦点。
+            // 按平台读取当前窗口焦点，避免只靠单帧焦点变化恢复后台轮询。
+            // 这一分支仅用于没有视口焦点回调的主窗口；有回调时，
+            // 仍以当前展览视口所属的窗口为准。
+#ifdef MMM_MOBILE
+            // 移动端的原生句柄由 SDL 持有，不能交给桌面 GLFW 后端。
+            // 判断输入焦点而非可见性，系统文件面板盖住应用时暂停轮询。
+            focused = (SDL_GetWindowFlags(native->getWindowHandle()) &
+                       SDL_WINDOW_INPUT_FOCUS) != 0;
+#else
             focused = glfwGetWindowAttrib(native->getWindowHandle(),
                                           GLFW_FOCUSED) == GLFW_TRUE;
+#endif
         }
     }
     m_impl->updateFeedRefresh(focused);
