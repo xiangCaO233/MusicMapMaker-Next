@@ -42,6 +42,8 @@ struct WebRtcTransportEvent {
     std::string requestId;
     /// @brief 加入请求携带的主程序二进制 SHA-256 构建指纹。
     std::string buildFingerprint;
+    /// @brief 仅在信令服务器校验受邀凭据后上报，访客消息不能直接设置。
+    bool verifiedInvite = false;
 };
 
 /// @brief 房主通过公网目录发布房间所需配置。
@@ -66,6 +68,8 @@ struct WebRtcHostConfig {
     std::string buildFingerprint;
     /// @brief 是否在 P2P 身份握手中拒绝构建指纹不同的访客。
     bool requireMatchingBuildFingerprint{ true };
+    /// @brief 非空时通过专用接口开受邀房间，禁止回退公开房间。
+    std::string inviteKey;
 };
 
 /// @brief 访客通过公网目录加入房间所需配置。
@@ -84,6 +88,8 @@ struct WebRtcGuestConfig {
     PeerId hostId = 1;
     /// @brief 访客当前主程序二进制的 SHA-256 构建指纹；为空时只读取就绪缓存。
     std::string buildFingerprint;
+    /// @brief 用于当前受邀房间的一次性加入凭据。
+    std::string inviteKey;
 };
 
 /// @brief 基于 libdatachannel 的可靠有序 WebRTC DataChannel 传输。

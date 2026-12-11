@@ -596,7 +596,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (10,)
+        assert check.execute("PRAGMA user_version").fetchone() == (11,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -821,6 +821,7 @@ def run_sliding_session_and_avatar_display(service):
 
 def remove_creator_interaction_schema(database):
     """真实撤去好友和云设置表，使历史升级用例覆盖建表而非仅调整版本号。"""
+    database.execute("DROP TABLE creator_room_invite")
     database.execute("DROP TABLE creator_cloud_settings")
     database.execute("DROP TABLE creator_friend")
     database.execute("DROP TABLE creator_presence")
@@ -903,7 +904,7 @@ def run_username_change(service):
         # 校验真实主键、表行和关联约束，账号历史仍指向同一个账户。
         # 独立的展览库也保存账号编号，仅比对显示名无法覆盖这一关联。
         # 在发出资料请求之前检查，避免客户端续期改变现场后再判断迁移结果。
-        assert database.execute("PRAGMA user_version").fetchone() == (10,)
+        assert database.execute("PRAGMA user_version").fetchone() == (11,)
         assert not database.execute("PRAGMA foreign_key_check").fetchall()
         upgraded = database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone()
         assert upgraded[:-1] == account and len(upgraded[-1]) == 32
@@ -999,12 +1000,40 @@ def run_creator_contacts(service):
         assert contacts[0]["creatorId"] == expected and contacts[0]["online"]
     assert service.request("creator_contacts", token=applicant, after=peer_id)["contacts"] == []
 
+    # 协作凭据只在明确接受及实际开房后分阶段交接，从未公开给陌生人。
+    invite = service.request("creator_invite_room", token=applicant,
+                             creatorId=peer_id, projectName="Test project")["inviteId"]
+    sender_row = service.request("creator_room_invites", token=applicant)["invitations"][0]
+    incoming_row = service.request("creator_room_invites", token=peer)["invitations"][0]
+    assert sender_row["outgoing"] and not incoming_row["outgoing"]
+    assert "inviteKey" not in sender_row and "inviteKey" not in incoming_row
+    assert service.request("creator_respond_room_invite", token=applicant,
+                           inviteId=invite, accept=True)["error"] == "not_found"
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123456")["error"] == "not_found"
+    assert service.request("creator_respond_room_invite", token=peer,
+                           inviteId=invite, accept=True)["updated"]
+    assert service.request("creator_publish_invite_room", token=peer,
+                           inviteId=invite, roomId="ROOM123456")["error"] == "not_found"
+    accepted = service.request("creator_room_invites", token=applicant)["invitations"][0]
+    assert len(accepted["inviteKey"]) == 64 and "roomId" not in accepted
+    assert "inviteKey" not in service.request("creator_room_invites",
+                                              token=peer)["invitations"][0]
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123456")["updated"]
+    ready = service.request("creator_room_invites", token=peer)["invitations"][0]
+    assert ready["roomId"] == "ROOM123456" and ready["inviteKey"] == accepted["inviteKey"]
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123457")["error"] == "not_found"
+
     # 一个设备退出后仍能看到另一设备在线；最后一份会话撤销后立即生效。
     assert service.request("creator_contacts", token=other_device)["contacts"][0]["online"]
     assert service.request("logout", token=peer)["revoked"]
     assert service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
     assert service.request("logout", token=other_device)["revoked"]
     assert not service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+    assert service.request("creator_invite_room", token=applicant,
+                           creatorId=peer_id, projectName="Test project")["error"] == "friend_unavailable"
 
 
 def run_cloud_creator_settings(service):

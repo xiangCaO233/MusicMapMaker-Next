@@ -858,6 +858,83 @@ private:
                               : error(result);
     }
 
+    /// @brief 仅向在线好友发出当前工程的邀请，生成独立邀请标识及房间凭据。
+    nlohmann::json inviteCreator(const nlohmann::json& input, std::int64_t user,
+                                 std::int64_t now)
+    {
+        const auto peer    = field(input, "creatorId");
+        const auto project = field(input, "projectName");
+        if ( !validCreatorId(peer) || project.empty() || project.size() > 192 ||
+             std::ranges::any_of(project, [](unsigned char byte) {
+                 return byte < 0x20 || byte == 0x7f;
+             }) )
+            return error("invalid_invite");
+        const auto id  = randomBytes<16>();
+        const auto key = randomBytes<32>();
+        if ( !id || !key ) return error("service_unavailable");
+        const auto invite = hex(*id);
+        const auto result =
+            m_store.createRoomInvite(user,
+                                     peer,
+                                     invite,
+                                     hex(*key),
+                                     project,
+                                     now,
+                                     now - CREATOR_PRESENCE_SECONDS);
+        return result.empty() ? nlohmann::json{ { "inviteId", invite } }
+                              : error(result);
+    }
+
+    /// @brief
+    /// 返回当前账号可见的受邀事件。由数据库按当事人角色筛除提前公布的凭据。
+    nlohmann::json roomInvites(std::int64_t user, std::int64_t now)
+    {
+        const auto invitations = m_store.roomInvites(user, now);
+        if ( !invitations ) return error(invitations.error());
+        auto rows = nlohmann::json::array();
+        for ( const auto& invite : *invitations ) {
+            rows.push_back({ { "inviteId", invite.m_id },
+                             { "creatorId", invite.m_peerId },
+                             { "username", invite.m_peerName },
+                             { "projectName", invite.m_projectName },
+                             { "outgoing", invite.m_outgoing },
+                             { "state", invite.m_state } });
+            if ( !invite.m_roomId.empty() )
+                rows.back()["roomId"] = invite.m_roomId;
+            if ( !invite.m_key.empty() )
+                rows.back()["inviteKey"] = invite.m_key;
+        }
+        return { { "invitations", std::move(rows) } };
+    }
+
+    /// @brief 受邀方处理邀请，或由原发件方公布已经创建的房间编号。
+    nlohmann::json updateRoomInvite(const nlohmann::json& input,
+                                    std::int64_t user, std::int64_t now,
+                                    bool publish)
+    {
+        const auto id = field(input, "inviteId");
+        if ( !validCreatorId(id) ) return error("not_found");
+        std::string_view result;
+        if ( publish ) {
+            const auto room = field(input, "roomId");
+            if ( room.size() != 10 ||
+                 room.find_first_not_of(
+                     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+                     std::string_view::npos )
+                return error("invalid_room");
+            // 房间服务与账户服务各自校验自己的凭据。加入请求指定的编号仍需匹配私有房间。
+            result = m_store.publishInviteRoom(user, id, room, now);
+        } else {
+            const auto accept = input.find("accept");
+            if ( accept == input.end() || !accept->is_boolean() )
+                return error("invalid_response");
+            result =
+                m_store.respondRoomInvite(user, id, accept->get<bool>(), now);
+        }
+        return result.empty() ? nlohmann::json{ { "updated", true } }
+                              : error(result);
+    }
+
     /// @brief 读取私有设置或用于二次确认的版本和时间。
     nlohmann::json cloudSettings(const nlohmann::json& input, std::int64_t user,
                                  bool download)
@@ -1182,6 +1259,13 @@ private:
             return updateFriend(input, *user, false);
         if ( action == "creator_respond_friend" )
             return updateFriend(input, *user, true);
+        if ( action == "creator_invite_room" )
+            return inviteCreator(input, *user, now);
+        if ( action == "creator_room_invites" ) return roomInvites(*user, now);
+        if ( action == "creator_respond_room_invite" ||
+             action == "creator_publish_invite_room" )
+            return updateRoomInvite(
+                input, *user, now, action == "creator_publish_invite_room");
         if ( action == "creator_settings_meta" ||
              action == "creator_settings_get" )
             return cloudSettings(

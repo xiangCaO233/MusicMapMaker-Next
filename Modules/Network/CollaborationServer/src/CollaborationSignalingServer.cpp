@@ -312,6 +312,10 @@ public:
         std::size_t expectedCoverChunks = 0;
         /// @brief 仅房主知道的控制令牌。
         std::string ownerToken;
+        /// @brief 只有接受邀请的好友收到的加入凭据，普通房间为空。
+        std::string inviteKey;
+        /// @brief 受邀房间只建立一次配对，防止同一凭据的并发请求占用其他槽位。
+        bool inviteUsed = false;
         /// @brief 房主控制 WebSocket。
         int controlWebSocketId = -1;
         /// @brief 当前已建立房间成员数，包含房主。
@@ -861,9 +865,11 @@ private:
         } else if ( type == "set_room_cover" &&
                     client.role == ClientRole::HostControl ) {
             handleSetRoomCover(websocketId, message);
-        } else if ( type == "create_room" &&
+        } else if ( (type == "create_room" || type == "create_invited_room") &&
                     client.role == ClientRole::Unknown ) {
-            handleCreateRoom(websocketId, message);
+            // 独立操作名使旧服务器明确拒绝私有开房，不能退化成公开发布。
+            handleCreateRoom(
+                websocketId, message, type == "create_invited_room");
         } else if ( type == "join_room" &&
                     client.role == ClientRole::Unknown ) {
             handleJoinRoom(websocketId, message);
@@ -997,12 +1003,14 @@ private:
         m_directoryDirty         = true;
     }
 
-    /// @brief 注册一个公开房间和房主控制连接。
+    /// @brief 注册普通或受邀房间及房主控制连接。
+    /// @param invited 受邀房间只允许持有邀请凭据的访客加入，不会被公开索引。
     /// @details
     /// 仅 Unknown 角色可进入此处理器。服务先检查全局房间容量，再读取并验证展示
     /// 字段、可选封面、私有 ownerToken 和 2～8 人容量。成功后生成唯一 roomId，
     /// 原子建立 Room 与 HostControl 关联，回送 ICE 配置并标记目录待广播。
-    void handleCreateRoom(int websocketId, const nlohmann::json& message)
+    void handleCreateRoom(int websocketId, const nlohmann::json& message,
+                          bool invited)
     {
         // 全局房间上限先于字段解析，过载时快速拒绝新创建请求。
         if ( m_rooms.size() >= m_config.maxRooms ) {
@@ -1013,6 +1021,7 @@ private:
         std::string   roomName;
         std::string   creator;
         std::string   ownerToken;
+        std::string   inviteKey;
         std::string   coverImage;
         std::uint64_t capacity      = 0;
         const auto    coverIterator = message.find("coverImage");
@@ -1035,6 +1044,13 @@ private:
             rejectClient(websocketId, "invalid_room");
             return;
         }
+        // 退回通用创建失败，绝不把邀请凭据或当前有效状态写入日志。
+        if ( invited && (!readStringField(message, "inviteKey", inviteKey) ||
+                         !isValidBuildFingerprint(inviteKey) ||
+                         inviteKey == ownerToken || capacity != 2) ) {
+            rejectClient(websocketId, "invalid_room");
+            return;
+        }
 
         std::string roomId = generateRoomId();
         // 随机空间连续碰撞超过尝试上限时保持服务可响应并明确失败。
@@ -1050,6 +1066,7 @@ private:
         room.hostCreator        = std::move(creator);
         room.coverImage         = std::move(coverImage);
         room.ownerToken         = std::move(ownerToken);
+        room.inviteKey          = std::move(inviteKey);
         room.controlWebSocketId = websocketId;
         room.capacity           = static_cast<std::size_t>(capacity);
         room.creationSequence   = ++m_roomSequence;
@@ -1096,7 +1113,7 @@ private:
         response["version"] = DIRECTORY_PROTOCOL_VERSION;
         response["roomId"]  = roomId;
         if ( const auto iterator = m_rooms.find(roomId);
-             iterator != m_rooms.end() ) {
+             iterator != m_rooms.end() && iterator->second.inviteKey.empty() ) {
             response["coverImage"] = iterator->second.coverImage;
         } else {
             response["coverImage"] = "";
@@ -1139,6 +1156,22 @@ private:
         if ( roomIterator == m_rooms.end() ) {
             rejectClient(websocketId, "room_not_found");
             return;
+        }
+        const bool invited = !roomIterator->second.inviteKey.empty();
+        // 持邀请加入的客户端只同意加入对应私有房间，不接受被指向任意公开房间。
+        if ( !invited && message.contains("inviteKey") ) {
+            rejectClient(websocketId, "room_not_found");
+            return;
+        }
+        if ( invited ) {
+            std::string inviteKey;
+            // 无效凭据复用查无房间应答，猜测房间编号也不能确认私有房间存在。
+            if ( roomIterator->second.inviteUsed ||
+                 !readStringField(message, "inviteKey", inviteKey) ||
+                 inviteKey != roomIterator->second.inviteKey ) {
+                rejectClient(websocketId, "room_not_found");
+                return;
+            }
         }
         const std::size_t pendingCount = static_cast<std::size_t>(
             // 等待房主决策的请求也预占容量，避免并发访客全部获得 pending。
@@ -1187,6 +1220,7 @@ private:
         requested["roomId"]       = roomId;
         requested["requestId"]    = requestId;
         requested["guestCreator"] = creator;
+        if ( invited ) requested["verifiedInvite"] = true;
         if ( !buildFingerprint.empty() ) {
             // 只在访客确实提交时转发，保留旧房主对缺失字段的兼容。
             requested["guestBuildFingerprint"] = buildFingerprint;
@@ -1250,6 +1284,9 @@ private:
         guestIterator->second.role               = ClientRole::Paired;
         guestIterator->second.partnerWebSocketId = websocketId;
         m_pendingJoins.erase(pendingIterator);
+        // 同一受邀请求在配对前断线仍可重试。只有实际配对后消耗邀请凭据。
+        if ( !roomIterator->second.inviteKey.empty() )
+            roomIterator->second.inviteUsed = true;
         // 一旦配对，请求 ID 不再承担生命周期，后续关闭按 partner 清理。
 
         nlohmann::json ready;
@@ -1464,7 +1501,7 @@ private:
         orderedRooms.reserve(m_rooms.size());
         for ( const auto& [roomId, room] : m_rooms ) {
             static_cast<void>(roomId);
-            orderedRooms.push_back(&room);
+            if ( room.inviteKey.empty() ) orderedRooms.push_back(&room);
         }
         std::sort(orderedRooms.begin(),
                   orderedRooms.end(),

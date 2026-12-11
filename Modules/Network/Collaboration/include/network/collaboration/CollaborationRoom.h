@@ -114,6 +114,8 @@ struct CollaborationHostRoomConfig {
     /// @brief
     /// 可选的预计算构建指纹；为空时只读取已经就绪的全局缓存，不等待后台任务。
     std::string buildFingerprint;
+    /// @brief 非空时建立不进入公开目录的双人房间。
+    std::string inviteKey;
 };
 
 /// @brief 访客加入房间所需的产品层参数。
@@ -133,6 +135,8 @@ struct CollaborationJoinRoomConfig {
     /// @brief
     /// 可选的预计算构建指纹；为空时只读取已经就绪的全局缓存，不等待后台任务。
     std::string buildFingerprint;
+    /// @brief 非空时随信令发送此次邀请的加入凭据，不传给其他 Peer。
+    std::string inviteKey;
 };
 
 /// @brief 等待房主决定的访客加入请求。
@@ -512,6 +516,8 @@ private:
     std::string m_buildFingerprint;
     /// @brief 房主是否要求访客构建指纹与自己完全一致。
     bool m_requireMatchingBuildFingerprint{ true };
+    /// @brief 只有通过专用受邀开房流程创建的房间会自动批准已验证的请求。
+    bool m_invitedRoom = false;
     /// @brief 最近错误。
     std::string m_lastError;
     /// @brief 访客取得 PeerId 前暂存的传输所有权。

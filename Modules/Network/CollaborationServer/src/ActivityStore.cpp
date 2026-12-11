@@ -226,6 +226,26 @@ CREATE TABLE creator_cloud_settings (
 PRAGMA user_version=10;
 )sql";
 
+/// @brief 邀请交接以账号而不是可改名的显示身份组成，过期后停止公布凭据。
+/// @details 发件人只有接受后才能开房，收件人要等原发件人公布房号才能加入。
+constexpr auto MIGRATE_CREATOR_ROOM_INVITES = R"sql(
+CREATE TABLE creator_room_invite (
+    id TEXT PRIMARY KEY,
+    sender INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    recipient INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    project_name TEXT NOT NULL,
+    join_key TEXT NOT NULL,
+    room_id TEXT NOT NULL DEFAULT '',
+    state INTEGER NOT NULL DEFAULT 0 CHECK(state BETWEEN 0 AND 3),
+    expires INTEGER NOT NULL,
+    CHECK(sender<>recipient)
+) WITHOUT ROWID;
+CREATE INDEX creator_invite_sender ON creator_room_invite(sender,expires);
+CREATE INDEX creator_invite_recipient ON creator_room_invite(recipient,expires);
+CREATE INDEX creator_invite_expires ON creator_room_invite(expires);
+PRAGMA user_version=11;
+)sql";
+
 /// @brief 已发布署名的归属校验，同时供头像和公开链接读取。
 /// @details 旧名须仍属于同一个已验证邮箱；只复用内部编号不会关联到新账号。
 constexpr char PUBLISHED_CREATOR_MATCH[] = R"sql(
@@ -553,7 +573,9 @@ bool migrateSchema(sqlite3* db, int version)
     if ( version <= 7 && !execute(db, MIGRATE_PUBLIC_CREATOR_IDS) )
         return false;
     if ( version <= 8 && !execute(db, MIGRATE_CREATOR_CONTACTS) ) return false;
-    if ( !execute(db, MIGRATE_CLOUD_CREATOR_SETTINGS) ) return false;
+    if ( version <= 9 && !execute(db, MIGRATE_CLOUD_CREATOR_SETTINGS) )
+        return false;
+    if ( !execute(db, MIGRATE_CREATOR_ROOM_INVITES) ) return false;
     {
         // 有结果行意味着重建后存在失去所属账号的记录，提交前完整回滚。
         // 同时复核没有参与重建的设备会话和活动表仍引用到原账号编号。
@@ -611,8 +633,8 @@ bool ActivityStore::open(const char* path)
         if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
         version = static_cast<int>(schema.number(0));
     }
-    if ( version == 10 ) return true;
-    if ( version < 0 || version > 10 ) return false;
+    if ( version == 11 ) return true;
+    if ( version < 0 || version > 11 ) return false;
     // DROP 旧账号表期间保留所有被引用的编号，避免 SQLite 执行级联删除。
     // 外键开关须在事务外设置，迁移返回后事务已经提交或回滚。
     // 只有迁移完成且恢复正常外键约束后，服务才对外接受账户操作。
@@ -1361,6 +1383,117 @@ ActivityStore::saveCloudSettings(std::int64_t     user,
     // RETURNING 第一行只代表语句已执行，提前离开还没确认最终提交是否成功。
     if ( row.step() != SQLITE_DONE ) return std::unexpected("storage_error");
     return result;
+}
+
+/// @brief 检查好友及有效在线会话，并短期保存一次受邀开房的授权交接。
+std::string_view ActivityStore::createRoomInvite(
+    std::int64_t user, std::string_view peer, std::string_view id,
+    std::string_view key, std::string_view projectName, std::int64_t now,
+    std::int64_t onlineSince)
+{
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    // 新建操作同时清理过期凭据，读取路径无需执行写事务。
+    if ( !write(db, "DELETE FROM creator_room_invite WHERE expires<=?", now) )
+        return "storage_error";
+    // 资格检查、同账号发件限制和插入处在同一事务，防止并发窗口内重复邀请。
+    if ( !write(db,
+                R"sql(
+        INSERT INTO creator_room_invite(id,sender,recipient,project_name,join_key,expires)
+        SELECT ?1,?2,a.id,?4,?5,?6+180 FROM account a JOIN creator_friend f
+            ON f.low_id=min(?2,a.id) AND f.high_id=max(?2,a.id) AND f.accepted=1
+        WHERE a.creator_id=?3 AND EXISTS(
+            SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
+            WHERE s.account_id=a.id AND s.expires>?6 AND p.last_seen>=?7
+        ) AND NOT EXISTS(
+            SELECT 1 FROM creator_room_invite WHERE sender=?2 AND state<2
+        ) AND (SELECT count(*) FROM creator_room_invite WHERE recipient=a.id AND state<3)<16
+    )sql",
+                id,
+                user,
+                peer,
+                projectName,
+                key,
+                now,
+                onlineSince) )
+        return "storage_error";
+    if ( sqlite3_changes(db) != 1 ) return "friend_unavailable";
+    return txn.commit() ? "" : "storage_error";
+}
+
+/// @brief 只向当事账号返回邀请及其当前阶段所需字段。
+std::expected<std::vector<CreatorRoomInvitation>, std::string_view>
+ActivityStore::roomInvites(std::int64_t user, std::int64_t now) const
+{
+    // 收件方在房间就绪前拿不到凭据，旁观者无法通过公共资料接口枚举邀请。
+    Statement rows(m_db.get(), R"sql(
+        WITH own AS (
+            SELECT *,1 outgoing,recipient peer FROM creator_room_invite
+                WHERE sender=?1 AND expires>?2
+            UNION ALL
+            SELECT *,0 outgoing,sender peer FROM creator_room_invite
+                WHERE recipient=?1 AND expires>?2 AND state<3
+        )
+        SELECT i.id,a.creator_id,a.username,i.project_name,i.room_id,
+            CASE WHEN (i.outgoing AND i.state=1) OR (NOT i.outgoing AND i.state=2)
+                 THEN i.join_key ELSE '' END,
+            i.outgoing,i.state
+        FROM own i JOIN account a ON a.id=i.peer
+        ORDER BY i.expires DESC LIMIT 20
+    )sql");
+    if ( !rows.bind(user, now) ) return std::unexpected("storage_error");
+    std::vector<CreatorRoomInvitation> result;
+    int                                status;
+    while ( (status = rows.step()) == SQLITE_ROW ) {
+        result.push_back({ std::string(rows.string(0)),
+                           std::string(rows.string(1)),
+                           std::string(rows.string(2)),
+                           std::string(rows.string(3)),
+                           std::string(rows.string(4)),
+                           std::string(rows.string(5)),
+                           rows.number(6) != 0,
+                           static_cast<int>(rows.number(7)) });
+    }
+    if ( status != SQLITE_DONE ) return std::unexpected("storage_error");
+    return result;
+}
+
+/// @brief 身份与过期条件直接随写入语句校验，发送者不能替对方接受。
+std::string_view ActivityStore::respondRoomInvite(std::int64_t     user,
+                                                  std::string_view id,
+                                                  bool accept, std::int64_t now)
+{
+    auto* db = m_db.get();
+    if ( !write(db,
+                "UPDATE creator_room_invite SET state=? "
+                "WHERE id=? AND recipient=? AND state=0 AND expires>?",
+                accept ? 1 : 3,
+                id,
+                user,
+                now) )
+        return "storage_error";
+    return sqlite3_changes(db) == 1 ? "" : "not_found";
+}
+
+/// @brief 将已接受的邀请与房主确认的房间编号绑定。
+std::string_view ActivityStore::publishInviteRoom(std::int64_t     user,
+                                                  std::string_view id,
+                                                  std::string_view room,
+                                                  std::int64_t     now)
+{
+    auto* db = m_db.get();
+    // 同一请求重试可以确认相同的房号，但不能把来宾重定向到另一间房。
+    if ( !write(db,
+                "UPDATE creator_room_invite SET state=2,room_id=?1 "
+                "WHERE id=?2 AND sender=?3 AND expires>?4 "
+                "AND (state=1 OR (state=2 AND room_id=?1))",
+                room,
+                id,
+                user,
+                now) )
+        return "storage_error";
+    return sqlite3_changes(db) == 1 ? "" : "not_found";
 }
 
 /// @brief 通过已校验公开状态的展览用户查询头像正文。

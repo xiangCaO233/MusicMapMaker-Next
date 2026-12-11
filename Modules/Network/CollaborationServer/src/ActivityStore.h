@@ -97,6 +97,18 @@ struct CloudCreatorSettings {
     std::string  m_content;        ///< @brief 独立设置文档，仅认证本人能读取。
 };
 
+/// @brief 已认证账户可见的写谱邀请，凭据仅在该侧能够推进流程时出现。
+struct CreatorRoomInvitation {
+    std::string m_id;           ///< @brief 不可预测的邀请编号。
+    std::string m_peerId;       ///< @brief 对方创作者的稳定公开身份。
+    std::string m_peerName;     ///< @brief 对方创作者的当前名字。
+    std::string m_projectName;  ///< @brief 邀请发出时的项目显示标题。
+    std::string m_roomId;       ///< @brief 房主已建立私有房间时发布。
+    std::string m_key;          ///< @brief 当前侧可以使用的临时加入凭据。
+    bool        m_outgoing;     ///< @brief 请求者是当前会话的账户。
+    int m_state;  ///< @brief 待决定、已接受、房间就绪、已拒绝依次为零至三。
+};
+
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
 enum class AccountChallengePurpose {
     LegacyLogin,    ///< @brief 邮箱登录与旧账户首次设密。
@@ -185,6 +197,25 @@ public:
     [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
     saveCloudSettings(std::int64_t user, std::int64_t expectedRevision,
                       std::string_view settings, std::int64_t now);
+    /// @brief 只向在线好友发出有时限的项目邀请；未接受前不共享凭据。
+    [[nodiscard]] std::string_view createRoomInvite(
+        std::int64_t user, std::string_view peer, std::string_view id,
+        std::string_view key, std::string_view projectName, std::int64_t now,
+        std::int64_t onlineSince);
+    /// @brief 查询本人当前邀请，已拒绝的邀请只需通知原发件人。
+    [[nodiscard]] std::expected<std::vector<CreatorRoomInvitation>,
+                                std::string_view>
+    roomInvites(std::int64_t user, std::int64_t now) const;
+    /// @brief 仅收件人能处理自己尚未过期且未经处理的邀请。
+    [[nodiscard]] std::string_view respondRoomInvite(std::int64_t     user,
+                                                     std::string_view id,
+                                                     bool             accept,
+                                                     std::int64_t     now);
+    /// @brief 接受后只允许原邀请者在指定房间就绪时发布一次房间编号。
+    [[nodiscard]] std::string_view publishInviteRoom(std::int64_t     user,
+                                                     std::string_view id,
+                                                     std::string_view room,
+                                                     std::int64_t     now);
     /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
     /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
     /// @param username 发布时的规范署名，使用逐字节匹配。

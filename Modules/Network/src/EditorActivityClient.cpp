@@ -437,7 +437,8 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     if ( *type == "creator_contacts" )
         return readContacts(connection, std::move(request));
     // 设置同步与头像共用 TLS 控制帧大小，普通账号操作维持原有边界。
-    if ( *type == "creator_settings_put" || *type == "creator_settings_get" )
+    if ( *type == "creator_settings_put" || *type == "creator_settings_get" ||
+         *type == "creator_room_invites" )
         return connection.exchange(std::move(request),
                                    MAX_PROFILE_MESSAGE_BYTES);
     if ( !profile )

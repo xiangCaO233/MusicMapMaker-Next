@@ -318,6 +318,8 @@ public:
              participantId.empty() || sessionId.empty() ||
              config.roomCoverImage.size() > MAX_ROOM_COVER_BASE64_BYTES ||
              !isValidCollaborationBuildFingerprint(buildFingerprint) ||
+             (!config.inviteKey.empty() &&
+              !isValidCollaborationBuildFingerprint(config.inviteKey)) ||
              makeCollaborationSignalingUrl(config.endpoint).empty() ) {
             return false;
         }
@@ -345,14 +347,16 @@ public:
                 m_roomCoverImage = config.roomCoverImage;
                 m_signalingUrl = makeCollaborationSignalingUrl(config.endpoint);
                 m_ownerToken   = generateOwnerToken();
+                m_inviteKey    = config.inviteKey;
                 m_localPeerId  = config.hostId;
                 m_hostId       = config.hostId;
                 // 即使调用方越界，公开容量也始终落在协议允许范围内。
                 m_maxParticipants = std::clamp(config.maxParticipants,
                                                MIN_COLLABORATION_PARTICIPANTS,
                                                MAX_COLLABORATION_PARTICIPANTS);
-                m_stopping        = false;
-                m_running         = true;
+                if ( !m_inviteKey.empty() ) m_maxParticipants = 2;
+                m_stopping = false;
+                m_running  = true;
                 m_connections.push_back(std::move(control));
             }
             opened = openWebSocket(*pointer);
@@ -390,6 +394,8 @@ public:
              sessionId.empty() ||
              !isValidCollaborationBuildFingerprint(buildFingerprint) ||
              !isValidRoomId(config.roomId) ||
+             (!config.inviteKey.empty() &&
+              !isValidCollaborationBuildFingerprint(config.inviteKey)) ||
              makeCollaborationSignalingUrl(config.endpoint).empty() ) {
             return false;
         }
@@ -414,6 +420,7 @@ public:
                 m_requireMatchingBuildFingerprint = true;
                 m_signalingUrl = makeCollaborationSignalingUrl(config.endpoint);
                 m_roomId       = config.roomId;
+                m_inviteKey    = config.inviteKey;
                 // 本地 peerId 必须保持未分配，直到 accepted 消息通过全部校验。
                 m_localPeerId = 0;
                 m_hostId      = config.hostId;
@@ -622,6 +629,7 @@ public:
         m_roomName.clear();
         m_roomCoverImage.clear();
         m_ownerToken.clear();
+        m_inviteKey.clear();
         m_iceServers.clear();
     }
 
@@ -832,6 +840,8 @@ private:
     /// @param participantId 可选稳定参与者 ID。
     /// @param sessionId 可选本次操作会话 ID。
     /// @param buildFingerprint 可选远端构建指纹。
+    /// @param verifiedInvite
+    /// 信令已验证加入凭据；仅由房主控制连接的加入事件提供。
     ///
     /// @details 队列达到上限时淘汰最旧事件，保证 RTC 回调线程不会因产品层停滞
     ///          无界分配。停止期间丢弃新事件，因为产品层已经请求会话终止。
@@ -839,7 +849,8 @@ private:
                    std::string creator, std::string detail,
                    std::string requestId = {}, ParticipantId participantId = {},
                    OperationSessionId sessionId        = {},
-                   std::string        buildFingerprint = {})
+                   std::string        buildFingerprint = {},
+                   bool               verifiedInvite   = false)
     {
         std::scoped_lock lock(m_mutex);
         if ( m_stopping ) return;
@@ -854,7 +865,8 @@ private:
                              std::move(creator),
                              std::move(detail),
                              std::move(requestId),
-                             std::move(buildFingerprint) });
+                             std::move(buildFingerprint),
+                             verifiedInvite });
     }
 
     /// @brief 发送一条 JSON 信令消息。
@@ -1404,6 +1416,7 @@ private:
                 std::scoped_lock lock(m_mutex);
                 m_pendingJoinRequests.insert_or_assign(requestId, guestCreator);
             }
+            const auto invite = message.find("verifiedInvite");
             pushEvent(WebRtcTransportEventType::JoinRequested,
                       0,
                       std::move(guestCreator),
@@ -1411,7 +1424,8 @@ private:
                       std::move(requestId),
                       {},
                       {},
-                      std::move(guestBuildFingerprint));
+                      std::move(guestBuildFingerprint),
+                      invite != message.end() && *invite == true);
             return true;
         }
         // join_pending 告知访客请求已登记，但尚未建立专用透明信令连接。
@@ -1675,11 +1689,14 @@ private:
         nlohmann::json message;
         message["version"] = BROKER_PROTOCOL_VERSION;
         if ( connection->role == ConnectionRole::HostControl ) {
-            message["type"]       = "create_room";
+            message["type"] = owner.m_inviteKey.empty() ? "create_room"
+                                                        : "create_invited_room";
             message["roomName"]   = owner.m_roomName;
             message["creator"]    = owner.m_creator;
             message["ownerToken"] = owner.m_ownerToken;
             message["capacity"]   = owner.m_maxParticipants;
+            if ( !owner.m_inviteKey.empty() )
+                message["inviteKey"] = owner.m_inviteKey;
         } else if ( owner.m_isHost ) {
             std::scoped_lock lock(owner.m_mutex);
             message["type"]       = "accept_join";
@@ -1691,6 +1708,8 @@ private:
             message["roomId"]           = owner.m_roomId;
             message["creator"]          = owner.m_creator;
             message["buildFingerprint"] = owner.m_buildFingerprint;
+            if ( !owner.m_inviteKey.empty() )
+                message["inviteKey"] = owner.m_inviteKey;
         }
         if ( !owner.sendSignal(*connection, message) ) {
             owner.pushEvent(WebRtcTransportEventType::Error,
@@ -2065,6 +2084,8 @@ private:
     /// @note 仅随 create/accept/reject 等 broker 控制消息发送，不进入 P2P
     /// 事件。
     std::string m_ownerToken;
+    /// @brief 房主和访客仅向信令服务转交的本次邀请凭据。
+    std::string m_inviteKey;
     /// @brief 中心服务下发的 ICE URI。
     std::vector<std::string> m_iceServers;
     /// @brief 当前本地 PeerId。

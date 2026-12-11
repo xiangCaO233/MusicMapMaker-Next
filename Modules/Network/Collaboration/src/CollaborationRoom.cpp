@@ -679,6 +679,7 @@ bool CollaborationRoom::startHost(CollaborationHostRoomConfig config)
     transportConfig.sessionId        = Config::makeCollaborationStableId();
     transportConfig.hostId           = DEFAULT_HOST_ID;
     transportConfig.buildFingerprint = config.buildFingerprint;
+    transportConfig.inviteKey        = std::move(config.inviteKey);
     transportConfig.requireMatchingBuildFingerprint =
         config.requireMatchingBuildFingerprint;
     if ( !transport->startHost(transportConfig) ) {
@@ -687,8 +688,9 @@ bool CollaborationRoom::startHost(CollaborationHostRoomConfig config)
     }
 
     // 从此处开始提交初始化后的房间状态；下方字段全部属于新会话。
-    m_state  = CollaborationRoomState::Hosting;
-    m_isHost = true;
+    m_state       = CollaborationRoomState::Hosting;
+    m_isHost      = true;
+    m_invitedRoom = !transportConfig.inviteKey.empty();
     m_roomId.clear();
     m_roomName                                     = std::move(config.roomName);
     m_impl->m_directoryConnection.m_serverEndpoint = std::move(config.endpoint);
@@ -819,15 +821,17 @@ bool CollaborationRoom::join(CollaborationJoinRoomConfig config)
     transportConfig.sessionId        = Config::makeCollaborationStableId();
     transportConfig.hostId           = DEFAULT_HOST_ID;
     transportConfig.buildFingerprint = config.buildFingerprint;
+    transportConfig.inviteKey        = std::move(config.inviteKey);
     if ( !transport->connectToHost(transportConfig) ) {
         fail("signaling_connect_start_failed");
         return false;
     }
 
-    m_state    = CollaborationRoomState::Joining;
-    m_isHost   = false;
-    m_roomId   = std::move(config.roomId);
-    m_roomName = std::move(config.roomName);
+    m_state       = CollaborationRoomState::Joining;
+    m_isHost      = false;
+    m_invitedRoom = false;
+    m_roomId      = std::move(config.roomId);
+    m_roomName    = std::move(config.roomName);
     m_impl->m_directoryConnection.m_serverEndpoint = std::move(config.endpoint);
     m_creator                                      = std::move(config.creator);
     m_participantId                   = std::move(config.participantId);
@@ -2024,6 +2028,9 @@ void CollaborationRoom::handleTransportEvent(const WebRtcTransportEvent& event)
                           0,
                           event.creator,
                           event.detail);
+                // 仅接受专用房间中由信令验证过的请求，沿用普通批准流程给访客的默认权限。
+                if ( m_invitedRoom && event.verifiedInvite )
+                    static_cast<void>(approveJoinRequest(event.requestId));
             }
         }
         break;

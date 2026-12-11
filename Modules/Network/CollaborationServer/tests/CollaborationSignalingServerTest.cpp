@@ -563,6 +563,97 @@ bool testDirectoryAndSignalingRelay()
     // 创建、封面、接受、中继、断开清理和拒绝路径全部通过。
     return true;
 }
+/// @brief
+/// 通过真实信令验证受邀房间不进目录，且只有持有单次凭据的连接可进入审批。
+bool testInvitedRoom()
+{
+    CollaborationSignalingServerConfig config;
+    config.port        = 0;
+    config.bindAddress = "127.0.0.1";
+    CollaborationSignalingServer server;
+    if ( !server.start(std::move(config)) ) return false;
+    const auto port      = server.listeningPort();
+    auto       host      = connectSocket(port);
+    auto       directory = connectSocket(port);
+    auto       outsider  = connectSocket(port);
+    auto       guest     = connectSocket(port);
+    auto       peer      = connectSocket(port);
+    auto       duplicate = connectSocket(port);
+    if ( !host || !directory || !outsider || !guest || !peer || !duplicate ||
+         !pumpUntil(server, [&] {
+             return host->opened && directory->opened && outsider->opened &&
+                    guest->opened && peer->opened && duplicate->opened;
+         }) )
+        return false;
+
+    // 使用不同值证明好友得不到仅房主持有的控制权限。
+    constexpr std::string_view owner = "owner-test-012345678901234567890123456";
+    if ( !sendJson(*host,
+                   { { "type", "create_invited_room" },
+                     { "version", 1 },
+                     { "roomName", "Private test room" },
+                     { "creator", "Owner" },
+                     { "ownerToken", owner },
+                     { "inviteKey", TEST_BUILD_FINGERPRINT },
+                     { "capacity", 2 } }) )
+        return false;
+    nlohmann::json response;
+    if ( !pumpUntil(server, [&] {
+             return takeMessage(*host, "room_created", response);
+         }) )
+        return false;
+    const auto room = response.value("roomId", "");
+    if ( room.empty() || response.contains("inviteKey") ||
+         response.contains("ownerToken") )
+        return false;
+    if ( !sendJson(*directory,
+                   { { "type", "list_rooms" }, { "version", 1 } }) ||
+         !pumpUntil(
+             server,
+             [&] { return takeMessage(*directory, "room_list", response); }) ||
+         !response.contains("rooms") || !response["rooms"].is_array() ||
+         !response["rooms"].empty() )
+        return false;
+
+    // 猜到房间编号但没有凭据只能收到与不存在房间相同的应答。
+    auto join = nlohmann::json{ { "type", "join_room" },
+                                { "version", 1 },
+                                { "roomId", room },
+                                { "creator", "Friend" } };
+    if ( !sendJson(*outsider, join) ||
+         !pumpUntil(
+             server,
+             [&] { return takeMessage(*outsider, "error", response); }) ||
+         response.value("reason", "") != "room_not_found" )
+        return false;
+    join["inviteKey"] = TEST_BUILD_FINGERPRINT;
+    if ( !sendJson(*guest, join) ||
+         !pumpUntil(
+             server,
+             [&] { return takeMessage(*host, "join_requested", response); }) ||
+         !response.value("verifiedInvite", false) ||
+         response.contains("inviteKey") )
+        return false;
+
+    // 实际配对仍由房主的专用连接授权，凭据只用于加入校验。
+    const auto request = response.value("requestId", "");
+    if ( request.empty() ||
+         !sendJson(*peer,
+                   { { "type", "accept_join" },
+                     { "version", 1 },
+                     { "roomId", room },
+                     { "requestId", request },
+                     { "ownerToken", owner } }) ||
+         !pumpUntil(server, [&] {
+             return takeMessage(*guest, "relay_ready", response);
+         }) )
+        return false;
+    return sendJson(*duplicate, join) &&
+           pumpUntil(
+               server,
+               [&] { return takeMessage(*duplicate, "error", response); }) &&
+           response.value("reason", "") == "room_not_found";
+}
 }  // namespace
 
 /// @brief 运行完整的本机信令服务集成场景。
@@ -571,5 +662,5 @@ int main()
 {
     // 自动测试不接受外部地址参数，保证 CTest 永远不会访问公网服务。
     // 测试函数拥有服务与套接字生命周期，返回前按逆序完成资源释放。
-    return testDirectoryAndSignalingRelay() ? 0 : 1;
+    return testDirectoryAndSignalingRelay() && testInvitedRoom() ? 0 : 1;
 }
