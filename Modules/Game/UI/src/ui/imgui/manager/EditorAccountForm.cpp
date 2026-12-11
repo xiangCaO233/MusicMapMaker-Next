@@ -281,12 +281,19 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     ImGui::TextDisabled("%s", TR_CACHE("ui.creator.profile.name").data());
     ImGui::TextUnformatted(profile.m_name.data(),
                            profile.m_name.data() + profile.m_name.size());
-    // 累计时间和熟练度紧随创作者名，窄栏中沿用资料正文的换行宽度。
+    // 累计创作时间始终显示在创作者名称下方，头衔由独立编译选项控制。
     // 首次加载期间，调用者可以区分未知时长和已确认的零秒。
     if ( profile.m_totalCreationTime ) {
         ImGui::Spacing();
+#ifdef MMM_ENABLE_CREATOR_PROFICIENCY
         drawCreationProficiency(profile.m_totalCreationTime,
                                 profile.m_totalCreationSeconds);
+#else
+        // 默认仍使用同一条累计时长译文和已确认的统计数据。
+        ImGui::TextWrapped("%s  %s",
+                           TR_CACHE("ui.creator.activity.total").data(),
+                           profile.m_totalCreationTime);
+#endif
     }
     // 资料回包前还没有已确认的邮箱，等待回包再显示和开放发码。
     if ( !profile.m_email.empty() ) {

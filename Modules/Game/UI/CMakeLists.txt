@@ -143,8 +143,6 @@ add_library(
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityCalendar.cpp
-  # 分级门槛、资料徽标和详情图共用一份客户端定义。
-  src/ui/imgui/manager/EditorCreationProficiency.cpp
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
@@ -309,6 +307,18 @@ add_library(
   src/ui/imgui/CanvasTabManager.cpp
   src/ui/layout/CLayWrapperCore.cpp
   src/ui/layout/box/CLayBox.cpp)
+
+# 创作时间只用于统计，默认关闭基于累计时长的头衔与分级图。 宏仅作用于资料页，关闭时也不把分级图实现编入 UI 库。
+option(MMM_ENABLE_CREATOR_PROFICIENCY "Show creator proficiency titles" OFF)
+if(MMM_ENABLE_CREATOR_PROFICIENCY)
+  # 分级门槛、徽标和折线图只在显式启用时共享此实现。
+  target_sources(UI PRIVATE src/ui/imgui/manager/EditorCreationProficiency.cpp)
+  # 使用源文件属性，切换开关时无需重新编译同一目标的其他视图。 资料视图的数据布局保持一致，其他编译单元不需要继承该宏。
+  set_property(
+    SOURCE src/ui/imgui/manager/EditorAccountForm.cpp
+    APPEND
+    PROPERTY COMPILE_DEFINITIONS MMM_ENABLE_CREATOR_PROFICIENCY)
+endif()
 
 # 公共 include 目录导出 UI API；生成头和上层实现细节保持私有。 Logic 与 Audio 私有 include 只服务实现文件，不能泄漏到
 # UI 消费者接口。
