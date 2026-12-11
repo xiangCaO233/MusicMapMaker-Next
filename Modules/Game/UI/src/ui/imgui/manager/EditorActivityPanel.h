@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace MMM::Network
 {
@@ -13,6 +14,8 @@ struct GallerySession;
 
 namespace MMM::UI
 {
+struct ImagePixels;
+
 /// @brief 创作者会话、创作时间采集及设置内嵌的统计视图。
 class EditorActivityPanel
 {
@@ -46,6 +49,10 @@ public:
     /// @return 本帧用户请求打开资料时为真。
     /// @warning 每帧只绘制现有头像，导航标记仅在激活时更新。
     [[nodiscard]] bool drawAvatar(float side);
+    /// @brief 供导出冻结与谱面作者同名的已确认头像。
+    /// @warning 仅在打开导出时调用，不请求远端资料。
+    [[nodiscard]] std::shared_ptr<const ImagePixels> avatarFor(
+        std::string_view author) const;
     /// @brief 查询待上传或待清除的预览。
     /// @warning 资源准备每帧仅检查脏位，不读取文件。
     [[nodiscard]] bool needsAvatarUpload() const;

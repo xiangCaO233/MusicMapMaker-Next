@@ -291,6 +291,56 @@ int run(const std::filesystem::path& directory)
             return 10;
     }
 
+    // 头像与姓名共享页眉，但由独立开关控制。开启后 MMM 行仍保持原像素，
+    // 署名和轨道只向下让出必要的高度，预览使用同一份成品坐标。
+    // 此处复用前面实际写出的谱面与皮肤，排除新图集干扰像素对照。
+    // 原宽不变，避免窄轨仅因为添加头像而改变轨宽及时间栏位置。
+    auto avatarChart         = chart;
+    avatarChart.m_showMmm    = true;
+    avatarChart.m_author     = "谱师测试";
+    avatarChart.m_showAvatar = true;
+    // 用三种不同颜色的长方形头像检验中心裁切，不把左右像素拉伸到水印中。
+    // 中心只有一列源像素，可以从成品颜色辨认取样偏了一列的情况。
+    avatarChart.m_avatar = std::make_shared<ImagePixels>(ImagePixels{
+        3, 1, { 255, 0, 0, 255, 0, 180, 90, 255, 0, 0, 255, 255 } });
+    const ImageRegion avatarRegion{ 24, 36, 48, 48 };
+    // 该区域位于 MMM 行之后，并精确限定了头像自己的成品像素范围。
+    for ( const bool circular : { false, true } ) {
+        avatarChart.m_avatarCircular = circular;
+        const auto withAvatar =
+            prepareBeatmapScreenshot(avatarChart, config, prepared->m_atlas);
+        const auto out = directory / (circular ? "creator-avatar-circle.png"
+                                               : "creator-avatar-square.png");
+        if ( !withAvatar || writeBeatmapScreenshot(*withAvatar, out) !=
+                                ScreenshotResult::Saved )
+            return 40;
+        const auto result = readPng(out);
+        // 读回成品才能发现页眉高度或实际 MMM 排版偏移。
+        if ( !result.m_pixels || result.m_width != png.m_width ||
+             result.m_height != png.m_height + 90 ||
+             watermarkRows(result, 0) != only[0] )
+            return 41;
+        // 中心颜色与矩形一致，圆形角落应还原为原有的不透明页眉底色。
+        // 以文件里的页边距作底色基准，不把具体皮肤的 RGB 写死到断言。
+        const Color center{ 0, 180, 90 };
+        const Color corner = circular ? result.pixel(0, 0) : center;
+        if ( result.pixel(48, 60) != center || result.pixel(24, 36) != corner )
+            return 42;
+        // 放大预览直接取头像范围，并与独立解码的成品逐像素比较。
+        // 预览区横纵偏移都非零，也覆盖了取样位置与原图错位的情况。
+        // 若放大流程单独漏掉遮罩，矩形的角落颜色会使圆形用例失败。
+        const auto preview =
+            previewBeatmapScreenshotRegion(*withAvatar, avatarRegion, 48);
+        if ( !preview || !matchesPreview(result, *preview, avatarRegion) )
+            return 43;
+    }
+    // 即使还持有原头像，取消勾选也不能让准备结果继续持有或绘制它。
+    // 前面的水印用例已覆盖关闭头像时原有的页眉尺寸和文字内容。
+    avatarChart.m_showAvatar = false;
+    const auto noAvatar =
+        prepareBeatmapScreenshot(avatarChart, config, prepared->m_atlas);
+    if ( !noAvatar || noAvatar->m_avatar ) return 44;
+
     // 从零开始导整谱，默认 15 秒边界上的 Hold 身体应出现在左右两列。
     // 使用较短的末列验证它保持像素比例，而不是被拉到和整列同高。
     // 长图使用已导过区间的同一份谱面，之前排除的 Tap 理应恢复。

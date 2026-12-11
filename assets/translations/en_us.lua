@@ -214,6 +214,7 @@ return {
 	["ui.long_screenshot.beat_lines"] = "Render beat lines",
 	["ui.long_screenshot.mmm"] = "MMM watermark",
 	["ui.long_screenshot.creator"] = "Creator watermark",
+	["ui.long_screenshot.creator_avatar"] = "Creator avatar",
 	["ui.long_screenshot.save"] = "Save PNG...",
 	["ui.long_screenshot.invalid_range"] = "The time range is invalid or the image is too large. Check the time range, column duration, and timeline zoom.",
 	["ui.long_screenshot.invalid_zoom"] = "Enter a timeline zoom percentage greater than zero.",

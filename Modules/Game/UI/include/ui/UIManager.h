@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -60,6 +61,7 @@ class ITextureLoader;
 class IParallelUiPreparable;
 class IMarkdownImages;
 class AnnotationImageCache;
+struct ImagePixels;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
 {
@@ -90,6 +92,10 @@ public:
     /// @brief 在已登录账号的工作区栏位内绘制头像。
     /// @warning 每帧只借用当前头像资源，不读取文件、创建纹理或发起请求。
     void drawEditorAccountAvatar(float side);
+    /// @brief 冻结谱面作者的本机已确认头像，供导出预览与成品共用。
+    /// @warning 仅在导出启动时调用，不访问文件、网络或 GPU。
+    [[nodiscard]] std::shared_ptr<const ImagePixels> creatorAvatarFor(
+        std::string_view author) const;
     /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
     void openGalleryWindow();
     /// @brief 活动项目为展览会话时，展示专用侧栏页。

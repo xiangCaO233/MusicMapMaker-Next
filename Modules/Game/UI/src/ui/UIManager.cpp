@@ -2234,6 +2234,15 @@ void UIManager::drawEditorAccountAvatar(float side)
         openSettingsWindow(Event::SettingsTab::Account);
 }
 
+/// @brief 提供后台导出可安全借用的创作者头像像素。
+/// @note 账号面板尚未初始化时返回空，不因打开导出对话框创建或登录账号。
+std::shared_ptr<const ImagePixels> UIManager::creatorAvatarFor(
+    std::string_view author) const
+{
+    if ( !m_impl->m_editorActivity ) return {};
+    return m_impl->m_editorActivity->avatarFor(author);
+}
+
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。
 ///
 /// 只记录导航窗口的 RootWindow ID，使同一停靠树内子窗口切换不会被误判成离开

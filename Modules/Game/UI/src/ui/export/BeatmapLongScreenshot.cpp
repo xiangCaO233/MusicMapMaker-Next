@@ -57,8 +57,14 @@ constexpr int PIXELS_PER_SECOND = 480;
 constexpr int LANE_WIDTH = 66;
 /// @brief 左右边距也为顶部水印提供对齐位置。
 constexpr int MARGIN = 24;
-/// @brief 每种水印独占一行，关闭后回收其高度。
+/// @brief 标准文字水印行高，头像块用两个单位。
 constexpr int WATERMARK_LINE = 30;
+/// @brief 头像位于两行高的署名区，四周保留与文本相近的留白。
+constexpr int AVATAR_SIZE = 48;
+/// @brief 头像在署名块中的垂直边距。
+constexpr int AVATAR_TOP = (WATERMARK_LINE * 2 - AVATAR_SIZE) / 2;
+/// @brief 头像右缘到旁边署名的间隔。
+constexpr int AVATAR_GAP = 12;
 /// @brief 宽窄谱面统一用小号署名，避免水印遮住谱面。
 constexpr int FONT_HEIGHT = 20;
 /// @brief 对齐 Batcher 的图集 UV 与半像素采样约定。
@@ -268,14 +274,23 @@ bool layoutWatermarks(const BeatmapScreenshotImage& chart, int width,
         unicode = std::move(*cjk);
     }
 
-    // 两个水印各自独占一行；仅为已经启用且存在文本的署名增加高度。
-    // 关闭其中任意一项时，另一项自动移到首行。
+    // MMM 单独占一行，作者名与头像并排。头像开启时将署名放在块的垂直中心。
+    // 仍用实际字形边界检查宽度，以便在同一位置截断较长的作者名。
+    // 没有作者名时只绘制头像，空文本不会触发 CJK 字体栅格化。
     int baseline = 24;
-    for ( auto text :
-          { chart.m_showMmm ? std::string_view("MMM") : std::string_view{},
-            std::string_view(chart.m_author) } ) {
+    for ( const auto& [text, besideAvatar] :
+          { std::pair{ chart.m_showMmm ? std::string_view("MMM")
+                                       : std::string_view{},
+                       false },
+            std::pair{ std::string_view(chart.m_author),
+                       chart.m_avatar != nullptr } } ) {
         if ( text.empty() ) continue;
         int pen = MARGIN;
+        if ( besideAvatar ) {
+            // 署名笔位置从头像右侧开始，避免长姓名覆盖头像像素。
+            pen += AVATAR_SIZE + AVATAR_GAP;
+            baseline += WATERMARK_LINE / 2;
+        }
         for ( std::size_t offset = 0; offset < text.size(); ) {
             const auto cp = Common::decodeNextUtf8Codepoint(text, offset);
             // 控制字符或当前 Unicode 字库未覆盖的字形统一采用后备符号。
@@ -346,6 +361,54 @@ void drawWatermarks(int y, std::span<Color> row,
                      row[column][channel] * (255 - alpha)) /
                     255);
             }
+        }
+    }
+}
+
+/// @brief 把头像当前行合成到成品页眉，预览和 PNG 从同一坐标采样。
+/// @param y 头像内从零开始的行号，块外的行直接跳过。
+/// @param row 成品宽度的 RGB 扫描行，调用前已铺底色。
+/// @param avatar 已通过尺寸和 RGBA 长度校验的只读头像。
+/// @param circular 为真时将图片裁成带平滑边缘的圆形。
+/// @details 方形取原像素中心区域，避免旧版长方形头像在固定尺寸下变形。
+/// 圆形的边缘覆盖率和原图透明度相乘，因此仍保留图片自身透明区域。
+/// @pre 最窄导出列的页眉也足够容纳头像及左边距，无需逐像素做宽度裁切。
+/// @note 只处理头像覆盖的少数页眉行，无需为长图分配整张临时图片。
+void drawAvatarRow(int y, std::span<Color> row, const ImagePixels& avatar,
+                   bool circular)
+{
+    if ( y < 0 || y >= AVATAR_SIZE ) return;
+    // 用成品像素中心逆向采样，即使原图小于头像显示尺寸也不会越过中心裁剪区。
+    const int side    = std::min(avatar.m_width, avatar.m_height);
+    const int xOrigin = (avatar.m_width - side) / 2;
+    const int yOrigin = (avatar.m_height - side) / 2;
+    // 逐点从整数像素中心取样，不依赖上一行是否被缩略图跳过。
+    const auto sample = [side](int pixel) {
+        return static_cast<int>((2LL * pixel + 1) * side / (2 * AVATAR_SIZE));
+    };
+    const auto sourceRow =
+        static_cast<std::size_t>(yOrigin + sample(y)) * avatar.m_width;
+    // 圆形遮罩固定在成品坐标，源头像的大小不会改变遮罩半径。
+    constexpr double RADIUS = AVATAR_SIZE / 2.0;
+    for ( int x = 0; x < AVATAR_SIZE; ++x ) {
+        // 用一像素宽的边缘过渡保留圆形轮廓，矩形则直接采用原图透明度。
+        auto coverage = 1.0;
+        if ( circular )
+            coverage = std::clamp(
+                RADIUS + 0.5 - std::hypot(x + 0.5 - RADIUS, y + 0.5 - RADIUS),
+                0.0,
+                1.0);
+        const auto index = (sourceRow + xOrigin + sample(x)) * 4;
+        // 源头像可自带透明区域，圆形遮罩只能降低该区域的覆盖率。
+        const auto alpha = static_cast<int>(
+            std::lround(coverage * avatar.m_pixels[index + 3]));
+        auto& target = row[MARGIN + x];
+        // PNG 输出为不透明 RGB，先与页眉底色按覆盖率合成。
+        for ( std::size_t channel = 0; channel < target.size(); ++channel ) {
+            target[channel] = static_cast<unsigned char>(
+                (avatar.m_pixels[index + channel] * alpha +
+                 target[channel] * (255 - alpha)) /
+                255);
         }
     }
 }
@@ -730,7 +793,9 @@ public:
     explicit ScreenshotRasterizer(const BeatmapScreenshotImage& image)
         : m_image(image)
         , m_spacing(cardWidth(image.m_columnWidth))
-        , m_top(headerHeight(image.m_showMmm + !image.m_author.empty()))
+        , m_top(headerHeight(
+              screenshotWatermarkLines(image.m_showMmm, !image.m_author.empty(),
+                                       image.m_avatar != nullptr)))
         , m_size{ static_cast<int>(image.m_columns.size()) * m_spacing + MARGIN,
                   m_top + image.m_columns.front().m_height + MARGIN,
                   static_cast<int>(image.m_columns.size()) }
@@ -774,7 +839,16 @@ public:
     {
         std::ranges::fill(row, BACKGROUND);
         // 水印和时间栏在所有轨道上方，不会盖住选区边界的物件。
-        if ( y < m_top ) drawWatermarks(y, row, m_glyphs);
+        if ( y < m_top ) {
+            if ( m_image.m_avatar ) {
+                // MMM 如果开启仍占据首行，头像与署名只占其后的统一预留块。
+                // 局部查看器可能从块中间开始，直接由绝对行号定位像素。
+                const int top = AVATAR_TOP + WATERMARK_LINE * m_image.m_showMmm;
+                drawAvatarRow(
+                    y - top, row, *m_image.m_avatar, m_image.m_avatarCircular);
+            }
+            drawWatermarks(y, row, m_glyphs);
+        }
         const int dy = y - m_top;
         if ( dy < -COLUMN_BORDER_WIDTH ) return;
         for ( std::size_t col = 0; col < m_rasterizers.size(); ++col ) {
@@ -907,7 +981,7 @@ std::optional<BeatmapScreenshotSize> estimateBeatmapScreenshot(
     if ( lanes <= 0 || lanes > 64 || !std::isfinite(begin) ||
          !std::isfinite(end) || std::abs(begin) > 1e8 || std::abs(end) > 1e8 ||
          end <= begin || columnSeconds <= 0 || watermarkLines < 0 ||
-         watermarkLines > 2 || !std::isfinite(timelineZoomPercent) ||
+         watermarkLines > 3 || !std::isfinite(timelineZoomPercent) ||
          timelineZoomPercent <= 0.0 )
         return std::nullopt;
     // 不限制常用倍率范围；只排除画布浮点比例无法表达的值。
@@ -958,13 +1032,21 @@ std::optional<BeatmapScreenshotImage> prepareBeatmapScreenshot(
     const BeatmapScreenshot& chart, const Config::EditorConfig& config,
     std::shared_ptr<const BeatmapScreenshotAtlas> atlas)
 {
-    const auto size =
-        estimateBeatmapScreenshot(chart.m_lanes,
-                                  chart.m_begin,
-                                  chart.m_end,
-                                  chart.m_columnSeconds,
-                                  chart.m_timelineZoomPercent,
-                                  chart.m_showMmm + !chart.m_author.empty());
+    const auto* avatar = chart.m_showAvatar ? chart.m_avatar.get() : nullptr;
+    // 像素无法覆盖完整 RGBA 时按无头像处理，保留原来的署名和时间栏布局。
+    // 在预估尺寸前先判定占位，避免无效头像留下额外空白。
+    const bool drawAvatar =
+        avatar && avatar->m_width > 0 && avatar->m_height > 0 &&
+        static_cast<std::uint64_t>(avatar->m_width) * avatar->m_height * 4 ==
+            avatar->m_pixels.size();
+    const auto size = estimateBeatmapScreenshot(
+        chart.m_lanes,
+        chart.m_begin,
+        chart.m_end,
+        chart.m_columnSeconds,
+        chart.m_timelineZoomPercent,
+        screenshotWatermarkLines(
+            chart.m_showMmm, !chart.m_author.empty(), drawAvatar));
     if ( !size ) return std::nullopt;
     if ( !atlas ) atlas = loadBeatmapScreenshotAtlas();
     if ( !atlas ) return std::nullopt;
@@ -972,8 +1054,11 @@ std::optional<BeatmapScreenshotImage> prepareBeatmapScreenshot(
     image.m_columnWidth = chart.m_lanes * LANE_WIDTH;
     image.m_showMmm     = chart.m_showMmm;
     image.m_author      = chart.m_author;
-    image.m_asciiFont   = chart.m_asciiFont;
-    image.m_cjkFont     = chart.m_cjkFont;
+    // 只让启用头像的批次持有像素；关闭选项不会影响已启动的旧任务。
+    if ( drawAvatar ) image.m_avatar = chart.m_avatar;
+    image.m_avatarCircular = chart.m_avatarCircular;
+    image.m_asciiFont      = chart.m_asciiFont;
+    image.m_cjkFont        = chart.m_cjkFont;
 
     image.m_atlas = std::move(atlas);
     // 本轮所有列使用一致的 UV；批次不能与另一份皮肤图集分别刷新。

@@ -3,6 +3,7 @@
 #include "config/AppConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "graphic/imguivk/VKTexture.h"
+#include "ui/image/ImageRegion.h"
 #include "ui/utils/UIWidgetUtils.h"
 
 #include <imgui.h>
@@ -219,12 +220,9 @@ std::vector<unsigned char> decodeAvatar(std::string_view encoded)
 class EditorAccountAvatar::Impl
 {
 public:
-    /// @brief 已解码的预览，有效尺寸随同像素交换。
-    Pixels m_pixels{ nullptr, stbi_image_free };
-    /// @brief 下一次实际上传使用的宽度。
-    int m_width = 0;
-    /// @brief 下一次实际上传使用的高度。
-    int m_height = 0;
+    /// @brief 最近确认的有限尺寸 RGBA8。纹理上传和长截图借用同一份原始像素。
+    /// @details 用户换图或退出时替换引用，仍在导出的旧快照可以继续读取。
+    std::shared_ptr<const ImagePixels> m_image;
     /// @brief 串行 UI 资源准备阶段消费，清除头像也会产生一次更新。
     bool m_dirty = false;
     /// @brief 当前 Vulkan 资源，在准备阶段交换，绘制阶段只借用。
@@ -296,7 +294,7 @@ bool EditorAccountAvatar::receive(std::string_view encoded)
 {
     if ( encoded.empty() ) {
         // 登出或移除时取消尚未提交的图；上一张已提交的纹理交由准备阶段回收。
-        m_impl->m_pixels.reset();
+        m_impl->m_image.reset();
         m_impl->m_dirty = m_impl->m_texture != nullptr;
         return true;
     }
@@ -315,12 +313,21 @@ bool EditorAccountAvatar::receive(std::string_view encoded)
     // 损坏的远端头像不覆盖已确认状态；全部验证后才发布新的像素和尺寸。
     if ( !decoded || !dimensionsFit(width, height, PREVIEW_SIDE_LIMIT) )
         return false;
-    m_impl->m_pixels = std::move(decoded);
-    m_impl->m_width  = width;
-    m_impl->m_height = height;
+    // 保留最多 256×256 的已验证像素，避免导出时同步读回 GPU 或重复解码。
+    const auto* first = decoded.get();
+    const auto  size  = static_cast<std::size_t>(width) * height * RGBA;
+    m_impl->m_image   = std::make_shared<const ImagePixels>(
+        ImagePixels{ width, height, { first, first + size } });
     // 最后设置脏位。资源准备看到它时，尺寸和像素始终来自同一次应答。
     m_impl->m_dirty = true;
     return true;
+}
+
+/// @brief 在界面线程捕获可独立于 GPU 预览使用的像素引用。
+/// @details 与已验证头像换图和退出使用相同的生命周期，空值表示没有头像。
+std::shared_ptr<const ImagePixels> EditorAccountAvatar::snapshot() const
+{
+    return m_impl->m_image;
 }
 
 /// @brief 查询下一次资源准备是否需要更新或回收头像预览。
@@ -346,16 +353,15 @@ void EditorAccountAvatar::upload(vk::PhysicalDevice& physical,
     m_impl->m_dirty = false;
     std::unique_ptr<Graphic::VKTexture> texture;
     ImTextureID                         id = ImTextureID_Invalid;
-    if ( m_impl->m_pixels ) {
-        texture = std::make_unique<Graphic::VKTexture>(m_impl->m_pixels.get(),
-                                                       m_impl->m_width,
-                                                       m_impl->m_height,
+    if ( const auto* image = m_impl->m_image.get() ) {
+        // staging 复制结束后仍保留 CPU 像素，导出只借用这份不可变数据。
+        texture = std::make_unique<Graphic::VKTexture>(image->m_pixels.data(),
+                                                       image->m_width,
+                                                       image->m_height,
                                                        physical,
                                                        device,
                                                        commands,
                                                        queue);
-        // VKTexture 在构造期间完成 staging 复制，临时 CPU 缓冲可以立即回收。
-        m_impl->m_pixels.reset();
         if ( !texture->isValid() ) return;
         id = texture->getImTextureID();
         // 描述符分配成功后才交换资源；没有有效句柄时继续显示上一张。

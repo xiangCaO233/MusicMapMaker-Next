@@ -214,6 +214,7 @@ return {
 	["ui.long_screenshot.beat_lines"] = "渲染分拍线",
 	["ui.long_screenshot.mmm"] = "MMM 水印",
 	["ui.long_screenshot.creator"] = "创作者名称水印",
+	["ui.long_screenshot.creator_avatar"] = "谱师头像",
 	["ui.long_screenshot.save"] = "保存 PNG...",
 	["ui.long_screenshot.invalid_range"] = "时段无效或图片过大，请检查导出时段、每列时长和时间线缩放。",
 	["ui.long_screenshot.invalid_zoom"] = "时间线缩放请输入大于 0 的百分比。",

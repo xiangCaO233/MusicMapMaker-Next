@@ -1565,6 +1565,16 @@ void EditorActivityPanel::drawAccountSettings()
     m_impl->drawAccount(zh);
 }
 
+/// @brief 取当前账户头像像素，供带作者署名的 PNG 使用。
+/// @details 使用账号原始拼写比对谱面作者，避免把自己的头像贴给其他人。
+/// @warning 只在显式导出时调用；返回值可在随后切换账户后独立存活。
+std::shared_ptr<const ImagePixels> EditorActivityPanel::avatarFor(
+    std::string_view author) const
+{
+    if ( !isSignedIn() || m_impl->m_profileName != author ) return {};
+    return m_impl->m_avatar.snapshot();
+}
+
 /// @brief 在已登录的工作区栏位绘制头像按钮并记录资料定位请求。
 /// @param side 工作区栏位计算的正方形边长。
 /// @return 头像在本帧被激活，需要打开创作者设置时为真。

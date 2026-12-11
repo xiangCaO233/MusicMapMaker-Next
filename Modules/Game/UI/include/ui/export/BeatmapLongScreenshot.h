@@ -22,6 +22,13 @@ namespace MMM::UI
 /// @brief 界面与导出快照共用的默认单列时长，单位秒。
 inline constexpr int DEFAULT_SCREENSHOT_COLUMN_SECONDS = 15;
 
+/// @brief 计算页眉用去的标准水印行高数；头像与署名并排时共用两行高度。
+[[nodiscard]] constexpr int screenshotWatermarkLines(bool mmm, bool author,
+                                                     bool avatar)
+{
+    return static_cast<int>(mmm) + (avatar ? 2 : static_cast<int>(author));
+}
+
 /// @brief 皮肤采样使用的图集，在同一次参数调整、预览及导出中共享。
 /// @note 载入后发布为只读数据；修改参数只重建几何，无需重新读图。
 struct BeatmapScreenshotAtlas {
@@ -49,6 +56,12 @@ struct BeatmapScreenshot {
     bool m_showMmm{};
     /// @brief 可选作者水印；关闭时不传出作者名。
     std::string m_author;
+    /// @brief 打开对话框时捕获的谱师头像，关闭对话框后由已启动任务独立持有。
+    std::shared_ptr<const ImagePixels> m_avatar;
+    /// @brief 由导出选项单独授权写入头像。
+    bool m_showAvatar{};
+    /// @brief 与创作者账号的头像裁剪形状一致。
+    bool m_avatarCircular{};
     /// @brief 用于渲染时间栏与中英文署名的皮肤字体。
     std::filesystem::path m_asciiFont, m_cjkFont;
     /// @brief 包含未保存修改，完整保留折线子段和颜色覆盖。
@@ -79,6 +92,10 @@ struct BeatmapScreenshotImage {
     bool m_showMmm{};
     /// @brief 仅在启用作者水印时非空。
     std::string m_author;
+    /// @brief 仅在导出头像时保留的只读头像，用于缩略图、放大图和 PNG。
+    std::shared_ptr<const ImagePixels> m_avatar;
+    /// @brief 由导出启动时的账号设置固定，后台绘制不再访问配置。
+    bool m_avatarCircular{};
     /// @brief 署名和时间栏字体路径，由后台线程栅格化。
     std::filesystem::path m_asciiFont, m_cjkFont;
 };
@@ -103,7 +120,8 @@ enum class ScreenshotResult {
 };
 
 /// @brief 计算成品尺寸；时间、缩放或像素预算无效时返回空。
-/// @param watermarkLines 实际出现的署名行数，取值零至二。
+/// @param watermarkLines 页眉的标准水印行高数，由 screenshotWatermarkLines
+/// 计算。
 /// @warning 可用于每帧重算参数：常量时间，不访问文件系统。
 [[nodiscard]] std::optional<BeatmapScreenshotSize> estimateBeatmapScreenshot(
     int lanes, double begin, double end, int columnSeconds,
