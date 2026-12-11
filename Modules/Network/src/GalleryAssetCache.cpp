@@ -4,11 +4,17 @@
 #include "config/StagedFile.h"
 #include "config/Utf8Path.h"
 
+#include <mbedtls/entropy.h>
+#include <mbedtls/gcm.h>
+#include <mbedtls/platform_util.h>
+
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <limits>
 #include <ostream>
 #include <string>
@@ -21,10 +27,101 @@ namespace
 {
 namespace Fs = std::filesystem;
 
-/// @brief 每个本机 MMM 配置的持久展览资产硬容量，按原始文件字节数计数。
-/// @details 内容只按对象字节计费，临时文件先预留同样数量，再落盘写入。
+/// @brief 每个本机 MMM 配置的持久展览资产硬容量，按对象的实际文件字节数计数。
+/// @details 内容按对象的实际磁盘字节计费，加密开销随密文一起预留。
 /// 一次原子重命名把计入额度的临时文件变成正式对象，不会同时占两份空间。
+/// 密钥和锁只保存固定大小的配置状态，容量算法不会把它们误认作可淘汰资产。
 constexpr std::uint64_t CACHE_LIMIT = 512U * 1024U * 1024U;
+
+/// @brief 加密对象按固定分块认证，后台线程只需要少量固定缓冲。
+constexpr std::size_t CACHE_BLOCK_BYTES = 32U * 1024U;
+/// @brief 每个对象独立随机前缀，随后附加无重复的 32 位块序号构成 GCM Nonce。
+/// @details 每次重写都重新生成前缀；相同主密钥、相同资源也不沿用旧 Nonce。
+constexpr std::size_t CACHE_NONCE_PREFIX_BYTES = 12U;
+/// @brief 为每块保留完整的 128 位 AES-GCM 认证标签。
+constexpr std::size_t CACHE_TAG_BYTES = 16U;
+/// @brief 区分加密文件版本和同一内容摘要对应的旧普通文件。
+constexpr std::array<unsigned char, 8> CACHE_CIPHER_MAGIC{ 'M', 'M', 'M', 'G',
+                                                           'C', 'M', '0', '1' };
+
+/// @brief 密钥在单次文件任务中使用，退出作用域前主动清零。
+struct CacheKey {
+    GalleryCacheKey m_bytes{};  ///< @brief 设备密钥的本次局部副本。
+
+    /// @brief 成功、失败和提前返回均擦除密钥，不依赖普通赋零被编译器保留。
+    ~CacheKey() { mbedtls_platform_zeroize(m_bytes.data(), m_bytes.size()); }
+};
+
+/// @brief GCM 密钥上下文跨本对象的各块复用，析构时由 mbedTLS 释放。
+struct CacheCipher {
+    mbedtls_gcm_context m_context;  ///< @brief 仅当前任务读写的密码上下文。
+
+    /// @brief 初始化本次对象的独占 GCM 上下文。
+    CacheCipher() { mbedtls_gcm_init(&m_context); }
+    /// @brief 释放上下文及其扩展密钥状态。
+    ~CacheCipher() { mbedtls_gcm_free(&m_context); }
+};
+
+/// @brief 从 mbedTLS 系统熵池取得一个固定长度的密钥或随机前缀。
+/// @param bytes 仅在本次后台文件任务使用的非空目标缓冲区。
+/// @param size 目标长度，密钥为 32 字节、随机前缀为 12 字节。
+/// @return 系统随机源失败时返回假，不使用可预测替代值。
+/// @warning 获取系统熵源仅在实际写入加密对象或生成主密钥时执行。
+bool randomBytes(unsigned char* bytes, std::size_t size)
+{
+    // 每次只提取一个小缓冲，熵池由本次任务独占，不在多个线程之间复用。
+    mbedtls_entropy_context entropy;
+    mbedtls_entropy_init(&entropy);
+    const int result = mbedtls_entropy_func(&entropy, bytes, size);
+    mbedtls_entropy_free(&entropy);
+    return result == 0;
+}
+
+/// @brief 基于可信明文长度推导密文和标签的总字节数。
+/// @pre 长度非零，且调用方已将其限制在缓存硬容量内。
+/// @return 完整缓存对象占用的实际文件字节数。
+/// @details 相同计算也用于读前校验，声明的明文长度不会被不可信头部改变。
+std::uint64_t encryptedCacheSize(std::uint64_t plainSize)
+{
+    // 每个分块（包括最后的短块）有独立标签。只有首部包含随机前缀。
+    const auto blocks = (plainSize - 1) / CACHE_BLOCK_BYTES + 1;
+    return CACHE_CIPHER_MAGIC.size() + CACHE_NONCE_PREFIX_BYTES + plainSize +
+           blocks * CACHE_TAG_BYTES;
+}
+
+/// @brief 从本配置载入设备密钥，必要时原子创建一个新的私有文件。
+/// @param directory 已由缓存锁保护的对象目录。
+/// @param key 接收设备密钥的局部副本。
+/// @param allowCreate 仅持有排他写锁的调用者可生成或替换本地密钥。
+/// @details 存储位置不使用用户账号或服务端摘要，切换登录身份不会丢失缓存能力。
+/// 密钥文件独立于内容记录，权限由平台代码在写入前建立。
+/// 丢失密钥时只通过重新下载恢复对象，不尝试将密文解释为普通缓存。
+bool readOrCreateKey(const Fs::path& directory, CacheKey& key, bool allowCreate)
+{
+    const auto path = directory / ".key-v1";
+    if ( loadGalleryCacheKey(path, key.m_bytes) ) return true;
+    // 共享锁下不会修复密钥，避免其他读者与新密钥交错。
+    if ( !allowCreate ) return false;
+
+    std::error_code error;
+    const auto      status = Fs::symlink_status(path, error);
+    // 非普通文件不属于密钥维护。替换损坏的普通密钥后，旧密文只能重新下载。
+    if ( error && error != std::errc::no_such_file_or_directory ) return false;
+    if ( Fs::exists(status) && !Fs::is_regular_file(status) ) return false;
+    if ( !randomBytes(key.m_bytes.data(), key.m_bytes.size()) ) return false;
+
+    const auto staged = directory / ".incoming-key";
+    // 只有持锁写入方会接触固定暂存路径。进程异常退出可留下局部文件。
+    Fs::remove(staged, error);
+    if ( error ) return false;
+    // 同卷重命名是正式密钥唯一的发布事件，不留下部分成功的记录。
+    if ( writeGalleryCacheKey(staged, key.m_bytes) ) {
+        Fs::rename(staged, path, error);
+        if ( !error ) return true;
+    }
+    Fs::remove(staged, error);
+    return false;
+}
 
 /// @brief 专用目录可独立删除或升级，避免把用户另存或谱面项目文件当作缓存。
 /// @return 与当前已有 MMM 配置隔离策略一致的缓存位置。
@@ -50,8 +147,8 @@ bool copyVerified(const Fs::path& source, std::ostream& destination,
     // 使用二进制流，避免平台文本模式改变原始谱面、音频和封面字节。
     std::ifstream input(source, std::ios::binary);
     if ( !input ) return false;
-    GalleryAssetDigest                     hash;
-    std::array<unsigned char, 32U * 1024U> piece{};
+    GalleryAssetDigest                           hash;
+    std::array<unsigned char, CACHE_BLOCK_BYTES> piece{};
     // 剩余量从已知清单推导，读取中的增长或截断都不能得到成功摘要。
     for ( auto remaining = manifest.m_size; remaining > 0; ) {
         const auto count = static_cast<std::size_t>(
@@ -66,6 +163,136 @@ bool copyVerified(const Fs::path& source, std::ostream& destination,
         remaining -= count;
     }
     // 额外检查一次 EOF，防止只校验到本机文件预期长度的共同前缀。
+    return input.peek() == std::char_traits<char>::eof() && !input.bad() &&
+           hash.matches(manifest.m_sha256);
+}
+
+/// @brief 读取指定长度的二进制缓存记录，拒绝截断或 I/O 失败。
+/// @param input 已定位到记录边界的源流。
+/// @param bytes 定长缓冲区；最后一块通过 count 缩短。
+/// @param count 记录本次应读出的字节数。
+/// @return 已获得完整记录时返回真；调用方不处理短读的部分记录。
+bool readBytes(std::istream& input, unsigned char* bytes, std::size_t count)
+{
+    return static_cast<bool>(input.read(reinterpret_cast<char*>(bytes),
+                                        static_cast<std::streamsize>(count)));
+}
+
+/// @brief 写入定长缓存记录，保证二进制内容不经字符编码转换。
+/// @param output 已定位到记录边界的目标流。
+/// @param bytes 待写字节。
+/// @param count 本次记录应写入的字节数。
+/// @return 目标仍可写时返回真；后续关闭仍需要单独校验。
+bool writeBytes(std::ostream& output, const unsigned char* bytes,
+                std::size_t count)
+{
+    return static_cast<bool>(output.write(reinterpret_cast<const char*>(bytes),
+                                          static_cast<std::streamsize>(count)));
+}
+
+/// @brief 在明文文件和本地认证缓存之间顺序转换，并校验可信清单摘要。
+/// @param source 输入路径，由调用方持有同一配置下的缓存锁。
+/// @param output 未发布的目标流，任一检查失败都丢弃整个目标。
+/// @param manifest 公开变体的固定大小和摘要，不包含私有 Creator。
+/// @param key 本配置用于加密缓存的私有设备密钥。
+/// @param encrypt 真表示生成持久密文，假表示认证后导出到本次会话。
+/// @details 文件头是版本魔数与 96 位随机前缀，分块依次保存等长密文及标签。
+/// 每块使用随机前缀和位置派生 Nonce，附加认证数据绑定同一清单摘要。
+/// 解密先认证再写入暂存文件，最终明文 SHA-256 仍与服务器清单核对。
+/// 相同摘要的明文和密文共用对象名，切换策略时不会保留另一份缓存副本。
+/// @warning 固定块限定了文件任务的内存峰值，不应引入随资产大小增长的缓冲。
+bool copyEncrypted(const Fs::path& source, std::ostream& output,
+                   const GalleryAssetManifest& manifest, const CacheKey& key,
+                   bool encrypt)
+{
+    std::error_code error;
+    const auto      expectedSize =
+        encrypt ? manifest.m_size : encryptedCacheSize(manifest.m_size);
+    // 在打开流前限制输入长度，避免缓存损坏导致超出预留或读到不同文件类型。
+    if ( !Fs::is_regular_file(Fs::symlink_status(source, error)) || error ||
+         Fs::file_size(source, error) != expectedSize || error )
+        return false;
+    std::ifstream input(source, std::ios::binary);
+    // 先设置一次 AES-256 密钥扩展，避免每块重复初始化密码上下文。
+    CacheCipher cipher;
+    if ( !input || mbedtls_gcm_setkey(&cipher.m_context,
+                                      MBEDTLS_CIPHER_ID_AES,
+                                      key.m_bytes.data(),
+                                      key.m_bytes.size() * 8U) != 0 )
+        return false;
+    std::array<unsigned char, CACHE_NONCE_PREFIX_BYTES + 4U> nonce{};
+    if ( encrypt ) {
+        // 新写入同一摘要仍生成独立随机前缀，绝不从密码或摘要推导 IV。
+        if ( !randomBytes(nonce.data(), CACHE_NONCE_PREFIX_BYTES) ||
+             !writeBytes(output,
+                         CACHE_CIPHER_MAGIC.data(),
+                         CACHE_CIPHER_MAGIC.size()) ||
+             !writeBytes(output, nonce.data(), CACHE_NONCE_PREFIX_BYTES) )
+            return false;
+    } else {
+        // Magic 固定验证，随机前缀还会参与每个标签的 Nonce 校验。
+        auto magic = CACHE_CIPHER_MAGIC;
+        if ( !readBytes(input, magic.data(), magic.size()) ||
+             magic != CACHE_CIPHER_MAGIC ||
+             !readBytes(input, nonce.data(), CACHE_NONCE_PREFIX_BYTES) )
+            return false;
+    }
+    // 磁盘对象被换名也不能让密文记录归到另一条不同的资源清单。
+    const auto* aad =
+        reinterpret_cast<const unsigned char*>(manifest.m_sha256.data());
+    const auto         aadSize = manifest.m_sha256.size();
+    GalleryAssetDigest hash;
+    std::array<unsigned char, CACHE_BLOCK_BYTES> plain{};
+    std::array<unsigned char, CACHE_BLOCK_BYTES> encrypted{};
+    std::array<unsigned char, CACHE_TAG_BYTES>   tag{};
+    std::uint32_t                                block = 0;
+    for ( auto remaining = manifest.m_size; remaining > 0; ++block ) {
+        // 容量上限小于 2^32 个分块，序号在同一个对象内不会回绕。
+        const auto count = static_cast<std::size_t>(
+            std::min<std::uint64_t>(plain.size(), remaining));
+        for ( unsigned offset = 0; offset < 4U; ++offset )
+            nonce[CACHE_NONCE_PREFIX_BYTES + offset] =
+                static_cast<unsigned char>(block >> (8U * (3U - offset)));
+        if ( encrypt ) {
+            // 清单摘要对明文计算，输出文件中只保存密文与认证标签。
+            if ( !readBytes(input, plain.data(), count) ||
+                 !hash.update(plain.data(), count) ||
+                 mbedtls_gcm_crypt_and_tag(&cipher.m_context,
+                                           MBEDTLS_GCM_ENCRYPT,
+                                           count,
+                                           nonce.data(),
+                                           nonce.size(),
+                                           aad,
+                                           aadSize,
+                                           plain.data(),
+                                           encrypted.data(),
+                                           tag.size(),
+                                           tag.data()) != 0 ||
+                 !writeBytes(output, encrypted.data(), count) ||
+                 !writeBytes(output, tag.data(), tag.size()) )
+                return false;
+        } else {
+            // 重新排序或重复一个合法块也会失败，因为解密使用块的实际位置。
+            // 认证失败的块永不进入目的文件；完整文件校验成功后才发布暂存输出。
+            if ( !readBytes(input, encrypted.data(), count) ||
+                 !readBytes(input, tag.data(), tag.size()) ||
+                 mbedtls_gcm_auth_decrypt(&cipher.m_context,
+                                          count,
+                                          nonce.data(),
+                                          nonce.size(),
+                                          aad,
+                                          aadSize,
+                                          tag.data(),
+                                          tag.size(),
+                                          encrypted.data(),
+                                          plain.data()) != 0 ||
+                 !hash.update(plain.data(), count) ||
+                 !writeBytes(output, plain.data(), count) )
+                return false;
+        }
+        remaining -= count;
+    }
+    // 加密前如果本机文件被覆盖或增长，仍不得产生有效缓存对象。
     return input.peek() == std::char_traits<char>::eof() && !input.bad() &&
            hash.matches(manifest.m_sha256);
 }
@@ -187,11 +414,14 @@ bool validGalleryDigest(std::string_view digest)
 /// @return 文件完全匹配并成功导出时为真；其它情况交给下载入口恢复。
 /// @details 缓存条目来自原子发布。运行中的写入、并发淘汰、篡改或坏盘都可能
 /// 让当前读取失败，此时不会把未通过验证的数据交付给调用方。
+/// 对于标记加密的清单，即使存在旧格式明文，也必须按密文认证才能命中。
 /// @warning 后台调用，缓存命中也需要按大小读取本机对象一次。
 bool readGalleryCache(const GalleryAssetManifest& manifest,
                       const Fs::path&             destination)
 {
-    if ( !validGalleryDigest(manifest.m_sha256) ) return false;
+    if ( !validGalleryDigest(manifest.m_sha256) || manifest.m_size == 0 ||
+         manifest.m_size > CACHE_LIMIT )
+        return false;
     const auto      directory = cacheDirectory();
     const auto      source    = directory / manifest.m_sha256;
     std::error_code error;
@@ -202,9 +432,15 @@ bool readGalleryCache(const GalleryAssetManifest& manifest,
     if ( !lease.acquired() ) return false;
     // 使用独立目的文件而不是硬链接，用户后来编辑已保存文件不会修改缓存内容。
     Config::StagedOutputFile output(destination, std::ios::binary);
-    if ( !output.stream() || !copyVerified(source, output.stream(), manifest) ||
-         !output.commit() )
-        return false;
+    if ( !output.stream() ) return false;
+    CacheKey   key;
+    const bool verified =
+        manifest.m_encrypted
+            ? readOrCreateKey(directory, key, false) &&
+                  copyEncrypted(source, output.stream(), manifest, key, false)
+            : copyVerified(source, output.stream(), manifest);
+    // 认证错误和坏 SHA-256 不会更新 LRU，损坏对象可以被正常淘汰。
+    if ( !verified || !output.commit() ) return false;
     // 最近访问以验证并提交成功为准。更新时间失败不会使有效数据失效。
     Fs::last_write_time(source, Fs::file_time_type::clock::now(), error);
     return true;
@@ -215,6 +451,7 @@ bool readGalleryCache(const GalleryAssetManifest& manifest,
 /// @param source 调用方已提交且可读取的本机文件。
 /// @details 单文件暂存名由进程间写锁独占。异常退出留下的暂存文件已经在额度中，
 /// 下次有写入需求再回收，不需要在应用启动时扫描磁盘。
+/// 匿名展览变体的公开明文只留在调用方会话文件，持久暂存对象也保存密文。
 /// @warning 禁止在渲染中获取写资格或做整个目录维护。
 void storeGalleryCache(const GalleryAssetManifest& manifest,
                        const Fs::path&             source)
@@ -222,6 +459,10 @@ void storeGalleryCache(const GalleryAssetManifest& manifest,
     if ( !validGalleryDigest(manifest.m_sha256) || manifest.m_size == 0 ||
          manifest.m_size > CACHE_LIMIT )
         return;
+    // 先算入认证标签与文件首部，避免临近上限时忽略加密文件的额外空间。
+    const auto size = manifest.m_encrypted ? encryptedCacheSize(manifest.m_size)
+                                           : manifest.m_size;
+    if ( size > CACHE_LIMIT ) return;
     const auto      directory = cacheDirectory();
     std::error_code error;
     Fs::create_directories(directory, error);
@@ -236,15 +477,24 @@ void storeGalleryCache(const GalleryAssetManifest& manifest,
     if ( error ) return;
     // 当前写入只在读取缓存失败时发生，按内容路径替换本次坏副本。
     // 其他成功的副本和临时预览资源不在此分支的清理范围。
+    // 若目标是旧的普通缓存，先删除它以免同时留下两种存储形式。
     Fs::remove(target, error);
-    if ( error || !reserveCacheSpace(directory, manifest.m_size) ) return;
+    if ( error || !reserveCacheSpace(directory, size) ) return;
 
+    CacheKey key;
+    // 密钥无法安全恢复或生成时跳过缓存，调用方已下载的资源仍然可用。
+    if ( manifest.m_encrypted && !readOrCreateKey(directory, key, true) )
+        return;
     // 未提交对象永远不会被读缓存路径命中。替换时同卷 rename 无需额外磁盘副本。
     std::ofstream output(staged, std::ios::binary | std::ios::trunc);
     // 用户文件可能已被外部改动，写入缓存前仍使用输出内容计算 SHA-256。
-    const auto complete = output && copyVerified(source, output, manifest);
+    const auto complete =
+        output && (manifest.m_encrypted
+                       ? copyEncrypted(source, output, manifest, key, true)
+                       : copyVerified(source, output, manifest));
     output.close();
     // close 失败时不执行 rename，防止将缓冲中未落盘的尾块标为有效对象。
+    // 摘要校验失败的部分密文也须删除，下一次请求仍由下载路径恢复。
     if ( complete && output ) Fs::rename(staged, target, error);
     if ( !complete || !output || error ) Fs::remove(staged, error);
 }

@@ -279,8 +279,13 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
                  field(*asset, "id") != assetId ||
                  !Internal::validGalleryDigest(digest) )
                 return { { "error", "invalid_response" } };
+            // 匿名副本的持久对象必须认证加密，命中仍按明文 SHA-256 核对。
+            const auto encrypted = asset->find("encryptedCache");
             const Internal::GalleryAssetManifest manifest{
-                *size, std::string(digest)
+                *size,
+                std::string(digest),
+                encrypted != asset->end() && encrypted->is_boolean() &&
+                    encrypted->get<bool>()
             };
             // 内容键可跨帖子复用，只有 size 和 SHA-256 全部吻合才报告命中。
             // 多窗口并发读取仍会复制到各自的本机目标。

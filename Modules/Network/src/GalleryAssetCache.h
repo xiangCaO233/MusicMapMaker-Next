@@ -2,6 +2,7 @@
 
 #include <mbedtls/sha256.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -12,9 +13,27 @@ namespace MMM::Network::Internal
 {
 /// @brief 已发布资源由可信展览服务确认的长度和摘要。
 struct GalleryAssetManifest {
-    std::uint64_t m_size;    ///< @brief 原始二进制字节数。
-    std::string   m_sha256;  ///< @brief 经过格式检查的 64 位十六进制文本。
+    std::uint64_t m_size;      ///< @brief 原始二进制字节数。
+    std::string   m_sha256;    ///< @brief 经过格式检查的 64 位十六进制文本。
+    bool m_encrypted = false;  ///< @brief 匿名展览的公开变体需要加密缓存。
 };
+
+/// @brief 本配置私有的 AES-256 缓存密钥，不进入资源清单或网络请求。
+using GalleryCacheKey = std::array<unsigned char, 32>;
+
+/// @brief 使用操作系统的当前用户保护读取缓存密钥。
+/// @param path 由缓存层确定的本地密钥文件。链接和非普通文件无效。
+/// @param key 成功时写入固定的二进制密钥；失败后调用方不得使用。
+/// @warning 文件工作线程在持缓存锁期间调用。
+[[nodiscard]] bool loadGalleryCacheKey(const std::filesystem::path& path,
+                                       GalleryCacheKey&             key);
+
+/// @brief 排他创建由当前用户保护的全新密钥暂存文件。
+/// @param path 缓存锁持有者独占的同卷暂存路径。
+/// @param key 已由系统熵源生成的密钥。
+/// @warning 文件工作线程调用，成功后由上层同卷重命名发布。
+[[nodiscard]] bool writeGalleryCacheKey(const std::filesystem::path& path,
+                                        const GalleryCacheKey&       key);
 
 /// @brief 顺序验证原始资源。远端分片和本地文件使用同样的字节序与摘要。
 /// @note 调用者先创建、按片推进、最后比较。同一实例只用于一份对象。

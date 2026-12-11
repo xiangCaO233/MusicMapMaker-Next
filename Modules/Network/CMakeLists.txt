@@ -54,11 +54,11 @@ if(IOS)
 endif()
 
 if(WIN32)
-  # 更新替换使用 Shell API；后台选路通过系统 Winsock 解析当前地址。
+  # 更新替换使用 Shell API；后台选路通过系统 Winsock 解析当前地址。 匿名展览缓存使用 DPAPI 将随机主密钥绑定到当前系统用户。
   target_link_libraries(
     Network
     PUBLIC shell32
-    PRIVATE ws2_32)
+    PRIVATE ws2_32 crypt32)
 endif()
 
 # 单元测试
