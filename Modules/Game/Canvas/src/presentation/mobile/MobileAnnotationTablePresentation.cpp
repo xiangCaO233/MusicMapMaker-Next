@@ -9,6 +9,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "graphic/imguivk/EmojiText.h"
 #include "presentation/AnnotationTablePresentation.h"
+#include "ui/UIManager.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/interaction/EditorActivityInput.h"
@@ -107,17 +108,37 @@ public:
             // clipper 的行距包含主题 ItemSpacing，不能只把文字高度传进去。
             // 可见行的工作量随窗口高度变化，不逐帧遍历或排序全量批注。
             // 滚动后重新计算显示范围，行 ID 仍使用批注 ID 而非屏幕序号。
-            const float      rowHeight = ImGui::GetTextLineHeight() * 2 +
-                                         ImGui::GetStyle().FramePadding.y * 2;
+            const float rowHeight = ImGui::GetTextLineHeight() * 2 +
+                                    ImGui::GetStyle().FramePadding.y * 2;
+            // 头像按钮与正文的选择手势独立处理。
+            // 头像占据的高度须计入裁剪步长，否则滚动后会定位到错误的行。
+            const auto postId = data.galleryPostId();
+            // 展览行有独立的署名按钮，正文摘要仍接收原有长按和选择手势。
+            const float authorHeight =
+                postId > 0 ? ImGui::GetFrameHeightWithSpacing() : 0.0F;
             ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(rows.size()),
-                          rowHeight + ImGui::GetStyle().ItemSpacing.y);
+            clipper.Begin(
+                static_cast<int>(rows.size()),
+                rowHeight + authorHeight + ImGui::GetStyle().ItemSpacing.y);
             while ( clipper.Step() )
                 for ( int i = clipper.DisplayStart; i < clipper.DisplayEnd;
                       ++i ) {
                     const auto& row = rows[static_cast<std::size_t>(i)];
                     // 每行只借用脏标记路径生成的摘要，常态帧不格式化或分配字符串。
                     ImGui::PushID(row.id.c_str());
+                    if ( postId > 0 &&
+                         (!manager || !manager->drawGalleryAnnotationCreator(
+                                          postId,
+                                          row.galleryEntryId,
+                                          ImGui::GetFrameHeight())) ) {
+                        // 同步前沿用已公开作者文本，并保持裁剪器约定的固定高度。
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(
+                            row.author.empty()
+                                ? TR_CACHE("ui.annotation.table.anonymous")
+                                      .data()
+                                : row.author.c_str());
+                    }
                     const auto& label = m_labels[static_cast<std::size_t>(i)];
                     UI::FeedbackSelectable(
                         label.c_str(),
@@ -205,6 +226,13 @@ public:
                     ImGui::SetScrollY(0);
                     m_readId = row.id;
                 }
+                // 摘要和阅读区使用不同的窗口 ID，同一作者同帧显示也能独立响应。
+                // 由最新公开投影决定是否显示头像，未加载时不构造替代账号。
+                if ( manager && data.gallery() )
+                    manager->drawGalleryAnnotationCreator(
+                        data.galleryPostId(),
+                        row.galleryEntryId,
+                        ImGui::GetFrameHeight());
                 if ( row.targetMissing )
                     ImGui::TextWrapped(
                         "%s", TR("ui.annotation.target_missing").data());
@@ -272,15 +300,19 @@ private:
             const std::string_view line(
                 row.content.data(),
                 std::min(row.content.find('\n'), row.content.size()));
+            const auto time = UI::Utils::formatCanvasTime(
+                row.timestamp, data.timeFormatContext());
+            if ( row.galleryEntryId > 0 ) {
+                // 已读取的作者资料由统一按钮绘制，正文摘要无需再次拼接名字。
+                // 展览署名绘制在可点击按钮内，摘要只保留时间与正文。
+                m_labels[i] = fmt::format("{}\n{}###Row", time, line);
+                continue;
+            }
             m_labels[i] = fmt::format(
                 "{} · {}\n{}###Row",
-                UI::Utils::formatCanvasTime(row.timestamp,
-                                            data.timeFormatContext()),
-                row.author.empty()
-                    ? (row.galleryEntryId > 0
-                           ? TR("ui.annotation.table.anonymous").view()
-                           : TR("ui.annotation.unknown_author").view())
-                    : std::string_view(row.author),
+                time,
+                row.author.empty() ? TR("ui.annotation.unknown_author").view()
+                                   : std::string_view(row.author),
                 line);
         }
         m_labelRevision = data.displayRevision();

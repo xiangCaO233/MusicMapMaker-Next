@@ -48,6 +48,7 @@
 #include "ui/imgui/audio/AudioWaveformView.h"
 #include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
+#include "ui/imgui/manager/PublicCreatorView.h"
 #include "ui/imgui/manager/SettingsView.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
@@ -1012,6 +1013,24 @@ void UIManager::openGalleryWindow()
     gallery->open();
 }
 
+/// @brief 将多处公共署名的导航集中到同一个独立标签。
+/// @param creatorId 已核验公开身份，匿名或旧服务器可能不提供。
+/// @param displayName 公开源上的作者署名，供读取详情时显示。
+void UIManager::openPublicCreator(std::string_view creatorId,
+                                  std::string_view displayName)
+{
+    if ( creatorId.empty() ) return;
+    auto* view = getView<PublicCreatorView>(PublicCreatorView::VIEW_NAME);
+    if ( !view ) {
+        // 注册表在当前 update 调用结束后再访问新视图，避免重入来源列表。
+        auto created = std::make_unique<PublicCreatorView>();
+        view         = created.get();
+        registerView(PublicCreatorView::VIEW_NAME, std::move(created));
+    }
+    // 继续留在当前工程，详情点击不触发临时项目关闭逻辑。
+    view->open(*this, creatorId, displayName);
+}
+
 /// @brief 以实际加载的只读项目为准，项目切换确认期间不显示新展览讨论。
 /// @warning 侧栏每帧调用；不等待项目打开或网络响应。
 /// @return 临时展览已打开后为真。旧项目的保存确认不会让新页签提前出现。
@@ -1036,6 +1055,15 @@ void UIManager::drawGalleryDiscussion()
 {
     if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
         gallery->drawDiscussion();
+}
+
+/// @brief 批注表不会直接读取账号资料或单独持有网络任务。
+/// @warning UI 热路径，只查现有视图，不创建或打开浏览器。
+bool UIManager::drawGalleryAnnotationCreator(std::int64_t post,
+                                             std::int64_t entry, float side)
+{
+    auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
+    return gallery && gallery->drawAnnotationCreator(post, entry, side);
 }
 
 /// @brief 让画布和批注表复用当前展览的已授权附件纹理。

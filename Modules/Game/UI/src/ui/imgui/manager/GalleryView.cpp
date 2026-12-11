@@ -205,6 +205,10 @@ struct Post {
     std::string m_body;
     /// @brief 仅公开作者具有可见名称。
     std::string m_author;
+    /// @brief 实名发布者的公开标识，独立于用户名和封面 ID。
+    std::string m_creatorId;
+    /// @brief 没有图像时保留可点击署名，使用默认头像占位。
+    std::string m_avatarDigest;
     /// @brief 非空时允许下载封面与缓存纹理。
     std::string m_cover;
     /// @brief 按本机时区格式化的最后活动时间。
@@ -232,6 +236,8 @@ struct Entry {
     std::string m_key;
     /// @brief 公开的创作者名称。
     std::string m_author;
+    /// @brief 实名账号公开标识，匿名或无法确认归属的署名保持为空。
+    std::string m_creatorId;
     /// @brief 仅在实名条目有公开头像时返回的内容摘要。
     /// 改名不参与纹理寻址。公开摘要相同的评论可以共用安全的 GPU 句柄。
     std::string m_avatarDigest;
@@ -323,7 +329,13 @@ Post readPost(const Json& value)
     post.m_anonymous = flag(value, "anonymous");
     post.m_own       = flag(value, "own");
     // 这是第二层显示约束：匿名时拒绝读取名称，在公开控件或图形标签都无泄漏。
-    if ( !post.m_anonymous ) post.m_author = str(value, "author");
+    if ( !post.m_anonymous ) {
+        post.m_author = str(value, "author");
+        // 历史署名和可导航的账号身份独立保存，用户改名后也能找到同一资料。
+        post.m_creatorId = str(value, "creatorId");
+        auto digest      = str(value, "avatarDigest");
+        if ( digest.size() == 64 ) post.m_avatarDigest = std::move(digest);
+    }
     // 覆盖缺失的封面或统计为默认空值，便于同一 DTO 处理目录与详情。
     post.m_cover       = str(value, "coverId");
     post.m_activity    = displayTime(integer(value, "updatedAt"));
@@ -355,7 +367,9 @@ Entry readEntry(const Json& value)
     entry.m_own       = flag(value, "own");
     if ( !entry.m_anonymous ) {
         // 名称与头像都来自同一份公开投影；匿名条目不保留任何头像查找键。
-        entry.m_author    = str(value, "author");
+        entry.m_author = str(value, "author");
+        // 归属缺失时不会拿发布时的用户名推断另一账户身份。
+        entry.m_creatorId = str(value, "creatorId");
         const auto digest = str(value, "avatarDigest");
         if ( digest.size() == 64 ) entry.m_avatarDigest = digest;
     }
@@ -2271,13 +2285,18 @@ public:
             });
     }
 
-    /// @brief 为可见的非匿名楼层排队下载头像，复用封面的后台解码槽。
-    /// @param entry 本页仍公开的楼层和该楼层头像的内容摘要。
+    /// @brief 为可见的实名署名排队下载头像，复用封面的后台解码槽。
+    /// @param post 所属展览，列表可能不同于当前已加载讨论的展览。
+    /// @param id 楼层标识。零时请求展览发布者。
+    /// @param digest 来自当前公开投影的图像摘要。
     /// @warning 普通帧只查有限内存缓存；下载、校验和解码在后台完成。
-    void queueEntryAvatar(const Entry& entry)
+    void queueCreatorAvatar(std::int64_t post, std::int64_t id,
+                            const std::string& digest)
     {
         if ( m_coverJob.valid() || m_pendingCover ) return;
-        const auto previous = m_avatarTextures.find(entry.m_avatarDigest);
+        // 错误返回后以缓存项中的重试时刻节流。
+        // 正在排队和等待上传的图像共享同一个槽位，防止滚动时排出重复下载。
+        const auto previous = m_avatarTextures.find(digest);
         if ( previous != m_avatarTextures.end() ) {
             if ( previous->second.m_texture ||
                  ImGui::GetTime() < previous->second.m_retryAt )
@@ -2294,17 +2313,15 @@ public:
         // 头像接口仅访问公开信息，缓存任务不持有登录令牌。
         // 账号切换也不改变已在途的公开读取语义。
         m_imageIsAvatar = true;
-        m_coverId       = entry.m_avatarDigest;
+        m_coverId       = digest;
         // 异步只持有公开 ID、摘要和端点。匿名切换后的请求由服务端拒绝。
-        m_coverJob = pool->enqueue([snapshot = std::move(*snapshot),
-                                    post     = m_postId,
-                                    id       = entry.m_id,
-                                    digest   = entry.m_avatarDigest] {
-            const auto png =
-                Network::readGalleryEntryAvatar(snapshot, post, id, digest);
-            // 账号已经把上传图片重采样为小图，异常尺寸不能占用讨论纹理槽。
-            return staticMedia(decodeGalleryImage(png, 256));
-        });
+        m_coverJob =
+            pool->enqueue([snapshot = std::move(*snapshot), post, id, digest] {
+                const auto png =
+                    Network::readGalleryEntryAvatar(snapshot, post, id, digest);
+                // 账号已经把上传图片重采样为小图，异常尺寸不能占用讨论纹理槽。
+                return staticMedia(decodeGalleryImage(png, 256));
+            });
     }
 
     /// @brief 将 Markdown 图片地址限定在当前展览已发布的批注附件中。
@@ -2643,8 +2660,15 @@ public:
                     ImGui::PushStyleColor(
                         ImGuiCol_Text,
                         ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                    // 署名借用标题的换行边界，较长账号名不会遮挡其它列。
-                    wrapped(author);
+                    // 署名自带头像，窄列中整体限宽，保留悬浮查看完整用户名。
+                    // 作者导航和查看谱面彼此独立，点击前者保留当前展览和分页状态。
+                    // 头像与用户名在同一个限宽控件里，不挤占右侧时间列。
+                    drawCreatorBadge(post.m_id,
+                                     0,
+                                     post.m_creatorId,
+                                     post.m_avatarDigest,
+                                     author,
+                                     ImGui::GetFontSize() * 1.35F);
                     // 窄模式用次要文本保存讨论量与批注量，全部列仍具有等价信息。
                     if ( !wide ) {
                         const float metaWidth =
@@ -2951,7 +2975,13 @@ public:
         const char* author = m_post.m_anonymous || m_post.m_author.empty()
                                  ? label(zh, "匿名", "Anonymous")
                                  : m_post.m_author.c_str();
-        ImGui::TextDisabled("%s  ·  %s", author, m_post.m_activity.c_str());
+        drawCreatorBadge(m_post.m_id,
+                         0,
+                         m_post.m_creatorId,
+                         m_post.m_avatarDigest,
+                         author,
+                         ImGui::GetFontSize() * 1.7F);
+        ImGui::TextDisabled("%s", m_post.m_activity.c_str());
         ImGui::EndGroup();
         // 正文从服务读取并按纯文本输出，不渲染外部图片链接或执行项目插件。
         if ( !m_post.m_body.empty() ) {
@@ -3249,19 +3279,54 @@ public:
         return clicked;
     }
 
-    /// @brief 按当前客户端的头像形状设置绘制讨论头像。
-    /// @param entry 当前公开投影；匿名头像不查找或开始下载。
+    /// @brief 以一个按键绘制头像与名称，点击任一位置都打开同一详情。
+    /// @param post 署名所在的展览。
+    /// @param entry 楼层编号，发布者使用零。
+    /// @param creatorId 可打开的公开资料标识，匿名或缺失资料则展示普通署名。
+    /// @param digest 由公开投影提供，空值保留头像占位。
+    /// @param author 已完成匿名替换的可见显示名称。
     /// @param side 以当前字体尺度计算的头像边长。
     /// @details 形状由观看者的设置决定。主评论、回复和跳转预览共用此入口。
     /// 匿名、无图和加载中的占位与实际头像占用相同空间。
     /// @warning 每帧只读内存中的形状设置；缺失资源按可见区域异步获取。
-    void drawEntryAvatar(const Entry& entry, float side)
+    /// @details 显示时没有图像仍保留按钮的键盘焦点与触摸大小。
+    /// 头像异步完成后只改变纹理数据，不改变用户正在命中的位置。
+    void drawCreatorBadge(std::int64_t post, std::int64_t entry,
+                          const std::string& creatorId,
+                          const std::string& digest, const char* author,
+                          float side)
     {
-        // 在绘制纹理前做可见性裁剪，滚过的楼层始终保留布局但不触发头像下载。
-        // 文本与头像各自独立，头像请求失败或尺寸变化都不会改变输入框的垂直位置。
+        const auto&  style   = ImGui::GetStyle();
+        const float  gap     = style.ItemInnerSpacing.x;
+        const auto   text    = ImGui::CalcTextSize(author);
+        const float  natural = side + gap + text.x + style.FramePadding.x;
+        const ImVec2 size{
+            std::max(1.0F, std::min(natural, ImGui::GetContentRegionAvail().x)),
+            side
+        };
+        // 控件 ID 来自外层楼层或帖子。不把远端名称解释为 ImGui 标签后缀。
         const auto   min = ImGui::GetCursorScreenPos();
         const ImVec2 max{ min.x + side, min.y + side };
-        if ( ImGui::IsRectVisible({ side, side }) ) {
+        const bool   visible = ImGui::IsRectVisible(size);
+        // 公开标识缺失通常来自匿名投影、旧服务器或已注销的账号。
+        // 这些记录仍占正常显示尺寸，但不会使用用户名推断公开链接。
+        if ( creatorId.empty() ) {
+            ImGui::Dummy(size);
+        } else {
+            // 整体使用标准按钮反馈，无悬浮时避免在署名背后显示额外按钮底色。
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{});
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
+            // 名字作为绘制文本，带有标签分隔符也不会改变控件身份。
+            const bool clicked = FeedbackButton("##CreatorBadge", size);
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            if ( clicked ) m_manager->openPublicCreator(creatorId, author);
+            if ( ImGui::IsItemHovered() ) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if ( size.x < natural ) ImGui::SetItemTooltip("%s", author);
+            }
+        }
+        if ( visible ) {
             // 每次绘制读取当前偏好，切换形状时直接重新裁剪已缓存的纹理。
             const bool circular =
                 Config::AppConfig::instance().creatorAvatarCircular();
@@ -3272,8 +3337,15 @@ public:
                     ? radius
                     : std::min(ImGui::GetStyle().FrameRounding, side * 0.2F);
             auto* draw = ImGui::GetWindowDrawList();
-            if ( !entry.m_anonymous && !entry.m_avatarDigest.empty() ) {
-                const auto image = m_avatarTextures.find(entry.m_avatarDigest);
+            // 在默认头像、实际图像和长名字之间都使用同一个裁剪区。
+            // 图像尺寸从已验证的纹理缓存读取，不参与控件宽度测量。
+            draw->PushClipRect(min, { min.x + size.x, max.y }, true);
+            // 姓名和头像同处一个裁剪区，避免越过窄栏与旁边的统计列重叠。
+            draw->AddText({ max.x + gap, min.y + (side - text.y) * 0.5F },
+                          ImGui::GetColorU32(ImGuiCol_Text),
+                          author);
+            if ( !digest.empty() ) {
+                const auto image = m_avatarTextures.find(digest);
                 if ( image != m_avatarTextures.end() &&
                      image->second.m_texture ) {
                     // 旧头像按中心取正方形，两种形状都不拉伸原图。
@@ -3288,10 +3360,11 @@ public:
                                           { 1.0F - u, 1.0F - v },
                                           IM_COL32_WHITE,
                                           rounding);
-                    ImGui::Dummy({ side, side });
+                    draw->PopClipRect();
                     return;
                 }
-                queueEntryAvatar(entry);
+                // 只有可见作者能在这里排队，渲染命令不会等待后台网络传输。
+                queueCreatorAvatar(post, entry, digest);
             }
             // 通用占位只继承观看者的形状偏好，匿名作者不暴露个人外观。
             const ImVec2 mid{ min.x + radius, min.y + radius };
@@ -3305,8 +3378,8 @@ public:
             draw->AddText({ mid.x - size.x * 0.5F, mid.y - size.y * 0.5F },
                           ImGui::GetColorU32(ImGuiCol_TextDisabled),
                           PERSON);
+            draw->PopClipRect();
         }
-        ImGui::Dummy({ side, side });
     }
 
     /// @brief 引用父楼层只保留一处轻量入口，远页引用按原稳定 ID 查找。
@@ -3542,32 +3615,32 @@ public:
             m_jumpEntry = 0;
         }
         // 回复沿父层方向缩进并使用较小的头像。跨页引用只改变位置，不复制父正文。
-        // 整段内容以组对齐到头像右侧，长评论换行仍与姓名保持相同的起点。
+        // 正文在整条署名下方，允许窄窗使用完整可读宽度。
         const float text  = ImGui::GetFontSize();
         const bool  child = entry.m_parent > 0;
         const float inset =
             ImGui::GetStyle().FramePadding.x + (child ? text * 1.15F : 0.0F);
         ImGui::Spacing();
         ImGui::Indent(inset);
-        drawEntryAvatar(entry, text * (child ? 1.65F : 2.25F));
-        ImGui::SameLine(0.0F, text * 0.65F);
-        ImGui::BeginGroup();
         const char* author = entry.m_anonymous || entry.m_author.empty()
                                  ? label(zh, "匿名", "Anonymous")
                                  : entry.m_author.c_str();
-        // 名字沿正文列折行，确保长昵称不撑大楼层的滚动区域。
-        wrapped(author);
+        drawCreatorBadge(m_postId,
+                         entry.m_id,
+                         entry.m_creatorId,
+                         entry.m_avatarDigest,
+                         author,
+                         text * (child ? 1.65F : 2.25F));
         // 根已经固定在楼层串开头，只给直接回复其他回复的条目显示引用。
         if ( child && m_discussionRoot &&
              entry.m_parent != m_discussionRoot->m_id )
             drawEntryReference(entry, zh);
-        // 正文沿头像右边缘另起行。文字即使含有 ImGui 标签或 URL
+        // 正文另起一行。文字即使含有 ImGui 标签或 URL
         // 也按原文显示。
         // 附件放在正文之后、操作之前，空正文时也保留正常的按钮和作者行。
         Graphic::drawEmojiText(entry.m_body);
         drawCommentImages(entry, zh);
         drawEntryFooter(entry, zh);
-        ImGui::EndGroup();
         ImGui::Unindent(inset);
         ImGui::Spacing();
         ImGui::PopID();
@@ -3591,21 +3664,22 @@ public:
         ImGui::Indent(inset);
         for ( const auto& preview : root.m_previews ) {
             ImGui::PushID(preview.m_key.c_str());
-            // 外组确定包括头像和正文的点击范围，内组让换行对齐到作者名字。
+            drawCreatorBadge(m_postId,
+                             preview.m_id,
+                             preview.m_creatorId,
+                             preview.m_avatarDigest,
+                             preview.m_anonymous || preview.m_author.empty()
+                                 ? label(zh, "匿名", "Anonymous")
+                                 : preview.m_author.c_str(),
+                             font * 1.5F);
+            // 头像姓名打开创作者，正文和图片摘要保留展开回复串的点击区域。
             ImGui::BeginGroup();
-            drawEntryAvatar(preview, font * 1.5F);
-            ImGui::SameLine(0.0F, font * 0.65F);
-            ImGui::BeginGroup();
-            wrapped(preview.m_anonymous || preview.m_author.empty()
-                        ? label(zh, "匿名", "Anonymous")
-                        : preview.m_author.c_str());
             Graphic::drawEmojiText(preview.m_body);
             if ( preview.m_imageCount > 0 )
                 ImGui::TextDisabled(zh ? "%zu 张图片" : "Images: %zu",
                                     preview.m_imageCount);
             ImGui::EndGroup();
-            ImGui::EndGroup();
-            // 预览中没有编辑按钮，整条摘要可以点击。详情页再从完整投影提供操作。
+            // 预览中没有编辑按钮，进入详情后再从完整投影提供操作。
             if ( ImGui::IsItemHovered() )
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if ( ImGui::IsItemClicked() ) {
@@ -4101,6 +4175,32 @@ void GalleryView::update(UIManager* sourceManager)
 void GalleryView::drawDiscussion()
 {
     m_impl->drawActiveDiscussion(chinese());
+}
+
+/// @brief 按帖与条目联合身份读取最近一次成功同步的公开批注署名。
+/// @warning 可见单元格路径；缓存查询不扫描整个批注集。
+bool GalleryView::drawAnnotationCreator(std::int64_t post, std::int64_t entryId,
+                                        float side)
+{
+    // 批注表可能仍显示上一谱面，先核对展览编号再查找条目。
+    if ( post <= 0 || post != m_impl->m_activeExhibition || entryId <= 0 )
+        return false;
+    // 服务器按条目 ID 升序分页，聚合页面仍保留该顺序。
+    const auto& annotations = m_impl->m_annotations;
+    const auto  entry =
+        std::ranges::lower_bound(annotations, entryId, {}, &Entry::m_id);
+    // 两份快照未同时更新时，调用方退回到表格已经公开的作者文字。
+    if ( entry == annotations.end() || entry->m_id != entryId ) return false;
+    const char* author = entry->m_author.empty()
+                             ? TR_CACHE("ui.annotation.table.anonymous").data()
+                             : entry->m_author.c_str();
+    // 桌面表格的作者列不负责行按钮的 ImGui 身份，详情可以同帧提交。
+    // 同帧可在详情和列表看见同一作者，各自使用独立窗口和条目 ID。
+    ImGui::PushID(entry->m_key.c_str());
+    m_impl->drawCreatorBadge(
+        post, entryId, entry->m_creatorId, entry->m_avatarDigest, author, side);
+    ImGui::PopID();
+    return true;
 }
 
 /// @brief 批注布局访问当前展览的图片；其他 Markdown 目标不会被加载。

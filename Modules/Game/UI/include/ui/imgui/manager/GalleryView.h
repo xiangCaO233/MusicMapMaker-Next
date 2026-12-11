@@ -26,6 +26,11 @@ public:
     /// @brief 在侧栏绘制当前展览的评论和回复输入区。
     /// @warning 每帧只消费已发布的 UI 状态。
     void drawDiscussion();
+    /// @brief 在批注表中绘制当前展览一条批注的公开署名。
+    /// @return 数据仍属当前展览并绘制了控件时为真。
+    /// @warning 每个可见单元格只做有序查找，头像加载由后台完成。
+    bool drawAnnotationCreator(std::int64_t post, std::int64_t entry,
+                               float side);
     /// @brief 只为活动展览已发布的批注查找缩略图；首次可见时调度后台加载。
     /// @warning 绘制帧路径，未命中的合法附件最多触发一次异步读取。
     MarkdownImage findImage(std::string_view destination) const override;

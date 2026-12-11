@@ -98,11 +98,19 @@ public:
         std::string_view author) const;
     /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
     void openGalleryWindow();
+    /// @brief 打开中心停靠的公开创作者详情标签。
+    /// @warning 由明确点击调用，网络读取始终由文件线程执行。
+    void openPublicCreator(std::string_view creatorId,
+                           std::string_view displayName);
     /// @brief 活动项目为展览会话时，展示专用侧栏页。
     /// @warning 每帧只读活动展览的会话标识。
     [[nodiscard]] bool isGalleryDiscussionAvailable() const;
     /// @brief 在已打开的侧栏区域绘制展览讨论。
     void drawGalleryDiscussion();
+    /// @brief 批注表复用展览的公开署名组件及头像缓存。
+    /// @warning 可见行路径，只查当前展览的快照；数据未就绪时返回假。
+    bool drawGalleryAnnotationCreator(std::int64_t post, std::int64_t entry,
+                                      float side);
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();

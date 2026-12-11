@@ -50,6 +50,9 @@ public:
     /// @brief 展览的批注列表支持按服务端已确认的归属筛选。
     /// @warning 只读当前表格已消费的快照，不访问活动会话。
     [[nodiscard]] bool gallery() const;
+    /// @brief 当前表格快照对应的展览编号，普通谱面返回零。
+    /// @warning 每帧只借用窗口持有的快照。
+    [[nodiscard]] std::int64_t galleryPostId() const;
     /// @brief 当前展览表是否只显示本人批注。
     [[nodiscard]] bool ownOnly() const { return m_ownOnly; }
     /// @brief 变更低频筛选条件，并更新桌面、触屏与导出共用的可见行。

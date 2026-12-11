@@ -15,6 +15,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "imgui.h"
 #include "log/colorful-log.h"
+#include "ui/UIManager.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/utils/NativeFileDialog.h"
@@ -776,9 +777,17 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                             }
 
                             // 空作者使用翻译后的占位文本，不把空字符串渲染成空格。
+                            // 只请求本表快照所属展览的头像。同步尚未交换时，
+                            // 保留当前快照允许展示的作者文本。
                             ImGui::TableSetColumnIndex(5);
-                            ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted(annotationAuthor(row));
+                            if ( !sourceManager ||
+                                 !sourceManager->drawGalleryAnnotationCreator(
+                                     m_data.galleryPostId(),
+                                     row.galleryEntryId,
+                                     ImGui::GetFrameHeight()) ) {
+                                ImGui::AlignTextToFramePadding();
+                                ImGui::TextUnformatted(annotationAuthor(row));
+                            }
 
                             // 表格只显示 Markdown
                             // 首行作为摘要，完整正文留给详情区；
@@ -897,9 +906,17 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                     ImGui::Text("%s: %s",
                                 TR("ui.annotation.timestamp").data(),
                                 timeText.c_str());
+                    // 展览沿用统一署名，详情 Child 与列表拥有各自交互作用域。
+                    // 访客可阅读公开身份，批注管理权限仍由会话和服务端判断。
+                    // 普通项目的作者文本不用于联网查找账户。
                     // 作者与时间放在同一视觉行，点号只承担元数据分隔作用。
                     ImGui::SameLine();
-                    ImGui::TextDisabled("· %s", annotationAuthor(selected));
+                    if ( !sourceManager ||
+                         !sourceManager->drawGalleryAnnotationCreator(
+                             m_data.galleryPostId(),
+                             selected.galleryEntryId,
+                             ImGui::GetFrameHeight()) )
+                        ImGui::TextDisabled("· %s", annotationAuthor(selected));
                     // 目标状态另起一行，避免作者较长时挤掉目标与轨道提示。
                     ImGui::Text(
                         "%s: %s",
