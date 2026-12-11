@@ -315,18 +315,29 @@ private:
             // 上传身份用会话解析的主键，上传对象的地址和路径由服务端给出。
             return m_assets.handle(input, user, now);
         }
-        // 发布校验待提交清单；评论和批注不携带资源，也不打开后端文件。
-        if ( action == "gallery_publish" ) {
+        // 展览帖、评论和批注共用草稿确认边界；仅文字条目不读后端文件。
+        const bool publishPost   = action == "gallery_publish";
+        const bool publishImages = (action == "gallery_add_comment" ||
+                                    action == "gallery_add_annotation") &&
+                                   input.contains("images");
+        if ( publishPost || publishImages ) {
+            // 访客能读已发表图片，但不能把任意尚未领取的草稿变成可读对象。
             if ( user == 0 ) return { { "error", "unauthorized" } };
-            const auto assets = input.find("assets");
-            if ( assets == input.end() || !assets->is_array() ||
-                 assets->empty() || assets->size() > 64 )
-                return { { "error", "invalid_assets" } };
-            // 先验证全部资源已上传且属于调用者，再在一个数据库事务中公开帖子。
-            // 资源只在展览线程操作，检查和提交之间不存在另一个请求回收对象。
+            const auto assets = input.find(publishPost ? "assets" : "images");
+            // 按业务类型检查数量和类别，文本评论则允许省略或传入空图片数组。
+            if ( publishPost ) {
+                if ( assets == input.end() || !assets->is_array() ||
+                     assets->empty() || assets->size() > 64 )
+                    return { { "error", "invalid_assets" } };
+            } else if ( !GalleryStore::validCommentImages(*assets) ) {
+                return { { "error", "invalid_images" } };
+            }
+            // 先验证全部资源已上传且属于调用者，再在一个数据库事务中公开条目。
+            // 附件对象与帖子共享物理后端，但不会被当成打开谱面时的配套资源。
+            // 资源只在展览线程操作，评论和帖子校验与提交之间均不会有请求回收对象。
             // 显示文件名只在元数据事务使用，存储匹配以不透明
             // ID、类别和长度为准。
-            // 只要有一项未完成，整帖仍不可见，其他完成的资源由草稿回收机制处理。
+            // 只要有一项未完成，正文与引用均不可见；未用对象由草稿回收机制处理。
             for ( const auto& asset : *assets ) {
                 const auto bytes = asset.find("size");
                 if ( bytes == asset.end() || !bytes->is_number_unsigned() ||
@@ -338,11 +349,12 @@ private:
                                      now) )
                     return { { "error", "asset_not_ready" } };
             }
-            // SQLite 把帖子及所有引用一起提交，提交成功后才释放暂存额度。
+            // SQLite 把正文与关联引用一起提交，成功后才释放暂存额度。
             auto result = m_metadata.handle(
                 input, user, m_accounts.accountName(user), now);
             if ( !result.contains("error") ) {
                 // 即使进程在此处中断，回收器也以已发布数据库为准。
+                // 图片引用也通过同一个存在性检查保留，不能依赖内存中的草稿状态。
                 for ( const auto& asset : *assets )
                     m_assets.markPublished(field(asset, "id"));
             }

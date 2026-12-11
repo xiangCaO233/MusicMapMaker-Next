@@ -86,13 +86,15 @@ struct AssetKind {
 /// @brief 分类上限在配置后也保持有效，封面无需占用主音轨级别的体积。
 /// @details 键前缀属于持久化对象名称，后续调整容量时应保留这组映射。
 /// 表中增加种类时，新前缀不能和现有种类相同。
-constexpr std::array<AssetKind, 5> KINDS{ {
+constexpr std::array<AssetKind, 6> KINDS{ {
     { "chart", 't', 64 * MIB },
     // 用独立的对象键区分匿名副本和原谱，即使同一帖子切换展示状态也不重用摘要。
     { "anonymous_chart", 'n', 64 * MIB },
     { "audio", 'a', 256 * MIB },
     { "cover", 'c', 8 * MIB },
     { "resource", 'r', 64 * MIB },
+    // 只有评论发表可以消费该类草稿，公开读写仍经过同一套对象键与大小检查。
+    { GALLERY_COMMENT_IMAGE_KIND, 'i', GALLERY_COMMENT_IMAGE_MAX_BYTES },
 } };
 
 /// @brief 仅存储一处后端；凭据从服务环境读入，不发给客户端。
@@ -1019,15 +1021,44 @@ private:
         if ( draft.m_received != draft.m_size )
             return error("incomplete_upload");
         if ( draft.m_sha256.empty() ) {
+            const auto      kind = objectKind(id);
             const auto      part = partPath(id);
             std::error_code failure;
             const auto      actual = Fs::file_size(part, failure);
-            if ( failure || actual < draft.m_size )
+            if ( !kind || failure || actual < draft.m_size )
                 return error("storage_error");
             // 只截去部分失败的写入留下的多余尾部；短读不能用补零伪造成完整资产。
             if ( actual > draft.m_size )
                 Fs::resize_file(part, draft.m_size, failure);
             if ( failure ) return error("storage_error");
+
+            if ( KINDS[*kind].m_name == GALLERY_COMMENT_IMAGE_KIND ) {
+                // 仅检查位于确认范围内的格式头。尺寸约束和像素解码在客户端单独执行。
+                // 即使文件名声称是图片，普通文件、SVG
+                // 或任意脚本也不能取得可发表句柄。
+                constexpr std::array<unsigned char, 8> PNG{ 0x89, 0x50, 0x4E,
+                                                            0x47, 0x0D, 0x0A,
+                                                            0x1A, 0x0A };
+                constexpr std::array<unsigned char, 3> JPEG{ 0xFF, 0xD8, 0xFF };
+                constexpr std::array<unsigned char, 6> GIF87{ 'G', 'I', 'F',
+                                                              '8', '7', 'a' };
+                constexpr std::array<unsigned char, 6> GIF89{ 'G', 'I', 'F',
+                                                              '8', '9', 'a' };
+                std::array<unsigned char, PNG.size()>  header{};
+                // 所有支持的容器头都至少有八字节；短草稿不进行部分格式匹配。
+                if ( draft.m_size < header.size() )
+                    return error("invalid_image");
+                // 校验在登记外部写入意图前执行。失败对象只留下草稿，正常到期回收。
+                if ( !readFile(part, 0, header) ) return error("storage_error");
+                // 允许两种 GIF 修订号，由接收端的有界帧解码器验证后续结构。
+                // 保存前不改写编码字节，校验所得摘要与下载缓存校验保持一致。
+                const auto gif = std::span(header).first<GIF87.size()>();
+                if ( header != PNG && !std::ranges::equal(GIF87, gif) &&
+                     !std::ranges::equal(GIF89, gif) &&
+                     !std::ranges::equal(
+                         JPEG, std::span(header).first<JPEG.size()>()) )
+                    return error("invalid_image");
+            }
 
             // 从已确认的服务器暂存内容重新计算摘要，不信任上传者提供的缓存标识。
             // 摘要可用于拒绝发帖时被篡改的资产清单，也供读者比较本地缓存。

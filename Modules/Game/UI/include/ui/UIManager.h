@@ -58,6 +58,7 @@ class IEditorApplicationService;
 class IRenderableView;
 class ITextureLoader;
 class IParallelUiPreparable;
+class IMarkdownImages;
 class AnnotationImageCache;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
@@ -99,6 +100,9 @@ public:
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();
+    /// @brief 借用活动展览的共享批注附件纹理提供器。
+    /// @warning UI 可见路径，只查已注册视图，不复制所有权。
+    [[nodiscard]] const IMarkdownImages* galleryAnnotationImages();
     /// @brief 为一次显式展览操作冻结入口与会话，未登录时可匿名读取。
     /// @warning 仅在 UI 线程准备后台任务时调用，不在绘制循环反复复制凭据。
     [[nodiscard]] std::optional<Network::GallerySession>

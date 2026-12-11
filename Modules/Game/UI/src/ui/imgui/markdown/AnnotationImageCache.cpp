@@ -365,6 +365,10 @@ MarkdownRenderOptions annotationMarkdownOptions(UIManager*            manager,
             local->prepareDocument(document);
             options.images = local;
         }
+    } else if ( visible.find("mmm-gallery-image:") != std::string_view::npos ) {
+        // 仅查当前展览已经同步的资产，不能借内容提供器访问外部 URL。
+        // 退出展览时可返回空缓存，已失效请求不会串到另一个项目。
+        options.images = manager->galleryAnnotationImages();
     }
     return options;
 }

@@ -1,6 +1,7 @@
 #include "ui/imgui/manager/GalleryView.h"
 
 #include "FullWidthAddButton.h"
+#include "GalleryImages.h"
 #include "GalleryPublishResources.h"
 #include "GalleryTransferProgress.h"
 
@@ -12,6 +13,7 @@
 #include "event/core/EventBus.h"
 #include "event/project/GalleryAnnotationSnapshotEvent.h"
 #include "graphic/glfw/window/NativeWindow.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "logic/EditorEngine.h"
 #include "logic/ProjectController.h"
@@ -23,6 +25,7 @@
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/DockNodeIds.h"
+#include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/project/ProjectOpenProgressState.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -32,7 +35,6 @@
 #include <ice/thread/ThreadPool.hpp>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
-#include <stb_image.h>
 
 #include <algorithm>
 #include <array>
@@ -44,10 +46,11 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,13 +70,10 @@ namespace Fs = std::filesystem;
 /// @brief 列表封面的缓存槽数，限制打开窗口期间占用的 GPU 纹理。
 /// @details 正在使用的纹理保留到窗口注销时的安全释放阶段。
 constexpr std::size_t COVER_CACHE_LIMIT = 64;
-/// @brief 解码前的压缩体积上限，同时与下载后处理规模隔离。
-/// @details 大图仍可作为资产下载，列表只预览可低成本缩略的图片。
-/// 封面读取会分配原始编码缓冲，因此先用文件尺寸检查输入。
-constexpr std::uintmax_t COVER_FILE_LIMIT = 16 * 1024 * 1024;
-/// @brief 扩展对 4K 封面的支持，仍限制解码器的 RGBA 内存和超长单边尺寸。
-/// @details 总像素约束适用于封面和头像；头像调用方可以收紧单边限制。
-constexpr int GALLERY_IMAGE_MAX_PIXELS = 4096 * 4096;
+/// @brief 封面和正文图集共用显存预算，动态附件不会仅以槽数无限放大占用。
+constexpr std::size_t GALLERY_TEXTURE_BYTES = 96U * 1024U * 1024U;
+/// @brief 展览批注正文内部引用，解析时还必须匹配当前帖已经发表的附件清单。
+constexpr std::string_view ANNOTATION_IMAGE_PREFIX = "mmm-gallery-image:";
 /// @brief 最长可表示的预览时长和批注时间，单位为毫秒。
 /// @details 上限与 GalleryStore 保持一致，避免合法的已保存批注在回显时移位。
 /// 非有限浮点不可写入发布请求，输入编辑后先归一到此有效时间域。
@@ -233,6 +233,13 @@ struct Entry {
     std::string m_avatarDigest;
     /// @brief 保留换行的回复或批注正文。
     std::string m_body;
+    /// @brief 完整条目提供按发表顺序排列的公开附件 ID，不保存来源文件名。
+    /// 附件与正文相互独立，空正文的图片评论仍保留头像、归属和时间。
+    /// 只从已发表的分页投影取得编号，没有本地源路径或任意 URL。
+    std::vector<std::string> m_imageIds;
+    /// @brief 折叠回复只有附件数量，用于显示提示，不请求图片数据。
+    /// 空正文的图片回复也有可见的展开目标。
+    std::size_t m_imageCount = 0;
     /// @brief 查询结果按本机时区格式化的发布时间。
     std::string m_created;
     /// 只能跳转到同一帖的评论，依赖创建回复时服务端已校验父楼层。
@@ -350,6 +357,25 @@ Entry readEntry(const Json& value)
     }
     entry.m_body    = str(value, "body");
     entry.m_created = displayTime(integer(value, "createdAt"));
+    // 不信任旧服务或畸形分页的数组长度。这里只接受图片专用的发布引用。
+    // 旧服务省略两个字段时仍可显示纯文字评论。
+    // 完整楼层和折叠摘要由不同查询提供，不用一个快照替代另一个。
+    if ( const auto images = value.find("images");
+         images != value.end() && images->is_array() ) {
+        for ( const auto& image : *images ) {
+            const auto id = str(image, "id");
+            if ( id.size() == 33U && id.front() == 'i' &&
+                 id.find_first_not_of("0123456789abcdef", 1U) ==
+                     std::string_view::npos &&
+                 str(image, "kind") == "comment_image" )
+                entry.m_imageIds.emplace_back(id);
+            if ( entry.m_imageIds.size() == MAX_COMMENT_IMAGES ) break;
+        }
+    }
+    entry.m_imageCount =
+        std::max(entry.m_imageIds.size(),
+                 static_cast<std::size_t>(std::clamp<std::int64_t>(
+                     integer(value, "imageCount"), 0, MAX_COMMENT_IMAGES)));
     // 父标识和匿名显示相互独立。即使父评论没有姓名，回复仍能引用它。
     entry.m_parent     = integer(value, "parentId");
     entry.m_threadRoot = integer(value, "threadRootId");
@@ -452,88 +478,47 @@ private:
     Fs::path m_path;
 };
 
-/// @brief 由后台解码的封面缩略图，上传阶段后可释放像素。
-/// @details 像素使用逐行 RGBA 交错排列，包含透明度并适用于 Vulkan 纹理。
-/// 空缓冲表示失败，不把解码器内部地址或错误状态转移到 GPU。
-struct CoverPixels {
-    /// @brief 线性 RGBA 缓冲，最多 320×320。
-    std::vector<unsigned char> m_pixels;
-    /// @brief 宽度独立缩放，保留原图宽高比例。
-    int m_width = 0;
-    /// @brief 有效结果总是正高度。
-    int m_height = 0;
-};
-
-/// @brief 以压缩体积及像素总量双重限制解码展览缩略图。
-/// @param source 完整编码字节，返回结果不借用源缓冲。
-/// @param maxDimension 允许的最长边，头像使用比封面更小的限制。
-/// @return 不超过 320×320 的 RGBA 缓冲；输入无效时返回空结果。
-/// @warning 仅在文件线程调用。解码器可能在缩图前分配原尺寸像素。
-CoverPixels decodeGalleryImage(std::span<const unsigned char> source,
-                               int maxDimension = 8192)
+/// @brief 将封面或头像的 RGBA 缓冲转成一帧的纹理布局。
+/// @param pixels 后台解码结果，移交后由图集独占像素。
+/// @return 与动图共用上传和纹理生命周期的单帧布局。
+MarkdownImagePixels staticMedia(CoverPixels pixels)
 {
-    if ( source.empty() || source.size() > COVER_FILE_LIMIT ) return {};
-    const auto size  = static_cast<int>(source.size());
-    int        width = 0, height = 0, channels = 0;
-    // 不信任扩展名或头部声明。先检查每条边与总像素数，才能交给解码器分配。
-    // 在有限正高度下用除法比较，输入尺寸即使异常也不会造成乘法溢出。
-    if ( !stbi_info_from_memory(
-             source.data(), size, &width, &height, &channels) ||
-         width <= 0 || height <= 0 || width > maxDimension ||
-         height > maxDimension || width > GALLERY_IMAGE_MAX_PIXELS / height )
-        return {};
-    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> decoded(
-        stbi_load_from_memory(
-            source.data(), size, &width, &height, &channels, 4),
-        stbi_image_free);
-    if ( !decoded ) return {};
-    // 不放大低分辨率封面。按最长边计算同比列缩图，而不是拉伸到固定方形。
-    // 最小保留一个像素，极瘦图片不因向下取整变成空纹理。
-    const int   scale = std::max(320, std::max(width, height));
-    CoverPixels result;
-    result.m_width  = std::max(1, 320 * width / scale);
-    result.m_height = std::max(1, 320 * height / scale);
-    result.m_pixels.resize(static_cast<std::size_t>(result.m_width) *
-                           result.m_height * 4);
-    // 只保存显示尺寸的 RGBA 数据；后续窗口关闭无需销毁完整分辨率缓冲。
-    for ( int row = 0; row < result.m_height; ++row ) {
-        const int sourceRow = row * height / result.m_height;
-        for ( int col = 0; col < result.m_width; ++col ) {
-            const int sourceCol = col * width / result.m_width;
-            std::copy_n(
-                decoded.get() + (sourceRow * width + sourceCol) * 4,
-                4,
-                result.m_pixels.data() + (row * result.m_width + col) * 4);
-        }
-    }
-    return result;
+    // 单帧结果使用整张纹理，不进行 GIF 图集裁剪。
+    const auto width  = static_cast<unsigned>(pixels.m_width);
+    const auto height = static_cast<unsigned>(pixels.m_height);
+    return { std::move(pixels.m_pixels), width, height, width, height, 1, 1 };
 }
 
-/// @brief 下载并解码有限大小的展览封面。
-/// @param session 已取得的服务入口，仅使用公开资产读取权限。
-/// @param id 帖子投影选择的封面资产 ID。
-/// @return 对应的缩略图像素；下载、读取或解码失败均返回空缓冲。
-/// @details 作者原始文件按已发布清单读取，缩小结果仅用于界面展示。
-/// @warning 专用文件线程调用，包含校验缓存和磁盘读取。
-CoverPixels readCover(const GallerySession& session, std::string_view id)
+/// @brief 从同一个持久资产缓存还原封面或正文缩略图。
+/// @param session 已取得的公开读取入口，背景请求不依赖账号权限。
+/// @param id 服务端已发表的对象 ID，其分类前缀区分正文附件。
+/// @param outputSide 调用方选择的缩略图尺寸，动画还受独立的帧预算约束。
+/// @return 可直接上传的 RGBA 图集，未找到或解码失败时为空。
+/// @details GalleryClient 校验对象的长度与摘要，并按用户配置限制持久缓存。
+/// 临时文件只存在于本次调用，渲染阶段不会访问原缓存路径。
+/// @warning 只在文件线程读取缓存及准备像素，图像已下载后仍须校验尺寸。
+MarkdownImagePixels readCover(const GallerySession& session,
+                              std::string_view id, int outputSide)
 {
     TemporaryGalleryDirectory directory;
     if ( directory.path().empty() ) return {};
     const auto path = directory.path() / "cover.bin";
     if ( !flag(Network::downloadGalleryAsset(session, id, path), "downloaded") )
         return {};
-    std::error_code error;
-    const auto      size = Fs::file_size(path, error);
-    if ( error || size == 0 || size > COVER_FILE_LIMIT ) return {};
-    // 压缩文件先验尺寸有界，读取失败时避免把部分字节交给解码器。
-    std::vector<unsigned char> buffer(static_cast<std::size_t>(size));
-    std::ifstream              stream(path, std::ios::binary);
-    if ( !stream.read(reinterpret_cast<char*>(buffer.data()),
-                      static_cast<std::streamsize>(size)) )
-        return {};
     // 同一缩图解码路径也服务于公开头像，两者各自采用入口的尺寸限制。
     // 这里交付的是工作线程所有的像素，Vulkan 资源尚未创建。
-    return decodeGalleryImage(buffer);
+    const auto source = readGalleryImageFile(path, COVER_FILE_LIMIT);
+    // 只有 GIF 需要帧展开。静态附件沿用封面的总像素约束，
+    // 支持宽度超过 4096、总像素数仍在预算内的用户截图。
+    // 使用与封面一样的静态解码入口，也能尊重以前未缩放上传的附件。
+    const auto signature =
+        source.size() >= 6
+            ? std::string_view(reinterpret_cast<const char*>(source.data()), 6)
+            : std::string_view{};
+    if ( id.starts_with("i") &&
+         (signature == "GIF87a" || signature == "GIF89a") )
+        return decodeInlineMedia(source, static_cast<unsigned>(outputSide));
+    return staticMedia(decodeGalleryImage(source, 8192, outputSide));
 }
 
 /// @brief 视图失效时可直接放弃的网络、解析或下载结果。
@@ -688,6 +673,14 @@ const char* errorMessage(std::string_view error, bool zh)
             zh,
             "封面需要是可读取且不超过 8 MiB 的 PNG 或 JPEG。",
             "Choose a readable PNG or JPEG up to 8 MiB for the cover.");
+    if ( error == "invalid_image" )
+        return label(zh,
+                     "请选择可读取且不超过 8 MiB 的 PNG、JPEG 或 GIF。",
+                     "Choose a readable PNG, JPEG or GIF up to 8 MiB.");
+    if ( error == "invalid_images" || error == "asset_not_ready" )
+        return label(zh,
+                     "附件尚未准备好，草稿已保留，可以重试。",
+                     "The attachments aren't ready. The draft can be retried.");
     if ( error == "unauthorized" )
         return label(zh, "会话已失效，请重新登录", "Sign in again to continue");
     if ( error == "preview_unavailable" )
@@ -788,6 +781,10 @@ struct GalleryAnnotationDraft {
     std::optional<std::int64_t> m_revision;
     /// @brief 单条待提交正文的 UTF-8 缓冲和末尾零字节。
     std::array<char, 8193> m_body{};
+    /// @brief 新批注的附件草稿，路径只在发表任务中使用。
+    std::vector<CommentImageDraft> m_images;
+    /// @brief 已发表批注的附件仍在服务端关联，允许将正文编辑为空。
+    bool m_hasPublishedImages = false;
     /// @brief 新批注使用的展示选项，既有批注由服务端确认后更新它。
     bool m_anonymous = false;
 };
@@ -1221,6 +1218,8 @@ public:
         m_entries.clear();
         m_discussionRoot.reset();
         m_topLevelMessage.fill(0);
+        m_topLevelCommentImages.clear();
+        m_commentImages.clear();
         m_jumpThread  = 0;
         m_entryCursor = 0;
         m_entryNext   = 0;
@@ -1259,6 +1258,8 @@ public:
     }
 
     /// @brief 向服务端提交一条只影响展览讨论的数据操作。
+    /// @param action 调用方确认的新增、编辑或署名操作类型。
+    /// @param request 尚未写入修订号的请求；新增条目可携带新附件。
     /// @details
     /// 收到并发冲突时重新获取最新版列表，再对该版本应用用户的单条操作。
     /// 不替换远端整页评论，也不会用本机时间更改发布顺序。
@@ -1287,6 +1288,11 @@ public:
                 : (editing ? m_editRevision : m_entryRevision);
         const auto edited =
             editing ? (annotation ? m_annotationDraft->m_id : m_editEntry) : 0;
+        // 只复制这次提交自己的附件。批注编辑和匿名切换继续引用线上原附件。
+        std::vector<CommentImageDraft> images;
+        if ( action == GalleryAction::Discuss ) images = m_commentImages;
+        if ( action == GalleryAction::Annotate && !editing )
+            images = m_annotationDraft->m_images;
         enqueue(
             action,
             [snapshot = std::move(*snapshot),
@@ -1295,6 +1301,7 @@ public:
              kind,
              revision,
              edited,
+             images = std::move(images),
              // 原文在后台重试中充当冲突基线，不能借用任何打开窗口的缓冲。
              originalBody = !editing     ? std::string{}
                             : annotation ? m_annotationDraft->m_originalBody
@@ -1302,6 +1309,19 @@ public:
              originalTime = annotation && editing
                                 ? m_annotationDraft->m_originalTime
                                 : 0.0]() mutable {
+                // 附件写入和正文使用一次账号快照。修订冲突只重试关联请求，
+                // 已完成的文件切片无需再次上传。
+                // 临时目录只在需要上传时创建，普通文字发送不依赖该目录。
+                // 上传确认后保持同一批附件引用，不因后台刷新改变帖号或父级。
+                if ( !images.empty() ) {
+                    // 工作线程持有暂存目录，任意返回路径都会回收私有中间文件。
+                    TemporaryGalleryDirectory directory;
+                    auto                      uploaded =
+                        uploadCommentImages(snapshot, images, directory.path());
+                    if ( !uploaded.is_array() )
+                        return JobResult{ std::move(uploaded) };
+                    request["images"] = std::move(uploaded);
+                }
                 auto base = revision;
                 for ( int attempt = 0; attempt < 3; ++attempt ) {
                     if ( !base ) {
@@ -1388,6 +1408,8 @@ public:
     }
 
     /// @brief 新增一条讨论楼层或保存本人正在编辑的评论。
+    /// 用户编辑现有条目时保留附件，只更新正文。
+    /// 空正文和图片仍是同一个原子发表请求，回复归属不能跟着资源传输改变。
     /// @warning 输入区状态保持到服务器确认，失败或冲突保留当前文字。
     void submitMessage()
     {
@@ -1547,6 +1569,7 @@ public:
         // 服务确认成功才丢弃草稿。断网、授权失败和冲突继续展示原输入。
         case GalleryAction::EditEntry:
             m_message.fill(0);
+            m_commentImages.clear();
             m_editEntry   = 0;
             m_replyTarget = 0;
             // 直接定位到本次刚刚发表的条目。旧讨论超过一页时也能确认写入。
@@ -1683,6 +1706,10 @@ public:
         // 主评论和回复草稿都属于原会话。登录变更后清除缓存，等待重新获取公开投影。
         m_discussionRoot.reset();
         m_topLevelMessage.fill(0);
+        m_topLevelCommentImages.clear();
+        m_commentImages.clear();
+        // 放大的图片地址来自原讨论；重新登录会从服务端取新的可见条目。
+        m_commentImagePreview.clear();
         m_jumpThread  = 0;
         m_entryCursor = 0;
         m_entryNext   = 0;
@@ -1697,6 +1724,7 @@ public:
             m_annotationRefresh = {};
             // 表格和画布可以保留公开内容，旧账号的编辑权不能继续被弹窗借用。
             m_annotations.clear();
+            m_annotationImageIds.clear();
             m_annotationDraft.reset();
             m_pendingAnnotationTime.reset();
             m_markerRevision.reset();
@@ -1733,16 +1761,28 @@ public:
                 // 只为完成的快照分配空间，正常绘制帧不会重复解析正文。
                 snapshot.m_annotations.reserve(entries->size());
                 m_annotations.clear();
+                m_annotationImageIds.clear();
                 m_annotations.reserve(entries->size());
                 for ( const auto& object : *entries ) {
                     auto entry = readEntry(object);
                     if ( entry.m_id == 0 ) continue;
+                    // Markdown
+                    // 只接收当前已发表的附件编号，原正文留作无损编辑基线。
+                    // 由批注的现有布局统一绘制附件，表格和连线详情可共享缓存。
+                    auto content = entry.m_body;
+                    for ( const auto& id : entry.m_imageIds ) {
+                        m_annotationImageIds.insert(id);
+                        fmt::format_to(std::back_inserter(content),
+                                       "\n\n![]({}{})",
+                                       ANNOTATION_IMAGE_PREFIX,
+                                       id);
+                    }
                     snapshot.m_annotations.push_back(
                         { entry.m_id,
                           static_cast<std::int64_t>(
                               std::lround(entry.m_timeMs)),
                           entry.m_author,
-                          entry.m_body,
+                          std::move(content),
                           entry.m_own });
                     // 保留真实的浮点位置与正文作编辑基线。画布标记采用毫秒整数，
                     // 但用它判断并发修改会误认尾数差异或覆盖另一设备的更新。
@@ -1810,8 +1850,11 @@ public:
             m_entryRefresh            = {};
             // 表格和画布可以保留公开内容，旧账号的编辑权不能继续被弹窗借用。
             m_annotations.clear();
+            m_annotationImageIds.clear();
             m_annotationDraft.reset();
             m_pendingAnnotationTime.reset();
+            // 帖切换时关闭放大图，避免旧图覆盖新画布的交互区域。
+            m_commentImagePreview.clear();
             m_markerRevision.reset();
             m_nextMarkerPoll = 0.0;
             // 更新已应用的画布标识时一起注销旧批注源，防止孤立返回黏到下一张谱面。
@@ -1823,6 +1866,8 @@ public:
                     m_postId = 0;
                     m_top    = true;
                     m_discussionRoot.reset();
+                    m_commentImages.clear();
+                    m_topLevelCommentImages.clear();
                     m_jumpThread = 0;
                 }
             } else if ( id == m_postId ) {
@@ -1876,11 +1921,12 @@ public:
             return;
         }
         // 编号与偏移相互独立。同一毫秒可以有多条批注，按用户选择的 ID 编辑。
-        draft.m_timeMs       = found->m_timeMs;
-        draft.m_originalTime = found->m_timeMs;
-        draft.m_originalBody = found->m_body;
-        draft.m_revision     = m_markerRevision;
-        draft.m_anonymous    = found->m_anonymous;
+        draft.m_timeMs             = found->m_timeMs;
+        draft.m_originalTime       = found->m_timeMs;
+        draft.m_originalBody       = found->m_body;
+        draft.m_revision           = m_markerRevision;
+        draft.m_anonymous          = found->m_anonymous;
+        draft.m_hasPublishedImages = !found->m_imageIds.empty();
         // 输入容量由请求限制确定。默认初始化保留结尾零字节，旧记录截断不越界。
         std::copy_n(found->m_body.data(),
                     std::min(found->m_body.size(), draft.m_body.size() - 1),
@@ -1930,15 +1976,18 @@ public:
         }
         // 键盘焦点只在首次打开时切到正文，校验失败后不会把位置输入的光标抢走。
         if ( opening && writable ) ImGui::SetKeyboardFocusHere();
-        ImGui::InputTextMultiline(
+        Graphic::emojiInputTextMultiline(
             "##GalleryAnnotationBody",
             draft.m_body.data(),
             draft.m_body.size(),
             { width, ImGui::GetTextLineHeightWithSpacing() * 5.0F });
-        // 既有批注保留原有身份，切换按钮有独立的服务器确认和错误状态。
+        // 新附图跟随这条批注提交，讨论草稿和已发表图片的引用不会被收回。
         if ( draft.m_id == 0 ) {
+            drawImageDrafts(draft.m_images, zh);
             FeedbackCheckbox(label(zh, "匿名", "Anonymous"),
                              &draft.m_anonymous);
+            ImGui::SameLine();
+            drawImagePicker(draft.m_images.size(), true, zh);
         } else if ( FeedbackButton(draft.m_anonymous
                                        ? label(zh, "改为公开", "Show name")
                                        : label(zh, "改为匿名", "Hide name")) ) {
@@ -1949,8 +1998,10 @@ public:
         if ( !m_annotationError.empty() )
             wrapped(errorMessage(m_annotationError, zh));
         // 等待确认期间不允许取消后再发同一操作。上传失败后重新启用按钮并保留正文。
-        ImGui::BeginDisabled(m_job.valid());
-        ImGui::BeginDisabled(!writable || draft.m_body.front() == 0);
+        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
+        ImGui::BeginDisabled(!writable || (draft.m_body.front() == 0 &&
+                                           draft.m_images.empty() &&
+                                           !draft.m_hasPublishedImages));
         if ( FeedbackButton(label(zh, "保存批注", "Save annotation")) )
             submitAnnotation();
         ImGui::EndDisabled();
@@ -2056,12 +2107,107 @@ public:
             });
     }
 
-    /// @brief 只为当前页中已提交到 ImGui 的封面启动工作。
-    /// @param id 可选封面的公开资产 ID，也作为本窗口纹理缓存键。
+    /// @brief 为当前讨论或新批注选择本地附件，读取推迟到确认后。
+    /// @param annotation 为真时更新批注弹窗自己的草稿与错误状态。
+    /// @details 回调只写入原草稿。移动端文件授权返回较晚，期间换帖不能跨用。
+    /// @warning 用户点击时调用，文件内容由独立工作线程预检与编码。
+    /// @note 未打开的编辑表单不会被系统对话框的回调隐式创建。
+    void chooseEntryImage(bool annotation)
+    {
+        static constexpr nfdu8filteritem_t IMAGES{ "Images",
+                                                   "png,jpg,jpeg,gif" };
+        const auto                         post = m_postId;
+        const auto root = m_discussionRoot ? m_discussionRoot->m_id : 0;
+        m_dialogPending = true;
+        PlayPopupOpenFeedback();
+        NativeFileDialog::openFileAsync(
+            &IMAGES,
+            1,
+            nullptr,
+            [this,
+             post,
+             root,
+             annotation,
+             alive = std::weak_ptr<const int>(m_dialogLifetime)](
+                nfdresult_t status, const std::string& selected) {
+                if ( alive.expired() ) return;
+                m_dialogPending = false;
+                if ( !m_signedIn || post != m_activeExhibition ) return;
+                // 讨论翻页和批注弹窗相互独立，不把两者的附件混合。
+                if ( annotation
+                         ? (!m_annotationDraft || m_annotationDraft->m_id != 0)
+                         : (root != (m_discussionRoot ? m_discussionRoot->m_id
+                                                      : 0) ||
+                            m_editEntry != 0) )
+                    return;
+                // 对话框错误回到发起它的表单，主动取消不清空已有选择。
+                auto& error = annotation ? m_annotationError : m_error;
+                if ( status == NFD_ERROR ) error = "file_dialog";
+                if ( status != NFD_OKAY || selected.empty() ) return;
+                auto& images =
+                    annotation ? m_annotationDraft->m_images : m_commentImages;
+                auto path = Config::utf8ToPath(selected);
+                // 同一路径只占一个稿件槽，本地文件名不会进入附件清单。
+                if ( images.size() >= MAX_COMMENT_IMAGES ||
+                     std::ranges::find(
+                         images, path, &CommentImageDraft::m_source) !=
+                         images.end() )
+                    return;
+                auto name = Config::pathToUtf8(path.filename());
+                images.push_back({ std::move(path), std::move(name) });
+                error.clear();
+            });
+    }
+
+    /// @brief 草稿内列出已选文件，可以在上传前单项移除。
+    /// @param images 调用方独占的稿件列表；移除后立即退出本轮遍历。
+    /// @param zh 当前界面语言，显示文本不进入上传或文件校验。
+    /// @warning 仅查看或修改当前窗口的有界草稿，不检查磁盘。
+    /// @note 草稿只持有路径，退出窗口不会遗留任何图像像素或服务器对象。
+    void drawImageDrafts(std::vector<CommentImageDraft>& images, bool zh)
+    {
+        for ( std::size_t i = 0; i < images.size(); ++i ) {
+            // 移除只影响当前草稿，尚未提交的文件没有线上对象可撤销。
+            // 固定一行给文件名，过长名称由栏宽裁剪。
+            ImGui::PushID(static_cast<int>(i));
+            const bool remove = FeedbackButton(label(zh, "移除", "Remove"));
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(images[i].m_caption.c_str());
+            ImGui::PopID();
+            if ( remove ) {
+                images.erase(images.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+
+    /// @brief 在批注和讨论使用相同的图片选择入口及容量提示。
+    /// @param count 当前稿件里已有的图片数量，已发表附件不占此草稿容量。
+    /// @param annotation 对话框完成后接收文件的表单种类。
+    /// @warning 每帧只绘制按钮，文件对话框由明确点击触发。
+    /// @note 同一个窗口只允许一次在途选择，防止回调覆盖另一个稿件的编辑状态。
+    void drawImagePicker(std::size_t count, bool annotation, bool zh)
+    {
+        ImGui::BeginDisabled(m_dialogPending || count >= MAX_COMMENT_IMAGES);
+        if ( FeedbackButton(label(zh, "添加图片", "Add image")) )
+            chooseEntryImage(annotation);
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s",
+                              label(zh,
+                                    "PNG、JPEG 或 GIF，最多 4 张",
+                                    "PNG, JPEG or GIF, up to 4 images"));
+    }
+
+    /// @brief 只为当前页中已提交到 ImGui 的封面或评论图片启动工作。
+    /// @param id 已公开的资产 ID，也作为本窗口纹理缓存键。
+    /// @param outputSide 此用途的预览最长边。
+    /// 资产 ID 标识不可变的文件，不用单独下载一份大图。
+    /// 颜色像素不附带会话令牌，短暂断线后仍按已有占位回退规则处理。
     /// @details 请求不携带账号令牌。封面位图缓存没有管理权限或作者数据。
     /// 后台下载只保留划定的一个任务，降低展开大列表时的连接与解码开销。
     /// @warning 每帧普通路径只查缓存。最多一个在途解码，远端失败不会高频重试。
-    void queueCover(const std::string& id)
+    void queueCover(const std::string& id, int outputSide = 320)
     {
         // 同一个封面同一时间只有一条解码路径，避免快速切换页面时重复占用网络。
         // 已完成而尚未上传的像素同样占用该资源槽，以保留原来的关联键。
@@ -2082,9 +2228,10 @@ public:
         snapshot->m_token.clear();
         m_imageIsAvatar = false;
         m_coverId       = id;
-        m_coverJob      = pool->enqueue([id, snapshot = std::move(*snapshot)] {
-            return readCover(snapshot, id);
-        });
+        m_coverJob =
+            pool->enqueue([id, outputSide, snapshot = std::move(*snapshot)] {
+                return readCover(snapshot, id, outputSide);
+            });
     }
 
     /// @brief 为可见的非匿名楼层排队下载头像，复用封面的后台解码槽。
@@ -2119,8 +2266,35 @@ public:
             const auto png =
                 Network::readGalleryEntryAvatar(snapshot, post, id, digest);
             // 账号已经把上传图片重采样为小图，异常尺寸不能占用讨论纹理槽。
-            return decodeGalleryImage(png, 256);
+            return staticMedia(decodeGalleryImage(png, 256));
         });
+    }
+
+    /// @brief 将 Markdown 图片地址限定在当前展览已发布的批注附件中。
+    /// @param destination 批注 Markdown
+    /// 中的图片目标，不解释本机路径或任意网址。
+    /// @return 已加载的当前帧、加载占位或不可用状态。
+    /// @warning UI
+    /// 热路径，已加载纹理只做集合查找和帧取模；未加载才安排异步读取。
+    /// @note 上一份展览的纹理即使仍驻留显存，也不能被新展览借用。
+    MarkdownImage annotationImage(std::string_view destination)
+    {
+        if ( !destination.starts_with(ANNOTATION_IMAGE_PREFIX) )
+            return { .failed = true };
+        // 作者可在正文中写任意字符串，只有最近接受的公开清单能授权附件队列。
+        const auto reference = m_annotationImageIds.find(
+            destination.substr(ANNOTATION_IMAGE_PREFIX.size()));
+        if ( reference == m_annotationImageIds.end() )
+            return { .failed = true };
+        const auto image = m_textures.find(*reference);
+        if ( image != m_textures.end() ) {
+            if ( image->second.m_texture ) return image->second.frame();
+            // 失败与首次排队分别显示。退避到期仍可按原规则重新下载。
+            if ( ImGui::GetTime() < image->second.m_retryAt )
+                return { .failed = true };
+        }
+        queueCover(*reference, COMMENT_IMAGE_PREVIEW_SIDE);
+        return {};
     }
 
     /// @brief 把图像解码结果转交给下一轮纹理准备，失败时保存占位结果。
@@ -2143,6 +2317,8 @@ public:
     /// @param queue 用于完成本次纹理写入的队列。
     /// @details 解码与图像尺寸验证已经在后台完成，此处只创建 GPU 资源。
     /// 成功时缓存预先解析好的 ImTextureID，绘制普通帧只读取可见纹理。
+    /// 图集大小随帧数变化，因此还要独立统计显存总字节数。
+    /// 图集虽可容纳多帧，缩略图只显示该时刻对应的帧范围。
     /// @warning 只在窗口纹理准备阶段执行。每满一批封面后，清理 Vulkan
     /// 纹理前等待 GPU 空闲，普通无待传封面帧不会进入此路径。
     void upload(vk::PhysicalDevice& physicalDevice, vk::Device& logicalDevice,
@@ -2155,38 +2331,50 @@ public:
         auto& textures = m_imageIsAvatar ? m_avatarTextures : m_textures;
         // 只有容量耗尽且已有新的封面结果时才清理旧资源。不能在普通绘制仍
         // 引用 ImTextureID 时回收 Vulkan 描述符。
-        if ( textures.size() >= COVER_CACHE_LIMIT ) {
+        const auto bytes = pixels.pixels.size();
+        if ( textures.size() >= COVER_CACHE_LIMIT ||
+             (!m_imageIsAvatar &&
+              m_textureBytes + bytes > GALLERY_TEXTURE_BYTES) ) {
             (void)logicalDevice.waitIdle();
             textures.clear();
+            // 头像缓存有独立的槽位，回收头像不影响原封面和动图的字节计量。
+            if ( !m_imageIsAvatar ) m_textureBytes = 0;
         }
-        if ( pixels.m_pixels.empty() ) {
+        if ( pixels.pixels.empty() ) {
             // 请求失败时保留同尺寸占位，短暂断线恢复后再低频补取。
             Texture placeholder;
             placeholder.m_retryAt = ImGui::GetTime() + 15.0;
             textures.emplace(std::move(m_coverId), std::move(placeholder));
             return;
         }
-        auto texture = std::make_unique<Graphic::VKTexture>(
-            pixels.m_pixels.data(),
-            static_cast<std::uint32_t>(pixels.m_width),
-            static_cast<std::uint32_t>(pixels.m_height),
-            physicalDevice,
-            logicalDevice,
-            commands,
-            queue);
+        auto texture =
+            std::make_unique<Graphic::VKTexture>(pixels.pixels.data(),
+                                                 pixels.width,
+                                                 pixels.height,
+                                                 physicalDevice,
+                                                 logicalDevice,
+                                                 commands,
+                                                 queue);
         if ( !texture->isValid() ) {
+            // 分配失败时像网络失败一样退避，避免可见行每帧重复创建 GPU 资源。
             Texture placeholder;
             placeholder.m_retryAt = ImGui::GetTime() + 15.0;
             textures.emplace(std::move(m_coverId), std::move(placeholder));
             return;
         }
         // 渲染列表只需要已登记的 ImTextureID，窗口普通帧不触发描述符创建。
-        const auto handle = texture->getImTextureID();
-        textures.emplace(std::move(m_coverId),
-                         Texture{ std::move(texture),
-                                  handle,
-                                  static_cast<float>(pixels.m_width) /
-                                      static_cast<float>(pixels.m_height) });
+        Texture uploaded;
+        uploaded.m_id      = texture->getImTextureID();
+        uploaded.m_texture = std::move(texture);
+        // 图集物理宽高与单帧比例无关，只按实际帧大小布置网格。
+        uploaded.m_aspect         = static_cast<float>(pixels.frameWidth) /
+                                    static_cast<float>(pixels.frameHeight);
+        uploaded.m_animationStart = ImGui::GetTime();
+        // 纹理上传结束后只保留图集布局和播放基准，不在主存留另一份像素。
+        std::vector<unsigned char>{}.swap(pixels.pixels);
+        uploaded.m_layout = std::move(pixels);
+        textures.emplace(std::move(m_coverId), std::move(uploaded));
+        if ( !m_imageIsAvatar ) m_textureBytes += bytes;
     }
 
     /// @brief 绘制方形封面位置。保持原宽高比，缺省或失败都采用安静占位。
@@ -2765,8 +2953,12 @@ public:
         m_discussionRoot->m_previews.clear();
         m_discussionCursor = m_entryCursor;
         // 退出后恢复未发送的顶层评论。已有评论的编辑草稿属于当前行，不带入回复框。
-        if ( m_editEntry == 0 ) m_topLevelMessage = m_message;
+        if ( m_editEntry == 0 ) {
+            m_topLevelMessage       = m_message;
+            m_topLevelCommentImages = std::move(m_commentImages);
+        }
         m_message.fill(0);
+        m_commentImages.clear();
         m_editEntry    = 0;
         m_replyTarget  = reply ? id : 0;
         m_focusMessage = reply;
@@ -2789,6 +2981,9 @@ public:
         m_discussionRoot.reset();
         m_message = m_topLevelMessage;
         m_topLevelMessage.fill(0);
+        // 顶层正文和附件以同一次进入为准，回复中选过的图片不能迁回根草稿。
+        m_commentImages = std::move(m_topLevelCommentImages);
+        m_topLevelCommentImages.clear();
         m_editEntry    = 0;
         m_replyTarget  = 0;
         m_focusMessage = false;
@@ -2811,7 +3006,7 @@ public:
     {
         if ( m_activeExhibition == 0 || m_activeExhibition != m_postId ) return;
         // 侧栏只浏览讨论。画布与批注表触发的单独编辑窗口不会改变评论分页。
-        const bool busy = m_job.valid();
+        const bool busy = m_job.valid() || m_dialogPending;
         if ( m_discussionRoot ) {
             ImGui::BeginDisabled(busy);
             // 标题行与发布表单共用箭头绘制，保持背景和悬浮边线一致。
@@ -2823,6 +3018,10 @@ public:
         }
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
+        if ( m_job.valid() && m_action == GalleryAction::Discuss &&
+             !m_commentImages.empty() )
+            ImGui::TextDisabled("%s",
+                                label(zh, "正在发送图片…", "Sending images…"));
 
         // 回复和编辑的额外一行也要预留。滚动楼层永远不会把输入框推出侧栏。
         // 页脚高度取自当前字体度量，在高 DPI、窄侧栏与移动抽屉中保持同一基线。
@@ -2830,9 +3029,11 @@ public:
         const float line = ImGui::GetTextLineHeightWithSpacing();
         const float row  = ImGui::GetFrameHeightWithSpacing();
         const float footer =
-            m_signedIn ? 6.0F * line + row +
-                             (m_replyTarget > 0 || m_editEntry > 0 ? row : 0.0F)
-                       : 3.0F * line;
+            m_signedIn
+                ? 6.0F * line + row +
+                      (m_replyTarget > 0 || m_editEntry > 0 ? row : 0.0F) +
+                      row * static_cast<float>(m_commentImages.size())
+                : 3.0F * line;
         // 仅由用户主动发起的业务操作可能占用此槽。周期读取不改变整页透明度，
         // 也不重置子窗口的滚动、文本光标或正打开的管理菜单。
         ImGui::BeginDisabled(busy);
@@ -2856,9 +3057,11 @@ public:
     {
         // 发送后晚到的背景回包可能换掉整页内容；草稿必须保存本次选中条目的副本。
         m_editEntry        = entry.m_id;
+        m_editHasImages    = !entry.m_imageIds.empty();
         m_editRevision     = m_entryRevision;
         m_editOriginalBody = entry.m_body;
         m_replyTarget      = 0;
+        m_commentImages.clear();
         m_message.fill(0);
         std::copy_n(entry.m_body.data(),
                     std::min(entry.m_body.size(), m_message.size() - 1),
@@ -3041,6 +3244,124 @@ public:
         }
     }
 
+    /// @brief 在完整评论下排版已公开的图片附件。
+    /// @details 至多四张，图片按正文区域宽度排列，窄栏至少保留一列。
+    /// 网格和回复文字使用同一滚动与裁剪区，图像加载不会改变滚动锚点。
+    /// @param entry 当前页完整评论，折叠回复未携带图片数据。
+    /// @param zh 是否使用简体中文。折叠回复只显示附件数量。
+    /// @details
+    /// 列表可见部分才入队，纹理继续复用展览资产缓存、文件校验和渲染准备。
+    /// 单张占位不依赖网络返回尺寸，下载完成后不会把下方评论挤离阅读位置。
+    /// 只有已读到有效纹理的格子可以打开预览，下载失败不会产生空的弹窗。
+    /// @warning 每帧只绘制已加载的像素或小占位，文件读取和解码由后台执行。
+    void drawCommentImages(const Entry& entry, bool zh)
+    {
+        // 折叠回复不传完整 ID，保持仅在打开后的正文列表为图片申请纹理。
+        if ( entry.m_imageIds.empty() ) return;
+        const float width   = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+        const float tile    = std::min(ImGui::GetFontSize() * 7.0F, width);
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const int   columns =
+            std::max(1, static_cast<int>((width + spacing) / (tile + spacing)));
+        const ImVec2 size{ tile, tile };
+        for ( std::size_t i = 0; i < entry.m_imageIds.size(); ++i ) {
+            // 窄窗中列数至少为一。按计算好的列数换行，不依赖异步下载的图像比例。
+            if ( i % static_cast<std::size_t>(columns) != 0 ) ImGui::SameLine();
+            const auto& id      = entry.m_imageIds[i];
+            const auto  texture = m_textures.find(id);
+            const auto  start   = ImGui::GetCursorScreenPos();
+            const bool  visible = ImGui::IsRectVisible(size);
+            if ( !visible || texture == m_textures.end() ||
+                 !texture->second.m_texture ) {
+                // 不进行同步探测。失败只按缓存计时重试，滚出屏幕的图片保持占位。
+                // 占位没有可点击操作，键盘焦点仍留给可用的文本和按钮。
+                ImGui::Dummy(size);
+                if ( visible ) {
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        start,
+                        { start.x + tile, start.y + tile },
+                        ImGui::GetColorU32(ImGuiCol_FrameBg),
+                        ImGui::GetStyle().FrameRounding);
+                    queueCover(id, COMMENT_IMAGE_PREVIEW_SIDE);
+                }
+                continue;
+            }
+            ImGui::PushID(static_cast<int>(i));
+            // 主题按钮提供一致的鼠标、键盘与音效反馈。图片以内接布局保留整张内容。
+            // 按完整格子记录按钮命中区域，透明图像也能独立打开。
+            // 纹理和布局在同一裁剪区提交，滚动到边界时不会覆盖相邻窗口。
+            if ( FeedbackButton("##CommentImage", size) ) {
+                m_commentImagePreview     = id;
+                m_openCommentImagePreview = true;
+            }
+            ImGui::SetItemTooltip("%s", label(zh, "查看图片", "View image"));
+            const auto&  image = texture->second;
+            const auto   frame = image.frame();
+            const float  w     = tile * std::min(1.0F, image.m_aspect);
+            const float  h     = tile * std::min(1.0F, 1.0F / image.m_aspect);
+            const ImVec2 pos{ start.x + (tile - w) * 0.5F,
+                              start.y + (tile - h) * 0.5F };
+            ImGui::GetWindowDrawList()->AddImageRounded(
+                frame.texture,
+                pos,
+                { pos.x + w, pos.y + h },
+                frame.uv0,
+                frame.uv1,
+                IM_COL32_WHITE,
+                ImGui::GetStyle().FrameRounding);
+            ImGui::PopID();
+        }
+    }
+
+    /// @brief 展开一张已发表的图片，按视口和原始宽高比限制弹窗。
+    /// @param zh 弹窗语言，内部 ID 不随语言切换。
+    /// 弹窗只借用当前帧存在的纹理，不延长该条评论或已打开画布的生命周期。
+    /// @details 仅缓存公开资产 ID。切换展览后失效，缓存淘汰时继续复用后台读取。
+    /// 弹窗与列表共用动画的播放时钟，切换绘制位置不重置帧序列。
+    /// @warning 由主窗口每帧推进，缩略图点击与实际绘制可以位于不同窗口。
+    void drawCommentImagePreview(bool zh)
+    {
+        const auto* title = label(zh,
+                                  "评论图片###GalleryCommentImage",
+                                  "Comment image###GalleryCommentImage");
+        if ( std::exchange(m_openCommentImagePreview, false) &&
+             !m_commentImagePreview.empty() )
+            ImGui::OpenPopup(title);
+        bool open = true;
+        if ( ImGui::BeginPopupModal(
+                 title, &open, ImGuiWindowFlags_AlwaysAutoResize) ) {
+            // 换帖或切换账号已清掉图像身份，本帧只消费 ImGui 仍打开的旧模态。
+            if ( m_commentImagePreview.empty() ) {
+                ImGui::CloseCurrentPopup();
+            } else {
+                const auto texture = m_textures.find(m_commentImagePreview);
+                if ( texture != m_textures.end() &&
+                     texture->second.m_texture ) {
+                    // 预览不强制放大到当前窗口宽度，窄屏上优先将全部图像放进可见区域。
+                    // 用原宽高比计算统一缩放，横屏与纵屏都能看到完整图片。
+                    // 位图沿用同一有界预览，不在主渲染线程再次下载或申请 GPU
+                    // 资源。
+                    const auto  viewport = ImGui::GetMainViewport()->WorkSize;
+                    const float aspect   = texture->second.m_aspect;
+                    const float w        = std::min(
+                        { static_cast<float>(COMMENT_IMAGE_PREVIEW_SIDE),
+                          viewport.x * 0.83F,
+                          viewport.y * 0.75F * aspect });
+                    const auto frame = texture->second.frame();
+                    ImGui::Image(
+                        frame.texture, { w, w / aspect }, frame.uv0, frame.uv1);
+                } else {
+                    ImGui::TextDisabled(
+                        "%s", label(zh, "正在加载图片…", "Loading image…"));
+                    queueCover(m_commentImagePreview,
+                               COMMENT_IMAGE_PREVIEW_SIDE);
+                }
+            }
+            ImGui::EndPopup();
+        }
+        if ( !open ) m_commentImagePreview.clear();
+    }
+
     /// @brief 按头像与正文两列呈现评论和可见的楼层导航。
     /// @param entry 当前根楼层或串内一条回复。
     /// @details 所有串内回复使用同样的缩进深度，直接父级通过引用表达。
@@ -3077,7 +3398,9 @@ public:
             drawEntryReference(entry, zh);
         // 正文沿头像右边缘另起行。文字即使含有 ImGui 标签或 URL
         // 也按原文显示。
-        wrapped(entry.m_body);
+        // 附件放在正文之后、操作之前，空正文时也保留正常的按钮和作者行。
+        Graphic::drawEmojiText(entry.m_body);
+        drawCommentImages(entry, zh);
         drawEntryFooter(entry, zh);
         ImGui::EndGroup();
         ImGui::Unindent(inset);
@@ -3090,6 +3413,8 @@ public:
     /// @param zh 预览文案所用语言。
     /// @details 整条预览通向同一楼层，并留出可由键盘导航的文字入口。
     /// 预览和展开页持有不同的正文快照，缩略内容不会进入回复编辑表单。
+    /// 折叠回复只注明图片张数，实际资源读取推迟到进入楼层后。
+    /// 不为未展开的图片占用队列，以免影响用户正在查看的评论。
     /// @warning 每帧只绘制已缓存的摘要；点击后再请求楼层串。
     void drawReplyPreviews(const Entry& root, bool zh)
     {
@@ -3110,7 +3435,10 @@ public:
                                            preview.m_author.empty()
                                        ? label(zh, "匿名", "Anonymous")
                                        : preview.m_author.c_str());
-            wrapped(preview.m_body);
+            Graphic::drawEmojiText(preview.m_body);
+            if ( preview.m_imageCount > 0 )
+                ImGui::TextDisabled(zh ? "%zu 张图片" : "Images: %zu",
+                                    preview.m_imageCount);
             ImGui::EndGroup();
             ImGui::EndGroup();
             // 预览中没有编辑按钮，整条摘要可以点击。详情页再从完整投影提供操作。
@@ -3180,6 +3508,8 @@ public:
     /// @param zh 是否使用简体中文评论和批注表单。
     /// @details 访客可读全部公开内容，亮起的发帖入口须有创作者账号。
     /// 采用稳定控件 ID 和定长输入缓冲，支持多行短文并限制发布上限。
+    /// UTF-8 剪贴板保留原始表情字符，正文仍按字节上限提交。
+    /// 录入、文件选择和上传处于同一个草稿状态，上传期间固定输入。
     /// 回复目标不依赖作者公开状态，可以匿名回复同一条已发布楼层。
     /// @warning 每帧只处理内存缓冲，发布请求完整交由后台任务。
     void drawCommentForm(bool zh)
@@ -3193,6 +3523,7 @@ public:
                       "including anonymous posts."));
             return;
         }
+        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
         if ( m_replyTarget > 0 ) {
             ImGui::TextDisabled(zh ? "正在回复 #%lld" : "Replying to #%lld",
                                 static_cast<long long>(m_replyTarget));
@@ -3219,22 +3550,32 @@ public:
             ImGui::SetKeyboardFocusHere();
             m_focusMessage = false;
         }
-        ImGui::InputTextMultiline(
+        Graphic::emojiInputTextMultiline(
             "##GalleryMessage",
             m_message.data(),
             m_message.size(),
             { -1, ImGui::GetTextLineHeightWithSpacing() * 4.0F });
+        // 预览文件名占用的行已预留在固定页脚，下方发送按钮不会随历史滚动。
+        drawImageDrafts(m_commentImages, zh);
         // 勾选值只作用于这一条待提交内容，既有条目使用各自独立的切换入口。
         // 编辑默认保留旧可见性，避免只想改正文时无意公开匿名身份。
         if ( m_editEntry == 0 ) {
             FeedbackCheckbox(label(zh, "匿名", "Anonymous"), &m_anonymous);
             ImGui::SameLine();
+            drawImagePicker(m_commentImages.size(), false, zh);
+            ImGui::SameLine();
         }
-        ImGui::BeginDisabled(!m_message.front() || m_job.valid());
+        // 已发表的图片会随正文编辑保留，因此图片评论不要求正文非空。
+        // 正文是内容是否非空的一个条件，附件则只从受限列表或已确认条目取得。
+        // 编辑只读已发表的附件标记，不能把另一份尚未发送的草稿附在旧条目上。
+        const bool hasImages =
+            m_editEntry > 0 ? m_editHasImages : !m_commentImages.empty();
+        ImGui::BeginDisabled(!m_message.front() && !hasImages);
         if ( FeedbackButton(m_editEntry > 0
                                 ? label(zh, "保存修改", "Save changes")
                                 : label(zh, "发送", "Post reply")) )
             submitMessage();
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
     }
 
@@ -3251,6 +3592,17 @@ public:
         float m_aspect = 1.0F;
         /// @brief 图像空占位在本地时钟达到此时刻后可重试。
         double m_retryAt = 0.0;
+        /// @brief 释放像素后的图集元数据，静态纹理包含一帧。
+        MarkdownImagePixels m_layout;
+        /// @brief 动画从此刻开始按本地单调时钟循环。
+        double m_animationStart = 0.0;
+        /// @brief 当前帧的显示标识和 UV，供缩略图、弹窗和批注共享。
+        /// @warning 绘制热路径：不取得像素所有权，也不复制图集。
+        MarkdownImage frame() const
+        {
+            return inlineMediaFrame(
+                m_layout, m_id, ImGui::GetTime() - m_animationStart);
+        }
     };
 
     /// @brief 只在视图更新期间借用 UI 组合根。
@@ -3271,10 +3623,10 @@ public:
     std::future<Json> m_feedRefresh;
     /// @brief 侧栏静默刷新使用独立槽，不占用发布、翻页或编辑命令的忙碌状态。
     std::future<Json> m_entryRefresh;
-    std::future<CoverPixels>
+    std::future<MarkdownImagePixels>
         /// @brief 单个并行封面解码，和业务请求独立。
         m_coverJob;
-    std::optional<CoverPixels>
+    std::optional<MarkdownImagePixels>
         /// @brief Vulkan 阶段上传前暂存的像素。
         m_pendingCover;
     /// @brief 上述两段任务内部共享的同一资源身份。
@@ -3286,6 +3638,13 @@ public:
         m_textures;
     /// @brief 实名楼层头像按公开内容摘要复用，匿名楼层不访问此缓存。
     std::unordered_map<std::string, Texture> m_avatarTextures;
+    /// @brief 普通封面和动态正文图片的已上传字节数；头像另受固定尺寸限制。
+    std::size_t m_textureBytes = 0;
+    /// @brief 当前批注快照中服务端实际发布的键，禁止正文任意指定下载地址。
+    /// 关闭展览会使清单先失效，延迟加载的纹理不能跑到其他展览。
+    /// 使用可透明比较的集合，渲染只查 UTF-8 视图，无需复制附件 ID。
+    /// 集合由同一批注响应重建，位置更新与附件许可在同一时刻生效。
+    std::set<std::string, std::less<>> m_annotationImageIds;
     /// @brief 当前页唯一拥有的目录行。
     std::vector<Post> m_feed;
     /// @brief 当前页的顶层评论或同一楼层串的回复。
@@ -3299,6 +3658,10 @@ public:
     /// @brief 进入楼层时暂存的未发送顶层评论。
     /// 切换帖子或登录身份会清理该缓冲，避免把内容带到其他展览。
     std::array<char, 8193> m_topLevelMessage{};
+    /// @brief 同一顶层草稿暂存的附件选择，返回列表时随正文恢复。
+    /// 进入楼层只搬移本地选择，不会提前触发网络上传。
+    /// 不经网络下载。切换帖子、登出以及关闭展览后不能跨会话复用。
+    std::vector<CommentImageDraft> m_topLevelCommentImages;
     /// @brief 从行按钮发起的待处理楼层导航，零表示无切换请求。
     /// 在滚动子窗口结束后消费，行内迭代器不会被点击操作提前撤销。
     std::int64_t m_jumpThread = 0;
@@ -3322,6 +3685,20 @@ public:
     /// @brief 主列表或当前楼层输入缓冲。
     /// 批注弹窗持有单独草稿，两个发送入口不会重用同一份内容。
     std::array<char, 8193> m_message{};
+    /// @brief 当前评论正在编辑的图片选择；错误时不会清空。
+    /// 与文字和当前回复目标共用一次发表确认，失败保留所有选择。
+    /// 编辑已经发表的条目时此列表为空，旧图片由服务端保持。
+    /// 只在确认发布后交给后台打开文件，渲染访问缓存的文件名。
+    std::vector<CommentImageDraft> m_commentImages;
+    /// @brief 编辑现有评论时是否已附有图片，保留图片意味着允许删除全部正文。
+    bool m_editHasImages = false;
+    /// @brief 正在展开的公开评论图片，用资产 ID 关联有界纹理缓存。
+    /// 只有已加载的缩略图按钮能请求展开，空占位不产生弹窗。
+    /// 离开该展览后立即清理，旧侧栏不会再打开它的浮窗。
+    std::string m_commentImagePreview;
+    /// @brief 从侧栏发起一次弹窗打开，在统一弹窗作用域消费。
+    /// 焦点在展览画布和侧栏之间切换时，弹窗的窗口 ID 保持稳定。
+    bool m_openCommentImagePreview = false;
     /// @brief 本次操作的稳定失败代码。
     // 只保留结构化状态，不缓存原始 HTTP 诊断或请求中可能含有的令牌内容。
     std::string m_error;
@@ -3472,6 +3849,7 @@ void GalleryView::update(UIManager* sourceManager)
     // 这个弹窗独立于展览目录和讨论子窗，隐藏任一标签时仍能响应批注表。
     // 会话消失后的那一帧也执行绘制阶段，以关闭已失效的弹窗。
     m_impl->drawAnnotationEditor(chinese());
+    m_impl->drawCommentImagePreview(chinese());
     // 临时项目使用真正的编辑器画布。目录对象仍拥有讨论草稿和后台任务。
     // 隐藏目录不会注销视图，也不会终止讨论更新；项目关闭后沿用相同停靠位置。
     // 任何缓存文件或帖子身份都不写入普通编辑器工作区持久化。
@@ -3547,6 +3925,13 @@ void GalleryView::update(UIManager* sourceManager)
 void GalleryView::drawDiscussion()
 {
     m_impl->drawActiveDiscussion(chinese());
+}
+
+/// @brief 批注布局访问当前展览的图片；其他 Markdown 目标不会被加载。
+/// @warning 仅在 UI 线程安排缺失的可见纹理，文件工作异步进行。
+MarkdownImage GalleryView::findImage(std::string_view destination) const
+{
+    return m_impl->annotationImage(destination);
 }
 
 /// @brief 将真实编辑器画布的选点移交给异步批注表单。

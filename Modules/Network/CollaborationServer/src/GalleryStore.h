@@ -32,6 +32,12 @@ public:
     /// @return 打开并完成模式初始化后返回真；失败时可重新打开。
     [[nodiscard]] bool open(const std::filesystem::path& database);
 
+    /// @brief
+    /// 检查评论的图片清单是否为有界数组，避免对象后端为畸形请求查询草稿。
+    /// @param images 请求携带的图片引用，每个句柄只能出现一次。
+    /// @return 清单形状、大小与类别正确时为真；调用方还须校验上传归属与完整性。
+    [[nodiscard]] static bool validCommentImages(const nlohmann::json& images);
+
     /// @brief 将展览元数据操作分派为有界查询或原子写入。
     /// @param request 已通过外层协议解析的 JSON 对象。
     /// @param user 可信会话确认的账户 ID，零表示访客。
@@ -39,8 +45,8 @@ public:
     /// @details 新帖和回复固定发送时的名字，作者权限同时匹配账户编号和规范名。
     /// @param now 服务端 UTC 秒。客户端提供的时间不能代替它。
     /// @return 经过匿名处理的公开字段与当前查看者的 own 标志，或稳定错误码。
-    /// @note 发布前调用方须验证每个上传已结束、实际大小与 SHA-256
-    /// 正确且属于当前用户。
+    /// @note 发布帖子或图片评论前，调用方须验证每个上传已结束、实际大小与
+    /// SHA-256 正确且属于当前用户。
     /// 已发布资源可由访客查询长度与摘要，未发表对象不会出现在此清单。
     [[nodiscard]] nlohmann::json handle(const nlohmann::json& request,
                                         std::int64_t          user,

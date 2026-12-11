@@ -10,9 +10,15 @@
 
 namespace MMM::Network::CollaborationServer
 {
+/// @brief 评论图片沿用展览对象后端，接收与公开清单遵循相同的单图字节上限。
+inline constexpr std::uint64_t GALLERY_COMMENT_IMAGE_MAX_BYTES =
+    8U * 1024U * 1024U;
+/// @brief 独立分类使帖子附件不能充当已验证的评论图片。
+inline constexpr std::string_view GALLERY_COMMENT_IMAGE_KIND = "comment_image";
+
 /// @brief 展览资源上传暂存、发布校验及分片读取，由展览工作线程独占。
 /// @details
-/// 物件键与用户文件名无关；只有帖子发布成功后，调用方才授权公众按键读取。
+/// 物件键与用户文件名无关；帖子或评论提交成功后，调用方才授权公众按键读取。
 /// 所有资源共用同一个后端，暂存日志供重启后回收尚未发布的资源。
 class GalleryAssetStore
 {
@@ -42,7 +48,7 @@ public:
     [[nodiscard]] bool ready(std::int64_t user, std::string_view id,
                              std::string_view kind, std::uint64_t bytes,
                              std::string_view sha256, std::int64_t now) const;
-    /// @brief 确认帖子事务已提交，释放草稿占用并移除暂存日志。
+    /// @brief 确认帖子或评论事务已提交，释放草稿占用并移除暂存日志。
     /// @details 即使清理失败，后续回收也先从数据库确认公开引用。
     void markPublished(std::string_view id);
 

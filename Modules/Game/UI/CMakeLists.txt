@@ -144,6 +144,8 @@ add_library(
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityCalendar.cpp
   # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
+  # 封面、头像和评论附件共用有界位图解码。
+  src/ui/imgui/manager/GalleryImages.cpp
   src/ui/imgui/manager/GalleryPublishResources.cpp
   # 资产进度快照只依赖现有传输通知，渲染不等待文件线程。
   src/ui/imgui/manager/GalleryTransferProgress.cpp

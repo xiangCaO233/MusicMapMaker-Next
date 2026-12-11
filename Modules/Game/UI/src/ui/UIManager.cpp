@@ -1032,11 +1032,17 @@ AnnotationImageCache* UIManager::annotationImages()
 /// @brief 将侧栏绘制委托给持有展览请求与草稿状态的视图。
 /// @warning 不创建额外窗口或注册新网络任务。
 /// @pre 已进入侧栏容器，视图只使用当前可见区域。
-/// @details 交给原有视图保有草稿和请求，不创建第二份展览会话。
 void UIManager::drawGalleryDiscussion()
 {
     if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
         gallery->drawDiscussion();
+}
+
+/// @brief 让画布和批注表复用当前展览的已授权附件纹理。
+/// @warning 每帧按既有视图名查找；不创建视图或发起下载。
+const IMarkdownImages* UIManager::galleryAnnotationImages()
+{
+    return getView<GalleryView>(GALLERY_VIEW_NAME);
 }
 
 /// @brief 登录状态使用会话签发者，访客使用全局协作配置读取公开展览。
