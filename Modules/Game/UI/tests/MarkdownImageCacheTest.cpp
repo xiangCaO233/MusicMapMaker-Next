@@ -1,5 +1,10 @@
 #include "ui/imgui/markdown/MarkdownImageCache.h"
+
 #include "log/colorful-log.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
+
+#include <vulkan/vulkan.hpp>
+
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +28,19 @@
 int main(int argc, char** argv)
 {
     using namespace MMM::UI;
+    // 换肤的强制资源刷新会调用尚未登记任何批注的缓存。
+    // 这条路径没有解码任务，也没有可供上传的图集。
+    // 使用空句柄确认未产生 GPU 操作，无需初始化图形设备。
+    AnnotationImageCache annotations;
+    vk::PhysicalDevice   physical;
+    vk::Device           device;
+    vk::CommandPool      pool;
+    vk::Queue            queue;
+    annotations.reloadTextures(physical, device, pool, queue);
+    // 同一缓存可以连续接到强制刷新，空缓存不会启动后台任务。
+    annotations.reloadTextures(physical, device, pool, queue);
+    if ( annotations.needReload() ) return 14;
+
     // 旧预编译库尚未重建时，可单独验证静态图链路；默认仍要求 GIF 测试通过。
     const bool staticOnly = argc > 1 && std::string(argv[1]) == "--static-only";
     // 根相对地址绑定官方站点，本地和脚本 scheme 必须拒绝，普通相对地址

@@ -287,6 +287,7 @@ bool AnnotationImageCache::needReload()
 /// @brief 在纹理安全刷新阶段驱逐旧图集并安装新结果。
 /// @warning 仅当缓存满且确实驱逐 GPU 纹理时等待设备，普通渲染帧没有此等待。
 /// @details 优先释放最近没有显示的结果，仍在处理的任务不能被清理。
+/// 强制刷新与常规轮询共用此入口；没有可消费的解码结果时直接返回。
 /// 按图集预估和预算决定驱逐数量；无论成功或失败都要完成本条键的生命周期。
 /// 已经失败的占位无显存，只参与条目数量驱逐，不需要触发设备等待。
 void AnnotationImageCache::reloadTextures(vk::PhysicalDevice& physical,
@@ -294,7 +295,13 @@ void AnnotationImageCache::reloadTextures(vk::PhysicalDevice& physical,
                                           vk::CommandPool&    pool,
                                           vk::Queue&          queue)
 {
-    // 调用方已在 needReload 确认可取，future.get 不承担线程等待。
+    // 换肤会直接刷新纹理加载器，可能没有任务，或者任务还在解码。
+    // 每次只消费已就绪的结果，既不读空 future，也不等待后台线程。
+    if ( !m_impl->future.valid() ||
+         m_impl->future.wait_for(std::chrono::seconds(0)) !=
+             std::future_status::ready )
+        return;
+
     // 失败和预算拒绝路径释放本地像素容量，不留下半张 GPU 图集。
     auto  image     = m_impl->future.get();
     auto& entry     = m_impl->entries.at(m_impl->active);
