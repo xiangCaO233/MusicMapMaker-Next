@@ -142,6 +142,7 @@ add_library(
   # 表单只产生动作，账号设置和统计窗口由同一个认证会话处理。
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
+  src/ui/imgui/manager/EditorActivityCalendar.cpp
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp

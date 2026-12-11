@@ -1,6 +1,7 @@
 #include "EditorAccountForm.h"
 
 #include "EditorAccountAvatar.h"
+#include "EditorActivityCalendar.h"
 #include "config/AppConfig.h"
 #include "config/CreatorAvatarPlacement.h"
 #include "config/skin/translation/Translation.h"
@@ -199,11 +200,12 @@ std::optional<bool> drawAvatarShape()
 /// @param profile 当前会话的资料视图；头像状态由服务端成功响应确认。
 /// @param avatar 仅借用已经准备好的头像预览资源。
 /// @param busy 网络或文件选择器占用账号操作槽。
+/// @param calendar 当前会话已确认的日历快照。
 /// @return 本帧唯一的资料、页面或会话操作，没有按钮激活时返回 None。
 /// @warning 设置页热路径，使用已有纹理和字符串视图，点击才返回操作。
 EditorAccountForm::Action EditorAccountForm::drawProfile(
     bool zh, bool busy, EditorAccountProfileView profile,
-    EditorAccountAvatar& avatar)
+    EditorAccountAvatar& avatar, const EditorActivityCalendar& calendar)
 {
     drawHeading(TR_CACHE("ui.creator.account").data());
     // 头像、操作与约束分别居中，资料字段的长度不会改变头像的位置。
@@ -216,7 +218,7 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     avatar.draw(side);
     ImGui::Spacing();
 
-    // 网络在途时只禁用可能提交新请求的操作，详情入口仍可打开。
+    // 网络在途时只禁用可能提交新请求的操作，日历和详情入口仍可查看。
     ImGui::BeginDisabled(busy);
     const auto* upload = text(zh, "上传头像", "Upload avatar");
     const auto* remove = text(zh, "移除头像", "Remove avatar");
@@ -261,7 +263,13 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
             action = Action::RemoveAvatar;
     }
     ImGui::EndDisabled();
-    // 分隔头像操作与账号资料，复用设置主题的分隔线。
+    // 日历夹在头像管理和账号资料之间，保留两组各自的视觉边界。
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    // 在禁用作用域外绘制，后台刷新头像或统计时仍可悬浮读出某天时长。
+    // 当前会话未加载日历时，这个位置展示独立的加载或兼容提示。
+    calendar.draw(zh);
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
@@ -401,12 +409,14 @@ CreatorSettingsCard::~CreatorSettingsCard()
 /// @param busy 存在尚未完成的请求或文件选择时，拒绝其他会话动作。
 /// @param profile 已验证资料视图；名称非空时默认展示资料。
 /// @param avatar 与 profile 属于同一会话的已有预览。
+/// @param calendar 与资料属于同一个已认证账户。
 /// @param status 当前请求的本地化状态；没有提示时不占用高度。
 /// @return 一个同步动作；调用者在提交后台工作前复制借用的表单字段。
 /// @warning 每帧绘制期间不访问服务端，也不准备纹理。
 EditorAccountForm::Action EditorAccountForm::draw(
     bool zh, bool busy, EditorAccountProfileView profile,
-    EditorAccountAvatar& avatar, const char* status)
+    EditorAccountAvatar& avatar, const EditorActivityCalendar& calendar,
+    const char* status)
 {
     // 账号与统计正文都借用同样的内边距和皮肤颜色。
     // 通过各自的 ID 保留当前视图身份，切换时不会复用另一个页面的输入焦点。
@@ -415,9 +425,9 @@ EditorAccountForm::Action EditorAccountForm::draw(
 
     auto       action   = Action::None;
     const bool signedIn = !profile.m_name.empty();
-    // 登录与改密仍是凭据表单，只有本机已经恢复账号会话时才出现统计入口。
+    // 登录与改密仍是凭据表单，只有本机已经恢复账号会话时才出现日历和统计入口。
     if ( signedIn && m_page == Page::Login ) {
-        action = drawProfile(zh, busy, profile, avatar);
+        action = drawProfile(zh, busy, profile, avatar, calendar);
     } else {
         // 凭据表单的键盘提交和按钮都服从同一请求槽。
         ImGui::BeginDisabled(busy);

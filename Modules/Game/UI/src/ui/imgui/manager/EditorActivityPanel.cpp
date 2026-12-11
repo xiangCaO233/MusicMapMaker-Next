@@ -1,5 +1,6 @@
 #include "EditorActivityPanel.h"
 
+#include "EditorActivityCalendar.h"
 #include "EditorActivityClock.h"
 #include "EditorActivityOutbox.h"
 
@@ -48,6 +49,8 @@ namespace
 constexpr double UPLOAD_INTERVAL = 15.0;
 /// @brief 即使不编辑也用常规周报维持账号会话，周期与服务端续期节流对应。
 constexpr double SIGNED_IN_REFRESH_INTERVAL = 60.0;
+/// @brief 仅在资料页可见时低频刷新年度聚合，避免占用周报和补传的请求槽。
+constexpr double CALENDAR_REFRESH_INTERVAL = 300.0;
 
 /// @brief 各终端与服务端协议使用相同名称，移动端先于宿主兼容宏判定。
 /// @return 服务端分组使用的固定拼写，用户界面语言不会改变它。
@@ -447,6 +450,7 @@ public:
         Avatar,
         AvatarDisplay,
         Week,
+        Calendar,
         Upload,
         Logout
     };
@@ -535,6 +539,7 @@ public:
         m_activityClock.reset();
         m_serverNow    = -1;
         m_refreshAt    = now;
+        m_calendarAt   = now;
         m_uploadAt     = now;
         m_profileAt    = now;
         m_fetchProfile = true;
@@ -613,9 +618,11 @@ public:
         m_outbox.bind({});
         m_activityClock.reset();
         m_report = {};
-        // 登出后回到创作者登录页，下一次登录从概览开始。
-        m_statisticsOpen = false;
-        m_serverNow      = -1;
+        // 已缓存的日历属于原账号。退出或会话失效后立即丢弃。
+        m_calendar        = {};
+        m_statisticsOpen  = false;
+        m_calendarVisible = false;
+        m_serverNow       = -1;
         // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
         m_todaySeconds.reset();
     }
@@ -626,6 +633,20 @@ public:
     /// @pre 当前 future 的值已取出，低频的账号边沿允许移除失效凭据。
     void accept(nlohmann::json reply, double now)
     {
+        // 日历请求有独立状态。旧服务器拒绝它时仍能正常完成周报和补传。
+        // 年度报告只影响账号概览的日历，不改变补传使用的时钟锚点。
+        // 过期会话仍必须按其他自有请求的规则清除，包括出站箱归属仍留在原账号。
+        if ( m_operation == Operation::Calendar ) {
+            if ( reply.contains("error") && reply["error"] == "unauthorized" ) {
+                m_error = "unauthorized";
+                clearSession();
+                return;
+            }
+            const bool regularRefresh = m_calendar.accept(reply);
+            m_calendarAt = now + (regularRefresh ? CALENDAR_REFRESH_INTERVAL
+                                                 : SIGNED_IN_REFRESH_INTERVAL);
+            return;
+        }
         m_error = stringField(reply, "error");
         if ( m_operation == Operation::Logout ) {
             // 开始吊销前已确认所有待同步时段。即使吊销应答丢失，也完成本机退出。
@@ -772,9 +793,12 @@ public:
             // 让远端重算包含本批的总量，而非客户端直接把累计数字相加。
             // 统计页关闭也保留刷新标志，下一次打开能够直接读到合并后的结果。
             m_refreshAt = std::min(m_refreshAt, now + 2.0);
-            m_uploadAt  = now + 0.2;
+            m_calendarAt =
+                std::min(m_calendarAt, now + SIGNED_IN_REFRESH_INTERVAL);
+            m_uploadAt = now + 0.2;
             break;
-        case Operation::Logout: break;  // 吊销结果已提前处理。
+        case Operation::Calendar:
+        case Operation::Logout: break;  // 独立结果已在前面处理。
         }
     }
 
@@ -830,6 +854,8 @@ public:
     {
         // 请求调度使用 ImGui 时间，和记录上传所需的 UTC 端点互不依赖。
         const auto now = ImGui::GetTime();
+        // 设置页离开或切进统计详情后，本帧不再为资料页安排年度查询。
+        const bool calendarVisible = std::exchange(m_calendarVisible, false);
         // 零时限探测避免在渲染线程等待网络，准备完成的任务应先释放槽位再调度。
         if ( m_job.valid() && m_job.wait_for(std::chrono::seconds{ 0 }) ==
                                   std::future_status::ready ) {
@@ -880,6 +906,21 @@ public:
         if ( now >= m_refreshAt ) {
             refresh();
             return;
+        }
+        // 既有资料、显式头像更新和周报优先；年度扫描只在账号概览可见时占用一个槽位。
+        // 短期重复打开账号页直接显示缓存，下一次请求到期才会再次访问服务端。
+        if ( calendarVisible && now >= m_calendarAt ) {
+            m_calendarAt = now + CALENDAR_REFRESH_INTERVAL;
+            auto request = m_calendar.request();
+            // 构造日期失败时保留最后一组数据，等待低频重试。
+            if ( request.is_null() )
+                m_calendar.accept(request);
+            else {
+                // 已完成的周报错误不能因请求类型切换而挂到账号资料区。
+                if ( isStatisticsRequest() ) m_error.clear();
+                send(Operation::Calendar, std::move(request));
+                return;
+            }
         }
         // 改密期间不争抢槽位进行补传，持久化队列会在返回后继续推进。
         if ( m_form.page() != EditorAccountForm::Page::Login ) return;
@@ -1026,6 +1067,8 @@ public:
     {
         // 选择文件也暂时禁用账户动作，防止相同账户同时报出两次用户准备请求。
         using Action = EditorAccountForm::Action;
+        m_calendarVisible =
+            !m_token.empty() && m_form.page() == EditorAccountForm::Page::Login;
         const bool busy =
             m_job.valid() || m_choosingAvatar || m_logoutRequested;
         const bool revoking = m_job.valid() && m_operation == Operation::Logout;
@@ -1041,7 +1084,8 @@ public:
                               : (zh ? "正在同步创作时间…"
                                     : "Syncing creation time…");
         } else if ( m_choosingAvatar ||
-                    (m_job.valid() && !isStatisticsRequest()) )
+                    (m_job.valid() && !isStatisticsRequest() &&
+                     m_operation != Operation::Calendar) )
             status = zh ? "正在处理…" : "Working…";
         else if ( !m_error.empty() && !isStatisticsRequest() )
             status = errorText(m_error, zh);
@@ -1060,6 +1104,7 @@ public:
                           m_hasAvatar,
                           lifetime ? totalText.data() : nullptr },
                         m_avatar,
+                        m_calendar,
                         status);
         // 仍在结算时允许取消，恢复计时从下一次编辑开始。吊销请求发出后则无法撤回。
         if ( m_logoutRequested && !revoking &&
@@ -1134,7 +1179,8 @@ public:
         case Action::Logout: beginLogout(); break;
         // 切换内容不会退出账号、取消同步或清空任何已加载统计。
         case Action::OpenStatistics:
-            m_statisticsOpen = true;
+            m_statisticsOpen  = true;
+            m_calendarVisible = false;
             ImGui::SetScrollY(0.0F);
             break;
         case Action::None: break;
@@ -1238,6 +1284,12 @@ public:
     double m_uploadAt = 0.0;
     /// @brief 共享周报与状态栏的下次刷新时间，确认上传后可以提前。
     double m_refreshAt = 0.0;
+    /// @brief 当前账号的只读年度日历，独立于供状态栏使用的周报。
+    EditorActivityCalendar m_calendar;
+    /// @brief 当前 UI 帧是否绘制了登录后的资料概览。
+    bool m_calendarVisible = false;
+    /// @brief 下次允许为可见日历发起低频请求的 UI 时钟值。
+    double m_calendarAt = 0.0;
     /// @brief 已登录创作者是否进入统计二级页。登出时回到默认页面。
     bool m_statisticsOpen = false;
     // 以下字段属于会话，不参与画布热路径的活动计数。

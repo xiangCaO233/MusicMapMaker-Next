@@ -6,6 +6,7 @@
 namespace MMM::UI
 {
 class EditorAccountAvatar;
+class EditorActivityCalendar;
 
 /// @brief 账号概览及二级详情共用的设置卡片与皮肤样式。
 /// @details 复用外层设置滚动，窗口太窄时不创建子窗口。
@@ -70,8 +71,10 @@ public:
     /// @details 账号卡片使用设置内容区的可用宽度，并由外层处理滚动。
     /// @warning 设置页每帧入口。只做排版和改写表单，不读取文件或请求网络。
     [[nodiscard]] Action draw(bool chinese, bool busy,
-                              EditorAccountProfileView profile,
-                              EditorAccountAvatar& avatar, const char* status);
+                              EditorAccountProfileView      profile,
+                              EditorAccountAvatar&          avatar,
+                              const EditorActivityCalendar& calendar,
+                              const char*                   status);
 
     /// @brief 服务端发码后才开放验证码提交；新代码不能沿用旧输入。
     void noteCodeSent(bool sent);
@@ -103,8 +106,9 @@ private:
     /// @brief 绘制资料与头像操作，打开密码重置时锁定绑定邮箱。
     /// @warning 设置页每帧绘制，只使用已有纹理并返回用户操作。
     [[nodiscard]] Action drawProfile(bool chinese, bool busy,
-                                     EditorAccountProfileView profile,
-                                     EditorAccountAvatar&     avatar);
+                                     EditorAccountProfileView      profile,
+                                     EditorAccountAvatar&          avatar,
+                                     const EditorActivityCalendar& calendar);
     /// @brief 绘制凭据输入，已登录重置时邮箱只读，取消后返回详情。
     /// @warning 每帧只处理表单状态，无阻塞任务。
     [[nodiscard]] Action drawCredentials(bool chinese, bool signedIn);

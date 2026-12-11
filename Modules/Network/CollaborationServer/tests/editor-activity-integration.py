@@ -315,6 +315,20 @@ def run(service):
     # 里程碑应与实际首次写入的秒和平台个数一致，不能让重传制造额外里程碑。
     service.native_request("summary", type="activity_week", token=token, dayBoundaries=days)
 
+    # 用一长一短的当地日验证年度查询按真实日界分桶，且跨平台时间仍只计一次。
+    # 窗口以测试数据中的午夜开始最后一天，检查同一分钟被切进相邻两个格。
+    # 长日抵消短日的总长度，末端仍是当前日期附近，符合服务端的一年查询范围。
+    lengths = [86400] * 365
+    lengths[90], lengths[280] = 23 * 3600, 25 * 3600
+    calendar = {"start": midnight - sum(lengths[:-1]), "dayLengths": lengths}
+    assert service.request("activity_calendar", **calendar)["error"] == "unauthorized"
+    heatmap = service.request("activity_calendar", token=token, **calendar)
+    assert heatmap["days"] == [0] * 363 + [9, 12], heatmap
+    # 缺少末日长度不会被默认为 24 小时，否则缺字段也会得到有效空格。
+    invalid = {**calendar, "dayLengths": lengths[:-1]}
+    assert service.request("activity_calendar", token=token,
+                           **invalid)["error"] == "invalid_calendar"
+
     # SQLite 在线备份必须包含仍在 WAL 的活动，不要求同时复制 WAL 或 SHM 文件。
     with sqlite3.connect(database) as origin, sqlite3.connect(service.root / "backup.sqlite3") as backup:
         # 源连接保持在线。备份用 SQLite 快照 API 读取一致状态，无需锁住网络服务。
