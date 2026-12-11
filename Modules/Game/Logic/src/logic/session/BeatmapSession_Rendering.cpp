@@ -878,8 +878,8 @@ void syncPreviewDragHoverTime(SessionContext&             ctx,
     double currentAbsY = cache->getAbsY(ctx.animateTime);
     // 先把压缩后的屏幕距离还原成滚动距离，再逆映射到时间。
     // 不能直接将鼠标 Y 当作毫秒或线性时间差。
-    double deltaY = (judgmentLineY - ctx.lastMousePos.y) /
-                    static_cast<double>(renderScaleY);
+    double deltaY        = (judgmentLineY - ctx.lastMousePos.y) /
+                           static_cast<double>(renderScaleY);
     ctx.previewHoverTime = cache->getTime(currentAbsY + deltaY);
 }
 }  // namespace
@@ -1244,9 +1244,9 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             std::filesystem::path bgPath;
             // 协作项目优先使用其独立资源根。
             // 没有项目时才回退到谱面父目录，支持单文件载入。
-            auto*                 project      = m_ctx->collaborationProject
-                                                     ? m_ctx->collaborationProject.get()
-                                                     : engine.getCurrentProject();
+            auto* project = m_ctx->collaborationProject
+                                ? m_ctx->collaborationProject.get()
+                                : engine.getCurrentProject();
             std::filesystem::path resourcePath = metadata.main_cover_path;
             const auto resourceKey = Config::pathToUtf8(resourcePath);
             // 协作资源映射可能改变本地文件位置。
@@ -1291,6 +1291,15 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             snapshotCurrentSv = timingState.sv;
         }
     }
+
+    // @warning 仅展览借用一次远端快照，保证逻辑与 UI 并行替换数据时，
+    // 当前所有视口的可见切片仍来自同一份不可变数据。
+    const bool isGallery = m_galleryReadOnly.load(std::memory_order_relaxed);
+    const auto galleryMarkers =
+        isGallery ? m_galleryAnnotationMarkers.load() : nullptr;
+    // 独立的展览会话只绘制其远端批注，载入期间不回退到谱面内嵌批注。
+    const auto* annotationMarkers =
+        isGallery ? galleryMarkers.get() : &m_ctx->annotationRenderCache;
 
     // 2. 遍历所有注册的视口 (Camera) 进行独立的视口剔除和坐标映射
     // 每个相机有独立几何与同步缓冲。
@@ -1437,8 +1446,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 note && note->m_collaborationId == practice.collaborationId,
                 note && note->m_collaborationId == practice.collaborationId &&
                         note->m_type == ::MMM::NoteType::POLYLINE
-                                ? static_cast<std::uint32_t>(note->m_subNotes.size())
-                                : 0U
+                    ? static_cast<std::uint32_t>(note->m_subNotes.size())
+                    : 0U
             };
             if ( state.alive ) {
                 // 四个教学句柄是固定上限；只复制根与前 32 个子段的值。
@@ -1531,7 +1540,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 cache->getTime(currentAbsY + judgmentLineY / scale);
         }
         if ( SessionUtils::isMainCanvasCameraId(cameraId) &&
-             !m_ctx->annotationRenderCache.empty() ) {
+             annotationMarkers && !annotationMarkers->empty() ) {
             // 批注可见时间窗两端额外扩展少量余量。
             // 该数值只扩大候选范围，不延迟交互或阻塞等待。
             const double visibleStart =
@@ -1543,17 +1552,16 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             // 缓存按时间排序，从可见起点二分定位。
             // 只复制窗口附近的分组，不每帧传输整张批注表。
             const auto first = std::lower_bound(
-                m_ctx->annotationRenderCache.begin(),
-                m_ctx->annotationRenderCache.end(),
+                annotationMarkers->begin(),
+                annotationMarkers->end(),
                 visibleStart,
                 [](const AnnotationRenderMarker& marker, double timestamp) {
                     return marker.timestamp < timestamp;
                 });
             // 达到可见末端后停止扫描。
             // 复制分组值使 UI 文本不借用仍可能编辑的逻辑缓存。
-            for ( auto marker = first;
-                  marker != m_ctx->annotationRenderCache.end() &&
-                  marker->timestamp <= visibleEnd;
+            for ( auto marker = first; marker != annotationMarkers->end() &&
+                                       marker->timestamp <= visibleEnd;
                   ++marker ) {
                 snapshot->annotationMarkers.push_back(*marker);
             }
@@ -1593,7 +1601,7 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                                        m_ctx->mouseCameraId == "Preview" ||
                                        m_ctx->dragCameraId == "AudioWaveform" ||
                                        m_ctx->dragCameraId == "AudioSpectrum");
-        snapshot->previewHoverTime = m_ctx->previewHoverTime;
+        snapshot->previewHoverTime  = m_ctx->previewHoverTime;
 
         // --- 注入框选状态 ---
         snapshot->isSelecting = m_ctx->isSelecting;
@@ -2083,10 +2091,10 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                             inspect.body = makeBeatPoint(note.m_timestamp,
                                                          note.m_trackIndex);
                         } else {
-                            inspect.kind      = HoverInspectKind::FlickHead;
-                            inspect.head      = makeBeatPoint(note.m_timestamp,
-                                                         note.m_trackIndex);
-                            inspect.track     = note.m_trackIndex;
+                            inspect.kind  = HoverInspectKind::FlickHead;
+                            inspect.head  = makeBeatPoint(note.m_timestamp,
+                                                          note.m_trackIndex);
+                            inspect.track = note.m_trackIndex;
                             inspect.showTrack = true;
                         }
                         inspect.showDtrack = true;

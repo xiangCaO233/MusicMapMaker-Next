@@ -810,7 +810,8 @@ void MainDockSpaceUI::update(UIManager* sourceManager)
         void* nativeWin = viewport->PlatformHandle;
         if ( Graphic::platformWindowShouldClose(nativeWin) ) {
             if ( !m_temporaryProjectExitConfirmed &&
-                 engine.isTemporaryProjectOpen() ) {
+                 engine.isTemporaryProjectOpen() &&
+                 engine.currentGalleryPostId() == 0 ) {
                 // 临时项目优先于普通未保存判断，因为它还涉及正式目录选择。
                 Graphic::setPlatformWindowShouldClose(nativeWin, false);
                 const auto info = engine.currentTemporaryProjectInfo();

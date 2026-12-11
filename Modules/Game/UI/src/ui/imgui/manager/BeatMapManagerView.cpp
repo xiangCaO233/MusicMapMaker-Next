@@ -3,6 +3,9 @@
 #endif
 
 #include "ui/imgui/manager/BeatMapManagerView.h"
+
+#include "FullWidthAddButton.h"
+
 #include "common/LogicCommands.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
@@ -1196,36 +1199,9 @@ void BeatMapManagerView::onUpdate(LayoutContext& layoutContext,
         footerPos.x, footerPos.y + std::max(0.0f, footerSize.y - btnSize) * 0.5f
     };
 
-    // 加号入口使用弱化文本和透明按钮底色，悬浮或按下时提高反馈层透明度。
-    ImGui::PushStyleColor(ImGuiCol_Text,
-                          ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.1f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.2f));
-    Utils::pushFixedButtonStyleVars();
-
-    // 手工绘制整宽背景，FeedbackButton 只负责输入和统一声音反馈。
+    // 使用相同的整行按钮样式，同时保留谱面管理器原有页脚位置。
     ImGui::SetCursorScreenPos(buttonPos);
-    ImDrawList* dl    = ImGui::GetWindowDrawList();
-    ImVec4      bgCol = ImGui::GetStyle().Colors[ImGuiCol_FrameBg];
-    bgCol.w *= 0.5f;
-    // 圆角沿用当前主题的 FrameRounding。
-    float rounding = ImGui::GetStyle().FrameRounding;
-    if ( ImGui::IsMouseHoveringRect(
-             buttonPos,
-             { buttonPos.x + footerSize.x, buttonPos.y + btnSize }) ) {
-        // 整个页脚条悬浮时增强背景，而不局限于加号文字区域。
-        bgCol.w *= 1.5f;
-    }
-
-    // 背景矩形与按钮使用相同屏幕边界。
-    dl->AddRectFilled(buttonPos,
-                      { buttonPos.x + footerSize.x, buttonPos.y + btnSize },
-                      ImGui::ColorConvertFloat4ToU32(bgCol),
-                      rounding);
-
-    if ( ::MMM::UI::FeedbackButton(ICON_MMM_PLUS,
-                                   ImVec2(footerSize.x, btnSize)) ) {
+    if ( fullWidthAddButton({ footerSize.x, btnSize }) ) {
         // UIManager 按注册名查找唯一新建谱面向导实例。
         auto* wizard =
             sourceManager->getView<NewBeatmapWizard>("NewBeatmapWizard");
@@ -1233,9 +1209,6 @@ void BeatMapManagerView::onUpdate(LayoutContext& layoutContext,
         if ( wizard ) wizard->open();
     }
 
-    // 恢复页脚局部样式，避免影响随后的管理模态。
-    Utils::popFixedButtonStyleVars();
-    ImGui::PopStyleColor(4);
     if ( ImGui::IsItemHovered() ) {
         // 悬浮提示说明图标按钮的新建谱面语义。
         ImGui::SetTooltip("%s", TR_CACHE("ui.file.new_map").data());

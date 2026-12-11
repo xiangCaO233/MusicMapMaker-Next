@@ -62,6 +62,7 @@ struct SampleClipboardItem;
 struct TimelineClipboardItem;
 using BeatmapSyncBuffer = Common::Render::RenderSnapshotBuffer;
 class ProjectController;
+struct StagedGalleryProject;
 struct SessionContext;
 
 /**
@@ -114,6 +115,10 @@ public:
     /// @brief 获取当前临时项目的运行时路径信息。
     /// @return 当前临时项目源包与缓存目录；非临时项目时返回默认值。
     TemporaryProjectInfo currentTemporaryProjectInfo() const;
+
+    /// @brief 正在浏览的展览帖子编号；非展览项目返回零。
+    /// @warning UI 每帧只读已发布的编号，不取得会话锁。
+    [[nodiscard]] std::int64_t currentGalleryPostId() const;
 
     /// @brief 按命令类型路由到项目、编辑器或活动会话。
     /// @param cmd 待转移给对应队列的命令。
@@ -697,6 +702,11 @@ private:
     void openTemporaryProjectPackage(
         const std::filesystem::path& packagePath,
         Event::ProjectOpenOrigin origin = Event::ProjectOpenOrigin::Unknown);
+
+    /// @brief 切换到已准备的展览项目，沿用旧项目的保存确认结果。
+    /// @param staged 由项目请求持有的暂存目录。
+    /// @warning 仅逻辑线程低频调用，校验和加载包含文件访问。
+    void openGalleryProject(std::unique_ptr<StagedGalleryProject> staged);
 
     /// @brief 应用项目控制器打开项目后的逻辑副作用。
     /// @param openResult 项目控制器返回的打开结果。

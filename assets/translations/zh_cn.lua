@@ -481,6 +481,7 @@ return {
 	["title.search_manager"] = "搜索",
 	["title.file_manager"] = "文件浏览",
 	["title.collaboration_manager"] = "协作",
+	["title.gallery_discussion"] = "展览讨论",
 	["title.collaboration_log"] = "协作日志",
 	["title.settings_manager"] = "设置",
 	["ui.settings.debug"] = "调试配置",
@@ -1170,6 +1171,7 @@ return {
 	["ui.gallery.title"] = "展览馆",
 	["ui.gallery.sidebar"] = "谱面展览馆",
 	["ui.gallery.short"] = "展览",
+	["ui.gallery.discussion.short"] = "讨论",
 	["ui.sidebar.settings"] = "设置",
 
 	-- 侧边栏简短描述

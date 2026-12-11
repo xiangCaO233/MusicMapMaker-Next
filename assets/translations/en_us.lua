@@ -482,6 +482,7 @@ return {
 	["title.search_manager"] = "Search",
 	["title.file_manager"] = "File Browser",
 	["title.collaboration_manager"] = "Collaboration",
+	["title.gallery_discussion"] = "Exhibition discussion",
 	["title.collaboration_log"] = "Collaboration Log",
 	["title.settings_manager"] = "Settings",
 	["ui.settings.debug"] = "Debug Config",
@@ -1171,6 +1172,7 @@ return {
 	["ui.gallery.title"] = "Gallery",
 	["ui.gallery.sidebar"] = "Chart Gallery",
 	["ui.gallery.short"] = "Gallery",
+	["ui.gallery.discussion.short"] = "Discuss",
 	["ui.sidebar.settings"] = "Settings",
 
 	-- Sidebar short labels

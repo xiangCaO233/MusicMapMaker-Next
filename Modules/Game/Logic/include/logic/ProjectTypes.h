@@ -3,6 +3,7 @@
 #include "mmm/project/AudioResource.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -61,11 +62,33 @@ struct ProjectCreationOptions {
     std::string m_sidebarActiveTab;
 };
 
+/// @brief 已下载并验证的展览项目文件所有权。
+/// @details 一旦成功入队，仅由项目切换事务持有；取消或关闭时回收本次暂存目录。
+/// @warning 析构删除本次私有目录，仅发生在低频项目切换或退出路径。
+struct StagedGalleryProject {
+    /// @brief 本次只读项目的入口谱面，父目录为独占暂存位置。
+    std::filesystem::path m_chartPath;
+    /// @brief 远端帖子标识，页面仅在相同编号的项目完成后展示讨论入口。
+    std::int64_t m_postId{};
+
+    /// @brief 回收仍拥有的暂存根，普通资源缓存由独立容量策略管理。
+    ~StagedGalleryProject();
+    /// @brief 创建尚未接管暂存路径的句柄。
+    StagedGalleryProject() = default;
+    /// @brief 暂存目录只允许一个删除者，不得复制所有权。
+    StagedGalleryProject(const StagedGalleryProject&) = delete;
+    /// @brief 拒绝直接覆盖持有的目录；请求只转移句柄本身。
+    StagedGalleryProject& operator=(const StagedGalleryProject&) = delete;
+};
+
 /// @brief 当前临时项目的运行时信息。
 /// @note 路径快照不管理缓存寿命；持有此值不阻止项目关闭或缓存清理。
 struct TemporaryProjectInfo {
     /// @brief 是否存在临时项目。
     bool m_isTemporary{ false };
+
+    /// @brief 展览帖子编号。零表示普通临时谱包。
+    std::int64_t m_galleryPostId{};
 
     /// @brief 用户拖拽打开的原始谱面包路径。
     std::filesystem::path m_sourcePackagePath;

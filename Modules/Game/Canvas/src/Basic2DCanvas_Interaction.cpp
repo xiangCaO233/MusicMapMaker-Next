@@ -46,6 +46,7 @@
 #include "event/core/EventBus.h"
 #include "event/input/glfw/GLFWDropEvent.h"
 #include "event/logic/LogicCommandEvent.h"
+#include "event/project/GalleryCanvasAnnotationRequestedEvent.h"
 #include "event/ui/UISubViewToggleEvent.h"
 #include "event/ui/menu/OpenProjectEvent.h"
 #include "imgui.h"
@@ -91,6 +92,26 @@ namespace MMM::Canvas
 {
 namespace
 {
+/// @brief 请求在展览讨论栏内编辑谱面时刻上的远端批注。
+/// @param postId 当前画布使用的展览编号，由 UI 再次复核。
+/// @param entryId 已有批注的服务端编号；新建时为零。
+/// @param timestamp 谱面时间，单位为秒。
+/// @warning 仅在用户点击批注或新建时发布；不得同步访问服务器。
+void requestGalleryCanvasAnnotation(std::int64_t postId, std::int64_t entryId,
+                                    double timestamp)
+{
+    if ( !std::isfinite(timestamp) ) return;
+    // 限制与服务端的消息契约一致，先截断范围再转换整数。
+    // 转换后只传稳定的谱面时刻，讨论页不需要重新按相机坐标计算时间。
+    constexpr double MAX_GALLERY_SECONDS = 7.0 * 24 * 60 * 60;
+    Event::GalleryCanvasAnnotationRequestedEvent event;
+    event.m_postId  = postId;
+    event.m_entryId = entryId;
+    event.m_timeMs =
+        std::llround(std::clamp(timestamp, 0.0, MAX_GALLERY_SECONDS) * 1000.0);
+    Event::EventBus::instance().publish(event);
+}
+
 /// @brief 将谱面矩形四角投影为屏幕包围框，供保持可读大小的 ImGui 浮层定位。
 /// @param projection 当前画布的实际投影缓存。
 /// @param bounds 平面矩形的左、上、右、下边界。
@@ -5153,13 +5174,21 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
 
     // 右键菜单独立于 hover 保持；移动到菜单后仍由冻结的稳定身份校验归属。
     // 纯鼠标模式不再要求详情卡 Shift+右键，经典入口完全保留。
+    // 展览标记及空白右键直接使用讨论栏，不能调用本地批注菜单中的编辑和删除。
+    // 是否处于展览通过项目发布的只读编号判断，与当前鼠标交互配置无关。
+    // 编号读取不会等待逻辑线程正在绘制的会话。
+    const auto galleryPostId =
+        Logic::EditorEngine::instance().currentGalleryPostId();
     const bool mouseAnnotationMenu =
+        galleryPostId == 0 &&
         UI::Interaction::activeProfile().selectionContextMenu();
-    const bool annotationMenuHandled = renderMouseAnnotationMenu(
-        currentSnapshot,
-        hoveredMarker,
-        hoveredDetailIndex.value_or(m_annotationHoverDetailIndex),
-        detailLinkHovered);
+    const bool annotationMenuHandled =
+        galleryPostId == 0 &&
+        renderMouseAnnotationMenu(
+            currentSnapshot,
+            hoveredMarker,
+            hoveredDetailIndex.value_or(m_annotationHoverDetailIndex),
+            detailLinkHovered);
     // - 关闭帧继续属于批注层，不能让同一次右键或释放落到下层画笔。
     const bool hoverAnnotations =
         m_pointerPresentation->allowsHoverInspection();
@@ -5337,17 +5366,28 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                 // 给卡片内部链接和普通右键新建手势留出空间。
                 const auto& selected =
                     hoveredMarker->items[m_annotationHoverDetailIndex];
-                m_annotationEditor.annotationId = selected.id;
-                m_annotationEditor.author       = selected.author;
-                m_annotationEditor.timestamp    = hoveredMarker->timestamp;
-                m_annotationEditor.content.fill('\0');
-                const auto& content = selected.content;
-                // 编辑缓冲区固定容量，复制时始终为结尾 NUL 留出一个字节。
-                std::copy_n(content.data(),
-                            std::min(content.size(),
-                                     m_annotationEditor.content.size() - 1U),
-                            m_annotationEditor.content.data());
-                m_annotationEditor.requestOpen = true;
+                if ( galleryPostId > 0 ) {
+                    // 归属由远端响应判定；其他访问者的批注仍可悬停阅读。
+                    // 通过条目编号重新打开侧栏输入区，让提交仍使用当前远端版本。
+                    if ( selected.m_galleryOwned )
+                        requestGalleryCanvasAnnotation(
+                            galleryPostId,
+                            selected.m_galleryEntryId,
+                            hoveredMarker->timestamp);
+                } else {
+                    m_annotationEditor.annotationId = selected.id;
+                    m_annotationEditor.author       = selected.author;
+                    m_annotationEditor.timestamp    = hoveredMarker->timestamp;
+                    m_annotationEditor.content.fill('\0');
+                    const auto& content = selected.content;
+                    // 编辑缓冲区固定容量，始终为结尾 NUL 留出一个字节。
+                    std::copy_n(
+                        content.data(),
+                        std::min(content.size(),
+                                 m_annotationEditor.content.size() - 1U),
+                        m_annotationEditor.content.data());
+                    m_annotationEditor.requestOpen = true;
+                }
                 // -
                 // 纯鼠标菜单因其他输入所有权未打开时，也不能回退为经典右键新增。
             } else if ( !mouseAnnotationMenu && !detailCardHovered &&
@@ -5392,8 +5432,15 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
     popupLabel += "###BeatmapAnnotationEditor";
     // 可见标题允许翻译变化，### 后固定 ID 保持 modal 状态稳定。
     if ( m_annotationEditor.requestOpen ) {
-        // OpenPopup 必须在绘制线程执行，交互分支只设置延迟打开标志。
-        ImGui::OpenPopup(popupLabel.c_str());
+        // 展览新批注走讨论栏；本地弹窗不得尝试修改展览文件。
+        if ( galleryPostId > 0 ) {
+            if ( m_annotationEditor.annotationId.empty() )
+                requestGalleryCanvasAnnotation(
+                    galleryPostId, 0, m_annotationEditor.timestamp);
+        } else {
+            // 普通工程保留修改本地谱面批注的现有编辑器。
+            ImGui::OpenPopup(popupLabel.c_str());
+        }
         m_annotationEditor.requestOpen = false;
     }
     // 移动端按键盘可见区域限制弹窗；桌面保留原生位置和样式。

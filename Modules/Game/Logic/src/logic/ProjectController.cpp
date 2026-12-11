@@ -1457,61 +1457,81 @@ const Project* ProjectController::applyPendingUiSettingsEdit()
 void ProjectController::requestOpenProject(
     const std::filesystem::path& projectPath, Event::ProjectOpenOrigin origin)
 {
-    if ( projectPath.empty() ) {
-        return;
-    }
-    if ( isLocalProjectOpeningBlockedByCollaboration() ) {
-        publishCollaborationProjectOpenBlocked();
-        return;
-    }
-
-    // 请求槽只保留最新意图；普通打开要同时撤销前一次创建选项和关闭状态。
-    /// @brief 保护本次打开请求状态写入的锁。
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
-    m_state->m_pendingProjectPath.clear();
-    m_state->m_pendingProjectOpenMode = ProjectOpenMode::Normal;
-    m_state->m_pendingProjectCreationOptions.reset();
-    m_state->m_requestedProjectCreationOptions.reset();
-    m_state->m_requestedProjectOpenMode = ProjectOpenMode::Normal;
-    m_state->m_requestedProjectClose    = false;
-    m_pendingProjectClose               = false;
-    m_state->m_projectCloseReady        = false;
-    if ( !m_pendingProjectSwitchPath.empty() ) {
-        m_state->m_requestedProjectPath.clear();
-        // UI 正在关闭的是旧画布，替换目标不改变那批画布的关闭对象。
-        // 已进入关闭旧画布阶段时只替换目标，不另起一次画布关闭流程。
-        m_state->m_switchOrigin                 = origin;
-        m_pendingProjectSwitchPath              = projectPath;
-        m_state->m_pendingProjectSwitchOpenMode = ProjectOpenMode::Normal;
-        m_state->m_pendingProjectSwitchCreationOptions.reset();
-    } else {
-        m_state->m_requestedOrigin          = origin;
-        m_state->m_requestedProjectPath     = projectPath;
-        m_state->m_requestedProjectOpenMode = ProjectOpenMode::Normal;
-    }
-    m_hasPendingProjectAction.store(true, std::memory_order_release);
+    enqueueOpenProjectPath(projectPath, origin, ProjectOpenMode::Normal, {});
 }
 
 /// @brief 请求打开谱面包为临时只读项目。
-/// @param packagePath 要解压阅览的谱面包路径。
-/// @param origin 发起打开的入口来源。
-/// @details 本层只排入路径和打开模式，不在请求线程读取或解压谱包。
-/// 是否为可解码文件由准备阶段判断，请求返回不表示解压成功。
-/// @note 排队时保留源谱包路径，不能提前把它替换为尚不存在的缓存目录。
+/// @param packagePath 后续逻辑线程解压的原始谱面包。
+/// @param origin 保留到异步打开结果的用户入口。
 void ProjectController::requestOpenTemporaryProjectPackage(
     const std::filesystem::path& packagePath, Event::ProjectOpenOrigin origin)
 {
-    if ( packagePath.empty() ) {
-        return;
+    enqueueOpenProjectPath(
+        packagePath, origin, ProjectOpenMode::TemporaryPackage, {});
+}
+
+/// @brief 删除本次展览资源的独占目录。
+/// @details 普通持久资产缓存不在这里；目录只能来源于准备阶段创建的专用根。
+StagedGalleryProject::~StagedGalleryProject()
+{
+    if ( m_chartPath.empty() ) return;
+    // 准备方只把本次会话的临时目录交给打开请求。
+    // 资产缓存由网络模块单独持有和裁剪，取消展览不触及缓存内容。
+    std::error_code error;
+    std::filesystem::remove_all(m_chartPath.parent_path(), error);
+    if ( error ) {
+        XWARN("Failed to remove staged gallery project: {}", error.message());
     }
+}
+
+/// @brief 将已准备的展览谱面交给项目的保存确认和切换事务。
+/// @param stagedBeatmapPath 文件准备任务创建的私有目录内的入口谱面。
+/// @param postId 与该资源清单对应的展览编号。
+/// @return 接管前拒绝返回 false；接管后无论取消或关闭都由本控制器清理。
+bool ProjectController::requestOpenGalleryProject(
+    const std::filesystem::path& stagedBeatmapPath, std::int64_t postId)
+{
+    // 只接纳已分配的展览身份和绝对文件路径，根目录不能成为清理对象。
+    if ( postId <= 0 || !stagedBeatmapPath.is_absolute() ||
+         stagedBeatmapPath.parent_path() == stagedBeatmapPath.root_path() )
+        return false;
+    if ( isLocalProjectOpeningBlockedByCollaboration() ) {
+        // 调用方还保留目录所有权，可立即回收失败请求留下的准备文件。
+        publishCollaborationProjectOpenBlocked();
+        return false;
+    }
+    // 从接管开始，经请求、确认、已开启三个阶段持有同一份所有权。
+    // 在保存提示内取消时，只回收候选目录，原有工作区和文件仍归原项目管理。
+    auto gallery         = std::make_unique<StagedGalleryProject>();
+    gallery->m_chartPath = stagedBeatmapPath;
+    gallery->m_postId    = postId;
+    enqueueOpenProjectPath(stagedBeatmapPath,
+                           Event::ProjectOpenOrigin::Unknown,
+                           ProjectOpenMode::Normal,
+                           std::move(gallery));
+    return true;
+}
+
+/// @brief 把完整打开请求排入现有项目切换槽。
+/// @details
+/// 覆盖前一个事务时清掉其独占暂存所有权。实质性文件验证仍在线程外完成；
+/// 旧画布关闭期间更新目标只替换新项目，不重新关闭旧画布。
+/// @warning 仅显式打开调用。仅持请求锁交换状态，不在锁内释放旧暂存目录。
+void ProjectController::enqueueOpenProjectPath(
+    const std::filesystem::path& path, Event::ProjectOpenOrigin origin,
+    ProjectOpenMode mode, std::unique_ptr<StagedGalleryProject> gallery)
+{
+    if ( path.empty() ) return;
     if ( isLocalProjectOpeningBlockedByCollaboration() ) {
         publishCollaborationProjectOpenBlocked();
         return;
     }
-
-    // 路径与模式必须在同一锁内替换；谱包路径不能被消费为普通项目目录。
-    /// @brief 保护本次临时谱面包打开请求状态写入的锁。
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    // 局部销毁顺序先释放请求锁，再回收可能被取代的展览目录。
+    std::unique_ptr<StagedGalleryProject> oldReady, oldRequested, oldSwitch;
+    std::lock_guard                       lock(m_pendingMutex);
+    oldReady     = std::move(m_state->m_readyGallery);
+    oldRequested = std::move(m_state->m_requestedGallery);
+    oldSwitch    = std::move(m_state->m_switchGallery);
     m_state->m_pendingProjectPath.clear();
     m_state->m_pendingProjectOpenMode = ProjectOpenMode::Normal;
     m_state->m_pendingProjectCreationOptions.reset();
@@ -1520,16 +1540,19 @@ void ProjectController::requestOpenTemporaryProjectPackage(
     m_pendingProjectClose            = false;
     m_state->m_projectCloseReady     = false;
     if ( !m_pendingProjectSwitchPath.empty() ) {
+        // 已发出的关闭提示仍作用于同一批旧画布，目标更新无需重复弹出提示。
+        // 展览目录的所有权随新目标移动，必须和目标路径在同一个锁内发布。
         m_state->m_requestedProjectPath.clear();
-        m_state->m_switchOrigin    = origin;
-        m_pendingProjectSwitchPath = packagePath;
-        m_state->m_pendingProjectSwitchOpenMode =
-            ProjectOpenMode::TemporaryPackage;
+        m_state->m_switchOrigin                 = origin;
+        m_pendingProjectSwitchPath              = path;
+        m_state->m_pendingProjectSwitchOpenMode = mode;
         m_state->m_pendingProjectSwitchCreationOptions.reset();
+        m_state->m_switchGallery = std::move(gallery);
     } else {
         m_state->m_requestedOrigin          = origin;
-        m_state->m_requestedProjectPath     = packagePath;
-        m_state->m_requestedProjectOpenMode = ProjectOpenMode::TemporaryPackage;
+        m_state->m_requestedProjectPath     = path;
+        m_state->m_requestedProjectOpenMode = mode;
+        m_state->m_requestedGallery         = std::move(gallery);
     }
     m_hasPendingProjectAction.store(true, std::memory_order_release);
 }
@@ -1553,7 +1576,11 @@ void ProjectController::requestCreateProject(
 
     // 创建选项与目标路径一起排队，避免等待保存确认时被后续界面编辑影响。
     /// @brief 保护本次新建项目请求状态写入的锁。
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::unique_ptr<StagedGalleryProject> oldReady, oldRequested, oldSwitch;
+    std::lock_guard<std::mutex>           lock(m_pendingMutex);
+    oldReady     = std::move(m_state->m_readyGallery);
+    oldRequested = std::move(m_state->m_requestedGallery);
+    oldSwitch    = std::move(m_state->m_switchGallery);
     m_state->m_pendingProjectPath.clear();
     m_state->m_pendingProjectOpenMode = ProjectOpenMode::Normal;
     m_state->m_pendingProjectCreationOptions.reset();
@@ -1585,7 +1612,11 @@ void ProjectController::requestCloseProject()
 {
     // 显式关闭取代所有尚未执行的打开请求，包括等待旧画布关闭的目标。
     /// @brief 保护本次关闭请求状态写入的锁。
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::unique_ptr<StagedGalleryProject> oldReady, oldRequested, oldSwitch;
+    std::lock_guard<std::mutex>           lock(m_pendingMutex);
+    oldReady     = std::move(m_state->m_readyGallery);
+    oldRequested = std::move(m_state->m_requestedGallery);
+    oldSwitch    = std::move(m_state->m_switchGallery);
     m_state->m_pendingProjectPath.clear();
     m_state->m_pendingProjectOpenMode = ProjectOpenMode::Normal;
     m_state->m_pendingProjectCreationOptions.reset();
@@ -1660,6 +1691,7 @@ void ProjectController::completePendingProjectSwitch()
     m_state->m_pendingProjectPath     = m_pendingProjectSwitchPath;
     m_state->m_pendingOrigin          = m_state->m_switchOrigin;
     m_state->m_pendingProjectOpenMode = m_state->m_pendingProjectSwitchOpenMode;
+    m_state->m_readyGallery           = std::move(m_state->m_switchGallery);
     m_state->m_pendingProjectCreationOptions =
         m_state->m_pendingProjectSwitchCreationOptions;
     // 路径、模式、创建参数和来源属于同一请求，不能只转移路径留下旧选项。
@@ -1677,7 +1709,11 @@ void ProjectController::cancelPendingProjectSwitch()
 {
     // 取消涵盖请求、等待 UI 和已就绪三个阶段，不能只清掉当前对话框对应的路径。
     /// @brief 保护挂起项目切换状态清理的锁。
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::unique_ptr<StagedGalleryProject> oldReady, oldRequested, oldSwitch;
+    std::lock_guard<std::mutex>           lock(m_pendingMutex);
+    oldReady     = std::move(m_state->m_readyGallery);
+    oldRequested = std::move(m_state->m_requestedGallery);
+    oldSwitch    = std::move(m_state->m_switchGallery);
     m_state->m_pendingProjectPath.clear();
     m_state->m_pendingProjectOpenMode = ProjectOpenMode::Normal;
     m_state->m_pendingProjectCreationOptions.reset();
@@ -1728,6 +1764,8 @@ ProjectController::consumePendingProjectAction(bool needsCanvasClose)
     };
     /// @brief 本轮消费到的项目创建初始设置。
     std::optional<ProjectCreationOptions> requestedCreationOptions;
+    /// @brief 展览暂存跨此轮等待状态或直接交给打开事务。
+    std::unique_ptr<StagedGalleryProject> requestedGallery;
     /// @brief 本轮是否消费到项目关闭请求。
     bool requestedClose = false;
     /// @brief 本轮是否需要通知 UI 先关闭旧画布。
@@ -1750,6 +1788,8 @@ ProjectController::consumePendingProjectAction(bool needsCanvasClose)
             requestedPath     = m_state->m_requestedProjectPath;
             requestedOrigin   = m_state->m_requestedOrigin;
             requestedOpenMode = m_state->m_requestedProjectOpenMode;
+            // 取走独占租用后，即使另一请求接管待处理槽也不会删除本轮目录。
+            requestedGallery = std::move(m_state->m_requestedGallery);
             requestedCreationOptions =
                 m_state->m_requestedProjectCreationOptions;
             // 局部值副本在解锁后继续使用，不借用可能被新请求替换的字符串与选项。
@@ -1793,6 +1833,8 @@ ProjectController::consumePendingProjectAction(bool needsCanvasClose)
             m_pendingProjectSwitchPath              = requestedPath;
             m_state->m_switchOrigin                 = requestedOrigin;
             m_state->m_pendingProjectSwitchOpenMode = requestedOpenMode;
+            // 保存询问由 UI 异步处理，确认前要保活用于下一步打开的下载文件。
+            m_state->m_switchGallery = std::move(requestedGallery);
             m_state->m_pendingProjectSwitchCreationOptions =
                 requestedCreationOptions;
             // 挂起请求等待完成事件；不在此重新置门闩形成逐帧重复关闭通知。
@@ -1809,6 +1851,7 @@ ProjectController::consumePendingProjectAction(bool needsCanvasClose)
             action.m_origin                 = requestedOrigin;
             action.m_projectCreationOptions = requestedCreationOptions;
             action.m_projectOpenMode        = requestedOpenMode;
+            action.m_gallery                = std::move(requestedGallery);
         }
     }
 
@@ -1834,6 +1877,7 @@ ProjectController::consumePendingProjectAction(bool needsCanvasClose)
             action.m_projectPathToOpen = m_state->m_pendingProjectPath;
             action.m_origin            = m_state->m_pendingOrigin;
             action.m_projectOpenMode   = m_state->m_pendingProjectOpenMode;
+            action.m_gallery           = std::move(m_state->m_readyGallery);
             action.m_projectCreationOptions =
                 m_state->m_pendingProjectCreationOptions;
             m_state->m_pendingProjectPath.clear();
@@ -1870,7 +1914,8 @@ bool ProjectController::hasPendingProjectAction() const
 ProjectController::OpenProjectResult ProjectController::openProject(
     const std::filesystem::path&                 projectPath,
     const std::optional<ProjectCreationOptions>& creationOptions,
-    const std::optional<TemporaryProjectInfo>&   temporaryInfo)
+    const std::optional<TemporaryProjectInfo>&   temporaryInfo,
+    std::unique_ptr<StagedGalleryProject>        gallery)
 {
     /// @brief 本次打开项目的返回结果。
     OpenProjectResult result;
@@ -1889,6 +1934,8 @@ ProjectController::OpenProjectResult ProjectController::openProject(
     std::filesystem::path targetBeatmapPath;
     /// @brief 本次打开是否来自临时谱面包。
     const bool isPackageOpen = temporaryInfo && temporaryInfo->m_isTemporary;
+    // 展览入口与本地文件入口共用目录扫描，写入与清理仍由展览身份管控。
+    const bool galleryOpen = gallery != nullptr;
     // 临时缓存是实际读取位置，源谱包是诊断展示位置，两者不能混用作写入目标。
     /// @brief 失败提示中展示给用户的源路径。
     const std::filesystem::path failureDisplayPath =
@@ -1972,7 +2019,11 @@ ProjectController::OpenProjectResult ProjectController::openProject(
     auto newProject = std::make_unique<Project>();
     // 当前项目的所有权暂不变更，后面的目录和临时谱包检查仍可能提前返回。
     newProject->m_projectRoot = actualProjectPath;
-    if ( temporaryInfo && temporaryInfo->m_isTemporary ) {
+    if ( galleryOpen ) {
+        // 展览和临时谱包共用编辑权限，但没有可另存的源谱包。
+        // 该标志随着项目快照传给资源和谱面管理器，前端可用同一权限口径。
+        newProject->m_isTemporaryProject = true;
+    } else if ( isPackageOpen ) {
         newProject->m_isTemporaryProject = true;
         newProject->m_temporarySourcePackagePath =
             temporaryInfo->m_sourcePackagePath;
@@ -2007,10 +2058,14 @@ ProjectController::OpenProjectResult ProjectController::openProject(
         Event::ProjectOpenProgressStage::LoadingConfiguration, 0.46F, ".mmm");
     /// @brief 是否存在新分片或旧单文件项目配置。
     const bool projectConfigurationExists =
+        !galleryOpen &&
         ProjectStorage::hasProjectConfiguration(actualProjectPath);
     // 保留打开时的存在性快照，后面首次保存创建配置不能改变默认值应用判断。
     /// @brief 从分片或旧单文件读取出的持久化项目配置。
     auto persistedProject = [&] {
+        // 展览从服务清单建立临时项目。附件中的配置不能恢复其他项目的
+        // 工作区、资源引用或本机持久化设置。
+        if ( galleryOpen ) return ProjectStorage::LoadResult{};
         // 同路径重开时先作废旧后台请求；若它已经开始则在本次读取前完成。
         // 先读后合并才能还原资源的显式设置，不能与旧后台分片替换交错。
         // 读取只在这个作用域排他，后续音频探测及事件派发不占用分片写锁。
@@ -2094,8 +2149,11 @@ ProjectController::OpenProjectResult ProjectController::openProject(
     // 排除过滤发生在配置合并和旧音轨迁移之后，不能假定前面的探测已跳过排除项。
 
     // 普通项目允许为空；临时谱包必须含可阅览谱面，否则不交付一个空的只读项目。
-    if ( temporaryInfo && temporaryInfo->m_isTemporary &&
-         newProject->m_beatmaps.empty() ) {
+    if ( galleryOpen && targetBeatmapPath.empty() ) {
+        publishProjectOpenFailed(projectPath, "展览入口谱面已不存在", true);
+        return result;
+    }
+    if ( isPackageOpen && newProject->m_beatmaps.empty() ) {
         // 这里检查收录列表非空，不承诺列表中每份谱面都已成功加载成编辑会话。
         const std::string message = "谱面包内没有可打开的谱面文件";
         XERROR("Temporary project package contains no supported beatmaps: {}",
@@ -2118,7 +2176,8 @@ ProjectController::OpenProjectResult ProjectController::openProject(
     std::string storageError;
     // 存储错误独立于扫描结果，写回失败不会撤销已恢复的候选内存内容。
     // 新分片成功写入后才清理旧配置；写入失败仍允许阅览已恢复到内存的项目。
-    {
+    if ( !galleryOpen ) {
+        // 展览保持资源只读，不生成本地项目设置分片。
         // 写回完整候选时再次推进保存序号，避免旧监视通知随后覆盖已恢复配置。
         // 正式接管工程和发布进度均在写锁外，回调无需等待此锁。
         const auto& order = m_state->m_directorySaveOrder;
@@ -2194,13 +2253,19 @@ ProjectController::OpenProjectResult ProjectController::openProject(
         // 生命周期交接与仍需要即时结果的向导确认入口串行化；目录准备和监听都在锁外。
         std::lock_guard lock(EditorEngine::instance().getSessionMutex());
         m_currentProject = std::move(newProject);
+        // UI 只用编号判断讨论栏等视图是否可用，不需等待会话注册表锁。
+        // 实际资源读取仍经过原有项目快照的发布机制，不能借编号读取可变项目。
+        m_currentGalleryPostId.store(galleryOpen ? gallery->m_postId : 0,
+                                     std::memory_order_relaxed);
+        m_state->m_activeGallery = std::move(gallery);
         ++m_projectGeneration;
         publishUiSnapshot();
     }
     // 交接后旧的 currentProject 观察地址不再有效，上层不能跨打开流程缓存它。
-    m_projectDirectoryWatcher.start(actualProjectPath);
+    // 展览由远端管理；文件管理器不把本机暂存变动当作展览修订。
+    if ( !galleryOpen ) m_projectDirectoryWatcher.start(actualProjectPath);
     // 监听器启停不作为 m_opened 的独立验收条件；结果表示项目已接管到控制器。
-    if ( !temporaryInfo || !temporaryInfo->m_isTemporary ) {
+    if ( !galleryOpen && !isPackageOpen ) {
         Config::AppConfig::instance().addRecentProject(
             Config::pathToUtf8(actualProjectPath));
     }
@@ -2309,6 +2374,14 @@ bool ProjectController::isCurrentProjectTemporary() const
     return m_currentProject && m_currentProject->m_isTemporaryProject;
 }
 
+/// @brief 读取已发布的展览身份，供 UI 控制讨论入口。
+/// @return 展览帖子编号，其他项目为零。
+/// @warning 每帧只读单一标量，不借此读取当前项目对象。
+std::int64_t ProjectController::currentGalleryPostId() const
+{
+    return m_currentGalleryPostId.load(std::memory_order_relaxed);
+}
+
 /// @brief 获取当前临时项目信息。
 /// @return 当前临时项目源文件与缓存路径；非临时项目时返回默认值。
 /// @note 返回值按值复制路径，不延长当前项目生命周期，也不保留临时目录的所有权。
@@ -2322,6 +2395,7 @@ ProjectController::currentTemporaryProjectInfo() const
         return info;
     }
 
+    info.m_galleryPostId     = currentGalleryPostId();
     info.m_isTemporary       = true;
     info.m_sourcePackagePath = m_currentProject->m_temporarySourcePackagePath;
     info.m_cacheProjectPath  = m_currentProject->m_projectRoot;
@@ -2347,6 +2421,10 @@ ProjectController::saveTemporaryProjectTo(
         return result;
     }
 
+    if ( currentGalleryPostId() > 0 ) {
+        result.m_errorMessage = "不能将展览会话另存为可编辑项目";
+        return result;
+    }
     const auto saveRoot =
         resolveTemporaryProjectSaveRoot(destinationPath, *m_currentProject);
     // 使用解析后的实际目录作为后续所有写入基准，不能再用用户选择的父目录。
@@ -2433,6 +2511,9 @@ ProjectController::CloseProjectResult ProjectController::closeProject()
         // 保存清理归逻辑收尾路径，而纯关闭接口不重新生成旧工程的磁盘快照。
         // 结果消费还会核对工程版本，因此同根重开也不会接管关闭前的资源列表。
         result.m_project = std::move(m_currentProject);
+        // 返回值持有目录直至引擎卸载项目音频，避免 Windows 仍占用临时文件。
+        result.m_gallery = std::move(m_state->m_activeGallery);
+        m_currentGalleryPostId.store(0, std::memory_order_relaxed);
         publishUiSnapshot();
     }
     // unique_ptr 转移不拷贝项目资源，返回结果成为后续释放项目的所有者。

@@ -58,9 +58,9 @@ float parseSidebarLayoutFloat(std::string_view value, float fallback)
 /// @brief 计算侧栏当前语言和标签显示模式需要的内容宽度。
 /// @param dpiScale 当前窗口内容缩放。
 /// @return 足以容纳图标或最宽短标签的整数像素宽度。
-/// @details 纯图标模式使用皮肤基准；标签模式测量六个短标签，字体未加载时
+/// @details 纯图标模式使用皮肤基准；标签模式测量固定的短标签，字体未加载时
 /// 使用稳定保底宽度。
-/// @warning UI 热路径：每帧布局调用，只测量固定六个短标签。
+/// @warning UI 热路径：每帧布局调用，只测量固定数量的短标签。
 float SideBarUI::GetSidebarWidth(float dpiScale)
 {
     // 皮肤 width 表示纯图标模式的逻辑像素基准。
@@ -88,12 +88,12 @@ float SideBarUI::GetSidebarWidth(float dpiScale)
         const std::array tabs = {
             SideBarTab::Search,        SideBarTab::FileExplorer,
             SideBarTab::AudioExplorer, SideBarTab::BeatMapExplorer,
-            SideBarTab::Collaboration, SideBarTab::Gallery,
-            SideBarTab::Settings
+            SideBarTab::Collaboration, SideBarTab::GalleryDiscussion,
+            SideBarTab::Gallery,       SideBarTab::Settings
         };
         for ( auto tab : tabs ) {
             // 短标签已包含缺失翻译时的稳定回退文本。
-            // 展览文字参与最大宽度计算，使译名较长时按钮仍与其他入口对齐。
+            // 即使未进入展览也保留相同的侧栏宽度，避免添减讨论页时画布跳动。
             std::string label = TabToShortLabel(tab);
             if ( !label.empty() ) {
                 // 只保留最大值，侧栏所有按钮共享统一宽度。
@@ -174,8 +174,9 @@ std::string SideBarUI::workspaceNameFromTab(SideBarTab tab)
     case SideBarTab::AudioExplorer: return "AudioExplorer";
     case SideBarTab::BeatMapExplorer: return "BeatMapExplorer";
     case SideBarTab::Collaboration: return "Collaboration";
-    // 展览是独立窗口，不保存为项目的活动子视图。
+    // 展览是独立窗口，讨论页只属于当前临时会话，均不写入项目工作区。
     case SideBarTab::Gallery:
+    case SideBarTab::GalleryDiscussion:
     case SideBarTab::Settings:
     case SideBarTab::None:
         // Settings 是独立窗口入口，不作为侧栏内容页签保存。
@@ -218,6 +219,10 @@ void SideBarUI::setActiveTab(SideBarTab tab)
 /// @warning 用户交互低频路径：存在项目时执行项目保存。
 void SideBarUI::persistWorkspaceActiveTab(SideBarTab tab) const
 {
+    // 展览项目在会话结束后清理，无需将讨论页或资源切换写入磁盘。
+    if ( m_galleryDiscussionAvailable || tab == SideBarTab::GalleryDiscussion )
+        return;
+
     // 无活动项目时侧栏状态只保留在本次 UI 会话。
     auto&      controller = Logic::ProjectController::instance();
     const auto project    = controller.uiSnapshot();
@@ -231,13 +236,48 @@ void SideBarUI::persistWorkspaceActiveTab(SideBarTab tab) const
     });
 }
 
+/// @brief 显示或移除当前展览会话的讨论页。
+/// @param sourceManager 提供展览状态和侧栏内容管理器。
+/// @details 使用可用性边沿切换，评论输入和资源浏览不会改变会话归属。
+/// 自动切换与工作区恢复一样，直接修改显示状态；无需发布用户点击事件。
+/// 如果管理器尚未装配，保留原可用性观测，允许下一帧同步完成。
+/// @warning UI 热路径：每帧只读取会话状态；管理器查找、恢复限于状态边沿。
+void SideBarUI::syncGalleryDiscussion(UIManager& sourceManager)
+{
+    const bool available = sourceManager.isGalleryDiscussionAvailable();
+    // 打开展览后仅在进入的那一帧选择讨论，否则每次手动切换都将被覆盖。
+    if ( available == m_galleryDiscussionAvailable ) return;
+
+    auto* manager = sourceManager.getView<FloatingManagerUI>("SideBarManager");
+    if ( !manager ) return;
+    m_galleryDiscussionAvailable = available;
+
+    // 管理器当前选择比缓存页签更及时，例如项目打开时可能刚恢复了工作区。
+    const auto current = SubViewIdToTab(manager->getCurrentSubViewId());
+    if ( available ) {
+        // 隐藏的管理器会记住上一个 ID，必须按可见性判断是否应该恢复。
+        m_tabBeforeGallery = manager->isVisible() ? current : SideBarTab::None;
+        m_activeTab        = SideBarTab::GalleryDiscussion;
+        // 复用相同停靠窗口和子视图容器，不在会话间构造新的浮动窗口。
+        manager->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID, true);
+    } else if ( current == SideBarTab::GalleryDiscussion ) {
+        // 会话结束后不能再次通过人机界面唤出旧讨论，隐藏状态也要保留。
+        m_activeTab =
+            manager->isVisible() ? m_tabBeforeGallery : SideBarTab::None;
+        manager->restoreSubViewState(TabToSubViewId(m_activeTab),
+                                     m_activeTab != SideBarTab::None);
+    }
+    // 若用户已选择其他资源页，保持其当前页，交给管理器显示新项目的数据。
+}
+
 /// @brief 同步侧栏管理器状态并绘制固定页签条。
 /// @param sourceManager 当前 UI 管理器。
 /// @details 先以 FloatingManagerUI 为权威同步状态，再计算主视口固定窗口几何，
 /// 最后使用 Clay 排列按钮并通过 ImGui 完成交互绘制。
-/// @warning UI 热路径：每帧查询管理器、计算窗口几何并绘制六个按钮。
+/// @warning UI 热路径：每帧查询管理器、计算窗口几何并绘制固定数量按钮。
 void SideBarUI::update(UIManager* sourceManager)
 {
+    syncGalleryDiscussion(*sourceManager);
     // 先读取 SideBarManager 权威可见状态，覆盖外部入口造成的变化。
     if ( auto* sideBarManager =
              sourceManager->getView<FloatingManagerUI>("SideBarManager") ) {
@@ -574,7 +614,20 @@ void SideBarUI::update(UIManager* sourceManager)
                             DrawSidebarButton(ICON_MMM_USERS,
                                               SideBarTab::Collaboration,
                                               rect);
-                        })
+                        });
+        if ( m_galleryDiscussionAvailable ) {
+            // 讨论按普通内容页签布局，仅在当前会话可以查看讨论时创建该按钮。
+            // 独立的布局 ID 防止动态出现时继承同位置的其他入口交互。
+            vbox.addElement("GalleryDiscussionButton",
+                            Sizing::Grow(),
+                            Sizing::Fixed(btnHeight),
+                            [&](Clay_BoundingBox rect, bool) {
+                                DrawSidebarButton(ICON_MMM_COMMENT,
+                                                  SideBarTab::GalleryDiscussion,
+                                                  rect);
+                            });
+        }
+        vbox
             // 弹簧吸收剩余高度，展览和设置留在底部，不占用管理器分组的位置。
             .addSpring()
             // 使用同一行高和字体栈，展览在窄栏仍与设置共用图标模式。

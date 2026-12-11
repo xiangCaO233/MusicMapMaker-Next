@@ -42,7 +42,10 @@ public:
         (void)context;
         (void)activation;
         // 两个事件保持关闭策略分离，菜单层不直接销毁当前项目。
-        if ( Logic::EditorEngine::instance().isTemporaryProjectOpen() ) {
+        const auto& engine = Logic::EditorEngine::instance();
+        // 展览只退出，不使用临时谱包的正式工程另存提示。
+        if ( engine.isTemporaryProjectOpen() &&
+             engine.currentGalleryPostId() == 0 ) {
             Event::EventBus::instance().publish(
                 Event::TemporaryProjectClosePromptRequestedEvent{});
         } else {

@@ -12,6 +12,7 @@
 #include "event/core/EventBus.h"
 #include "event/input/translators/ImGuiTranslator.h"
 #include "event/input/translators/UniversalCodepoint.h"
+#include "event/project/GalleryCanvasAnnotationRequestedEvent.h"
 #include "event/project/ProjectEvents.h"
 #include "event/ui/GLFWNativeEvent.h"
 #include "event/ui/UISettingsTabEvent.h"
@@ -207,6 +208,8 @@ struct UIManager::Impl {
 
     /// @brief 原生窗口焦点状态事件订阅 ID。
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
+    /// @brief 画布选点打开当前展览侧栏表单的订阅。
+    Event::SubscriptionID m_galleryAnnotationSubId{ 0 };
 };
 
 
@@ -691,6 +694,27 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
                 m_impl->m_workspace.m_pendingProjectLifecycleUpdates.enqueue(
                     std::move(update));
             });
+    // 画布选点只安排界面导航，不通过谱面命令写入注释。
+    // 请求可能紧跟关闭或切换消息，所以要丢弃已过渡到其他帖的事件。
+    m_impl->m_galleryAnnotationSubId =
+        eventBus.subscribe<Event::GalleryCanvasAnnotationRequestedEvent>(
+            [this](const Event::GalleryCanvasAnnotationRequestedEvent& event) {
+                if ( event.m_postId == 0 ||
+                     event.m_postId != Logic::EditorEngine::instance()
+                                           .currentGalleryPostId() )
+                    return;
+                if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
+                    gallery->beginAnnotation(
+                        event.m_postId, event.m_timeMs, event.m_entryId);
+                // 只有显式点击批注才重新选择讨论，普通刷新允许用户一直停在资源页。
+                // 同步实际显示的管理器子窗口及侧栏高亮，防止只移动其中一方。
+                if ( auto* sideBar = getView<SideBarUI>("SideBarUI") )
+                    sideBar->setActiveTab(SideBarTab::GalleryDiscussion);
+                if ( auto* manager =
+                         getView<FloatingManagerUI>("SideBarManager") )
+                    manager->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID,
+                                                 true);
+            });
     m_impl->m_nativeWindowFocusSubId =
         eventBus.subscribe<Event::GLFWNativeEvent>(
             [this](const Event::GLFWNativeEvent& event) {
@@ -747,6 +771,10 @@ UIManager::~UIManager()
         eventBus.unsubscribe<Event::GLFWNativeEvent>(
             m_impl->m_nativeWindowFocusSubId);
     }
+    // 先停止接收画布通知，再销毁响应通知的展览与侧栏视图。
+    if ( m_impl->m_galleryAnnotationSubId != 0 )
+        eventBus.unsubscribe<Event::GalleryCanvasAnnotationRequestedEvent>(
+            m_impl->m_galleryAnnotationSubId);
     // 保持原成员析构顺序，视图的析构可能访问仍存活的编辑器服务。
     m_impl->m_views.m_uiviews.clear();
 }
@@ -989,6 +1017,25 @@ void UIManager::openGalleryWindow()
     gallery->open();
 }
 
+/// @brief 以实际加载的只读项目为准，项目切换确认期间不显示新展览讨论。
+/// @warning 侧栏每帧调用；不等待项目打开或网络响应。
+/// @return 临时展览已打开后为真。旧项目的保存确认不会让新页签提前出现。
+/// @details 可用性与鼠标焦点和侧栏绘制顺序无关。
+bool UIManager::isGalleryDiscussionAvailable() const
+{
+    return Logic::EditorEngine::instance().currentGalleryPostId() != 0;
+}
+
+/// @brief 将侧栏绘制委托给持有展览请求与草稿状态的视图。
+/// @warning 不创建额外窗口或注册新网络任务。
+/// @pre 已进入侧栏容器，视图只使用当前可见区域。
+/// @details 交给原有视图保有草稿和请求，不创建第二份展览会话。
+void UIManager::drawGalleryDiscussion()
+{
+    if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
+        gallery->drawDiscussion();
+}
+
 /// @brief 登录状态使用会话签发者，访客使用全局协作配置读取公开展览。
 /// @details 把入口和令牌一起冻结，改变协作设置不会把账号令牌送给另一主机。
 std::optional<Network::GallerySession> UIManager::creatorGallerySession() const
@@ -1129,7 +1176,9 @@ const Project* UIManager::getAudioProject() const
 bool UIManager::isAudioReadOnly() const
 {
     // 缓存包存在时包括断线收尾帧；入房尚未收到资源时也阻止本机音轨写操作。
-    return m_collaborationAudioProject ||
+    // 展览可以播放所有公开音频。涉及文件或资源映射的控件沿用只读门禁。
+    return Logic::EditorEngine::instance().currentGalleryPostId() != 0 ||
+           m_collaborationAudioProject ||
            (m_collaborationRoom && m_collaborationRoom->isActive() &&
             !m_collaborationRoom->isHost());
 }
@@ -1513,17 +1562,18 @@ void UIManager::restoreProjectWorkspaceViews(
     const ProjectWorkspaceState&      workspace,
     const std::vector<AudioResource>& audioResources)
 {
-    // 侧栏工作区名称先转换为枚举，并同步标题栏与浮动管理器。
-    SideBarTab sideBarTab =
-        SideBarUI::workspaceNameToTab(workspace.m_sidebarActiveTab);
-    if ( auto* sideBar = getView<SideBarUI>("SideBarUI") ) {
-        sideBar->setActiveTab(sideBarTab);
-    }
-    if ( auto* sideBarManager = getView<FloatingManagerUI>("SideBarManager") ) {
-        sideBarManager->restoreSubViewState(sideBarTab == SideBarTab::None
-                                                ? std::string{}
-                                                : TabToSubViewId(sideBarTab),
-                                            sideBarTab != SideBarTab::None);
+    // 展览侧栏由会话边沿选择。临时工作区恢复可能稍晚于该边沿，不能把已
+    // 选择的讨论页覆盖为文件管理器，也不能覆盖用户刚切换的内容。
+    if ( !isGalleryDiscussionAvailable() ) {
+        const auto tab =
+            SideBarUI::workspaceNameToTab(workspace.m_sidebarActiveTab);
+        if ( auto* sideBar = getView<SideBarUI>("SideBarUI") )
+            sideBar->setActiveTab(tab);
+        if ( auto* manager = getView<FloatingManagerUI>("SideBarManager") ) {
+            manager->restoreSubViewState(
+                tab == SideBarTab::None ? std::string{} : TabToSubViewId(tab),
+                tab != SideBarTab::None);
+        }
     }
 
     for ( const auto& controllerState : workspace.m_audioControllers ) {

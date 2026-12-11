@@ -7,6 +7,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "log/colorful-log.h"
+#include "logic/EditorEngine.h"
 #include "mmm/project/ProjectWorkspaceState.h"
 #include "ui/ICanvasView.h"
 #include "ui/ICanvasWorkspaceService.h"
@@ -499,6 +500,13 @@ void CanvasTabManager::update(UIManager* sourceManager)
                 }
                 // 用户关闭需要保存工作区，项目切换关闭已在流程开始时保存。
                 workspace->closeSession(i, !isProjectSwitchClose);
+                // 单个展览画布关闭即离开临时工程；批量切换仍由上层事务推进。
+                if ( !isProjectSwitchClose && !entry.isLogoPlaceholder &&
+                     Logic::EditorEngine::instance().currentGalleryPostId() >
+                         0 ) {
+                    Event::EventBus::instance().publish(
+                        Event::ProjectCloseRequestedEvent{});
+                }
 
                 // 空工作区必须恢复 Logo 占位，维持中心区始终有稳定会话条目。
                 if ( workspace->getEntryCount() == 0 ) {

@@ -2,6 +2,7 @@
 
 #include "ui/ITextureLoader.h"
 
+#include <cstdint>
 #include <memory>
 
 namespace MMM::UI
@@ -21,6 +22,12 @@ public:
     /// @brief 绘制当前页面并处理完成的后台结果。
     /// @warning UI 每帧调用，无文件读写或阻塞等待。
     void update(UIManager* sourceManager) override;
+    /// @brief 在侧栏绘制当前展览的评论、批注和底部输入区。
+    /// @warning 每帧只消费已发布的 UI 状态。
+    void drawDiscussion();
+    /// @brief 接受画布按位置提交的本地批注请求。
+    void beginAnnotation(std::int64_t postId, std::int64_t timeMs,
+                         std::int64_t entryId);
     /// @brief 是否已准备好至少一份待上传的可见封面。
     /// @warning 渲染准备每帧只检查轻量状态。
     bool needReload() override;

@@ -29,6 +29,10 @@ struct AnnotationRenderItem {
     std::string author;
     /// @brief Markdown 正文。
     std::string content;
+    /// @brief 远端展览条目编号；本地谱面批注为零。
+    std::int64_t m_galleryEntryId{};
+    /// @brief 当前用户可从画布请求编辑这条远端展览批注。
+    bool m_galleryOwned{};
 };
 
 /// @brief 同一时间戳上合并显示的一组批注。

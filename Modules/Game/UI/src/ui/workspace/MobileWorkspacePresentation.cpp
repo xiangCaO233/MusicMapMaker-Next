@@ -741,11 +741,16 @@ void MobileWorkspacePresentation::drawLeftDrawer(UIManager& manager,
             std::pair{ SideBarTab::FileExplorer, ICON_MMM_FOLDER_OPEN },
             std::pair{ SideBarTab::AudioExplorer, ICON_MMM_MUSIC },
             std::pair{ SideBarTab::BeatMapExplorer, ICON_MMM_FILE },
-            std::pair{ SideBarTab::Collaboration, ICON_MMM_USERS }
+            std::pair{ SideBarTab::Collaboration, ICON_MMM_USERS },
+            std::pair{ SideBarTab::GalleryDiscussion, ICON_MMM_COMMENT }
         };
         // 类别列表固定且数量有限，不在绘制路径扫描业务视图注册表。
         // 选中状态直接可见，不要求用户通过悬停才能区分入口。
         for ( const auto& [tab, icon] : tabs ) {
+            // 和桌面侧栏一样，只在展览会话活动时提供讨论类别。
+            if ( tab == SideBarTab::GalleryDiscussion &&
+                 !manager.isGalleryDiscussionAvailable() )
+                continue;
             const auto label    = TabToShortLabel(tab);
             const bool selected = sidebar && sidebar->getActiveTab() == tab;
             // 切换类别保留其他资源管理器的当前业务选择。
@@ -950,8 +955,19 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
             if ( i % 2 == 0 && i + 1 < modes.size() )
                 ImGui::SameLine(0.0f, gap);
         }
-        // 设置与欢迎页入口并排置于底部，无需滚动即可直达系统配置或教程。
+        // 展览与桌面一样在设置入口上方，通过公共窗口入口停靠到移动中心区域。
+        // 完整行给展览标题留出可读宽度，避免触摸焦点误落到相邻设置项。
         ImGui::Separator();
+        if ( MobileActionButton("MobileGallery",
+                                ICON_MMM_GALLERY,
+                                TR_CACHE("ui.gallery.title").data(),
+                                fullSize) ) {
+            // 只收起当前抽屉，进入后的讨论仍从左侧资源分类打开。
+            // 不直接切换项目，旧项目保存确认仍由统一窗口流程处理。
+            manager.openGalleryWindow();
+            m_model.closeDrawer();
+        }
+        // 设置和欢迎页共用一行，保留既有触摸入口位置。
         if ( MobileActionButton("MobileSettings",
                                 ICON_MMM_COG,
                                 TR_CACHE("title.settings_manager").data(),
@@ -1131,6 +1147,10 @@ void MobileWorkspacePresentation::endFrame(UIManager& manager)
             floating->restoreSubViewState(TabToSubViewId(tab), true);
             m_restoreResourceTab = 0;
         }
+    }
+    // 移动外壳不绘制桌面侧栏，因此在抽屉绘制前同步临时讨论的选中状态。
+    if ( auto* sidebar = manager.getView<SideBarUI>("SideBarUI") ) {
+        sidebar->syncGalleryDiscussion(manager);
     }
     // 业务模态拥有比抽屉更高的优先级，文件选择与确认流程不受外壳干扰。
     // 遮罩不是装饰效果，它和原始输入守卫一起建立明确的输入归属。

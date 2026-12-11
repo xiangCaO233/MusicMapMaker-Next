@@ -1,14 +1,21 @@
 #include "ui/imgui/manager/GalleryView.h"
 
-#include "common/platform/DocumentStorage.h"
+#include "FullWidthAddButton.h"
+
+#include "common/LogicCommands.h"
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
+#include "config/VisualConfig.h"
 #include "config/skin/translation/Translation.h"
+#include "event/core/EventBus.h"
+#include "event/project/GalleryAnnotationSnapshotEvent.h"
+#include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/VKTexture.h"
+#include "logic/EditorEngine.h"
+#include "logic/ProjectController.h"
 #include "mmm/beatmap/BeatMap.h"
-#include "mmm/note/Note.h"
 #include "network/GalleryClient.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/UIManager.h"
@@ -16,6 +23,7 @@
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
 
+#include <GLFW/glfw3.h>
 #include <fmt/format.h>
 #include <ice/thread/ThreadPool.hpp>
 #include <imgui.h>
@@ -56,21 +64,30 @@ constexpr std::size_t COVER_CACHE_LIMIT = 64;
 /// @details 大图仍可作为资产下载，列表只预览可低成本缩略的图片。
 /// 封面读取会分配原始编码缓冲，因此先用文件尺寸检查输入。
 constexpr std::uintmax_t COVER_FILE_LIMIT = 8 * 1024 * 1024;
-/// @brief 预览谱面解析前的体积上限，下载原文件不受预览上限影响。
-/// @details 解析器不会在这个窗口中开项目。较大的谱面继续支持正常下载，
-/// 避免 API 的资产上限成为本地读谱和时间轴生成的单帧负担。
-constexpr std::uint64_t PREVIEW_FILE_LIMIT = 8 * 1024 * 1024;
 /// @brief 最长可表示的预览时长和批注时间，单位为毫秒。
 /// @details 上限与 GalleryStore 保持一致，避免合法的已保存批注在回显时移位。
 /// 非有限浮点不可写入发布请求，输入编辑后先归一到此有效时间域。
 constexpr double MAX_TIME_MS = 7.0 * 24.0 * 60 * 60 * 1000;
-/// @brief 固定图幅可表现的音符上限，避免极密谱面产生无界的绘制提交。
-/// @details 图幅只用于批注寻址，对密集长段截断显示不会丢失已保存文件。
-constexpr std::size_t MAX_VISIBLE_NOTES = 1500;
 /// @brief 发布表单可包含的资源数，给谱面和可选封面留出两个位置。
 /// @details GalleryStore 的清单共容纳 64 个文件，包括一份谱面和一份封面。
 /// 限制来自协议而不是视图尺寸；长清单通过正文的滚动区展示。
-constexpr std::size_t MAX_COMPANION_FILES = 62;
+/// 原始谱面和匿名稿各占一个槽。剩余一槽留给可选的列表封面，
+/// 因此打开普通展览和匿名展览时都不必临时改变发布表单允许的数量。
+constexpr std::size_t MAX_COMPANION_FILES = 61;
+/// @brief 列表持续获得焦点时两次自动查询之间的秒数。
+/// @details 使用 ImGui 帧时钟安排查询，已有请求未结束时不补发逾期次数。
+constexpr double FEED_REFRESH_SECONDS = 30.0;
+
+/// @brief 生成目录分页查询，供显式翻页和自动更新共用。
+/// @param cursor 服务器分页键，零表示请求最新帖子所在的首页。
+/// @return 已填入协议操作的列表查询。
+Json makeFeedRequest(std::int64_t cursor)
+{
+    Json request = { { "type", "gallery_list" } };
+    // 首页省略游标，保留与首次打开目录一致的协议行为。
+    if ( cursor > 0 ) request["cursor"] = cursor;
+    return request;
+}
 
 /// @brief 查询窗口使用简体中文还是基准英文界面。
 /// @return 编辑器当前语言为 zh_cn 时返回 true。
@@ -139,30 +156,6 @@ bool flag(const Json& json, std::string_view key)
     return item != json.end() && item->is_boolean() && item->get<bool>();
 }
 
-/// @brief 挂在只读预览画布上的一条物件提示。
-/// @details 仅存渲染坐标需要的值，所有权与原始谱面模型无关。
-/// 持久化批注定位使用毫秒，而不依赖展示时音符序号或缩放。
-struct PreviewNote {
-    /// @brief 播放时间，单位毫秒。
-    double m_timeMs = 0;
-    /// @brief 自零起始的玩家轨道。
-    std::uint32_t m_track = 0;
-};
-
-/// @brief 后台从展览谱面提取的只读轻量视图。
-/// @note 图中只画玩家轨道的起始物件，供时间定位。
-/// 不会把资源相对路径、项目作者资料或编辑器运行时状态带入视图。
-/// 总时长由可用谱面长度和最后一个可显示物件共同决定。
-/// @details 保留时间顺序便于窗口内二分查找；不把已加载编辑器会话交给 UI。
-struct ChartPreview {
-    /// @brief 按时间排序并丢弃超界时间或轨道的物件。
-    std::vector<PreviewNote> m_notes;
-    /// @brief 玩家轨道数，最窄视图也允许显示可读分隔线。
-    std::uint32_t m_tracks = 1;
-    /// @brief 最大可寻址时间，包含最后一个物件和已知谱面长度。
-    double m_endMs = 0;
-};
-
 /// @brief 公共资源的显示值；文件存储路径不属于帖子响应。
 /// @details 资源 ID 是网络寻址键。名字仅能用作下载对话框建议或相对资产清单。
 /// chart 用于解析预览，cover 用于列表缩略图，不决定 UI 中的存储配置。
@@ -174,8 +167,9 @@ struct Asset {
     std::string m_name;
     /// @brief 展览资产的内容类型。
     std::string m_kind;
-    /// @brief 发布确认后的字节数。
-    std::uint64_t m_size = 0;
+    /// @brief 服务端明确证明它选择的是匿名稿，而不是原始谱面。
+    /// 旧服务没有此证明，匿名态不会用原谱下载作为兼容回退。
+    bool m_anonymousProjection = false;
 };
 
 /// @brief 一次列表或详情请求中可公开的帖子信息。
@@ -269,7 +263,7 @@ Asset readAsset(const Json& value)
     return { std::string(str(value, "id")),
              std::string(str(value, "name")),
              std::string(str(value, "kind")),
-             static_cast<std::uint64_t>(integer(value, "size")) };
+             flag(value, "anonymousProjection") };
 }
 
 /// @brief 将帖子结果转换成界面持有的有限快照。
@@ -428,6 +422,9 @@ public:
     /// @note 不返回远端资产或配置提供的原始路径。
     const Fs::path& path() const { return m_path; }
 
+    /// @brief 将已准备的目录清理责任转交给项目生命周期。
+    void release() { m_path.clear(); }
+
 private:
     /// @brief 仅在成功创建并获得清理责任后保留。
     Fs::path m_path;
@@ -509,61 +506,78 @@ CoverPixels readCover(const GallerySession& session, std::string_view id)
 }
 
 /// @brief 视图失效时可直接放弃的网络、解析或下载结果。
-/// @details 普通业务以 JSON 响应传回，解析预览成功时另外携带显示几何。
+/// @details 普通业务以 JSON 响应传回，项目准备成功时另外携带目录所有权。
 /// 结果不依赖任务执行器、窗口对象或会话上下文继续存活。
+/// @note
+/// 请求结果不含可借用视图指针。失效任务既不能切换当前项目，也不能改变账号。
+/// 大文件下载完成后保留唯一目录所有权，逻辑控制器明确接受后才释放此持有者。
 struct JobResult {
     /// @brief 通用协议响应或稳定错误码。
     Json m_response;
-    /// @brief 只有成功预览才携带轻量几何。
-    std::optional<ChartPreview> m_preview;
+    /// @brief 未提交的临时展览目录。失败时由文件任务回收。
+    std::unique_ptr<TemporaryGalleryDirectory> m_projectDirectory;
+    /// @brief 交给项目控制器的实际谱面文件。
+    Fs::path m_projectChart;
 };
 
-/// @brief 从只读上传副本解析预览，避免变更编辑会话或绑定不受信任的外部资源。
-/// @param session 仅借用公开浏览端点，无需写权限。
-/// @param asset 展览详情返回的谱面资产。只借用其 ID、后缀与尺寸。
-/// @return 成功时包含供时间窗口切片的轻量预览；失败保留稳定错误码。
-/// @details 新目录中只下载谱面本身。音频与其他附件不会自动交给解析器。
-/// 预览不触发新工程、另存或默认 Creator 更新等编辑器操作。
-/// @warning 专用文件线程，下载和格式解析都可能耗时。
-JobResult buildChartPreview(const GallerySession& session, const Asset& asset)
+/// @brief 下载公开谱面和项目资源到独占的临时目录。
+/// @param session 本次阅读使用的同一个展览端点。
+/// @param assets 服务端公开投影的资产清单。
+/// @return 成功时保留目录的清理权，等待控制器接管。
+/// @warning 文件线程执行。先完成下载再提示关闭用户原有项目。
+JobResult downloadExhibition(const GallerySession&     session,
+                             const std::vector<Asset>& assets)
 {
-    // 预览采用自己管理的文件名。来自服务器的附属路径只参与选格式。
-    // 将类型检查前置可避免先下载超大文件再发现本地不能绘制。
-    const auto type = extension(Config::utf8ToPath(asset.m_name));
-    if ( !chartExtension(type) || asset.m_size > PREVIEW_FILE_LIMIT )
-        return { { { "error", "preview_unavailable" } }, {} };
-    TemporaryGalleryDirectory directory;
-    if ( directory.path().empty() ) return { { { "error", "io_error" } }, {} };
-    // 只采用白名单扩展名，远端文件名不参与本地文件路径解析。
-    const auto path = directory.path() / ("chart" + type);
-    auto downloaded = Network::downloadGalleryAsset(session, asset.m_id, path);
-    if ( !flag(downloaded, "downloaded") ) return { std::move(downloaded), {} };
-    // 只加载谱面，不将谱面声明的音频/图片接入工作区。
-    const auto map = MMM::BeatMap::loadFromFile(path);
-    if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
-        return { { { "error", "preview_unavailable" } }, {} };
-    ChartPreview result;
-    result.m_tracks = static_cast<std::uint32_t>(
-        std::clamp(map.m_baseMapMetadata.track_count, 1, 32));
-    // 保留最后一个已知内容时刻，便于从预览滑条访问结束之后的空白段。
-    const auto length = map.m_baseMapMetadata.map_length;
-    if ( std::isfinite(length) )
-        result.m_endMs = std::clamp(length, 0.0, MAX_TIME_MS);
-    for ( const auto& reference : map.m_allNotes ) {
-        const auto& note = reference.get();
-        if ( !std::isfinite(note.m_timestamp) || note.m_timestamp < 0.0 ||
-             note.m_timestamp > MAX_TIME_MS || note.m_track >= 32 )
+    auto directory = std::make_unique<TemporaryGalleryDirectory>();
+    if ( directory->path().empty() ) return { { { "error", "io_error" } } };
+    Fs::path chart;
+    // 每份临时项目只接收已经发表的清单。下载失败时局部目录也不暴露给管理器。
+    // 目录权限由应用数据路径决定，资源名不得指定缓存之外的写入目标。
+    std::error_code error;
+    for ( const auto& asset : assets ) {
+        // 只按已验证的清单布局写入。远端不能指定本机项目目录、盘符或资源虚拟路径。
+        const auto name = Config::utf8ToPath(asset.m_name);
+        // 对每个路径分量重新做约束，禁止绝对路径、平台路径前缀和目录穿越。
+        if ( name.empty() || name.has_root_path() ||
+             asset.m_name.find_first_of("\\:") != std::string::npos ||
+             std::ranges::any_of(name, [](const Fs::path& part) {
+                 return part.empty() || part == "." || part == "..";
+             }) )
+            return { { { "error", "invalid_assets" } } };
+        // 解析后仍不把名字当作项目入口，仅借其后缀选择对应格式加载器。
+        // 配套的二级目录需要保留，原谱中的音频采样通常引用相对路径。
+        const auto ext = extension(name);
+        // 保留项目资源的相对路径；清单中只有明确标记的谱面能成为项目入口。
+        if ( asset.m_kind != "chart" &&
+             (chartExtension(ext) || ext == ".lua" ||
+              name.filename() == "mmm_project.json") )
             continue;
-        // 某些旧格式的轨道计数可能小于已读到的物件轨道，按有效轨道修正显示。
-        result.m_tracks = std::max(result.m_tracks, note.m_track + 1);
-        result.m_notes.push_back({ note.m_timestamp, note.m_track });
-        result.m_endMs = std::max(result.m_endMs, note.m_timestamp);
+        const auto target =
+            directory->path() /
+            (asset.m_kind == "chart" ? Fs::path("exhibition" + ext) : name);
+        // 未知格式不以备用扩展名打开，避免浏览端成功进入一个无法解释的临时目录。
+        if ( asset.m_kind == "chart" && !chartExtension(ext) )
+            return { { { "error", "invalid_assets" } } };
+        // 创建目录及写入发生在同一个独占临时根下；冲突文件名视为不完整清单。
+        // 不能覆盖另一个附件的占位，否则哈希验证过的两个清单会对应到同一路径。
+        Fs::create_directories(target.parent_path(), error);
+        if ( error || Fs::exists(target, error) || error )
+            return { { { "error", "invalid_assets" } } };
+        // 下载客户端先查当前授权再命中缓存，即便本机已有同摘要也不能旁路可见性。
+        // 同步传输按资产顺序进行，失败时立即交由目录持有者撤销整份准备结果。
+        auto reply = Network::downloadGalleryAsset(session, asset.m_id, target);
+        if ( !flag(reply, "downloaded") ) return { std::move(reply) };
+        // 唯一谱面路径用于初次选中画布；配套文件只作为项目资源被后续登记。
+        if ( asset.m_kind == "chart" ) chart = target;
     }
-    // 后台只排序一次，视图使用二分查找和固定数量的绘制。
-    // 时间相同而轨道不同的标记可以保持任意稳定顺序，二分窗口只按时间访问。
-    std::ranges::sort(result.m_notes, {}, &PreviewNote::m_timeMs);
-    // 复杂谱面对象留在此线程，UI 只取一份独立的标记数组和时间范围。
-    return { {}, std::move(result) };
+    // 旧匿名帖可能只有附件，没有可公开的谱面。保留原项目而不是打开空画布。
+    if ( chart.empty() ) return { { { "error", "preview_unavailable" } } };
+    // 在移交目录前探测文档；损坏的展览不能触发原工作区切换。
+    const auto map = MMM::BeatMap::loadFromFile(chart);
+    if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
+        return { { { "error", "preview_unavailable" } } };
+    // 只是准备成功。逻辑请求明确接手前，取消或异常应继续由此所有者回收目录。
+    return { {}, std::move(directory), std::move(chart) };
 }
 
 /// @brief 以普通文本显示帖子、资源名与评论，避免解释格式符或 ImGui 标题标记。
@@ -592,9 +606,16 @@ const char* errorMessage(std::string_view error, bool zh)
     if ( error == "unauthorized" )
         return label(zh, "会话已失效，请重新登录", "Sign in again to continue");
     if ( error == "preview_unavailable" )
+        return label(
+            zh, "无法加载展览谱面。", "Could not load the exhibition chart.");
+    if ( error == "anonymous_projection_required" )
         return label(zh,
-                     "该谱面无法预览，可以下载原文件",
-                     "Preview unavailable. You can download the original.");
+                     "这份匿名展览缺少可公开的谱面副本。",
+                     "This exhibition needs a public anonymous chart.");
+    if ( error == "revision_conflict" )
+        return label(zh,
+                     "条目已有更新。已保留输入，请核对后重试。",
+                     "The entry has changed. Your draft is still available.");
     if ( error == "gallery_disabled" )
         return label(
             zh, "服务器未开放展览馆", "Gallery is disabled on this server");
@@ -628,10 +649,12 @@ enum class GalleryAction {
     Annotate,
     /// @brief 切换该账号所拥有条目的匿名状态。
     Visibility,
-    /// @brief 保存一个已经公布的资源。
-    Download,
-    /// @brief 为当前谱面建立只读的时间视图。
-    Preview
+    /// @brief 改变主帖的公开投影，成功后重新打开选用的谱面。
+    PostVisibility,
+    /// @brief 准备独占的临时展览项目。
+    OpenExhibition,
+    /// @brief 修改本人已有评论或批注。
+    EditEntry
 };
 
 /// @brief 同一窗口只呈现目录、发布表单或单谱面资料之一。
@@ -688,6 +711,8 @@ struct GalleryDraft {
     bool m_anonymous = false;
 };
 
+/// 文件线程生成两种完整谱面。主音轨和其他附件只需上传一次，发布事务会同时引用它们。
+/// 列表封面与谱面原作者不关联，用户仍应检查附件内容中的手写署名。
 /// @brief 按协议顺序将本地稿件转换成已接收的资源清单。
 /// @param session 用户确认发布时冻结的账号和目标端点。
 /// @param draft 任务独占的表单快照，视图销毁后仍可安全访问。
@@ -722,7 +747,30 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft)
         assets.push_back(std::move(*asset));
         return Json{};
     };
+    // 原谱保持原字节；从独立解析值生成匿名版本，供匿名发布和后续可见性切换。
+    // 固定文件名，不让原路径或来源格式的额外作者字段随匿名谱面进入客户端。
+    TemporaryGalleryDirectory projection;
+    if ( projection.path().empty() ) return { { { "error", "io_error" } }, {} };
+    // 发表时从用户确认的文件读取。当前编辑器尚未保存的内存版本不向服务端上传。
+    // 原始数据通过另一路上传完全保留，这份临时对象只用于公开匿名投影。
+    auto map = MMM::BeatMap::loadFromFile(draft.m_chart);
+    if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
+        return { { { "error", "preview_unavailable" } }, {} };
+    // 授权署名与发布账户不是同一个字段。这里清理文件内部作者，不触及本地作者。
+    // 扩展来源属性可能镜像 Creator 或原格式评论，不能随匿名公开副本保留。
+    map.m_baseMapMetadata.author = "匿名";
+    map.m_metadata.map_properties.clear();
+    // 展览批注在服务端单独保存。原谱自己的批注与署名不发布到匿名副本。
+    map.m_annotations.clear();
+    // 原始上传与派生上传的标识不同。服务器后续可换展示版本而不用修改原始字节。
+    // 谱面元数据与实际音符使用常规序列化，浏览端沿用编辑器对这种格式的解析路径。
+    const auto publicChart = projection.path() / "exhibition.mmm";
+    if ( !map.saveToFile(publicChart) )
+        return { { { "error", "io_error" } }, {} };
+    // 本地解析失败不占用服务器的待发表额度，两个版本准备成功才发起上传。
     if ( auto error = upload(draft.m_chart, "chart"); !error.is_null() )
+        return { std::move(error), {} };
+    if ( auto error = upload(publicChart, "anonymous_chart"); !error.is_null() )
         return { std::move(error), {} };
     if ( !draft.m_cover.empty() ) {
         if ( auto error = upload(draft.m_cover, "cover"); !error.is_null() )
@@ -757,6 +805,8 @@ public:
     /// @return 有效端点和可选令牌；读取公开内容时允许空令牌。
     /// @details 令牌只随受控主机分发，视图不会修改服务设置或自行注册。
     /// @warning 只在提交任务时复制令牌，普通绘制路径不会逐帧复制会话。
+    /// @details 展览始终把端点和 token 当作成组快照；切换设置不能改变已提交的
+    /// URL。 读公开附件不需要令牌，拥有者字段则以该次会话返回的结果为准。
     std::optional<GallerySession> session(bool writable)
     {
         auto result = m_manager->creatorGallerySession();
@@ -791,7 +841,6 @@ public:
         }
         // 已完成下载的提示只属于上一个操作。开始新事务时清理状态，
         // 保留现有的目录或详情快照，允许处于只读加载状态。
-        m_notice = false;
         m_error.clear();
         m_action = action;
         // AppThreadPool::enqueue 返回普通结果 future，析构不等待执行线程。
@@ -821,14 +870,64 @@ public:
     /// @param cursor 服务器先前返回的下一页键，零表示从最新帖子开始。
     /// @details 游标只有已经展示一页后才可沿正常入口继续。
     /// 游标索引不暴露账户、文件或本地工作区的身份。
-    /// @warning 用户点击或首次打开触发，其他帧不会反复请求。
+    /// @warning 仅显式翻页或返回目录时调用；焦点刷新使用单独的后台任务。
     void requestFeed(std::int64_t cursor)
     {
-        m_feedCursor = cursor;
-        Json request = { { "type", "gallery_list" } };
-        // 首次浏览和手动刷新省略无效游标，为旧客户端协议提供同样的入口。
-        if ( cursor > 0 ) request["cursor"] = cursor;
-        send(GalleryAction::Feed, std::move(request));
+        // 显式翻页优先。普通线程池 future 可直接释放，旧页结果不会覆盖新页。
+        m_feedRefresh     = {};
+        m_nextFeedRefresh = ImGui::GetTime() + FEED_REFRESH_SECONDS;
+        m_feedCursor      = cursor;
+        send(GalleryAction::Feed, makeFeedRequest(cursor));
+        // 发起失败也属于列表错误，下次自动刷新成功后应清除该提示。
+        if ( !m_job.valid() ) m_feedError = std::exchange(m_error, {});
+    }
+
+    /// @brief 读取已完成的列表刷新，在获取焦点或刷新期限到达时提交下一次查询。
+    /// @param focused 目录所在窗口和其子窗口是否实际取得输入焦点。
+    /// @details
+    /// 刷新与用户请求使用独立结果，未完成的列表查询不禁用发布或打开帖子。
+    /// @warning 每帧调用只比较焦点、期限和任务状态，网络访问由文件线程池执行。
+    void updateFeedRefresh(bool focused)
+    {
+        const bool isFeed = m_page == GalleryPage::Feed;
+        // 失焦时取消计时，恢复焦点无需等上次查询的间隔。
+        if ( !isFeed || !focused ) m_nextFeedRefresh = 0.0;
+
+        if ( m_feedRefresh.valid() &&
+             m_feedRefresh.wait_for(std::chrono::seconds{ 0 }) ==
+                 std::future_status::ready ) {
+            auto response = m_feedRefresh.get();
+            // 阅读详情或填写发布表单时丢弃晚到的列表结果，避免覆盖页面状态。
+            if ( isFeed ) {
+                if ( const auto error = str(response, "error"); !error.empty() )
+                    m_feedError = error;
+                else if ( !acceptFeed(response) )
+                    m_feedError = "invalid_response";
+            }
+        }
+
+        // 翻页和返回优先完成；未结束的自动查询本身也只允许一个。
+        if ( !isFeed || !focused || m_job.valid() || m_feedRefresh.valid() )
+            return;
+        const double now = ImGui::GetTime();
+        if ( now < m_nextFeedRefresh ) return;
+        // 尝试前设定期限，端点或线程池暂时不可用时也不会逐帧重试。
+        m_nextFeedRefresh = now + FEED_REFRESH_SECONDS;
+        auto snapshot     = m_manager->creatorGallerySession();
+        if ( !snapshot ) {
+            m_feedError = "invalid_endpoint";
+            return;
+        }
+        auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !pool ) {
+            m_feedError = "worker_unavailable";
+            return;
+        }
+        // 原样刷新用户当前所在页；显式翻页会注销这份回包。
+        m_feedRefresh = pool->enqueue([snapshot = std::move(*snapshot),
+                                       cursor   = m_feedCursor] {
+            return Network::requestGallery(snapshot, makeFeedRequest(cursor));
+        });
     }
 
     /// @brief 当前帖子详情由稳定 ID 请求，与定时批注的可见过滤独立。
@@ -847,12 +946,13 @@ public:
     /// 不在客户端用公开作者名判断归属，匿名的作者也可以查到自己的批注。
     void requestEntries(std::int64_t cursor = 0)
     {
-        m_entryCursor = cursor;
-        Json request  = { { "type", "gallery_entries" },
-                          { "id", m_postId },
-                          { "kind", annotations() ? "annotation" : "comment" },
-                          { "filter",
-                            annotations() && m_mine ? "mine" : "all" } };
+        m_nextEntriesPoll = ImGui::GetTime() + 2.0;
+        m_entryCursor     = cursor;
+        Json request = { { "type", "gallery_entries" },
+                         { "id", m_postId },
+                         { "kind", annotations() ? "annotation" : "comment" },
+                         { "filter",
+                           annotations() && m_mine ? "mine" : "all" } };
         if ( cursor > 0 ) request["cursor"] = cursor;
         send(GalleryAction::Entries, std::move(request));
     }
@@ -865,22 +965,122 @@ public:
     void enterPost(std::int64_t id)
     {
         // 导航发生在浏览按钮点击时，不使用线程外返回的当前 editor/project ID。
-        m_page   = GalleryPage::Detail;
-        m_postId = id;
-        m_post   = {};
+        m_page      = GalleryPage::Detail;
+        m_postId    = id;
+        m_wantsOpen = true;
+        m_post      = {};
         m_entries.clear();
         m_entryCursor = 0;
         m_entryNext   = 0;
+        m_entryRevision.reset();
+        m_editEntry   = 0;
         m_discussion  = Discussion::Comments;
         m_jumpEntry   = 0;
         m_mine        = false;
-        m_preview.reset();
         m_timeMs      = 0;
         m_replyTarget = 0;
         m_message.fill(0);
         m_anonymous = false;
         m_top       = true;
         requestDetail();
+    }
+
+    /// @brief 从当前公开清单准备项目，文件齐全前保留用户原项目。
+    /// @warning 从 UI 发起，无同步文件读写。
+    /// @details 点击后先读取服务端公开清单与内容，再将候选交给项目切换。网络
+    /// 错误不提前关一张用户谱面，也不会把忙碌提示误当作关闭原工程的授权。
+    void prepareExhibition()
+    {
+        // 旧服务可能仍返回匿名帖的原谱。拒绝接收未明确标注过的副本。
+        if ( m_post.m_anonymous &&
+             std::ranges::none_of(m_post.m_assets, [](const Asset& asset) {
+                 return asset.m_kind == "chart" && asset.m_anonymousProjection;
+             }) ) {
+            m_error = "anonymous_projection_required";
+            return;
+        }
+        if ( auto snapshot = session(false) )
+            enqueue(
+                GalleryAction::OpenExhibition,
+                [snapshot = std::move(*snapshot), assets = m_post.m_assets] {
+                    return downloadExhibition(snapshot, assets);
+                });
+    }
+
+    /// @brief 向服务端提交一条只影响展览讨论的数据操作。
+    /// @details
+    /// 收到并发冲突时重新获取最新版列表，再对该版本应用用户的单条操作。
+    /// 不替换远端整页评论，也不会用本机时间更改发布顺序。
+    /// @warning 所有网络读写交给工作线程，最多尝试三次版本比较。
+    void sendEntryMutation(GalleryAction action, Json request)
+    {
+        auto snapshot = session(true);
+        if ( !snapshot ) return;
+        const auto id   = m_postId;
+        const auto kind = annotations() ? "annotation" : "comment";
+        // 已打开的编辑表单有独立基线。后台更新过的列表不代表草稿来自同一版正文。
+        // 其它操作使用当前看到的列表版本，没拿到列表时先读取服务端最新基线。
+        const bool editing  = action == GalleryAction::EditEntry;
+        const auto revision = editing ? m_editRevision : m_entryRevision;
+        const auto edited   = editing ? m_editEntry : 0;
+        enqueue(
+            action,
+            [snapshot = std::move(*snapshot),
+             request  = std::move(request),
+             id,
+             kind,
+             revision,
+             edited,
+             // 后台只持有编辑时的文本副本，视图关闭后不访问任何旧缓冲。
+             originalBody = editing ? m_editOriginalBody : std::string{},
+             originalTime = m_editOriginalTime]() mutable {
+                auto base = revision;
+                for ( int attempt = 0; attempt < 3; ++attempt ) {
+                    if ( !base ) {
+                        // 冲突涉及编辑时从条目之前拉起，因此不会因 UI
+                        // 翻到其他页而漏查它。
+                        // 新增或匿名切换无正文基线，读取固定首页就能拿到最新修订。
+                        Json query = { { "type", "gallery_entries" },
+                                       { "id", id },
+                                       { "kind", kind } };
+                        if ( edited > 0 ) query["cursor"] = edited - 1;
+                        auto latest =
+                            Network::requestGallery(snapshot, std::move(query));
+                        if ( latest.contains("error") )
+                            return JobResult{ std::move(latest) };
+                        // 旧服务或代理异常响应不能视作零版本，避免未经比较的写入。
+                        if ( !latest.contains("revision") )
+                            return JobResult{ { { "error",
+                                                  "invalid_response" } } };
+                        if ( edited > 0 ) {
+                            // 先比对最早看到的正文和位置。只重放不影响本次草稿的并行改动。
+                            const auto entries = latest.find("entries");
+                            if ( entries == latest.end() ||
+                                 !entries->is_array() || entries->empty() )
+                                return JobResult{ { { "error",
+                                                      "revision_conflict" } } };
+                            const auto entry = readEntry(entries->front());
+                            if ( entry.m_id != edited ||
+                                 entry.m_body != originalBody ||
+                                 (std::string_view(kind) == "annotation" &&
+                                  entry.m_timeMs != originalTime) )
+                                return JobResult{ { { "error",
+                                                      "revision_conflict" } } };
+                        }
+                        base = integer(latest, "revision");
+                    }
+                    // 就算此刻有人再次提交，服务端会把本次比较与更新一起处理。
+                    // 多次冲突全部发生在实际写入之前，超时则不重复发相同新增操作。
+                    request["baseRevision"] = *base;
+                    auto reply = Network::requestGallery(snapshot, request);
+                    // 只重试已被服务端明确拒绝的版本冲突。超时不能重发新增楼层。
+                    if ( str(reply, "error") != "revision_conflict" )
+                        return JobResult{ std::move(reply) };
+                    // 保留手头命令及原始编辑基线，下一轮只替换服务器侧的期望修订。
+                    base.reset();
+                }
+                return JobResult{ { { "error", "revision_conflict" } } };
+            });
     }
 
     /// @brief 将本次确定的匿名模式写入服务器，服务端重新鉴定持有者。
@@ -898,7 +1098,10 @@ public:
                                            : "comment" },
                          { "anonymous", anonymous } };
         if ( entry != 0 ) request["entryId"] = entry;
-        send(GalleryAction::Visibility, std::move(request), true);
+        if ( entry != 0 )
+            sendEntryMutation(GalleryAction::Visibility, std::move(request));
+        else
+            send(GalleryAction::PostVisibility, std::move(request), true);
     }
 
     /// @brief 以当前选择的谱面位置或回复目标提交已有正文。
@@ -909,20 +1112,32 @@ public:
     {
         // 只有讨论请求能包含父楼层，时间批注始终针对当前帖唯一的谱面文件。
         const bool annotation = annotations();
-        Json       request    = { { "type",
-                                    annotation ? "gallery_add_annotation"
-                                               : "gallery_add_comment" },
-                                  { "id", m_postId },
-                                  { "body", m_message.data() },
-                                  { "anonymous", m_anonymous } };
+        // 新增与编辑共享输入区，但编辑编辑原作者的正文，不能再生成一条新批注。
+        // 父楼层与是否匿名由已有条目保持，单独切换可见性走另外的操作。
+        if ( m_editEntry != 0 ) {
+            Json update = { { "type", "gallery_edit_entry" },
+                            { "id", m_postId },
+                            { "entryId", m_editEntry },
+                            { "kind", annotation ? "annotation" : "comment" },
+                            { "body", m_message.data() } };
+            // 位置与正文属于同一次编辑，议题评论不携带位置或谱面属性。
+            if ( annotation ) update["timeMs"] = m_timeMs;
+            sendEntryMutation(GalleryAction::EditEntry, std::move(update));
+            return;
+        }
+        Json request = { { "type",
+                           annotation ? "gallery_add_annotation"
+                                      : "gallery_add_comment" },
+                         { "id", m_postId },
+                         { "body", m_message.data() },
+                         { "anonymous", m_anonymous } };
         // 批注由精确毫秒寻址，回复则以已有楼层 ID 建立弱关联。
-        if ( annotation )
-            request["timeMs"] = static_cast<std::int64_t>(m_timeMs);
+        if ( annotation ) request["timeMs"] = m_timeMs;
         if ( !annotation && m_replyTarget > 0 )
             request["parentId"] = m_replyTarget;
-        send(annotation ? GalleryAction::Annotate : GalleryAction::Discuss,
-             std::move(request),
-             true);
+        sendEntryMutation(
+            annotation ? GalleryAction::Annotate : GalleryAction::Discuss,
+            std::move(request));
     }
 
     /// @brief 收割现成结果；旧账号返回的私人所有权位不会覆盖当前可见状态。
@@ -941,26 +1156,26 @@ public:
         if ( m_refreshIdentity ) {
             // 账号切换期间不可用旧响应更新界面。已提交的操作仍由原服务器处理。
             m_refreshIdentity = false;
-            m_entries.clear();
-            m_feed.clear();
-            m_post        = {};
-            m_mine        = false;
-            m_replyTarget = 0;
-            m_message.fill(0);
-            m_page    = GalleryPage::Feed;
-            m_started = true;
-            requestFeed(0);
             return;
         }
         if ( const auto error = str(result.m_response, "error");
              !error.empty() ) {
-            m_error = error;
+            // 自动刷新可恢复目录失败，交互任务的错误仍由其对应操作保留。
+            (m_action == GalleryAction::Feed ? m_feedError : m_error) = error;
             return;
         }
 
         // 所有确认响应只在这一处更改页面，子渲染器不会在遍历数组时替换它。
         switch ( m_action ) {
-        case GalleryAction::Feed: acceptFeed(result.m_response); break;
+        case GalleryAction::Feed:
+            if ( acceptFeed(result.m_response) ) {
+                m_top = true;
+                // 显式翻页成功后重新计时，避免下一帧重复获取同一页。
+                m_nextFeedRefresh = ImGui::GetTime() + FEED_REFRESH_SECONDS;
+            } else {
+                m_feedError = "invalid_response";
+            }
+            break;
         case GalleryAction::Detail:
             // 详情是子页面发起评论查询的基线。只接收 ID 与当前选择一致的记录。
             if ( const auto value = result.m_response.find("post");
@@ -971,7 +1186,10 @@ public:
                     break;
                 }
                 m_post = std::move(post);
-                requestEntries(m_entryCursor);
+                if ( std::exchange(m_wantsOpen, false) )
+                    prepareExhibition();
+                else if ( m_activeExhibition == m_postId )
+                    requestEntries(m_entryCursor);
             } else {
                 m_error = "invalid_response";
             }
@@ -980,33 +1198,41 @@ public:
         case GalleryAction::Publish:
             // 只有服务端确认整份帖子后才清空表单，部分上传不会使输入丢失。
             m_draft = {};
-            if ( const auto post = integer(result.m_response, "id");
-                 post > 0 ) {
-                enterPost(post);
+            m_page  = GalleryPage::Feed;
+            m_top   = true;
+            requestFeed(0);
+            break;
+        // 展览项目的回调不直接修改当前会话注册表，所有切换由逻辑线程执行。
+        case GalleryAction::OpenExhibition:
+            // 项目控制器通过已有保存确认流程决定何时关闭原有项目。
+            if ( result.m_projectDirectory &&
+                 Logic::ProjectController::instance().requestOpenGalleryProject(
+                     result.m_projectChart, m_postId) ) {
+                // 控制器得到所有权后，即使用户在未保存确认选择取消，也由控制器回收。
+                result.m_projectDirectory->release();
+                m_waitingExhibition = true;
             } else {
-                m_page = GalleryPage::Feed;
-                m_top  = true;
-                requestFeed(0);
+                m_error = "io_error";
             }
             break;
         case GalleryAction::Discuss:
         case GalleryAction::Annotate:
+        // 服务确认成功才丢弃草稿。断网、授权失败和冲突继续展示原输入。
+        case GalleryAction::EditEntry:
             m_message.fill(0);
+            m_editEntry   = 0;
             m_replyTarget = 0;
             // 直接定位到本次刚刚发表的条目。旧讨论超过一页时也能确认写入。
             m_jumpEntry   = integer(result.m_response, "id");
             m_entryCursor = m_jumpEntry > 0 ? m_jumpEntry - 1 : 0;
-            requestDetail();
+            requestEntries(m_entryCursor);
             break;
         case GalleryAction::Visibility: requestDetail(); break;
-        case GalleryAction::Download:
-            // 应答已经经过终端写入/平台发布。未确认标识不视为成功。
-            m_notice = flag(result.m_response, "downloaded");
-            if ( !m_notice ) m_error = "invalid_response";
-            break;
-        case GalleryAction::Preview:
-            m_preview = std::move(result.m_preview);
-            if ( !m_preview ) m_error = "preview_unavailable";
+        case GalleryAction::PostVisibility:
+            // 主帖匿名变化会切换公开谱面对象。重新下载清单和谱面，不能原地
+            // 改写当前已加载的谱面文件，或只替换窗口的 Creator 字样。
+            m_wantsOpen = m_activeExhibition != 0;
+            requestDetail();
             break;
         }
         // 退出后不允许在当前窗口继续使用「仅自己」的旧过滤状态。
@@ -1015,15 +1241,14 @@ public:
 
     /// @brief 以协议分页替换目录，避免在打开较久的窗口中累计无界帖子。
     /// @param response 已完成的 gallery_list 响应。
+    /// @return 已更新目录快照时为真；格式无效时保留现有列表。
     /// @details 服务端只传输一页，成功后更新可访问的下一页游标。
     /// 跳过类型错误或缺少身份的单行，避免在不完整行保留虚假按钮。
-    void acceptFeed(const Json& response)
+    /// @warning 只消费一次请求的有界结果，不在普通绘制帧解析网络 JSON。
+    bool acceptFeed(const Json& response)
     {
         const auto posts = response.find("posts");
-        if ( posts == response.end() || !posts->is_array() ) {
-            m_error = "invalid_response";
-            return;
-        }
+        if ( posts == response.end() || !posts->is_array() ) return false;
         // 所有行的字符串在这里拥有稳定副本。列表重绘不重新格式化用户名或时间。
         m_feed.clear();
         for ( const auto& object : *posts ) {
@@ -1031,8 +1256,10 @@ public:
             auto post = readPost(object);
             if ( post.m_id != 0 ) m_feed.push_back(std::move(post));
         }
-        m_feedNext = integer(response, "nextCursor");
-        m_top      = true;
+        m_feedNext   = integer(response, "nextCursor");
+        m_feedLoaded = true;
+        m_feedError.clear();
+        return true;
     }
 
     /// @brief 当前讨论面板只保存服务端返回的一页和下一条游标。
@@ -1055,6 +1282,9 @@ public:
             if ( entry.m_id != 0 ) m_entries.push_back(std::move(entry));
         }
         m_entryNext = integer(response, "nextCursor");
+        // 与当前分页的一行同读，避免把新修订配给尚未显示的新正文。
+        if ( response.contains("revision") )
+            m_entryRevision = integer(response, "revision");
     }
 
     /// @brief 账号切换时刷新图标权限与拥有过滤，避免延续上一个账号的显示值。
@@ -1071,17 +1301,178 @@ public:
         // 通用登录边沿不能撤销后台事务；返回值仍与被派发时的同一账号绑定。
         // 清除当前列表避免过渡帧错误地展示旧帐号所属的按钮。
         m_refreshIdentity = m_job.valid();
+        m_feedRefresh     = {};
         m_feed.clear();
-        m_post = {};
+        m_feedError.clear();
+        m_feedCursor      = 0;
+        m_feedNext        = 0;
+        m_feedLoaded      = false;
+        m_nextFeedRefresh = 0.0;
+        m_post            = {};
         m_entries.clear();
         m_message.fill(0);
         m_replyTarget = 0;
         m_mine        = false;
-        m_page        = GalleryPage::Feed;
-        m_started     = false;
-        m_draft       = {};
-        m_jumpEntry   = 0;
-        m_top         = true;
+        m_entryRevision.reset();
+        m_editEntry = 0;
+        // 登录变化后沿用活动展览，只以新身份刷新所有权与楼层投影。
+        // 一个已经打开的展览在账号变化后仍可只读浏览。地址和身份在下一轮查询重取。
+        if ( m_activeExhibition != 0 ) {
+            // UI 已解绑旧请求，后台工作保有独立的会话快照，可自行结束。
+            m_annotationRefresh = {};
+            m_markerRevision.reset();
+            m_nextMarkerPoll  = 0.0;
+            m_nextEntriesPoll = 0.0;
+            return;
+        }
+        m_page      = GalleryPage::Feed;
+        m_draft     = {};
+        m_jumpEntry = 0;
+        m_top       = true;
+    }
+
+    /// @brief 获取画布的共享批注数据，与侧栏目前打开的楼层页独立。
+    /// @details 背景只在修订变化后读取批注正文。分页修订不相同则留到下一轮，
+    /// 以免把同一张画布叠成两个时间点的混合快照。
+    /// @warning 每帧检查完成态，最多每两秒派发一次后台查询。
+    /// @param id 使用项目控制器发布的活动展览，生效前不会向其他画布发标记。
+    /// @note 只传递公开的署名投影和文字，不把账户令牌或项目缓存地址交给渲染层。
+    /// 同步批注不进入本地文档的撤销栈，移动可见时间轴只改变渲染坐标。
+    void pollCanvasAnnotations(std::int64_t id)
+    {
+        if ( m_annotationRefresh.valid() ) {
+            if ( m_annotationRefresh.wait_for(std::chrono::seconds{ 0 }) !=
+                 std::future_status::ready )
+                return;
+            // 旧会话结果在状态切换时放弃；这里只消费仍属于这个项目的任务快照。
+            const auto reply = m_annotationRefresh.get();
+            if ( const auto entries = reply.find("entries");
+                 entries != reply.end() && entries->is_array() ) {
+                Event::GalleryAnnotationSnapshotEvent snapshot;
+                snapshot.m_postId = id;
+                // 只为完成的快照分配空间，正常绘制帧不会重复解析正文。
+                snapshot.m_annotations.reserve(entries->size());
+                for ( const auto& object : *entries ) {
+                    const auto entry = readEntry(object);
+                    if ( entry.m_id == 0 ) continue;
+                    snapshot.m_annotations.push_back(
+                        { entry.m_id,
+                          static_cast<std::int64_t>(
+                              std::lround(entry.m_timeMs)),
+                          entry.m_author,
+                          entry.m_body,
+                          entry.m_own });
+                }
+                // 空列表同样发布，以清掉画布中上一版的标记。先确认已应用再更新修订。
+                Event::EventBus::instance().publish(snapshot);
+                m_markerRevision = integer(reply, "revision");
+            }
+        }
+
+        const double now = ImGui::GetTime();
+        if ( now < m_nextMarkerPoll ) return;
+        m_nextMarkerPoll = now + 2.0;
+        // 请求带登录身份只用于标记自己的条目；匿名作者字段仍由服务端统一投影。
+        auto  session = m_manager->creatorGallerySession();
+        auto* pool    = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !session || !pool ) return;
+        m_annotationRefresh = pool->enqueue(
+            [session = std::move(*session), id, previous = m_markerRevision]() {
+                const auto state = Network::requestGallery(
+                    session,
+                    { { "type", "gallery_entry_revision" }, { "id", id } });
+                if ( !state.contains("revision") ) return Json{};
+                // 快路径只请求版本。固定谱面长时间打开，不重复获取不变的批注正文。
+                const auto revision = integer(state, "revision");
+                if ( previous == revision ) return Json{};
+                // 从同一修订逐页访问；评论有独立分页，不参与画布标记快照。
+                Json         entries = Json::array();
+                std::int64_t cursor  = 0;
+                // 游标必须单调增加，既能完整加载长期活跃的谱面，也避免异常分页死循环。
+                for ( ;; ) {
+                    auto reply =
+                        Network::requestGallery(session,
+                                                { { "type", "gallery_entries" },
+                                                  { "id", id },
+                                                  { "kind", "annotation" },
+                                                  { "cursor", cursor } });
+                    auto batch = reply.find("entries");
+                    // 任一分页失败保留画布已有标记。后续再从同一版本完整刷新。
+                    if ( batch == reply.end() || !batch->is_array() ||
+                         integer(reply, "revision") != revision )
+                        return Json{};
+                    for ( auto& entry : *batch )
+                        entries.push_back(std::move(entry));
+                    const auto next = integer(reply, "nextCursor");
+                    if ( next <= cursor ) break;
+                    cursor = next;
+                }
+                return Json{ { "entries", std::move(entries) },
+                             { "revision", revision } };
+            });
+    }
+
+    /// @brief 在项目控制器确认打开后启用讨论，关闭画布后返回目录。
+    /// @warning 只读取活动项目 ID 的发布值，不等文件或网络线程。
+    /// @param id 正在编辑器画布内浏览的展览编号，零也可能表示切换中的短空档。
+    /// @details 清理项目级查询与草稿的边界是项目确认事件，而不是列表中的点击。
+    void syncExhibition(std::int64_t id)
+    {
+        if ( id != m_activeExhibition ) {
+            const bool projectHandoff = m_waitingExhibition;
+            m_activeExhibition        = id;
+            m_annotationRefresh       = {};
+            m_markerRevision.reset();
+            m_nextMarkerPoll = 0.0;
+            // 更新已应用的画布标识时一起注销旧批注源，防止孤立返回黏到下一张谱面。
+            if ( id == 0 ) {
+                // 投影切换可以先报告原项目关闭。保留同一帖的讨论目标，
+                // 等新的临时项目接管，再为真正的新画布取回批注。
+                if ( !projectHandoff ) {
+                    m_page   = GalleryPage::Feed;
+                    m_postId = 0;
+                    m_top    = true;
+                }
+            } else if ( id == m_postId ) {
+                m_waitingExhibition = false;
+                m_nextEntriesPoll   = 0.0;
+            }
+        }
+        if ( id == 0 || id != m_postId ) return;
+        pollCanvasAnnotations(id);
+        // 画布标记后台共用独立槽。侧栏分页和编辑则串行，避免错误地套用当前筛选。
+        if ( m_job.valid() ) return;
+        if ( m_pendingAnnotationTime ) {
+            // 用户可能停留在评论页。先交换该面板读模型，再查找当前选中的批注。
+            if ( !annotations() ) {
+                selectDiscussion(Discussion::Annotations);
+                return;
+            }
+            const auto time = *m_pendingAnnotationTime;
+            if ( m_pendingAnnotationId != 0 ) {
+                const auto item = std::ranges::find(
+                    m_entries, m_pendingAnnotationId, &Entry::m_id);
+                if ( item == m_entries.end() &&
+                     m_entryCursor != m_pendingAnnotationId - 1 ) {
+                    // 点击画布可越过侧栏分页，直接加载锚点所属楼层。
+                    m_mine = false;
+                    requestEntries(m_pendingAnnotationId - 1);
+                    return;
+                }
+                // 即使较早的画布快照标为本人，仍需用最新列表确认归属后再启动编辑。
+                if ( item != m_entries.end() && item->m_own ) beginEdit(*item);
+            } else {
+                m_editEntry    = 0;
+                m_timeMs       = static_cast<double>(time);
+                m_focusMessage = true;
+            }
+            // 无论是否仍有权限，都只处理一次鼠标事件；旧事件不会劫持下一帖焦点。
+            m_pendingAnnotationId = 0;
+            m_pendingAnnotationTime.reset();
+        } else if ( ImGui::GetTime() >= m_nextEntriesPoll ) {
+            // 周期读取不清空草稿，也不强制把用户翻回第一批楼层。
+            requestEntries(m_entryCursor);
+        }
     }
 
     /// @brief 启动平台文件选择器，只有用户确认才更改表单。
@@ -1136,73 +1527,6 @@ public:
                 }
                 m_error.clear();
             });
-    }
-
-    /// @brief 先授权下载位置，再于后台写入，移动平台随后发布授权文档。
-    /// @param asset 当前公开帖子的目标资源记录。
-    /// @details 保存对话框建议显示名不赋予任何目录访问权限。
-    /// 选择取消不会发出网络下载，也不会假定已有目标可覆盖。
-    /// 在途任务携带资源 ID 而非可变列表引用，允许关闭或重开窗口。
-    /// @warning 只有用户点击保存才调用文件选择器，关闭窗口后回调自动失效。
-    void chooseDownload(const Asset& asset)
-    {
-        auto snapshot = session(false);
-        if ( !snapshot ) return;
-        // 让平台对话框使用叶名称，远端返回的目录或特殊路径不能决定保存目的地。
-        const auto offset = asset.m_name.find_last_of("/\\");
-        const auto name =
-            asset.m_name.substr(offset == std::string::npos ? 0 : offset + 1);
-        m_dialogPending = true;
-        PlayPopupOpenFeedback();
-        NativeFileDialog::saveFileAsync(
-            nullptr,
-            0,
-            nullptr,
-            name.c_str(),
-            [this,
-             id       = asset.m_id,
-             snapshot = std::move(*snapshot),
-             alive    = std::weak_ptr<const int>(m_dialogLifetime)](
-                nfdresult_t result, const std::string& selected) mutable {
-                if ( alive.expired() ) return;
-                m_dialogPending = false;
-                if ( result == NFD_ERROR ) m_error = "file_dialog";
-                if ( result != NFD_OKAY || selected.empty() ) return;
-                enqueue(
-                    GalleryAction::Download,
-                    [id          = std::move(id),
-                     snapshot    = std::move(snapshot),
-                     destination = Config::utf8ToPath(selected)]() {
-                        auto response = Network::downloadGalleryAsset(
-                            snapshot, id, destination);
-                        std::string error;
-                        if ( flag(response, "downloaded") ) {
-                            // 仅完整传输后才对外发布授权文件，避免生成不完整副本。
-                            if ( !Common::publishDocument(destination, error) )
-                                response = { { "error", "io_error" } };
-                        } else {
-                            // 移动保存选择器可能已创建空白授权文档，由平台层
-                            // 按原内容验证后回收该占位。桌面原有文件不会被删除。
-                            static_cast<void>(Common::discardUnwrittenDocument(
-                                destination, error));
-                        }
-                        return JobResult{ std::move(response), {} };
-                    });
-            });
-    }
-
-    /// @brief 下载并展示已发布谱面的轻量只读几何，不打开编辑器项目。
-    /// @param asset 已发布的唯一谱面资源，必须具备解析器支持的后缀。
-    /// @details 正常下载原文件与预览分别提供，预览失败不会禁止导出。
-    /// 延迟到用户明确需要检视谱面时才解析文件。
-    void openPreview(const Asset& asset)
-    {
-        if ( auto snapshot = session(false) ) {
-            enqueue(GalleryAction::Preview,
-                    [snapshot = std::move(*snapshot), asset]() {
-                        return buildChartPreview(snapshot, asset);
-                    });
-        }
     }
 
     /// @brief 只为当前页中已提交到 ImGui 的封面启动工作。
@@ -1316,7 +1640,7 @@ public:
         ImGui::Dummy({ size, size });
     }
 
-    /// @brief 页面操作栏和内容滚动区保持分离，切换详情时不会沿用目录滚动量。
+    /// @brief 目录内容独立滚动，页脚加号留在窗口底部。
     /// @param zh 是否使用简体中文文案。
     /// @details 单一业务任务存在期间保留可阅读内容，并禁用触发重入的操作。
     /// 目录、发帖与详情切换时只修改页面枚举，整窗保持同一停靠身份。
@@ -1327,53 +1651,46 @@ public:
         // 文件选择和网络任务共用禁用状态，避免同一份草稿并行进入两个任务。
         // 仍然保留关闭按钮及正文滚动，不把慢传输变成无法退出的应用状态。
         const bool busy = m_job.valid() || m_dialogPending;
-        ImGui::BeginDisabled(busy);
-        // 目录中始终允许访客看到发布入口，点击时解释为什么需要创作者登录。
-        // 详情和发帖中替换为返回按钮，不创建额外窗口层或操作系统对话框。
-        if ( m_page == GalleryPage::Feed ) {
-            if ( FeedbackButton(label(zh, "发布谱面", "Publish a chart")) ) {
-                if ( m_signedIn ) {
-                    m_page = GalleryPage::Publish;
-                    m_error.clear();
-                    m_top = true;
-                } else {
-                    m_error = "sign_in_to_publish";
-                }
+        const bool feed = m_page == GalleryPage::Feed;
+        if ( !feed ) {
+            // 详情和发帖页在同一个停靠标签内返回目录。
+            ImGui::BeginDisabled(busy);
+            if ( FeedbackButton(label(zh, "返回展览馆", "Back to gallery")) ) {
+                m_page = GalleryPage::Feed;
+                m_top  = true;
+                requestFeed(0);
             }
-        } else if ( FeedbackButton(
-                        label(zh, "返回展览馆", "Back to gallery")) ) {
-            m_page = GalleryPage::Feed;
-            m_top  = true;
-            requestFeed(0);
+            ImGui::EndDisabled();
+            if ( busy ) ImGui::SameLine();
         }
-        ImGui::SameLine();
-        if ( FeedbackButton(label(zh, "刷新", "Refresh")) ) {
-            if ( m_page == GalleryPage::Feed ) requestFeed(m_feedCursor);
-            if ( m_page == GalleryPage::Detail ) requestDetail();
-        }
-        ImGui::EndDisabled();
         // 加载状态置于滚动区之外，上传和保存开始后始终提供明显反馈。
         if ( busy ) {
-            ImGui::SameLine();
             ImGui::TextDisabled("%s", label(zh, "正在处理…", "Working…"));
+        } else if ( feed && !m_feedLoaded && m_feedRefresh.valid() &&
+                    m_feedError.empty() ) {
+            // 只有首次载入需要提示。定时查询时保持已绘制的列表或空状态。
+            ImGui::TextDisabled("%s", label(zh, "正在加载…", "Loading…"));
         }
-        if ( m_notice )
-            ImGui::TextUnformatted(label(zh, "文件已保存", "File saved"));
-        if ( !m_error.empty() ) {
-            if ( m_error == "sign_in_to_publish" ) {
+        const std::string& error =
+            (feed && m_error.empty()) ? m_feedError : m_error;
+        if ( !error.empty() ) {
+            if ( error == "sign_in_to_publish" ) {
                 ImGui::TextUnformatted(
                     label(zh,
                           "登录创作者账号后可发布谱面",
                           "Sign in as a creator to publish"));
             } else {
-                ImGui::Text(
-                    "%s (%s)", errorMessage(m_error, zh), m_error.c_str());
+                ImGui::Text("%s (%s)", errorMessage(error, zh), error.c_str());
             }
         }
-        ImGui::Separator();
+        if ( !feed ) ImGui::Separator();
 
-        // 同一正文区域保持可调整宽度，移动端也能独立滚动长帖和评论。
-        if ( ImGui::BeginChild("GalleryBody") ) {
+        // 页脚沿用谱面管理器的按钮高度，ImGui 子窗口只占剩下的可滚动空间。
+        const float buttonHeight =
+            32.0F * Config::AppConfig::instance().getWindowContentScale();
+        const float footerHeight =
+            feed ? buttonHeight + ImGui::GetStyle().ItemSpacing.y : 0.0F;
+        if ( ImGui::BeginChild("GalleryBody", { 0.0F, -footerHeight }) ) {
             // 目录分页、帖子打开等显式边沿请求置顶，正常滚动不能被刷新覆盖。
             if ( m_top ) {
                 ImGui::SetScrollY(0);
@@ -1389,6 +1706,22 @@ public:
             ImGui::EndDisabled();
         }
         ImGui::EndChild();
+        if ( feed && m_page == GalleryPage::Feed ) {
+            // 访客也可点击加号，以查看登录提示。后台刷新不占用发布操作。
+            ImGui::BeginDisabled(busy);
+            if ( fullWidthAddButton(
+                     { ImGui::GetContentRegionAvail().x, buttonHeight }) ) {
+                if ( m_signedIn ) {
+                    m_page = GalleryPage::Publish;
+                    m_error.clear();
+                    m_top = true;
+                } else {
+                    m_error = "sign_in_to_publish";
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", label(zh, "发布", "Publish"));
+        }
     }
 
     /// @brief 目录采用可读的主题行，封面独立位于每一行的左侧。
@@ -1400,7 +1733,7 @@ public:
     void drawFeed(bool zh)
     {
         if ( m_feed.empty() ) {
-            if ( !m_job.valid() && m_error.empty() )
+            if ( m_feedLoaded && !m_job.valid() && m_error.empty() )
                 ImGui::TextDisabled(
                     "%s", label(zh, "还没有展览谱面", "No charts yet"));
             return;
@@ -1480,7 +1813,7 @@ public:
     void drawPublish(bool zh)
     {
         // 帖名与作者身份彼此独立。文案用于描述谱面，不要求等于本地文件名。
-        ImGui::TextUnformatted(label(zh, "发布谱面", "Publish a chart"));
+        ImGui::TextUnformatted(label(zh, "发布", "Publish"));
         ImGui::SetNextItemWidth(-1);
         // 表单标签与真实输入身份分离，不让草稿标题包含的 ## 改变 ImGui 控件。
         ImGui::InputTextWithHint("##GalleryTitle",
@@ -1532,14 +1865,14 @@ public:
         }
         FeedbackCheckbox(label(zh, "匿名发布", "Publish anonymously"),
                          &m_draft.m_anonymous);
-        // 上传的是原始字节，而不是匿名化导出。匿名仅影响展览账号的公开投影。
+        // 原谱私下保存，匿名公开副本隐藏 Creator；附件由发表者核对。
         if ( m_draft.m_anonymous )
-            wrapped(label(zh,
-                          "展览只隐藏账号名。谱面内容、资源与文件名会按原样发布"
-                          "，可能包含作者信息。",
-                          "The gallery hides your account name. Chart "
-                          "contents, resources and filenames are published "
-                          "as-is and may identify their author."));
+            wrapped(
+                label(zh,
+                      "展览会隐藏发布账号和谱面 "
+                      "Creator。请确认标题和附件本身不包含署名。",
+                      "The publisher and chart Creator are hidden. Check "
+                      "titles and attachments for identifying information."));
         ImGui::BeginDisabled(!m_signedIn || !m_draft.m_title.front() ||
                              m_draft.m_chart.empty());
         if ( FeedbackButton(label(zh, "发布到展览馆", "Publish to gallery")) ) {
@@ -1573,6 +1906,7 @@ public:
                                  ? label(zh, "匿名", "Anonymous")
                                  : m_post.m_author.c_str();
         ImGui::TextDisabled("%s  ·  %s", author, m_post.m_activity.c_str());
+        // 发布者身份由列表查询返回。手工签名或文件名都不提供展览管理权限。
         if ( m_signedIn && m_post.m_own &&
              FeedbackButton(
                  m_post.m_anonymous
@@ -1588,22 +1922,43 @@ public:
             wrapped(m_post.m_body);
         }
 
+        // 下载完成后，项目切换仍可能等待保存或取消。保留此页作为失败后的入口。
+        if ( m_waitingExhibition ) {
+            ImGui::TextDisabled(
+                "%s", label(zh, "正在切换项目…", "Switching project…"));
+        } else if ( FeedbackButton(
+                        label(zh, "进入展览", "Enter exhibition")) ) {
+            prepareExhibition();
+        }
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
         // 当前清单给出可直接保存的原始文件名，预览选项只关联谱面文件自身。
         ImGui::SeparatorText(label(zh, "展览资产", "Exhibition assets"));
-        const Asset* chart = nullptr;
         for ( const auto& asset : m_post.m_assets ) {
             ImGui::PushID(asset.m_id.c_str());
-            const bool isChart = asset.m_kind == "chart";
-            if ( isChart ) chart = &asset;
-            if ( FeedbackButton(label(zh, "下载", "Download")) )
-                chooseDownload(asset);
-            ImGui::SameLine();
             wrapped(asset.m_name);
             ImGui::PopID();
         }
+    }
 
-        ImGui::Spacing();
+    /// @brief 将展览楼层限制在上方滚动区，将当前输入固定到侧栏底部。
+    /// @warning 每帧只绘制已取得的楼层，提交和刷新都在后台执行。
+    /// @param zh 仅切换控件文案，远端正文不会进入格式串或修改 ImGui 控件的 ID。
+    /// @details
+    /// 列表与正文编辑不共享滚动位置。分页、引用定位和重载只影响上方面板。
+    /// 访客保留浏览和按时间定位能力，写入仍要求服务端确认账户。
+    void drawActiveDiscussion(bool zh)
+    {
+        if ( m_activeExhibition == 0 || m_activeExhibition != m_postId ) return;
+        // 切换条目类型时仍使用单一交互请求槽，以免晚回的评论被当作谱面批注。
+        const bool busy = m_job.valid();
+        ImGui::BeginDisabled(busy);
+        if ( m_signedIn && m_post.m_own &&
+             FeedbackButton(
+                 m_post.m_anonymous
+                     ? label(zh, "公开发布者", "Show publisher name")
+                     : label(zh, "匿名发布者", "Hide publisher name")) )
+            setAnonymous(0, !m_post.m_anonymous);
+        // 两个标签使用稳定的后台条目类型。切换时清除之前的滚动游标及编辑身份。
         const bool annotation = annotations();
         if ( FeedbackSelectableButton(label(zh, "讨论", "Discussion"),
                                       !annotation) &&
@@ -1614,10 +1969,39 @@ public:
                  label(zh, "谱面批注", "Chart annotations"), annotation) &&
              !annotation )
             selectDiscussion(Discussion::Annotations);
-        // 动态选择批注或讨论后，下一帧协议结果也采用相同的类别。
-        ImGui::Separator();
-        if ( annotations() ) drawAnnotationTools(zh, chart);
-        drawEntries(zh);
+        if ( annotation ) drawAnnotationFilter(zh);
+        ImGui::EndDisabled();
+        // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
+        if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
+
+        // 回复和编辑的额外一行也要预留。滚动楼层永远不会把输入框推出侧栏。
+        // 页脚高度取自当前字体度量，在高 DPI、窄侧栏与移动抽屉中保持同一基线。
+        // 时间输入及编辑状态属于页脚；上方楼层仍全部由子窗口裁剪。
+        const float line = ImGui::GetTextLineHeightWithSpacing();
+        const float row  = ImGui::GetFrameHeightWithSpacing();
+        const float footer =
+            m_signedIn
+                ? 6.0F * line + row +
+                      (m_replyTarget > 0 || m_editEntry > 0 ? row : 0.0F) +
+                      (annotations() ? row : 0.0F)
+                : 3.0F * line;
+        ImGui::BeginDisabled(busy);
+        // 按楼层 ID 导航发生在这个滚动容器，之后恢复父作用域绘制发送控件。
+        if ( ImGui::BeginChild("GalleryDiscussionEntries", { 0, -footer }) )
+            drawEntries(zh);
+        ImGui::EndChild();
+        ImGui::EndDisabled();
+        // 手工输入与画布选点都使用毫秒，最终提交时不依赖播放设备的当前进度。
+        if ( annotations() && m_signedIn ) {
+            ImGui::SetNextItemWidth(-1);
+            if ( ImGui::InputDouble(
+                     "##GalleryAnnotationTime", &m_timeMs, 0, 0, "%.3f ms") )
+                m_timeMs = std::isfinite(m_timeMs)
+                               ? std::clamp(m_timeMs, 0.0, MAX_TIME_MS)
+                               : 0.0;
+            ImGui::SetItemTooltip(
+                "%s", label(zh, "批注位置（毫秒）", "Annotation time (ms)"));
+        }
         drawCommentForm(zh);
     }
 
@@ -1632,17 +2016,33 @@ public:
         m_entries.clear();
         m_entryNext   = 0;
         m_replyTarget = 0;
+        m_editEntry   = 0;
         m_message.fill(0);
         requestEntries();
     }
 
-    /// @brief 为公开谱面选择批注位置，也可在不预览的情况下直接输入毫秒数。
-    /// @param zh 是否使用简体中文批注控件标签。
-    /// @param chart 帖子中可用于预览的谱面资产；缺少时只提供时间输入。
-    /// @details 仅查自己的批注由服务端进行，避免从公开姓名推断归属关系。
-    /// 精确输入与图中点击共用同一毫秒坐标，支持用户对特定位置评论。
-    /// @warning 只使用已解析并按时间顺序放置的轻量音符数据。
-    void drawAnnotationTools(bool zh, const Asset* chart)
+    /// @brief 从目前看到的楼层初始化草稿和修订基线。
+    /// @details 后台刷新仍可更新页面，但不能推进这份草稿的编辑基线。
+    /// @warning 仅在用户显式选择编辑时复制一条正文。
+    void beginEdit(const Entry& entry)
+    {
+        // 发送后晚到的背景回包可能换掉整页内容；草稿必须保存本次选中条目的副本。
+        m_editEntry        = entry.m_id;
+        m_editRevision     = m_entryRevision;
+        m_editOriginalBody = entry.m_body;
+        m_editOriginalTime = entry.m_timeMs;
+        m_replyTarget      = 0;
+        m_message.fill(0);
+        std::copy_n(entry.m_body.data(),
+                    std::min(entry.m_body.size(), m_message.size() - 1),
+                    m_message.data());
+        if ( annotations() ) m_timeMs = entry.m_timeMs;
+        m_focusMessage = true;
+    }
+
+    /// @brief 切换全部批注或仅查看本人发表的批注。
+    /// @warning 只处理 UI 输入，服务端以当前会话筛选作者。
+    void drawAnnotationFilter(bool zh)
     {
         if ( FeedbackSelectableButton(label(zh, "全部批注", "All annotations"),
                                       !m_mine) &&
@@ -1663,114 +2063,6 @@ public:
                 requestEntries();
             }
         }
-        // 只读预览由用户明确请求，打开详情不会提前下载整份谱面。
-        if ( chart && !m_preview ) {
-            if ( FeedbackButton(
-                     label(zh, "加载谱面预览", "Load chart preview")) )
-                openPreview(*chart);
-        }
-        if ( m_preview ) drawPreview(zh);
-
-        // 无论能否解析谱面，位置编辑都只影响待提交的时间，不改变任何音符或事件。
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
-        if ( ImGui::InputDouble(
-                 label(zh, "批注位置（毫秒）", "Annotation time (ms)"),
-                 &m_timeMs,
-                 0.0,
-                 0.0,
-                 "%.0f") ) {
-            m_timeMs = std::isfinite(m_timeMs)
-                           ? std::clamp(m_timeMs, 0.0, MAX_TIME_MS)
-                           : 0.0;
-        }
-    }
-
-    /// @brief 用时间轴和轨道条显示一个短窗口内的公开谱面音符。
-    /// @param zh 是否使用简体中文引导。
-    /// @pre 当前谱面预览已由后台解析并确认。
-    /// @note 该预览用来选时间，不会修改当前编辑工具、播放游标或主窗口项目。
-    /// 画布坐标通过固定时间窗口线性映射，避免与谱面真实变速后的显示误差。
-    /// @details
-    /// 点击轨道选中批注位置；使光标与资料下方的批注输入共享相同时间坐标。
-    /// @warning 每帧二分定位窗口且只提交有上限的音符区域，不访问谱面文件。
-    void drawPreview(bool zh)
-    {
-        const auto& preview = *m_preview;
-        // 固定小范围只服务屏幕寻址。所见图幅变化不改变服务端的时间原点。
-        const double visible = 12000.0;
-        // 谱面末尾之后可能仍有用户手动设置的批注，这些位置也可用滑条读回。
-        const double seekEnd = std::max(preview.m_endMs, m_timeMs);
-        const double zero    = 0.0;
-        ImGui::SetNextItemWidth(-1);
-        // 滑条设定窗口中心；画布以较短的固定范围提供精确点击。
-        ImGui::SliderScalar("##GallerySeek",
-                            ImGuiDataType_Double,
-                            &m_timeMs,
-                            &zero,
-                            &seekEnd,
-                            "%.0f ms");
-        // 先处理滑条再计算左边界，使鼠标拖动和图形尽量在同帧对齐。
-        const double start = std::max(0.0, m_timeMs - visible * 0.5);
-        wrapped(label(zh,
-                      "点击谱面定位批注，光标上方可快速定位。",
-                      "Click inside the chart to position an annotation."));
-        const ImVec2 size{ std::max(1.0F, ImGui::GetContentRegionAvail().x),
-                           ImGui::GetTextLineHeight() * 8.0F };
-        const auto   origin = ImGui::GetCursorScreenPos();
-        // 这块交互区域本身没有按钮外观，图形全部由绘制列表输出。
-        if ( ImGui::InvisibleButton("GalleryChartPreview", size) ) {
-            const auto progress = std::clamp(
-                (ImGui::GetIO().MousePos.x - origin.x) / size.x, 0.0F, 1.0F);
-            m_timeMs = std::clamp(start + progress * visible, 0.0, seekEnd);
-        }
-        auto*        draw = ImGui::GetWindowDrawList();
-        const ImVec2 end{ origin.x + size.x, origin.y + size.y };
-        draw->AddRectFilled(origin, end, ImGui::GetColorU32(ImGuiCol_FrameBg));
-        draw->PushClipRect(origin, end, true);
-
-        // 合法解析结果至少拥有一条玩家轨道，不根据用户文字或资源数推算。
-        const float trackHeight = size.y / static_cast<float>(preview.m_tracks);
-        for ( std::uint32_t track = 1; track < preview.m_tracks; ++track ) {
-            const float y = origin.y + track * trackHeight;
-            draw->AddLine({ origin.x, y },
-                          { end.x, y },
-                          ImGui::GetColorU32(ImGuiCol_Border));
-        }
-        const auto screenX = [&](double time) {
-            return origin.x +
-                   size.x * static_cast<float>((time - start) / visible);
-        };
-        // 前景沿用现有主题色，不把用户上传的信息作为颜色或样式注入。
-        const auto notesColor = ImGui::GetColorU32(ImGuiCol_PlotHistogram);
-        auto       it         = std::ranges::lower_bound(
-            preview.m_notes, start, {}, &PreviewNote::m_timeMs);
-        // 同屏的高密度谱面只投影固定数量，最大工作量不随完整谱面增长。
-        for ( std::size_t count = 0;
-              it != preview.m_notes.end() && it->m_timeMs <= start + visible &&
-              count < MAX_VISIBLE_NOTES;
-              ++it, ++count ) {
-            const float x = screenX(it->m_timeMs);
-            const float y = origin.y + (it->m_track + 0.15F) * trackHeight;
-            draw->AddRectFilled(
-                { x, y }, { x + 3.0F, y + trackHeight * 0.7F }, notesColor);
-        }
-        // 只绘制当前分页的批注刻度，与「我的批注」筛选保持一致。
-        for ( const auto& entry : m_entries ) {
-            if ( entry.m_timeMs < start || entry.m_timeMs > start + visible )
-                continue;
-            const float x = screenX(entry.m_timeMs);
-            draw->AddLine({ x, origin.y },
-                          { x, origin.y + 8.0F },
-                          ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                          2.0F);
-        }
-        // 光标始终最后绘制，使选择时间不会被叠在同位置的批注和音符遮住。
-        const float cursor = screenX(m_timeMs);
-        draw->AddLine({ cursor, origin.y },
-                      { cursor, end.y },
-                      ImGui::GetColorU32(ImGuiCol_Text),
-                      1.5F);
-        draw->PopClipRect();
     }
 
     /// @brief 显示逐项匿名的楼层；回复引用由服务端保存的父 ID 建立。
@@ -1801,6 +2093,12 @@ public:
                                     { ImGui::GetFontSize() * 6.0F,
                                       ImGui::GetFrameHeight() }) ) {
                     m_timeMs = entry.m_timeMs;
+                    // 通过逻辑命令更新真正的展览画布，不写入谱面或时间线文件。
+                    const auto offset = Config::AppConfig::instance()
+                                            .getVisualConfig()
+                                            .getEffectiveVisualOffset();
+                    Logic::EditorEngine::instance().pushCommand(
+                        Logic::CmdSeek{ entry.m_timeMs / 1000.0 - offset });
                 }
                 // 位置按钮包含实际数据，只从缓存楼层读取，不生成新的发布对象。
                 const auto box = ImGui::GetItemRectMin();
@@ -1841,7 +2139,10 @@ public:
                 m_focusMessage = true;
             }
             // UI 提前筛掉他人的控件，协议写入仍由服务器校验归属。
+            // 自己发布时可以原地编辑，用户是否为展览作者不提升单条归属。
             if ( m_signedIn && entry.m_own ) {
+                if ( FeedbackButton(label(zh, "编辑", "Edit")) )
+                    beginEdit(entry);
                 if ( !annotations() ) ImGui::SameLine();
                 if ( FeedbackButton(entry.m_anonymous
                                         ? label(zh, "改为公开", "Show name")
@@ -1885,13 +2186,22 @@ public:
             if ( FeedbackButton(label(zh, "取消回复", "Cancel reply")) )
                 m_replyTarget = 0;
         }
+        // 取消编辑单独复位草稿。匿名与回复输入在普通发表模式下按原规则继续工作。
+        if ( m_editEntry > 0 ) {
+            ImGui::TextDisabled("%s", label(zh, "正在编辑", "Editing"));
+            ImGui::SameLine();
+            // 仅撤掉尚未确认的本地输入。已经同步的原条目继续留在共享列表。
+            if ( FeedbackButton(label(zh, "取消编辑", "Cancel edit")) ) {
+                m_editEntry = 0;
+                m_message.fill(0);
+            }
+        }
         ImGui::SeparatorText(annotations()
                                  ? label(zh, "添加批注", "Add annotation")
                                  : label(zh, "发表评论", "Post a comment"));
         // 用户主动回复时才聚焦，无论编辑者是否已打开其他普通文本框。
         if ( m_focusMessage ) {
             // 只在明确点击回复时定位表单，也能在长帖中跨过剩余楼层。
-            ImGui::SetScrollHereY(0.8F);
             ImGui::SetKeyboardFocusHere();
             m_focusMessage = false;
         }
@@ -1901,12 +2211,16 @@ public:
             m_message.size(),
             { -1, ImGui::GetTextLineHeightWithSpacing() * 4.0F });
         // 勾选值只作用于这一条待提交内容，既有条目使用各自独立的切换入口。
-        FeedbackCheckbox(label(zh, "匿名", "Anonymous"), &m_anonymous);
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!m_message.front());
-        if ( FeedbackButton(annotations()
-                                ? label(zh, "保存批注", "Post annotation")
-                                : label(zh, "发送", "Post reply")) )
+        // 编辑默认保留旧可见性，避免只想改正文时无意公开匿名身份。
+        if ( m_editEntry == 0 ) {
+            FeedbackCheckbox(label(zh, "匿名", "Anonymous"), &m_anonymous);
+            ImGui::SameLine();
+        }
+        ImGui::BeginDisabled(!m_message.front() || m_job.valid());
+        if ( FeedbackButton(
+                 m_editEntry > 0 ? label(zh, "保存修改", "Save changes")
+                 : annotations() ? label(zh, "保存批注", "Post annotation")
+                                 : label(zh, "发送", "Post reply")) )
             submitMessage();
         ImGui::EndDisabled();
     }
@@ -1942,6 +2256,8 @@ public:
     /// @brief 线程池结果，不持有视图地址。
     // 任务值不携带接收者地址。窗口失效后释放 future 即可放弃其响应。
     std::future<JobResult> m_job;
+    /// @brief 独立的列表自动查询结果，避免后台查询占用交互任务。
+    std::future<Json> m_feedRefresh;
     std::future<CoverPixels>
         /// @brief 单个并行封面解码，和业务请求独立。
         m_coverJob;
@@ -1961,14 +2277,15 @@ public:
     Post m_post;
     /// @brief 编辑中的未发布谱面。
     GalleryDraft m_draft;
-    std::optional<ChartPreview>
-        /// @brief 当前帖子已经解析的只读时间快照。
-        m_preview;
     /// @brief 单条评论或批注的输入缓冲。
     std::array<char, 8193> m_message{};
     /// @brief 本次操作的稳定失败代码。
     // 只保留结构化状态，不缓存原始 HTTP 诊断或请求中可能含有的令牌内容。
     std::string m_error;
+    /// @brief 自动列表请求的错误，与发布、保存等交互结果分别展示。
+    std::string m_feedError;
+    /// @brief 下次刷新允许提交的 ImGui 时间；零表示下次获得焦点就可提交。
+    double m_nextFeedRefresh = 0.0;
     /// @brief 预览光标与待发批注的当前时间。
     // 位置保存独立于轨道数和窗口缩放，兼容不开启预览的手动输入。
     double m_timeMs = 0.0;
@@ -1979,6 +2296,38 @@ public:
     /// @brief 即使详情加载中仍可用的选中帖子。
     // 独立于详情对象，详情加载失败后仍可用这个 ID 重试。
     std::int64_t m_postId = 0;
+    /// @brief 控制器已打开的展览标识，零表示目录状态。
+    std::int64_t m_activeExhibition = 0;
+    /// @brief 首次进入时等待取得资源清单后自动下载。
+    bool m_wantsOpen = false;
+    /// @brief 文件已准备，等待控制器完成旧项目确认和载入。
+    /// 原编辑器的保存提示可能横跨多个帧；该标记只控制目录提示和切换期间的归属。
+    bool m_waitingExhibition = false;
+    /// @brief 画布传入的位置，等待在途列表请求完成后切至批注。
+    std::optional<std::int64_t> m_pendingAnnotationTime;
+    /// @brief 画布选中的既有批注 ID，零表示添加。
+    /// 不能直接把批注数据作为谱面写入，选点只将稳定编号和位置移入输入表单。
+    std::int64_t m_pendingAnnotationId = 0;
+    /// @brief 画布批注的独立请求。侧栏切到评论时画布仍能收到更新。
+    std::future<Json> m_annotationRefresh;
+    /// @brief 当前画布已消费的批注来源修订。
+    /// 账号变化后也要重新拉相同的版本，因为可编辑标记来源于认证后的展示结果。
+    std::optional<std::int64_t> m_markerRevision;
+    /// @brief 下轮允许获取画布批注修订的界面时间。
+    double m_nextMarkerPoll = 0.0;
+    /// @brief 当前表单正在编辑的服务端楼层，零表示新增。
+    std::int64_t m_editEntry = 0;
+    /// @brief 开始编辑时实际看到的条目版本，独立于背景查询结果。
+    /// 限定在当前表单；失效的旧基线只用于拒绝静默覆盖，不写回远端。
+    std::optional<std::int64_t> m_editRevision;
+    /// @brief 并发修改同一条目时用于判定正文是否冲突。
+    std::string m_editOriginalBody;
+    /// @brief 并发修改批注时用于判定位置是否冲突。
+    double m_editOriginalTime = 0.0;
+    /// @brief 已阅读的服务端楼层修订，用来与其他客户端比较基线。
+    std::optional<std::int64_t> m_entryRevision;
+    /// @brief 下次允许异步拉取当前楼层页的 UI 时钟。
+    double m_nextEntriesPoll = 0.0;
     /// @brief 最近请求目录时使用的游标。
     std::int64_t m_feedCursor = 0;
     /// @brief 零表示没有后续目录页。
@@ -1997,16 +2346,13 @@ public:
     /// @brief 防止移动系统选择器被重复请求。
     // 桌面可在同帧返回，移动系统可在若干帧后回调。两端用同一个完成路径。
     bool m_dialogPending = false;
-    /// @brief 最近一个下载是否安全发布成功。
-    // 平台确认写入完成后才展示成功，不将文件选择结果当作已下载。
-    bool m_notice = false;
     /// @brief 下一帧将正文滚动位置移至顶部。
     bool m_top = false;
     /// @brief 回复按钮在下一次表单渲染时定位输入。
     // 回复目标在鼠标点击时选中，输入焦点等到实际表单绘制再应用。
     bool m_focusMessage = false;
-    /// @brief 首次显示目录时只派发一次请求。
-    bool m_started = false;
+    /// @brief 已取得有效列表，区分首次载入和已确认的空目录。
+    bool m_feedLoaded = false;
     /// 所有者权限来自服务端确认，客户端不通过公开姓名计算权限。
     /// @brief 上次观察到的账号登录边沿。
     bool m_signedIn = false;
@@ -2032,7 +2378,7 @@ public:
 
 /// @brief 使用与停靠注册一致的内部键，语言变化不会影响活动窗口。
 /// @details 初建后 m_impl 为空目录，不在构造函数进行远端连接。
-/// 上层注册后由首次可见帧决定使用当前会话还是公开访问。
+/// 上层注册后首次取得焦点时根据当前会话读取列表。
 GalleryView::GalleryView()
     : IUIView("Gallery")
     , ITextureLoader("Gallery")
@@ -2049,6 +2395,9 @@ GalleryView::~GalleryView() = default;
 /// 窗口存在时只改变焦点、停靠请求，不触发重复的完整后台查询。
 void GalleryView::open()
 {
+    // 展览正在占用画布时，侧栏展览入口返回目录并关闭临时项目。
+    if ( Logic::EditorEngine::instance().currentGalleryPostId() != 0 )
+        Logic::ProjectController::instance().requestCloseProject();
     m_isOpen              = true;
     m_impl->m_dock        = true;
     m_impl->m_focusFrames = 3;
@@ -2069,7 +2418,24 @@ void GalleryView::update(UIManager* sourceManager)
     m_impl->syncIdentity(signedIn);
     m_impl->poll(signedIn);
     m_impl->pollCover();
-    // 再次点击侧边栏也使用同一标签身份。只重提停靠和焦点，不无条件刷新页面。
+    const auto exhibition =
+        Logic::EditorEngine::instance().currentGalleryPostId();
+    // 逻辑侧先确认当前画布，再刷新侧栏消息；下载完成并不等于用户同意进入展览。
+    m_impl->syncExhibition(exhibition);
+    // 临时项目使用真正的编辑器画布。目录对象仍拥有讨论草稿和后台任务。
+    // 隐藏目录不会注销视图，也不会终止讨论更新；项目关闭后沿用相同停靠位置。
+    // 任何缓存文件或帖子身份都不写入普通编辑器工作区持久化。
+    if ( exhibition != 0 ) {
+        m_impl->updateFeedRefresh(false);
+        return;
+    }
+    // 挂起时不再次触发同一项目保存确认。控制器撤回挂起后仍允许用户重试。
+    if ( m_impl->m_waitingExhibition &&
+         !Logic::ProjectController::instance().hasPendingProjectSwitch() &&
+         !Logic::ProjectController::instance().hasPendingProjectAction() )
+        // 取消或打开失败后释放等待提示，允许从原来的详情仍然重试。
+        m_impl->m_waitingExhibition = false;
+    // 再次点击侧边栏重提停靠和焦点，刷新由实际焦点及期限决定。
     // DockBuilder 可能尚未创建中心节点；只在可用时消耗重新停靠标记。
     if ( m_impl->m_dock ) {
         if ( const auto dock = DockNodeIds::getCenterDockId(); dock != 0 ) {
@@ -2094,21 +2460,58 @@ void GalleryView::update(UIManager* sourceManager)
     // 停靠标签没有项目写入依赖，打开它不会改变已编辑的谱面、播放位置或草稿。
     const bool visible = ImGui::Begin(m_impl->m_caption.c_str(), &m_isOpen);
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
-    if ( visible && m_isOpen ) {
-        if ( !m_impl->m_started && !m_impl->m_job.valid() ) {
-            // 首帧确认可见后读取目录，停靠结构构建时不盲目排队远端请求。
-            m_impl->m_started = true;
-            m_impl->requestFeed(0);
+    // 点击列表子窗口仍属于展览馆。停靠到后台、关闭窗口或应用失焦后暂停轮询。
+    bool focused = visible && m_isOpen &&
+                   ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+    if ( focused ) {
+        // 原生视口回调覆盖独立窗口。Wayland 等禁用多视口的后端读取主窗口状态。
+        const auto getWindowFocus =
+            ImGui::GetPlatformIO().Platform_GetWindowFocus;
+        auto* const viewport = ImGui::GetWindowViewport();
+        if ( getWindowFocus && viewport->PlatformUserData ) {
+            focused = getWindowFocus(viewport);
+        } else if ( auto* native = sourceManager->getNativeWindow();
+                    native && native->getWindowHandle() ) {
+            // GLFW 返回当前焦点状态；AppFocusLost 只保留一帧的状态变化。
+            // 没有原生窗口的宿主继续使用 ImGui 的子窗口焦点。
+            focused = glfwGetWindowAttrib(native->getWindowHandle(),
+                                          GLFW_FOCUSED) == GLFW_TRUE;
         }
+    }
+    m_impl->updateFeedRefresh(focused);
+    // 项目模式只在实际窗口可见且仍未关闭时绘制，保持 ImGui Begin/End 对称。
+    if ( visible && m_isOpen ) {
         m_impl->draw(zh);
     }
     // 即使窗口不可见也必须匹配 Begin，防止影响后续可停靠视图。
     ImGui::End();
 }
 
+/// @brief 绘制停靠侧栏中的当前展览讨论。
+/// @details 侧栏代用目录的控制器。用户切换到资源或音频时可保留请求与草稿。
+/// @warning 可见侧栏每帧调用，网络工作必须从用户输入或限频周期集中安排。
+void GalleryView::drawDiscussion()
+{
+    m_impl->drawActiveDiscussion(chinese());
+}
+
+/// @brief 将真实编辑器画布的选点移交给异步批注表单。
+/// @param postId 触发操作的展览身份。
+/// @param timeMs 画布变速投影还原出的谱面时间。
+/// @param entryId 零表示新增；已有编号在侧栏回包再次确认所有权后编辑。
+void GalleryView::beginAnnotation(std::int64_t postId, std::int64_t timeMs,
+                                  std::int64_t entryId)
+{
+    // 忽略上一画布的迟到输入；真正操作发生在下一次可用的侧栏更新。
+    if ( postId != m_impl->m_activeExhibition ) return;
+    m_impl->m_pendingAnnotationTime = timeMs;
+    m_impl->m_pendingAnnotationId   = entryId;
+}
+
 /// @brief 渲染准备检查是否需要接手一张后台封面。
 /// @return 有待处理结果时为真，失败结果还需登记缓存占位。
 /// @warning 每帧只查看 optional 标记，不查询网络或 GPU。
+/// @details 仍在展览画布期间目录窗口隐藏，已有封面只在回到目录后再次借用。
 bool GalleryView::needReload()
 {
     return m_impl->m_pendingCover.has_value();

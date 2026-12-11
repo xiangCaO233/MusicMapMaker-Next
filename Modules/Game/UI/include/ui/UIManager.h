@@ -90,6 +90,11 @@ public:
     void drawEditorAccountAvatar(float side);
     /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
     void openGalleryWindow();
+    /// @brief 活动项目为展览会话时，展示专用侧栏页。
+    /// @warning 每帧只读活动展览的会话标识。
+    [[nodiscard]] bool isGalleryDiscussionAvailable() const;
+    /// @brief 在已打开的侧栏区域绘制展览讨论。
+    void drawGalleryDiscussion();
     /// @brief 为一次显式展览操作冻结入口与会话，未登录时可匿名读取。
     /// @warning 仅在 UI 线程准备后台任务时调用，不在绘制循环反复复制凭据。
     [[nodiscard]] std::optional<Network::GallerySession>

@@ -109,6 +109,15 @@ struct ProjectController::PrivateState {
         Event::ProjectOpenOrigin::Unknown
     };
 
+    /// @brief 等待逻辑线程判断是否需要保存旧谱面的展览目录。
+    std::unique_ptr<StagedGalleryProject> m_requestedGallery;
+    /// @brief 等待 UI 确认关闭旧画布期间保留的展览目录。
+    std::unique_ptr<StagedGalleryProject> m_switchGallery;
+    /// @brief 已完成旧画布关闭，可以交给逻辑线程的展览目录。
+    std::unique_ptr<StagedGalleryProject> m_readyGallery;
+    /// @brief 当前项目持有的暂存目录，关闭资源后由引擎接管回收。
+    std::unique_ptr<StagedGalleryProject> m_activeGallery;
+
     /// @brief 已确认可由逻辑线程直接打开的项目模式。
     ProjectOpenMode m_pendingProjectOpenMode{ ProjectOpenMode::Normal };
 

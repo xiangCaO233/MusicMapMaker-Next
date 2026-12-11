@@ -60,6 +60,7 @@
 #include "logic/session/CanvasCamera.h"
 #include "network/collaboration/CollaborationPlaybackSync.h"
 #include "network/collaboration/CollaborationRoom.h"
+#include "ui/ICanvasWorkspaceService.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/CanvasTabManager.h"
@@ -2772,6 +2773,15 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
                      findSessionEntry(*closingSnapshot) ) {
                 engine.resetSessionToLogoPlaceholder(
                     closingEntry->index, TR("canvas.welcome").data());
+                // 关闭最后一张谱时窗口会原位复用，标签管理器不会收到窗口销毁。
+                // 用户直接关闭展览应退回展览馆。已有项目切换则保留其目标和焦点，
+                // 不能在占位重置时用新的关闭请求覆盖正在进行的切换。
+                if ( engine.currentGalleryPostId() > 0 ) {
+                    const auto* workspace =
+                        sourceManager->getCanvasWorkspaceService();
+                    if ( workspace && !workspace->hasPendingProjectSwitch() )
+                        sourceManager->openGalleryWindow();
+                }
             }
             m_isOpen         = true;
             m_closeConfirmed = false;
