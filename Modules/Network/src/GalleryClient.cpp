@@ -1,12 +1,12 @@
 #include "network/GalleryClient.h"
 
+#include "GalleryAssetCache.h"
 #include "GalleryTransport.h"
 
 #include "config/StagedFile.h"
 #include "config/Utf8Path.h"
 
 #include <mbedtls/base64.h>
-#include <mbedtls/sha256.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -17,7 +17,6 @@
 #include <fstream>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -25,97 +24,6 @@ namespace MMM::Network
 {
 namespace
 {
-/// @brief 已发布资源由可信展览服务确认的长度和摘要。
-struct GalleryAssetManifest {
-    std::uint64_t m_size;    ///< @brief 原始二进制字节数。
-    std::string   m_sha256;  ///< @brief 经过格式检查的 64 位十六进制文本。
-};
-
-/// @brief 顺序验证远端分片，比较实际收到的字节和服务端摘要。
-/// @note 调用者先创建、按片推进、最后比较。同一实例只用于一份对象。
-/// @warning 校验文件应在后台顺序读写；这里仅保存固定大小的密码库上下文。
-class GalleryAssetDigest
-{
-public:
-    /// @brief 初始化 SHA-256 状态，错误会使后续验证失败。
-    GalleryAssetDigest();
-    /// @brief 释放当前任务独占的哈希上下文。
-    ~GalleryAssetDigest();
-    GalleryAssetDigest(const GalleryAssetDigest&)            = delete;
-    GalleryAssetDigest& operator=(const GalleryAssetDigest&) = delete;
-    /// @brief 按写入顺序消费一段数据，底层失败后保持失效。
-    bool update(const unsigned char* bytes, std::size_t size);
-    /// @brief 结束摘要并按固定小写编码比较，实例在此后不再使用。
-    bool matches(std::string_view expected);
-
-private:
-    mbedtls_sha256_context m_state;  ///< @brief 单次校验的独占状态。
-    bool                   m_valid;  ///< @brief 初始化和之前的各次操作都成功。
-};
-
-/// @brief 只接受协议约定的小写十六进制 SHA-256。
-[[nodiscard]] bool validGalleryDigest(std::string_view digest);
-
-/// @brief 只调用独占的底层哈希状态，失败不会留下部分匹配结果。
-/// @details mbedTLS 上下文由单个下载任务独占，按文件分片逐步更新。
-/// 初始失败时所有后续步骤保持失效，无法将空摘要误判为正确结果。
-GalleryAssetDigest::GalleryAssetDigest()
-{
-    // 固定使用 SHA-256；SHA-224 使用同族接口但不能比对服务端清单。
-    mbedtls_sha256_init(&m_state);
-    m_valid = mbedtls_sha256_starts(&m_state, 0) == 0;
-}
-
-/// @brief 哈希正常完成、短读或文件错误均走同一个释放路径。
-GalleryAssetDigest::~GalleryAssetDigest()
-{
-    // 即使 starts 失败，init 已完成，仍应释放上下文。
-    mbedtls_sha256_free(&m_state);
-}
-
-/// @brief 按接收顺序消费经过 Base64 解码的原始分片。
-/// @param bytes 按输出顺序取得的实际数据，不接受派生字符串或元数据。
-/// @param size 当前分片有效长度，最后一片可以小于传输块。
-bool GalleryAssetDigest::update(const unsigned char* bytes, std::size_t size)
-{
-    // 前一片校验失败后跳过所有库调用，保留第一次错误。
-    m_valid = m_valid && mbedtls_sha256_update(&m_state, bytes, size) == 0;
-    return m_valid;
-}
-
-/// @brief 将实际接收的内容与发布清单中的摘要逐字节比对。
-/// @param expected 服务端完成上传后保存的小写十六进制摘要。
-/// @return 只有最终 SHA-256 的全部字节都匹配时才返回真。
-/// @note 该摘要是完整性标识，不是会话凭据，比较无需保密时序。
-bool GalleryAssetDigest::matches(std::string_view expected)
-{
-    // 先检查输出格式，再结束库状态，避免读取不足 64 字节的比较串。
-    std::array<unsigned char, 32> digest{};
-    if ( !m_valid || !validGalleryDigest(expected) ||
-         mbedtls_sha256_finish(&m_state, digest.data()) != 0 )
-        return false;
-    static constexpr std::string_view HEX = "0123456789abcdef";
-    // 逐半字节对照现有文本，省去构造独立摘要字符串。
-    for ( std::size_t i = 0; i < digest.size(); ++i ) {
-        if ( HEX[digest[i] >> 4U] != expected[2U * i] ||
-             HEX[digest[i] & 15U] != expected[2U * i + 1U] )
-            return false;
-    }
-    return true;
-}
-
-/// @brief 验证固定长度、固定字符表的小写 SHA-256 表示。
-/// @details 先验证长度，逐字节比对才可以按固定偏移读取字符。
-bool validGalleryDigest(std::string_view digest)
-{
-    // 直接比较 ASCII 范围，避免区域设置扩展协议所接受的字符。
-    return digest.size() == 64 &&
-           std::ranges::all_of(digest, [](char character) {
-               return (character >= '0' && character <= '9') ||
-                      (character >= 'a' && character <= 'f');
-           });
-}
-
 /// @brief 上下行固定文件片。末片允许不足，只在已收到确认后推进偏移。
 /// @details Base64 结果及 JSON 帧开销小于信令层的单帧上限，
 /// 队列只保留最后一片的确认。上限需与服务端单片约定同步。
@@ -260,11 +168,12 @@ nlohmann::json uploadGalleryAsset(const GallerySession&        session,
             reply = exchange(
                 { { "type", "gallery_upload_finish" }, { "assetId", id } });
             if ( reply.contains("error") ) return reply;
-            // 发布清单固定服务端计算的摘要，以便下载客户端验证收到的数据。
+            // 发布清单固定服务端计算的摘要，以便其他客户端可验证缓存副本。
             const auto digest = field(reply, "sha256");
             // 发表清单只引用后端已确认的身份及长度，不推测超时前是否完成。
             if ( field(reply, "assetId") != id ||
-                 number(reply, "size") != size || !validGalleryDigest(digest) )
+                 number(reply, "size") != size ||
+                 !Internal::validGalleryDigest(digest) )
                 return { { "error", "invalid_response" } };
             // 本机绝对路径从不发给服务。对外只提供与帖内清单匹配的文件名。
             return { { "asset",
@@ -284,17 +193,17 @@ namespace
 /// @param assetId 只用于请求资源，不能作为本地文件名或数组下标。
 /// @param destination 成功时交付完整资源；断线、损坏或短写不会替换既有文件。
 /// @note 单个对象通过有界分块流向暂存输出。哈希在写入时计算，不另保留完整缓冲。
-nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange& exchange,
-                                 const GalleryAssetManifest&      manifest,
-                                 std::string_view                 assetId,
-                                 const std::filesystem::path&     destination)
+nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
+                                 const Internal::GalleryAssetManifest& manifest,
+                                 std::string_view                      assetId,
+                                 const std::filesystem::path& destination)
 {
     // 正式文件在最终校验之后才会创建或替换。既有文件失败时可继续使用。
     Config::StagedOutputFile output(destination, std::ios::binary);
     if ( !output.stream() ) return { { "error", "file_write_failed" } };
     std::array<unsigned char, CHUNK_BYTES> piece{};
     // 直接消费 Base64 解码后的实际数据。服务端元数据字段不参与本地哈希。
-    GalleryAssetDigest hash;
+    Internal::GalleryAssetDigest hash;
     // 各轮消费上一片确认的边界，收尾时用固定 manifest 大小判断结束。
     for ( std::uint64_t offset = 0; offset < manifest.m_size; ) {
         const auto reply = exchange({ { "type", "gallery_asset_chunk" },
@@ -329,20 +238,24 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange& exchange,
     // 长度足够仍无法证明内容正确。哈希不匹配时，同卷暂存文件被析构回收。
     if ( !hash.matches(manifest.m_sha256) )
         return { { "error", "asset_digest_mismatch" } };
+    // 再检查暂存文件的关闭和重命名，避免把写入缓存中的内容当作已同步到目标。
     // 暂存写入正确不代表目标已就绪。提交还可能因同名文件被其他应用锁定而失败。
     if ( !output.commit() ) return { { "error", "file_write_failed" } };
+    // 缓存由上层在交付成功后维护，不写入用户选定路径内的资源索引。
     return { { "downloaded", true } };
 }
 }  // namespace
 
-/// @brief 下载已发表的展览资产并校验原始数据。
+/// @brief 查询已发表资源清单，优先复制本机已验证的资产。
 /// @param session 展览服务器和本次私有或公开访问会话。
 /// @param assetId 兼容封面列表和详情资产的服务器引用。
 /// @param destination 预览或用户下载所需的正式本地路径。
-/// @return 完成完整性验证并交付时返回 downloaded，失败时给出稳定错误。
-/// @details 固定发表元数据后才逐片获取资源，同一连接负责本次请求。
-/// @warning 只由后台文件任务调用。网络及磁盘操作可能阻塞。
+/// @return 完整下载或读取缓存时返回 downloaded；失败时给出稳定错误。
+/// @details 只从服务器获取一次短摘要，命中时不产生资源分片请求。
+/// 若客户端缓存不可写或已达到限额，仍可交付经过摘要验证的下载。
+/// @warning 只由后台文件任务调用。不在渲染路径扫描缓存。
 /// @note 上传后内容以不可覆写的发布摘要为准；文件更新应产生新的资产引用。
+/// 已验证的缓存可以复用到附带相同内容的其他条目。
 nlohmann::json downloadGalleryAsset(const GallerySession&        session,
                                     std::string_view             assetId,
                                     const std::filesystem::path& destination)
@@ -354,19 +267,33 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
             const auto reply = exchange(
                 { { "type", "gallery_asset_info" }, { "assetId", assetId } });
             if ( reply.contains("error") ) return reply;
-            // 先确认服务器允许读取该编号，并固定随后用于核对的发表摘要。
+            // 元数据很小，允许先检查服务器是否仍公开此编号，
+            // 然后再把原有内容缓存用作预览，不把本机缓存当作授权依据。
             const auto asset = reply.find("asset");
             if ( asset == reply.end() || !asset->is_object() )
                 return { { "error", "invalid_response" } };
             const auto size   = number(*asset, "size");
             const auto digest = field(*asset, "sha256");
-            // 摘要必须符合协议格式，预期长度也须落在客户端约束内。
+            // 无效摘要不能被解释为本机路径；预期长度也须落在客户端约束内。
             if ( !size || *size == 0 || *size > MAX_TRANSFER_BYTES ||
-                 field(*asset, "id") != assetId || !validGalleryDigest(digest) )
+                 field(*asset, "id") != assetId ||
+                 !Internal::validGalleryDigest(digest) )
                 return { { "error", "invalid_response" } };
-            const GalleryAssetManifest manifest{ *size, std::string(digest) };
-            // 按清单逐片接收；目标文件只有在收到完整内容后才替换。
-            return fetchGalleryAsset(exchange, manifest, assetId, destination);
+            const Internal::GalleryAssetManifest manifest{
+                *size, std::string(digest)
+            };
+            // 内容键可跨帖子复用，只有 size 和 SHA-256 全部吻合才报告命中。
+            // 多窗口并发读取仍会复制到各自的本机目标。
+            if ( Internal::readGalleryCache(manifest, destination) )
+                return { { "downloaded", true }, { "cached", true } };
+
+            auto result =
+                fetchGalleryAsset(exchange, manifest, assetId, destination);
+            // 用户文件首先成功交付，再尝试把同一内容加入有空间上限的持久缓存。
+            if ( !result.contains("error") )
+                Internal::storeGalleryCache(manifest, destination);
+            // 缓存跳过时仍报告交付结果，用户不依赖缓存目录权限才能保存资产。
+            return result;
         });
 }
 }  // namespace MMM::Network

@@ -119,3 +119,5 @@ python3 Modules/Network/CollaborationServer/tests/editor-activity-integration.py
 也可以将整个 `storage` 对象设为 `{"url":"https://objects.example.net/mmm-gallery","tokenEnv":"MMM_GALLERY_OBJECT_TOKEN"}`。对象服务在基础地址后接收 MMM 生成的对象键，须支持 `PUT`、带字节范围及 `Content-Range` 的 `GET`，以及回收用的 `DELETE`。`tokenEnv` 可省略；设置时由服务进程从该环境变量读取 Bearer 凭据。客户端通过 MMM 服务传输展览资产，既无需访问存储地址也无需持有存储凭据。这里的远端使用 HTTP 对象接口。若已有 Git LFS 存储，可在其后端另设这个对象入口或单独挂载目录。
 
 访客可浏览展览、下载资产及阅读讨论。登录创作者账户后可以发帖、编写按谱面时间定位的批注、回复帖子，并切换自己内容的匿名状态。匿名只隐藏公开作者身份；服务端仍保存所有权。用户选择发布的资源保留文件内容及名称，可能含有原作署名。
+
+客户端按已发表资产的字节数和 SHA-256 校验本机副本。命中时只取摘要，无需重新传输资产。按需下载的谱面、音频、封面和其他资产共享 MMM 配置目录下的 `gallery-cache/objects-v1`，持久文件及写入暂存合计最多 512 MiB。写入前淘汰最久未使用的缓存。用户另外保存的文件不参与淘汰，也不计入这项上限。

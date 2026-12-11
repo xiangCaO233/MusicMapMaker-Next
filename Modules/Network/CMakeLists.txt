@@ -9,7 +9,17 @@ add_library(
   # 账户模块持有通用 WSS 同步收发，资料、统计和展览分别构造自己的请求。
   src/EditorActivityClient.cpp
   # 展览传输将文件 I/O 与账户 WebSocket 的握手复用分开。
-  src/GalleryClient.cpp)
+  src/GalleryClient.cpp
+  # 各平台共享摘要与容量规则，锁实现独立选择。
+  src/GalleryAssetCache.cpp)
+
+# 缓存写入竞争由操作系统管理，应用崩溃时不需要删除锁节点。
+if(WIN32)
+  target_sources(Network PRIVATE src/GalleryCacheLease_Win.cpp)
+else()
+  # POSIX 实现也用于 Android、iOS 和 macOS 沙盒各自的配置目录。
+  target_sources(Network PRIVATE src/GalleryCacheLease_Posix.cpp)
+endif()
 
 # 联机写谱作为 Network 的内部子模块，统一承载信令、P2P 传输和房间协议。
 add_subdirectory("Collaboration")

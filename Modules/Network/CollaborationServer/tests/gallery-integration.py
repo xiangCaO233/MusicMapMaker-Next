@@ -34,6 +34,7 @@ class ObjectBackend(BaseHTTPRequestHandler):
     # 独立后端在 MMM 子进程重启后继续保留已写对象。
     # 仅测试服务器请求能改变这里的内容，不提供客户端访问对象服务的 URL。
     objects = {}
+    reads = 0
 
     def log_message(self, *_args):
         """避免把本地请求路径和临时凭据写入测试日志。"""
@@ -63,6 +64,8 @@ class ObjectBackend(BaseHTTPRequestHandler):
         if not self.verify():
             return
         # 不包含对应 PUT 的读取不能成功，确保下载没有用到本地临时上传文件。
+        # 仅统计实际对象读取。客户读取已发表摘要不经过这个后端。
+        type(self).reads += 1
         data = self.objects.get(self.path)
         if data is None:
             self.send_error(404)
@@ -161,7 +164,7 @@ def native_file(probe, port, action, path, kind_or_id, token=""):
     """以标准输入传递会话，调用生产 C++ 的连续分片传输。"""
     # 进程参数不传令牌，避免夹具泄漏到进程列表。
     # 超时限制为测试故障提供边界，探针成功时只在标准输出返回结果对象。
-    # 所有探针进程使用测试配置目录，与真实用户配置隔离。
+    # 所有探针进程共享一个独立本机配置，覆盖跨进程读取且不污染真实用户缓存。
     env = dict(os.environ, MMM_CONFIG_ROOT=str(path.parent / "client-config"))
     outcome = subprocess.run([probe, "GalleryClientProbe", str(port), action, str(path), kind_or_id],
                              input=token, capture_output=True, text=True, env=env,
@@ -270,6 +273,41 @@ def run(executable, probe, directory, backend_port):
             save_as = directory / f"saved-{source.name}"
             assert native_file(probe, port, "download", save_as, asset["id"])["downloaded"]
             assert save_as.read_bytes() == source.read_bytes()
+
+        # 探针独立进程再次保存同一资产，命中只读取小型摘要，不访问对象后端。
+        cache_root = directory / "client-config/mmm/gallery-cache/objects-v1"
+        cache_file = cache_root / audio["sha256"]
+        assert cache_file.read_bytes() == audio_path.read_bytes()
+        destination = directory / "saved-again.ogg"
+        reads_before = ObjectBackend.reads
+        assert native_file(probe, port, "download", destination, audio["id"])["cached"]
+        assert ObjectBackend.reads == reads_before
+        assert destination.read_bytes() == audio_path.read_bytes()
+
+        # 同长度损坏必须触发重下，不能从文件大小或修改时间认定完全一致。
+        # 改动第一个字节。不要缩短文件，否则长度预检可能掩盖摘要比较的缺陷。
+        damaged = bytearray(cache_file.read_bytes())
+        damaged[0] ^= 0x80
+        cache_file.write_bytes(damaged)
+        # 稀疏冷文件模拟容量压力，测试盘不必真写入数百 MiB。
+        oldest = cache_root / ("e" * 64)
+        # 让真实缓存触达上限，随后再检验是否淘汰了最旧的哈希键。
+        cap = 512 * 1024 * 1024
+        with oldest.open("wb") as sparse:
+            sparse.truncate(cap)
+        os.utime(oldest, (1, 1))
+        # 新进程既要恢复用户文件，又应以完整内容重新填充同一缓存键。
+        repair = native_file(probe, port, "download", destination, audio["id"])
+        assert repair["downloaded"] and not repair.get("cached")
+        if backend_port:
+            assert ObjectBackend.reads > reads_before
+        assert destination.read_bytes() == audio_path.read_bytes()
+        assert cache_file.read_bytes() == audio_path.read_bytes()
+        # 只淘汰缓存中的旧键，用户另存的谱面保持可读。
+        assert not oldest.exists()
+        # 把同一目录的临时文件纳入容量统计，不能只算对外可读的对象。
+        assert sum(x.stat().st_size for x in cache_root.iterdir()) <= cap
+        assert (directory / f"saved-{chart_path.name}").read_bytes() == chart_path.read_bytes()
 
         # 让待验证历史记录恢复匿名：即使显示名被隐藏，身份比对仍需使用名字快照。
         assert rpc(port, "gallery_set_anonymous", bob, id=post_id, target="annotation",
