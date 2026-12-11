@@ -5,6 +5,7 @@
 #include "runtime/AppThreadPool.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <imgui_internal.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -24,6 +26,9 @@
 /// 这两者的边界独立，接收到补充平面字符时只替换控件使用的编辑路径。
 /// 自定义排版使用同一个动态 ImGui 图集，不会更改主界面字体或纹理更新协议。
 /// 系统字体位图仅由文件池生产，绘图线程不会等待字体文件。
+/// 输入框的普通字形、图块与光标共用原生控件的坐标。修改输入文字时，
+/// ImGui 仍直接操作调用方的 UTF-8 缓冲区，渲染层不需要建立另一份代理字符串。
+/// 预编译字体 ABI 保持不变，原生选区、滚动和 IME 位置均由 ImGui 提交。
 namespace MMM::Graphic
 {
 namespace
@@ -76,6 +81,18 @@ const char* emojiEnd(const char* position, const char* end, Utf8Scalar scalar)
          value == 0x2728U || value == 0x274CU || value == 0x2B50U )
         return next;
     return position;
+}
+
+/// @brief 找到下一处可用彩图显示的字符，未找到时返回结束地址。
+/// @warning 仅扫描给定文本片段，不读取或更新图集。
+const char* findEmoji(const char* begin, const char* end)
+{
+    for ( auto at = begin; at < end; ) {
+        const auto scalar = readUtf8(at, end);
+        if ( emojiEnd(at, end, scalar) != at ) return at;
+        at += scalar.m_bytes;
+    }
+    return end;
 }
 
 /// @brief ImGui 彩色字图和后台输出之间的单任务队列。
@@ -181,39 +198,46 @@ private:
 /// @brief 当前线程的图集辅助状态，不共享 ImGui 上下文和纹理状态。
 thread_local EmojiAtlas emojiAtlas;
 
-/// @brief 在图集中没有彩色字图时绘制普通字体回退，保持排版占位。
+/// @brief 把彩图保持比例嵌进调用者的字形占位。
 /// @param list 当前窗口或画布已设置裁剪区的绘制列表。
 /// @param position 行内占位的屏幕坐标。
-/// @param size 占位的边长，使用当前文本字号。
+/// @param box 占位的宽高，输入控件使用原始 glyph advance 作为宽度。
 /// @param scalar Unicode 字符及 UTF-8 字节长度。
-/// @param text 图集中无可用字形时回退的原始字节。
 /// @param color 正文颜色，其中 Alpha 也用于表情位图。
+/// @return 此字形已绘制或被裁剪时为真。图集未就绪时由调用者决定如何回退。
 /// @warning 每个可见表情每帧调用，缓存命中时仅提交一个图集矩形。
-void drawEmoji(ImDrawList& list, ImVec2 position, float size, Utf8Scalar scalar,
-               const char* text, ImU32 color)
+bool drawEmojiBitmap(ImDrawList& list, ImVec2 position, ImVec2 box,
+                     Utf8Scalar scalar, ImU32 color)
 {
     // 绘制列表仍负责精确裁剪，先过滤屏外字避免一次滚动加载整页的字体。
     const auto clipMin = list.GetClipRectMin();
     const auto clipMax = list.GetClipRectMax();
-    if ( position.x + size < clipMin.x || position.x >= clipMax.x ||
-         position.y + size < clipMin.y || position.y >= clipMax.y )
-        return;
+    if ( box.x <= 0.0F || position.x + box.x < clipMin.x ||
+         position.x >= clipMax.x || position.y + box.y < clipMin.y ||
+         position.y >= clipMax.y )
+        return true;
     auto&           atlas = *ImGui::GetIO().Fonts;
     ImFontAtlasRect rect;
-    if ( !emojiAtlas.get(atlas, scalar.m_value, rect) ) {
-        // 字还在后台加载与系统缺字沿用相同占位，完成后不会推动后续文本。
-        list.AddText(position, color, text, text + scalar.m_bytes);
-        return;
-    }
-    const auto   scale  = size / static_cast<float>(std::max(rect.w, rect.h));
+    if ( !emojiAtlas.get(atlas, scalar.m_value, rect) ) return false;
+    const auto   scale  = std::min(box.x / rect.w, box.y / rect.h);
     const auto   width  = rect.w * scale;
     const auto   height = rect.h * scale;
-    const ImVec2 top{ position.x + (size - width) * 0.5F,
-                      position.y + (size - height) * 0.5F };
+    const ImVec2 top{ position.x + (box.x - width) * 0.5F,
+                      position.y + (box.y - height) * 0.5F };
     const ImVec2 bottom{ top.x + width, top.y + height };
     // 保留字图自带的颜色，只继承正文的透明度。
     const auto tint = IM_COL32(255, 255, 255, 0) | (color & IM_COL32_A_MASK);
     list.AddImage(atlas.TexRef, top, bottom, rect.uv0, rect.uv1, tint);
+    return true;
+}
+
+/// @brief 正文使用一个字号的方形占位。栅格化尚未完成时沿用字体回退。
+/// @warning 每个可见表情每帧调用，绘制过程中不等待文件线程。
+void drawEmoji(ImDrawList& list, ImVec2 position, float size, Utf8Scalar scalar,
+               const char* text, ImU32 color)
+{
+    if ( !drawEmojiBitmap(list, position, { size, size }, scalar, color) )
+        list.AddText(position, color, text, text + scalar.m_bytes);
 }
 
 /// @brief 只在文本控件实际处理粘贴或扩展输入的帧代理原回调。
@@ -423,6 +447,168 @@ std::string takeTypedUtf8(ImGuiContext& context)
     return text;
 }
 
+/// @brief 将一行正文内的表情绘制在原生输入框为其预留的位置。
+/// @param list 属于输入框本身的绘制列表，已与输入区相交裁剪。
+/// @param clip 同一裁剪范围，普通文字仍使用原生的细粒度裁剪。
+/// @param pos 本行在应用水平滚动后的起点。
+/// @param line 原生换行索引公开的 UTF-8 字节区间，不包含本行末尾的换行符。
+/// @param color 已应用主题和禁用透明度的正文颜色。
+/// @details 普通文本段仍走 ImGui 的字形绘制；表情的宽度使用相同的字体测量。
+/// 如果实际位图更宽则等比缩小，保证选区和光标仍与每个字形的边界对齐。
+/// 即使系统字形尚未加载，光标位置也只依赖原生 advance，不随位图状态跳动。
+/// 直接借用正文视图，避免构造与用户文字平行的 UTF-8
+/// 副本，确保撤销和复制读取原文。
+/// @warning 仅可见行调用，不修改 UTF-8 缓冲区或 ImGui 的编辑状态。
+void drawInputLine(ImDrawList& list, const ImRect& clip, ImVec2 pos,
+                   std::string_view line, ImU32 color)
+{
+    auto&       font = *ImGui::GetFont();
+    const float size = ImGui::GetFontSize();
+    const auto* end  = line.data() + line.size();
+    // 连续的普通正文保留原字体和字距。复制前手工整形整行会让选择区偏离原生控件。
+    const auto drawText = [&](const char* begin, const char* stop) {
+        if ( begin != stop )
+            font.RenderText(&list,
+                            size,
+                            pos,
+                            color,
+                            clip.AsVec4(),
+                            begin,
+                            stop,
+                            0.0F,
+                            ImDrawTextFlags_CpuFineClip);
+    };
+    const auto measure = [&](const char* begin, const char* stop) {
+        // CalcTextSizeA 保留浮点 advance，避免逐段使用 CalcTextSize
+        // 的宽度取整。
+        return font.CalcTextSizeA(size, FLT_MAX, 0.0F, begin, stop).x;
+    };
+    // 原生 RenderText 的起点按像素对齐，后续 advance 保留小数。
+    pos.x = std::trunc(pos.x);
+    for ( auto at = line.data(); at < end; ) {
+        const auto* emoji = findEmoji(at, end);
+        drawText(at, emoji);
+        if ( emoji == end ) break;
+        // 每个字形的前距从原生 UTF-8
+        // 内容求出，不把发表后使用的方形图块直接搬进来。
+        pos.x += measure(at, emoji);
+        const auto  scalar = readUtf8(emoji, end);
+        const auto* next   = emojiEnd(emoji, end, scalar);
+        const float width  = measure(emoji, next);
+        // 表情选择符也参与原生宽度计算，使紧挨它的字符仍落在原来的光标位置。
+        // 图集未准备好时仍保留原生字符占位，下一帧可原地换成彩色图。
+        if ( !drawEmojiBitmap(list, pos, { width, size }, scalar, color) )
+            drawText(emoji, next);
+        pos.x += width;
+        at = next;
+    }
+}
+
+/// @brief 使用本帧原生输入控件计算的裁剪区、换行及滚动位置绘制正文。
+/// @param parent 输入控件所在窗口。多行控件另有一个包含滚动条的子窗口。
+/// @param frame 输入区的外框，独立于标签的额外宽度。
+/// @param id 由原控件使用的输入 ID。
+/// @param activeBefore 编辑处理前的活动 ID，覆盖提交后停止编辑的那一帧。
+/// @param text 同一次原生调用返回的 UTF-8 正文。
+/// @param multiline 是否拥有独立子窗口。单行正文继续随父窗口裁剪和停靠。
+/// @param flags 原控件布局标志，用于复现单行反向省略时的原始对齐。
+/// @param color 由原控件主题求出的实际前景色。
+/// @pre 必须紧跟同一个 InputText 调用消费 ImGui 的行索引；
+/// 下一个输入框会复用这份缓冲，不能保存该数据供后续帧读取。
+/// @details 原生输入框会先绘制选区和光标。此处按每个字符的占位添加图片，
+/// 不写入活动 ID、IME 位置、鼠标命中或编辑命令栈。
+/// @warning UI 热路径：只遍历可见行，始终由原控件管理光标、选区和输入法。
+void drawInputText(ImGuiWindow& parent, ImRect frame, ImGuiID id,
+                   ImGuiID activeBefore, std::string_view text, bool multiline,
+                   ImGuiInputTextFlags flags, ImU32 color)
+{
+    auto& context = *ImGui::GetCurrentContext();
+    if ( text.empty() || !(color & IM_COL32_A_MASK) ) return;
+
+    const float inputRight = frame.Max.x;
+    const auto  padding    = context.Style.FramePadding;
+    auto*       window     = &parent;
+    ImVec2      pos{ frame.Min.x + padding.x, frame.Min.y + padding.y };
+    ImGuiID     scrollbar = 0;
+    if ( multiline ) {
+        // InputTextMultiline 会结束自己的子窗口。取本控件刚提交的子窗口，
+        // 不把正文画入外层窗口，否则同级标签或滚动条可能盖在错误的层次上。
+        // 子窗口列表只检查尾项，避免每帧遍历停靠布局。被滚出视口的输入可能未进入
+        // BeginChild。
+        auto& children = parent.DC.ChildWindows;
+        if ( children.empty() || children.back()->ChildId != id ) return;
+        window = children.back();
+        if ( window->LastFrameActive != context.FrameCount ||
+             window->SkipItems )
+            return;
+        scrollbar = ImGui::GetWindowScrollbarID(window, ImGuiAxis_Y);
+        // EndChild 已还原 DrawList
+        // 的裁剪栈；从保存的内部范围恢复，不覆盖滚动条。
+        frame.ClipWith(window->InnerClipRect);
+        // 跟随光标会在原生调用内部立即更新 Scroll.y，不能使用调用前的值。
+        pos = { window->DC.CursorStartPos.x + padding.x,
+                window->Pos.y + window->WindowPadding.y +
+                    window->DecoOuterSizeY1 - window->Scroll.y + padding.y };
+    } else {
+        // 表格、滚动父窗口和弹窗已有更小的裁剪边界，不能只使用输入框外缘。
+        frame.ClipWith(parent.ClipRect);
+    }
+    if ( frame.IsInverted() ) return;
+
+    const auto* state = ImGui::GetInputTextState(id);
+    // 按住滚动条时 Activity 从编辑器交给滚动条，STB 的水平滚动仍影响正文。
+    const bool scrolling =
+        scrollbar != 0 &&
+        (context.ActiveId == scrollbar || activeBefore == scrollbar ||
+         context.ActiveIdPreviousFrame == scrollbar);
+    // 失焦的输入框沿用原生控件的起点。拖动多行滚动条期间仍保留水平偏移。
+    if ( state && (activeBefore == id || context.ActiveId == id || scrolling) )
+        pos.x -= state->Scroll.x;
+    else if ( !multiline && (flags & ImGuiInputTextFlags_ElideLeft) )
+        pos.x = std::min(
+            pos.x,
+            inputRight - padding.x -
+                ImGui::CalcTextSize(text.data(), text.data() + text.size()).x);
+
+    auto& list = *window->DrawList;
+    list.PushClipRect(frame.Min, frame.Max, true);
+    if ( multiline ) {
+        // 偏移来自本次
+        // InputTextMultiline，软换行与显式换行都和光标使用同一索引。
+        const auto& index  = context.InputTextLineIndex;
+        const float height = ImGui::GetFontSize();
+        // 本帧可能只构建到视口尾部，使用 Offsets
+        // 的有效边界，且保留顶部半可见行。
+        const int first = static_cast<int>(
+            std::clamp((frame.Min.y - pos.y) / height,
+                       0.0F,
+                       static_cast<float>(index.Offsets.Size)));
+        for ( int line = first; line < index.Offsets.Size; ++line ) {
+            const float y = pos.y + line * height;
+            if ( y >= frame.Max.y ) break;
+            const auto begin = static_cast<std::size_t>(index.Offsets[line]);
+            if ( begin >= text.size() ) break;
+            const auto next = line + 1 < index.Offsets.Size
+                                  ? index.Offsets[line + 1]
+                                  : index.EndOffset;
+            // 索引包含文本源中真实的字节位置。末行可能位于编辑器刚删除的数据附近，
+            // 用提交后的实际长度再钳制一次，保证传给绘制层的片段有效。
+            auto end = std::min(text.size(), static_cast<std::size_t>(next));
+            // 换行符有编辑含义，绘制时只取本行的有效正文，避免额外推进一行。
+            if ( end > begin && text[end - 1] == '\n' ) --end;
+            if ( end > begin )
+                drawInputLine(list,
+                              frame,
+                              { pos.x, y },
+                              text.substr(begin, end - begin),
+                              color);
+        }
+    } else {
+        drawInputLine(list, frame, pos, text, color);
+    }
+    list.PopClipRect();
+}
+
 /// @brief 保持普通编辑路径，并只为当前有补充平面输入的控件装临时代理。
 /// @param label 参与当前窗口 ID 计算的名称。
 /// @param hint 单行控件为空时显示的提示，允许为 null。
@@ -439,9 +625,11 @@ bool editEmojiText(const char* label, const char* hint, char* buffer,
                    ImGuiInputTextFlags flags, EmojiInputCallback callback,
                    void* userData)
 {
-    const auto edit = [&](ImGuiInputTextFlags activeFlags,
-                          EmojiInputCallback  activeCallback,
-                          void*               activeData) {
+    auto&      context    = *ImGui::GetCurrentContext();
+    const auto id         = ImGui::GetID(label);
+    const auto editNative = [&](ImGuiInputTextFlags activeFlags,
+                                EmojiInputCallback  activeCallback,
+                                void*               activeData) {
         return size ? ImGui::InputTextMultiline(label,
                                                 buffer,
                                                 capacity,
@@ -457,11 +645,66 @@ bool editEmojiText(const char* label, const char* hint, char* buffer,
                                                activeCallback,
                                                activeData);
     };
+    const auto edit = [&](ImGuiInputTextFlags activeFlags,
+                          EmojiInputCallback  activeCallback,
+                          void*               activeData) {
+        // 密码框必须由 ImGui 自己屏蔽内容；动态缓冲也可能在回调中被替换。
+        if ( flags & (ImGuiInputTextFlags_Password |
+                      ImGuiInputTextFlags_CallbackResize) )
+            return editNative(activeFlags, activeCallback, activeData);
+        const auto  activeBefore = context.ActiveId;
+        const auto* end          = buffer + std::strlen(buffer);
+        // 聚焦时本帧可能刚输入或粘贴表情，直接使用同一绘制路径，不等下一帧。
+        if ( activeBefore != id && findEmoji(buffer, end) == end )
+            return editNative(activeFlags, activeCallback, activeData);
+
+        // 在原生函数消耗 NextItemWidth 和推进布局前读取几何。
+        // 保留 label 原始 ID，提交监听器仍能按同一控件检测激活状态。
+        auto&      parent = *ImGui::GetCurrentWindow();
+        const auto origin = ImGui::GetCursorScreenPos();
+        const auto dimensions =
+            ImGui::CalcItemSize(size ? *size : ImVec2{},
+                                ImGui::CalcItemWidth(),
+                                (size ? 8.0F : 1.0F) * ImGui::GetFontSize() +
+                                    context.Style.FramePadding.y * 2.0F);
+        const ImRect frame{
+            origin.x, origin.y, origin.x + dimensions.x, origin.y + dimensions.y
+        };
+        const auto* labelEnd = ImGui::FindRenderedTextEnd(label);
+        const auto  color    = ImGui::GetColorU32(ImGuiCol_Text);
+        // 原生控件仍绘制背景、提示、选区、光标和滚动条，只让正文改走富文本绘制。
+        ImGui::PushStyleColor(ImGuiCol_Text, ImU32{ 0 });
+        const bool changed =
+            editNative(activeFlags, activeCallback, activeData);
+        ImGui::PopStyleColor();
+        // 失焦可能恰好发生在 Enter 提交的那帧。已写回的缓冲区仍用于绘制，
+        // 而返回值维持调用方选择的 EnterReturnsTrue 或普通内容修改语义。
+        if ( !parent.SkipItems && parent.ClipRect.Overlaps(frame) ) {
+            // 标签与正文共享 Text 颜色，恢复标签本身但不改变控件布局或最近项
+            // ID。
+            if ( labelEnd != label ) {
+                parent.DrawList->AddText(
+                    { frame.Max.x + context.Style.ItemInnerSpacing.x,
+                      frame.Min.y + context.Style.FramePadding.y },
+                    color,
+                    label,
+                    labelEnd);
+            }
+            drawInputText(parent,
+                          frame,
+                          id,
+                          activeBefore,
+                          buffer,
+                          size != nullptr,
+                          flags,
+                          color);
+        }
+        return changed;
+    };
     // 使用原控件的活动 ID 避免在悬浮或切换窗口时抢走其他输入。
-    auto& context = *ImGui::GetCurrentContext();
     // 补充输入仅供拥有焦点的编辑器消费；只读框保持 ImGui 默认的复制能力。
     if ( activeClipboard || (flags & ImGuiInputTextFlags_ReadOnly) ||
-         context.ActiveId == 0 || context.ActiveId != ImGui::GetID(label) )
+         context.ActiveId != id )
         return edit(flags, callback, userData);
     auto  typed    = takeTypedUtf8(context);
     auto& platform = ImGui::GetPlatformIO();
@@ -534,17 +777,8 @@ void drawEmojiText(std::string_view text)
 {
     if ( text.empty() ) return;
     const auto* end = text.data() + text.size();
-    // 普通文本仍用现有包裹方式绘制，避免在大部分消息中手工拆行。
-    const auto containsEmoji = [&] {
-        for ( auto at = text.data(); at < end; ) {
-            const auto scalar = readUtf8(at, end);
-            if ( emojiEnd(at, end, scalar) != at ) return true;
-            at += scalar.m_bytes;
-        }
-        return false;
-    };
     // 素文本直接沿用默认换行，免于按 UTF-8 片段重复提交文本。
-    if ( !containsEmoji() ) {
+    if ( findEmoji(text.data(), end) == end ) {
         ImGui::PushTextWrapPos();
         ImGui::TextUnformatted(text.data(), end);
         ImGui::PopTextWrapPos();
