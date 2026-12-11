@@ -5,6 +5,7 @@
 #include "config/Utf8Path.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/project/Project.h"
+#include "network/collaboration/CollaborationDigest.h"
 
 #include <algorithm>
 #include <array>
@@ -720,6 +721,17 @@ struct GuestResourceBundleOwner {
     }
 };
 }  // namespace
+
+/// @brief 以同一累加器消化规范前缀及图片，避免为哈希拼接整张图片。
+std::string collaborationDigest(std::string_view              prefix,
+                                std::span<const std::uint8_t> bytes)
+{
+    Sha256Accumulator accumulator;
+    accumulator.update({ reinterpret_cast<const std::uint8_t*>(prefix.data()),
+                         prefix.size() });
+    accumulator.update(bytes);
+    return accumulator.finish();
+}
 
 /// @brief 在单一后台序列中协调房主资源快照和访客分块缓存。
 /// @details

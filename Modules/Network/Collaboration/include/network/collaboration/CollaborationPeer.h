@@ -208,9 +208,11 @@ public:
     /// @brief 向当前房间发送一条文字或带图片的聊天消息。
     /// @param text 不超过协议上限的单行正文，附图片时可以为空。
     /// @param image 已完成本地验证的图片编码，仅随房间可靠连接传输。
+    /// @param publishedSequence 可选；接受后写出实际发送序号，用于作者证明。
     /// @return 消息被房主接收或成功发送给房主时返回 Accepted。
     [[nodiscard]] SubmitChatMessageResult submitChatMessage(
-        std::string text, ByteBuffer image = {});
+        std::string text, ByteBuffer image = {},
+        std::uint64_t* publishedSequence = nullptr);
 
     /// @brief 发布当前客户端最新的主画布视口状态。
     /// @param viewport 不含客户端标识和序号的本地主画布状态。

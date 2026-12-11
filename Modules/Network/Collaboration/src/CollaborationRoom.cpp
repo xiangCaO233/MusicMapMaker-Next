@@ -1450,11 +1450,12 @@ const std::string& CollaborationRoom::memberHistoryError() const
 /// @param text 待校验和广播的单行内容。
 /// @param image 选择器验证的受限编码字节，提交后由房间转发。
 /// @return Peer 不存在时 InvalidPeer，否则返回协议提交结果。
-SubmitChatMessageResult CollaborationRoom::sendChatMessage(std::string text,
-                                                           ByteBuffer  image)
+SubmitChatMessageResult CollaborationRoom::sendChatMessage(
+    std::string text, ByteBuffer image, std::uint64_t* publishedSequence)
 {
     if ( !m_peer ) return SubmitChatMessageResult::InvalidPeer;
-    return m_peer->submitChatMessage(std::move(text), std::move(image));
+    return m_peer->submitChatMessage(
+        std::move(text), std::move(image), publishedSequence);
 }
 
 /// @brief 覆盖等待发布的本地主画布状态。
@@ -1925,7 +1926,9 @@ void CollaborationRoom::handleChatMessage(
           participant->second.participantId,
           participant->second.creator,
           message.text,
-          message.image });
+          message.image,
+          message.sequence,
+          participant->second.sessionId });
     if ( m_chatMessages.size() > MAX_COLLABORATION_CHAT_ENTRIES ) {
         // 每次仅追加一条记录，超过总条数时淘汰头部一条。
         m_chatMessages.erase(m_chatMessages.begin());

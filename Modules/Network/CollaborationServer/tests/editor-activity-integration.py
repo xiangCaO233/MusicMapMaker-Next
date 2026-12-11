@@ -1026,6 +1026,21 @@ def run_creator_contacts(service):
     assert service.request("creator_publish_invite_room", token=applicant,
                            inviteId=invite, roomId="ROOM123457")["error"] == "not_found"
 
+    # 消息正文从未交给账号服务。其它账号使用相同摘要也不能替原署名授权。
+    fingerprint = "1" * 64
+    candidate = {"fingerprint": fingerprint, "username": "谱师乙"}
+    assert service.request("creator_attest_chat", fingerprints=[fingerprint])["error"] == "unauthorized"
+    assert service.request("creator_attest_chat", token=peer, creatorId=applicant_id,
+                           fingerprints=[fingerprint])["updated"]
+    assert service.request("creator_chat_authors", messages=[candidate])["authors"] == [None]
+    assert service.request("creator_attest_chat", token=applicant,
+                           fingerprints=[fingerprint])["updated"]
+    authors = service.request("creator_chat_authors", messages=[
+        candidate, {**candidate, "fingerprint": "2" * 64}
+    ])["authors"]
+    assert set(authors[0]) == {"creatorId", "username", "avatarDigest"}
+    assert authors[0]["creatorId"] == applicant_id and authors[1] is None
+
     # 一个设备退出后仍能看到另一设备在线；最后一份会话撤销后立即生效。
     assert service.request("creator_contacts", token=other_device)["contacts"][0]["online"]
     assert service.request("logout", token=peer)["revoked"]

@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,11 @@ constexpr std::string_view HEX = "0123456789abcdef";
 constexpr std::size_t MAX_ACCOUNT_CONTROL_BYTES = 4096;
 /// @brief 留出 TLS 单记录内协议字段、会话令牌和应答元数据所需的空间。
 constexpr std::size_t MAX_CLOUD_SETTINGS_BYTES = 11 * 1024;
+/// @brief 聊天只公布短时的作者证明，不上传聊天正文，也不永久建立房间索引。
+constexpr std::int64_t CHAT_AUTHOR_TTL_SECONDS = 3600;
+/// @brief 限制单次证明的消息数和全服短时证明缓存，防止累积影响账户服务。
+constexpr std::size_t MAX_CHAT_AUTHOR_BATCH = 12;
+constexpr std::size_t MAX_CHAT_AUTHORS      = 32768;
 /// @brief 单张 PNG 解码后的最大字节数，约束基础设施和 SQLite 占用。
 constexpr std::size_t MAX_AVATAR_PNG_BYTES = 120U * 1024U;
 /// @brief 头像宽高的共同上限，以像素计。
@@ -858,6 +864,85 @@ private:
                               : error(result);
     }
 
+    /// @brief 拼接固定宽度内容摘要和原始署名。仅同名账号可为匹配的消息授权。
+    static std::string chatAuthorKey(std::string_view fingerprint,
+                                     std::string_view username)
+    {
+        return std::string(fingerprint).append(username);
+    }
+
+    /// @brief 用经过认证的本人身份登记已经发出的聊天内容摘要。
+    nlohmann::json attestChatAuthor(const nlohmann::json& input,
+                                    std::int64_t user, std::int64_t now)
+    {
+        const auto requested = input.find("fingerprints");
+        if ( requested == input.end() || !requested->is_array() ||
+             requested->empty() || requested->size() > MAX_CHAT_AUTHOR_BATCH )
+            return error("invalid_request");
+        for ( const auto& value : *requested ) {
+            if ( !value.is_string() ) return error("invalid_request");
+            const auto& hash = value.get_ref<const std::string&>();
+            if ( hash.size() != 64 ||
+                 hash.find_first_not_of(HEX) != std::string::npos )
+                return error("invalid_request");
+        }
+        const auto username = m_store.accountName(user);
+        const auto id       = m_store.publishedCreatorId(user, username);
+        if ( id.empty() ) return error("not_found");
+        // 一次批量写入先清出过期记录，公共读取路径只做索引点查。
+        if ( now >= m_purgeChatAuthorsAt ) {
+            std::erase_if(m_chatAuthors, [now](const auto& row) {
+                return row.second.m_expires <= now;
+            });
+            m_purgeChatAuthorsAt = now + 60;
+        }
+        if ( m_chatAuthors.size() + requested->size() > MAX_CHAT_AUTHORS )
+            return error("rate_limited");
+        for ( const auto& value : *requested ) {
+            // 不接受请求指定的发布者。一个假账号只能为自己的署名建立关联。
+            m_chatAuthors.insert_or_assign(
+                chatAuthorKey(value.get_ref<const std::string&>(), username),
+                ChatAuthor{ id, now + CHAT_AUTHOR_TTL_SECONDS });
+        }
+        return { { "updated", true } };
+    }
+
+    /// @brief 将已知房间消息的摘要和署名换成经过验证的公开账号字段。
+    nlohmann::json chatAuthors(const nlohmann::json& input, std::int64_t now)
+    {
+        const auto requests = input.find("messages");
+        if ( requests == input.end() || !requests->is_array() ||
+             requests->size() > MAX_CHAT_AUTHOR_BATCH )
+            return error("invalid_request");
+        auto authors = nlohmann::json::array();
+        for ( const auto& message : *requests ) {
+            const auto fingerprint = field(message, "fingerprint");
+            const auto name        = field(message, "username");
+            if ( fingerprint.size() != 64 ||
+                 fingerprint.find_first_not_of(HEX) != std::string_view::npos ||
+                 !validUsername(name) ) {
+                authors.push_back(nullptr);
+                continue;
+            }
+            const auto entry =
+                m_chatAuthors.find(chatAuthorKey(fingerprint, name));
+            if ( entry == m_chatAuthors.end() ||
+                 entry->second.m_expires <= now ) {
+                authors.push_back(nullptr);
+                continue;
+            }
+            const auto creator = m_store.publicCreator(entry->second.m_id);
+            // 改名后回显目前的名字。原始署名仅用于确保这条消息的凭证完整。
+            authors.push_back(
+                creator ? nlohmann::json{ { "creatorId", entry->second.m_id },
+                                          { "username", creator->m_username },
+                                          { "avatarDigest",
+                                            digest(creator->m_avatarBase64) } }
+                        : nlohmann::json(nullptr));
+        }
+        return { { "authors", std::move(authors) } };
+    }
+
     /// @brief 仅向在线好友发出当前工程的邀请，生成独立邀请标识及房间凭据。
     nlohmann::json inviteCreator(const nlohmann::json& input, std::int64_t user,
                                  std::int64_t now)
@@ -1220,6 +1305,7 @@ private:
             return error("request_too_large");
         // 公开资料仍经过版本和请求大小校验，但可在登录前查看。
         if ( action == "public_creator" ) return publicCreator(input);
+        if ( action == "creator_chat_authors" ) return chatAuthors(input, now);
         if ( action == "login" && input.contains("password") )
             return login(input, now);
         if ( action == "register" )
@@ -1252,6 +1338,8 @@ private:
         if ( action == "change_password" )
             return changePassword(input, *user, now);
         if ( action == "change_username" ) return changeUsername(input, *user);
+        if ( action == "creator_attest_chat" )
+            return attestChatAuthor(input, *user, now);
         if ( action == "creator_find" ) return findContact(input, *user, now);
         if ( action == "creator_contacts" )
             return contacts(input, *user, tokenDigest, now);
@@ -1307,6 +1395,15 @@ private:
     };
     /// @brief 至多保留 MAX_AVATAR_UPLOADS 个有大小上限的临时上传。
     std::deque<AvatarUpload> m_avatarUploads;
+    /// @brief 只保存有界的摘要证明，不保存房间编号、聊天正文或设备凭据。
+    struct ChatAuthor {
+        std::string  m_id;       ///< @brief 认证账户的稳定公开标识。
+        std::int64_t m_expires;  ///< @brief 过期秒数由服务端控制。
+    };
+    /// @brief 签发和读取都在账户线程内完成，无需追加跨线程锁。
+    std::unordered_map<std::string, ChatAuthor> m_chatAuthors;
+    /// @brief 每分钟最多遍历一次缓存来移除过期证明。
+    std::int64_t m_purgeChatAuthorsAt = 0;
     /// @brief 账户工作线程私有的密码尝试记录，最多保留两道额度窗口所需的行。
     struct PasswordAttempt {
         /// @brief 按查重规则规范化的名字，覆盖大小写变体。
