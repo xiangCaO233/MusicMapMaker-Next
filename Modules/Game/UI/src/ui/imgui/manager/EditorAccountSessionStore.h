@@ -16,6 +16,8 @@ struct EditorAccountSession {
     bool          m_tls = true;  ///< @brief 远程服务器必须使用 TLS。
     std::string   m_username;    ///< @brief 服务端认证过的规范用户名。
     std::string   m_token;       ///< @brief 设备令牌，永不进入日志和通用配置。
+    /// @brief 离线创作时间所属的固定名称，旧文件缺少该字段时用用户名。
+    std::string m_activityName{};
 };
 
 /// @brief 判断账号请求目的地能否传递令牌，明文只允许回环开发服务。

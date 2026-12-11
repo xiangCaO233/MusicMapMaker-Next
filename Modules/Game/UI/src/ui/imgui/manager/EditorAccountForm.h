@@ -54,7 +54,13 @@ class EditorAccountForm
 {
 public:
     /// @brief 凭据表单的流程，已登录时 Login 对应账号详情。
-    enum class Page { Login, Register, ResetPassword, ChangePassword };
+    enum class Page {
+        Login,
+        Register,
+        ResetPassword,
+        ChangePassword,
+        ChangeUsername
+    };
     /// @brief 一帧内可提交的单一用户意图。
     enum class Action {
         None,             ///< 继续绘制，无需修改会话。
@@ -62,6 +68,7 @@ public:
         RequestCode,      ///< 依据当前页面提交注册或密码重置的发码请求。
         Login,            ///< 使用创作者名称和密码提交登录。
         Verify,           ///< 使用验证码或旧密码提交当前流程。
+        ChangeUsername,   ///< 使用现有会话提交修改用户名。
         ChooseAvatar,     ///< 请求打开文件选择器，确认后才上传。
         RemoveAvatar,     ///< 请求删除服务端保存的头像。
         AvatarPlacement,  ///< 请求保存新的头像所在位置。

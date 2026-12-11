@@ -281,6 +281,16 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     ImGui::TextDisabled("%s", TR_CACHE("ui.creator.profile.name").data());
     ImGui::TextUnformatted(profile.m_name.data(),
                            profile.m_name.data() + profile.m_name.size());
+    // 改名使用独立表单；先以当前服务端名称覆盖上次取消时的草稿。
+    // 入口与用户名相邻，在统计卡片和未登录表单中均不会出现。
+    ImGui::BeginDisabled(busy);
+    auto* rename = text(zh, "修改用户名", "Change username");
+    if ( FeedbackButton(rename) ) {
+        reset(profile.m_name);
+        openPage(Page::ChangeUsername);
+        action = Action::ChangedPage;
+    }
+    ImGui::EndDisabled();
     // 累计创作时间始终显示在创作者名称下方，头衔由独立编译选项控制。
     // 首次加载期间，调用者可以区分未知时长和已确认的零秒。
     if ( profile.m_totalCreationTime ) {
@@ -436,6 +446,33 @@ EditorAccountForm::Action EditorAccountForm::draw(
     // 登录与改密仍是凭据表单，只有本机已经恢复账号会话时才出现日历和统计入口。
     if ( signedIn && m_page == Page::Login ) {
         action = drawProfile(zh, busy, profile, avatar, calendar);
+    } else if ( signedIn && m_page == Page::ChangeUsername ) {
+        // 提交前允许取消。当前已验证名称只用于比较，草稿依旧保存在表单缓冲区。
+        // 账号名规范化和唯一性由服务端裁决，本地输入保留用户填写的文本。
+        // 请求在途期间禁用编辑和取消，以免回复覆盖同一表单的新输入。
+        // 新名称沿用注册表单的 128 字节缓冲，避免另行定义协议上限。
+        ImGui::BeginDisabled(busy);
+        drawHeading(text(zh, "修改用户名", "Change username"));
+        ImGui::TextUnformatted(text(zh, "新用户名", "New username"));
+        ImGui::SetNextItemWidth(-1.0F);
+        // 独立的控件 ID 不会恢复普通登录框的焦点和编辑缓存。
+        ImGui::InputText(
+            "##CreatorNewUsername", m_username.data(), m_username.size());
+        ImGui::BeginDisabled(m_username.front() == '\0' ||
+                             profile.m_name == username());
+        // 输入未改动时不占用网络槽。服务端拒绝后保留草稿以便继续编辑。
+        // 仅报告用户提交动作，调用者收到服务器确认后才更新显示名。
+        if ( FeedbackButton(text(zh, "保存", "Save")) )
+            action = Action::ChangeUsername;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        // 取消只切换本地状态，由控制器清空上一页的错误提示。
+        if ( FeedbackButton(text(zh, "取消", "Cancel")) ) {
+            // 恢复已验证名称，避免未保存的草稿留到下次登录表单。
+            reset(profile.m_name);
+            action = Action::ChangedPage;
+        }
+        ImGui::EndDisabled();
     } else {
         // 凭据表单的键盘提交和按钮都服从同一请求槽。
         ImGui::BeginDisabled(busy);
