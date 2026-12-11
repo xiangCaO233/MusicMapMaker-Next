@@ -897,6 +897,40 @@ private:
         return response;
     }
 
+    /// @brief 返回最近 365 个当地日各自已确认的创作秒数。
+    /// @param input 首个 UTC 日界和每个当地日的实际秒数。
+    /// @param user 由当前令牌确定的账号 ID。
+    /// @param now 服务端时钟，用于限制可查询的范围。
+    /// @details 传长度而非 366 个长时间戳，夏令时精度与周报一致，
+    /// 消息仍能使用现有 4 KiB 控制帧限制。
+    nlohmann::json calendar(const nlohmann::json& input, std::int64_t user,
+                            std::int64_t now)
+    {
+        const auto lengths = input.find("dayLengths");
+        const auto start = nonnegative(input.value("start", nlohmann::json{}));
+        // 仅允许覆盖最近一年的窗口，且必须先验证起点再累加，防止整数溢出。
+        if ( lengths == input.end() || !lengths->is_array() ||
+             lengths->size() != ACTIVITY_CALENDAR_DAYS || start < 0 ||
+             start < now - 367 * 86400 || start > now )
+            return error("invalid_calendar");
+        std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1> boundaries{};
+        boundaries.front() = start;
+        for ( std::size_t index = 0; index < lengths->size(); ++index ) {
+            // 与现有周报一样允许夏令时产生的长短日，拒绝倒序或超长区间。
+            const auto length = nonnegative((*lengths)[index]);
+            if ( length < 23 * 3600 || length > 25 * 3600 )
+                return error("invalid_calendar");
+            boundaries[index + 1] = boundaries[index] + length;
+        }
+        // 留出本地日期与服务器时钟差，只接纳结束于当前日期附近的窗口。
+        if ( boundaries.back() < now - 2 * 86400 ||
+             boundaries.back() > now + 2 * 86400 )
+            return error("invalid_calendar");
+        if ( const auto days = m_store.calendar(user, boundaries) )
+            return { { "days", *days } };
+        return error("storage_error");
+    }
+
     /// @brief 解析协议并将认证与持久化分派给不同操作，客户端不能指定账户 ID。
     /// @param frame 携带信令层限制过的正文及 WebSocket 连接代次。
     /// @param recovery 可选重置邮件，供线程在公布应答后投递。
@@ -960,6 +994,8 @@ private:
         if ( action == "record_activity" || action == "record_activity_batch" )
             return record(input, *user, now, action == "record_activity_batch");
         if ( action == "activity_week" ) return summarize(input, *user, now);
+        // 日历独立于周报，旧客户端无需查询一年历史来更新状态栏。
+        if ( action == "activity_calendar" ) return calendar(input, *user, now);
         if ( action == "logout" ) {
             // 只吊销请求携带的设备会话，不影响同一账号在其他设备的登录。
             return m_store.revoke(tokenDigest)

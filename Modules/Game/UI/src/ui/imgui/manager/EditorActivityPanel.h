@@ -8,7 +8,7 @@
 
 namespace MMM::UI
 {
-/// @brief 登录、创作时间采集和周报视图。通过独立后台任务与服务器连接。
+/// @brief 创作者会话、创作时间采集及设置内嵌的统计视图。
 class EditorActivityPanel
 {
 public:
@@ -16,8 +16,6 @@ public:
     EditorActivityPanel();
     /// @brief 释放客户端会话与短期缓冲；在应用退出时回收网络任务。
     ~EditorActivityPanel();
-    /// @brief 已登录时请求显示统计窗口，保持当前谱面标签。
-    void open();
     /// @brief 当前是否已有创作者会话。
     /// @warning UI 每帧调用，只读当前会话，无磁盘或网络访问。
     [[nodiscard]] bool isSignedIn() const;
@@ -30,11 +28,11 @@ public:
     /// @brief 结算收到有效写谱操作的帧。
     /// @warning UI 操作帧调用，读取时钟并更新轻量区间队列。
     void recordOperation();
-    /// @brief 非阻塞接收后台结果并绘制账户和写谱报告。
+    /// @brief 非阻塞接收后台结果并推进账号与统计同步。
     /// @warning UI 每帧调用；后台任务必须只捕获值且不引用 UI 或会话。
     void update();
-    /// @brief 在设置内容区域绘制当前会话或未登录表单。
-    /// @warning 每帧只绘制内存状态，选择器和网络只由用户动作派发。
+    /// @brief 在设置内容区域绘制未登录表单或账号资料与完整统计。
+    /// @warning 每帧只绘制内存状态，手动刷新和选择器只由用户触发。
     void drawAccountSettings();
     /// @brief 在工作区绘制与设置页共用的头像。
     /// @warning 每帧只提交已有预览，不改变头像状态。

@@ -14,6 +14,7 @@ extern "C" {
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1022,6 +1023,77 @@ bool ActivityStore::record(std::int64_t                  user,
            txn.commit();
 }
 
+
+namespace
+{
+/// @brief 流式聚合已校验的本地日期范围，统计日历和周报使用同一秒级并集。
+/// @pre 日界点严格递增，比输出的天数多一项；平台输出可省略。
+/// @return 查询完整且所有输出可用时为真，部分结果由调用方丢弃。
+/// @details 使用账号与分钟索引。只保留当前分钟，活动行数不影响额外内存。
+bool readActivityDays(sqlite3* db, std::int64_t user,
+                      std::span<const std::int64_t> boundaries,
+                      std::span<int> days, std::span<int> platforms = {})
+{
+    // 周报与年度图都沿同一索引向前读取，不为返回值保存原始平台行。
+    Statement stmt(db,
+                   "SELECT minute,platform,mask FROM activity "
+                   "WHERE account_id=? AND minute>=? AND minute<? "
+                   "ORDER BY minute");
+    // SQL 按桶起点筛选，首个边界向下取整令跨界桶入选。
+    // 末边界仍用精确秒值，边界处开始的新桶无需读取。
+    if ( !stmt.bind(user, boundaries.front() / 60 * 60, boundaries.back()) ) {
+        return false;
+    }
+    // 按分钟合并多平台，再按日界线统计。平台占比仍保留实际的交叠使用量。
+    std::int64_t previousMinute = 0;
+    std::int64_t unionMask      = 0;
+    std::size_t  day            = 0;
+    /// @brief 把当前分钟的跨平台并集按本地日分配到周报。
+    /// @pre 当前分钟已收齐，且属于 SQL 选出的周范围。
+    const auto addMinute = [&] {
+        // 行按分钟递增，本地日游标也只向前跳过空白日期。
+        while ( boundaries[day + 1] <= previousMinute ) ++day;
+        for ( auto index = day;
+              index < days.size() && boundaries[index] < previousMinute + 60;
+              ++index ) {
+            // 与日边界取交集，跨午夜的同一分钟由两个本地日各取其有效秒。
+            // 直接使用日界线可保留夏令时切换日的实际长度。
+            const auto begin = std::max(boundaries[index], previousMinute);
+            const auto end =
+                std::min(boundaries[index + 1], previousMinute + 60);
+            days[index] += std::popcount(static_cast<std::uint64_t>(
+                unionMask & mask(static_cast<int>(begin - previousMinute),
+                                 static_cast<int>(end - previousMinute))));
+        }
+    };
+    for ( int status = stmt.step(); status != SQLITE_DONE;
+          status     = stmt.step() ) {
+        if ( status != SQLITE_ROW ) return false;
+        const auto minute = stmt.number(0);
+        if ( minute != previousMinute ) {
+            // 进入下一分钟即表示旧分钟的平台记录已全部消费。
+            if ( unionMask != 0 ) addMinute();
+            previousMinute = minute;
+            unionMask      = 0;
+        }
+        // 首尾桶可能含有周外的有效位。先裁剪，再分别累加平台用量和跨平台并集。
+        const auto begin = std::max(boundaries.front(), minute);
+        const auto end   = std::min(boundaries.back(), minute + 60);
+        const auto bits =
+            stmt.number(2) & mask(static_cast<int>(begin - minute),
+                                  static_cast<int>(end - minute));
+        unionMask |= bits;
+        // 历史日历只需要跨设备并集，不再累计各平台用量。
+        if ( !platforms.empty() )
+            platforms[static_cast<std::size_t>(stmt.number(1))] +=
+                std::popcount(static_cast<std::uint64_t>(bits));
+    }
+    // 最后一个分钟没有后继行触发结算，由结束分支补上。
+    if ( unionMask != 0 ) addMinute();
+    return true;
+}
+}  // namespace
+
 /// @brief 按用户给出的本地日界线汇总一周活动，并附加历史里程碑。
 /// @param user 已认证的账户主键。
 /// @param boundaries 八个严格递增的 UTC 秒；相邻界线围成一个本地日。
@@ -1031,15 +1103,6 @@ bool ActivityStore::record(std::int64_t                  user,
 std::optional<ActivityWeek> ActivityStore::summarize(
     std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const
 {
-    Statement stmt(m_db.get(),
-                   "SELECT minute,platform,mask FROM activity "
-                   "WHERE account_id=? AND minute>=? AND minute<? "
-                   "ORDER BY minute");
-    // SQL 按桶起点筛选，首个边界向下取整令跨界桶入选。
-    // 末边界仍用精确秒值，边界处开始的新桶无需读取。
-    if ( !stmt.bind(user, boundaries.front() / 60 * 60, boundaries.back()) ) {
-        return std::nullopt;
-    }
     ActivityWeek week;
     {
         // 历史里程碑独立于选择的这周和设备时区。
@@ -1060,50 +1123,23 @@ std::optional<ActivityWeek> ActivityStore::summarize(
             return std::nullopt;
         }
     }
-    // 按分钟合并多平台，再按日界线统计。平台占比仍保留实际的交叠使用量。
-    std::int64_t previousMinute = 0;
-    std::int64_t unionMask      = 0;
-    std::size_t  day            = 0;
-    /// @brief 把当前分钟的跨平台并集按本地日分配到周报。
-    /// @pre 当前分钟已收齐，且属于 SQL 选出的周范围。
-    const auto addMinute = [&] {
-        // 行按分钟递增，本地日游标也只向前跳过空白日期。
-        while ( boundaries[day + 1] <= previousMinute ) ++day;
-        for ( auto index = day; index < week.m_days.size() &&
-                                boundaries[index] < previousMinute + 60;
-              ++index ) {
-            // 与日边界取交集，跨午夜的同一分钟由两个本地日各取其有效秒。
-            // 直接使用日界线可保留夏令时切换日的实际长度。
-            const auto begin = std::max(boundaries[index], previousMinute);
-            const auto end =
-                std::min(boundaries[index + 1], previousMinute + 60);
-            week.m_days[index] += std::popcount(static_cast<std::uint64_t>(
-                unionMask & mask(static_cast<int>(begin - previousMinute),
-                                 static_cast<int>(end - previousMinute))));
-        }
-    };
-    for ( int status = stmt.step(); status != SQLITE_DONE;
-          status     = stmt.step() ) {
-        if ( status != SQLITE_ROW ) return std::nullopt;
-        const auto minute = stmt.number(0);
-        if ( minute != previousMinute ) {
-            // 进入下一分钟即表示旧分钟的平台记录已全部消费。
-            if ( unionMask != 0 ) addMinute();
-            previousMinute = minute;
-            unionMask      = 0;
-        }
-        // 首尾桶可能含有周外的有效位。先裁剪，再分别累加平台用量和跨平台并集。
-        const auto begin = std::max(boundaries.front(), minute);
-        const auto end   = std::min(boundaries.back(), minute + 60);
-        const auto bits =
-            stmt.number(2) & mask(static_cast<int>(begin - minute),
-                                  static_cast<int>(end - minute));
-        unionMask |= bits;
-        week.m_platforms[static_cast<std::size_t>(stmt.number(1))] +=
-            std::popcount(static_cast<std::uint64_t>(bits));
-    }
-    // 最后一个分钟没有后继行触发结算，由结束分支补上。
-    if ( unionMask != 0 ) addMinute();
+    // 周报额外保留每个平台的独立用量，日期输出仍按跨平台去重。
+    if ( !readActivityDays(
+             m_db.get(), user, boundaries, week.m_days, week.m_platforms) )
+        return std::nullopt;
     return week;
+}
+/// @brief 仅查询日历覆盖的分钟，不访问里程碑或计算平台小计。
+/// @pre 日界点已通过协议校验，不能跨到不受控的历史范围。
+std::optional<std::array<int, ACTIVITY_CALENDAR_DAYS>> ActivityStore::calendar(
+    std::int64_t                                                user,
+    const std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1>& boundaries)
+    const
+{
+    // 结果大小由协议限制，增长的活动行不会放大返回体或内存占用。
+    std::array<int, ACTIVITY_CALENDAR_DAYS> days{};
+    if ( !readActivityDays(m_db.get(), user, boundaries, days) )
+        return std::nullopt;
+    return days;
 }
 }  // namespace MMM::Network::CollaborationServer

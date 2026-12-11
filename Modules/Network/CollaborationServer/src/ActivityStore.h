@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -25,6 +26,8 @@ struct AvatarDisplay {
 inline constexpr std::array<std::string_view, 5> ACTIVITY_PLATFORMS{
     "Windows", "Linux", "macOS", "Android", "iOS"
 };
+/// @brief 活跃日历包含今天和之前的 364 个当地日。
+inline constexpr std::size_t ACTIVITY_CALENDAR_DAYS = 365;
 
 /// @brief 同一平台上的活动半开区间，长度和平台顺序与现有账户协议一致。
 struct ActivitySpan {
@@ -123,6 +126,12 @@ public:
     /// @brief 按客户端本地日界线计算一周统计，允许夏令时切换日。
     [[nodiscard]] std::optional<ActivityWeek> summarize(
         std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const;
+    /// @brief 用周报相同的跨平台并集口径汇总一整年的每日秒数。
+    /// @param boundaries 本地午夜对应的 UTC 秒，含首日与末日之后的边界。
+    [[nodiscard]] std::optional<std::array<int, ACTIVITY_CALENDAR_DAYS>>
+    calendar(std::int64_t user,
+             const std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1>&
+                 boundaries) const;
 
 private:
     /// @brief 在定义可见的实现文件释放数据库连接。

@@ -1,6 +1,7 @@
 #include "EditorAccountForm.h"
 
 #include "EditorAccountAvatar.h"
+#include "EditorActivityCalendar.h"
 #include "config/AppConfig.h"
 #include "config/CreatorAvatarPlacement.h"
 #include "config/skin/translation/Translation.h"
@@ -90,6 +91,58 @@ float buttonWidth(const char* label)
 {
     return ImGui::CalcTextSize(label).x +
            ImGui::GetStyle().FramePadding.x * 2.0F;
+}
+
+/// @brief 在累计时长旁展示非交互的熟练度徽标。
+/// @param timeText 已确认的累计时长，供当前帧输出。
+/// @param proficiency 由同一份时长选出的等级配色与翻译。
+/// @pre 调用方已有累计时长和非空等级名称。
+/// @details 徽标使用当前主题的圆角与字体。等级颜色由时长唯一决定。
+/// @warning 每帧只测量两段短文本并提交绘制指令，无点击区域或文件访问。
+void drawCreationSummary(const char*                   timeText,
+                         const CreatorProficiencyView& proficiency)
+{
+    const auto* label = TR_CACHE("ui.creator.activity.total").data();
+    const auto& style = ImGui::GetStyle();
+    const float width = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+    // 胶囊的边距跟随活动字体。极窄时缩小横向留白，把空间留给等级文字。
+    const float insetX = std::min(ImGui::GetFontSize() * 0.5F, width * 0.2F);
+    const float insetY = style.FramePadding.y;
+    // 测量和绘制共用换行宽度，长译文在窄栏也能获得足够的行高。
+    const float wrapWidth = std::max(1.0F, width - 2.0F * insetX);
+    const auto  labelSize =
+        ImGui::CalcTextSize(proficiency.m_title, nullptr, false, wrapWidth);
+    const ImVec2 size{ std::min(width, labelSize.x + 2.0F * insetX),
+                       labelSize.y + 2.0F * insetY };
+    // 先测量整组，窄停靠栏可让完整徽标另起一行，时长仍可按原宽度换行。
+    const float timeWidth   = ImGui::CalcTextSize(label).x +
+                              ImGui::CalcTextSize("  ").x +
+                              ImGui::CalcTextSize(timeText).x;
+    const bool  inlineBadge = timeWidth + style.ItemSpacing.x + size.x <= width;
+    // 同一行时将两段文字基线对齐，徽标换行后沿用普通资料行的基线。
+    if ( inlineBadge ) ImGui::AlignTextToFramePadding();
+    ImGui::TextWrapped("%s  %s", label, timeText);
+    if ( inlineBadge ) ImGui::SameLine();
+
+    // Dummy 仅预留绘制区域，徽标不会被误解为点击按钮或获得键盘焦点。
+    const auto   min = ImGui::GetCursorScreenPos();
+    const ImVec2 max{ min.x + size.x, min.y + size.y };
+    const float  rounding = std::min(style.FrameRounding, size.y * 0.5F);
+    auto*        draw     = ImGui::GetWindowDrawList();
+    // 当前窗口的绘制列表继承设置区裁剪。滚动时徽标与其他资料项一起裁剪。
+    draw->AddRectFilled(
+        min, max, ImGui::GetColorU32(proficiency.m_fill), rounding);
+    draw->AddRect(min, max, ImGui::GetColorU32(proficiency.m_border), rounding);
+    // 配色包含固定深色底板，统一用浅色字，在亮色与暗色皮肤上都保留对比度。
+    draw->AddText(ImGui::GetFont(),
+                  ImGui::GetFontSize(),
+                  { min.x + insetX, min.y + insetY },
+                  ImGui::GetColorU32(IM_COL32(255, 255, 255, 255)),
+                  proficiency.m_title,
+                  nullptr,
+                  wrapWidth);
+    // 保留完整徽标高度，让后续邮箱行跟随实际布局位置。
+    ImGui::Dummy(size);
 }
 
 /// @brief 在头像说明下方绘制账号互斥位置选项。
@@ -198,10 +251,13 @@ std::optional<bool> drawAvatarShape()
 /// @param zh 是否显示简体中文。
 /// @param profile 当前会话的资料视图；头像状态由服务端成功响应确认。
 /// @param avatar 仅借用已经准备好的头像预览资源。
+/// @param busy 网络或文件选择器占用账号操作槽。
+/// @param calendar 当前会话已确认的日历快照。
 /// @return 本帧唯一的资料、页面或会话操作，没有按钮激活时返回 None。
 /// @warning 设置页热路径，使用已有纹理和字符串视图，点击才返回操作。
 EditorAccountForm::Action EditorAccountForm::drawProfile(
-    bool zh, EditorAccountProfileView profile, EditorAccountAvatar& avatar)
+    bool zh, bool busy, EditorAccountProfileView profile,
+    EditorAccountAvatar& avatar, const EditorActivityCalendar& calendar)
 {
     drawHeading(TR_CACHE("ui.creator.account").data());
     // 头像、操作与约束分别居中，资料字段的长度不会改变头像的位置。
@@ -214,6 +270,8 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     avatar.draw(side);
     ImGui::Spacing();
 
+    // 网络在途时只禁用可能提交新请求的操作，日历和详情入口仍可查看。
+    ImGui::BeginDisabled(busy);
     const auto* upload = text(zh, "上传头像", "Upload avatar");
     const auto* remove = text(zh, "移除头像", "Remove avatar");
     // 取两种操作中较长的译文，保持上传和移除按钮宽度一致。
@@ -256,17 +314,32 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
         if ( FeedbackButton(remove, { avatarButtonWidth, 0.0F }) )
             action = Action::RemoveAvatar;
     }
+    ImGui::EndDisabled();
+    // 日历夹在头像管理和账号资料之间，保留两组各自的视觉边界。
     ImGui::Spacing();
-    // 分隔线仅划分头像区和资料区，保持原主题的颜色与厚度。
+    ImGui::Separator();
+    ImGui::Spacing();
+    // 在禁用作用域外绘制，后台刷新头像或统计时仍可悬浮读出某天时长。
+    // 当前会话未加载日历时，这个位置展示独立的加载或兼容提示。
+    calendar.draw(zh);
+    ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
-    // 两项资料使用同一个左起点，按原文换行，避免把账号字符解释成格式串。
+    // 资料使用同一个左起点，按原文换行，避免把账号字符解释成格式串。
     ImGui::PushTextWrapPos();
     // 标签和值分两行，给国际化文本以及长用户名留下完整的行宽。
     ImGui::TextDisabled("%s", TR_CACHE("ui.creator.profile.name").data());
     ImGui::TextUnformatted(profile.m_name.data(),
                            profile.m_name.data() + profile.m_name.size());
+    // 累计时间和熟练度紧随创作者名，窄栏中沿用资料正文的换行宽度。
+    // 首次加载期间，调用者可以区分未知时长和已确认的零秒。
+    if ( profile.m_totalCreationTime &&
+         profile.m_creationProficiency.m_title ) {
+        ImGui::Spacing();
+        drawCreationSummary(profile.m_totalCreationTime,
+                            profile.m_creationProficiency);
+    }
     // 资料回包前还没有已确认的邮箱，等待回包再显示和开放发码。
     if ( !profile.m_email.empty() ) {
         ImGui::Spacing();
@@ -277,12 +350,22 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
 
-    const auto* resetLabel  = TR_CACHE("ui.creator.reset.submit").data();
-    const auto* logoutLabel = text(zh, "退出登录", "Sign out");
-    // 详情页的两个操作共用较长译文的宽度，窄栏下允许分行。
-    const auto accountButtonWidth =
-        std::max(buttonWidth(resetLabel), buttonWidth(logoutLabel));
+    const auto* statisticsLabel = TR_CACHE("ui.creator.activity.open").data();
+    const auto* resetLabel      = TR_CACHE("ui.creator.reset.submit").data();
+    const auto* logoutLabel     = text(zh, "退出登录", "Sign out");
+    // 三个入口共用控件宽度，窄栏下统计按钮保持在账号操作上方。
+    const auto   accountButtonWidth = std::max({ buttonWidth(statisticsLabel),
+                                                 buttonWidth(resetLabel),
+                                                 buttonWidth(logoutLabel) });
     const ImVec2 buttonSize{ std::min(width, accountButtonWidth), 0.0F };
+    // 统计入口仅切换本地视图，因此即使服务器暂时不可用也允许查看已缓存报告。
+    // 账号改密和退出保留原请求占用语义，不参与统计二级页的导航。
+    if ( FeedbackButton(statisticsLabel, buttonSize) )
+        action = Action::OpenStatistics;
+    if ( accountButtonWidth * 3.0F + ImGui::GetStyle().ItemSpacing.x * 2 <=
+         width )
+        ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
     // 打开菜单不切换表单。点击菜单外部或按 Esc 仍停留在资料页。
     // 菜单 ID 独立于本地化按钮文字，切换语言不会改变弹出层的内部标识。
     constexpr auto PASSWORD_RESET_MENU = "CreatorPasswordResetMenu";
@@ -314,30 +397,23 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
         // 菜单项激活时由 ImGui 关闭菜单，下一帧使用新表单的输入 ID。
         ImGui::EndPopup();
     }
+    ImGui::EndDisabled();
     return action;
 }
 
-/// @brief 绘制设置页所需的登录表单或已验证资料。
-/// @details 通过稳定的外层 ID，避免账号设置控件与独立统计窗口中的按钮共享状态。
-/// 外层设置页保留已有滚动状态，卡片只影响右侧内容的行宽。
-/// 无账号时仍复用原有表单状态，重新排版不会清除用户已输入的字段。
-/// @param zh 当前界面是否使用简体中文。
-/// @param busy 存在尚未完成的请求或文件选择时，拒绝其他会话动作。
-/// @param profile 已验证资料视图；名称非空时默认展示资料。
-/// @param avatar 与 profile 属于同一会话的已有预览。
-/// @param status 当前请求的本地化状态；没有提示时不占用高度。
-/// @return 一个同步动作；调用者在提交后台工作前复制借用的表单字段。
-/// @warning 每帧绘制期间不访问服务端，也不准备纹理。
-EditorAccountForm::Action EditorAccountForm::draw(
-    bool zh, bool busy, EditorAccountProfileView profile,
-    EditorAccountAvatar& avatar, const char* status)
+/// @brief 为账号页和统计页设置同一布局与皮肤。
+/// @details 内缩随停靠可用宽度调整。卡片只使用外层滚动。
+/// @param id 稳定子窗口 ID。账号资料和统计详情使用不同的 ID 隔离 ImGui
+/// 内部状态。
+/// 子类没有独立滚动偏好；父设置页决定可见范围，卡片仅根据正文自动计算高度。
+CreatorSettingsCard::CreatorSettingsCard(const char* id)
 {
     const auto  available = ImGui::GetContentRegionAvail().x;
     const float inset     = std::min(SETTINGS_INSET, available * 0.125F);
     const float width     = available - inset * 2.0F;
     // 停靠区域可能正缩到零宽。此时不创建退化容器，也不消耗表单动作。
     // 宽度不足时也不会修改页面，展开后仍继续之前的输入。
-    if ( width < 1.0F ) return Action::None;
+    if ( width < 1.0F ) return;
 
     // 卡片铺满设置内容区，只在两侧预留与其他设置页一致的边距。
     // 登录和注册都沿用这一起点，注册面板增高仍交给外层设置页滚动。
@@ -359,36 +435,66 @@ EditorAccountForm::Action EditorAccountForm::draw(
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, style.FrameRounding);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                         { style.ItemSpacing.x, SETTINGS_GROUP_SPACING });
-    auto action = Action::None;
-    // 卡片随当前页面内容增高，不捕获设置窗口的滚轮或建立第二条滚动条。
-    if ( ImGui::BeginChild(
-             "EditorAccountSettings",
-             { width, 0.0F },
-             ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
-             ImGuiWindowFlags_NoScrollbar |
-                 ImGuiWindowFlags_NoScrollWithMouse) ) {
-        // 一个任务槽使回包始终属于当前可见表单，等待期间统一禁用账号动作。
-        ImGui::BeginDisabled(busy);
-        // 改密页面仍沿用已登录的资料。只有重置完成才更新会话视图。
-        const bool signedIn = !profile.m_name.empty();
-        action              = signedIn && m_page == Page::Login
-                                  ? drawProfile(zh, profile, avatar)
-                                  : drawCredentials(zh, signedIn);
-        ImGui::EndDisabled();
-        if ( status ) {
-            // 状态与表单同宽；不中断热区和 Tab 键顺序，网络状态也不会变成控件。
-            // 多行错误文案由自动高度计入外层窗口的滚动范围。
-            ImGui::Spacing();
-            ImGui::TextWrapped("%s", status);
-        }
-    }
-    // 即使外部滚动裁掉卡片，也要结束 Child 并恢复皮肤样式。
-    // 样式作用域不影响相邻设置页，也不会在卡片外留下额外颜色覆盖。
+    // 即使正文被父级滚动裁剪，析构也要结束子窗口。
+    m_begun   = true;
+    m_visible = ImGui::BeginChild(
+        id,
+        { width, 0.0F },
+        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+}
+
+/// @brief 样式恢复只发生在已创建的卡片作用域内。
+/// @note 即使 BeginChild 返回假，它只跳过正文，不会撤销样式栈。
+CreatorSettingsCard::~CreatorSettingsCard()
+{
+    if ( !m_begun ) return;
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
-    // Enter 与鼠标提交共用禁用条件；在途请求一律不接收新动作。
-    return busy ? Action::None : action;
+}
+
+/// @brief 绘制设置页所需的登录表单或已验证资料。
+/// @details 通过稳定的外层 ID，避免账号设置控件与独立统计窗口中的按钮共享状态。
+/// 外层设置页保留已有滚动状态，卡片只影响右侧内容的行宽。
+/// 无账号时仍复用原有表单状态，重新排版不会清除用户已输入的字段。
+/// @param zh 当前界面是否使用简体中文。
+/// @param busy 存在尚未完成的请求或文件选择时，拒绝其他会话动作。
+/// @param profile 已验证资料视图；名称非空时默认展示资料。
+/// @param avatar 与 profile 属于同一会话的已有预览。
+/// @param calendar 与资料属于同一个已认证账户。
+/// @param status 当前请求的本地化状态；没有提示时不占用高度。
+/// @return 一个同步动作；调用者在提交后台工作前复制借用的表单字段。
+/// @warning 每帧绘制期间不访问服务端，也不准备纹理。
+EditorAccountForm::Action EditorAccountForm::draw(
+    bool zh, bool busy, EditorAccountProfileView profile,
+    EditorAccountAvatar& avatar, const EditorActivityCalendar& calendar,
+    const char* status)
+{
+    // 账号与统计正文都借用同样的内边距和皮肤颜色。
+    // 通过各自的 ID 保留当前视图身份，切换时不会复用另一个页面的输入焦点。
+    const CreatorSettingsCard card("EditorAccountSettings");
+    if ( !card.visible() ) return Action::None;
+
+    auto       action   = Action::None;
+    const bool signedIn = !profile.m_name.empty();
+    // 登录与改密仍是凭据表单，只有本机已经恢复账号会话时才出现日历和统计入口。
+    if ( signedIn && m_page == Page::Login ) {
+        action = drawProfile(zh, busy, profile, avatar, calendar);
+    } else {
+        // 凭据表单的键盘提交和按钮都服从同一请求槽。
+        ImGui::BeginDisabled(busy);
+        const auto submitted = drawCredentials(zh, signedIn);
+        ImGui::EndDisabled();
+        if ( !busy ) action = submitted;
+    }
+    // 请求失败等说明不参与表单键盘导航，既有输入和切换状态保持不变。
+    if ( status ) {
+        // 状态与表单同宽，由自动高度计入外层的滚动范围。
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", status);
+    }
+    return action;
 }
 
 /// @brief 绘制凭据或密码重置，并将有效的单次提交转换成后台意图。
