@@ -357,6 +357,7 @@ def run(service):
             ALTER TABLE challenge DROP COLUMN password_reset;
             ALTER TABLE activity_milestones DROP COLUMN total_seconds;
             DROP INDEX session_expires;
+            DROP TABLE account_username_history;
             PRAGMA user_version=1;
         """)
     service.start("重启后模板")
@@ -476,6 +477,7 @@ def run_passwords(service):
     # 独立计算整图哈希，可检测以单个分片误作整图标识的实现。
     avatar_hash = hashlib.sha256(avatar.encode("ascii")).hexdigest()
     assert uploaded == {"version": 1, "username": name, "email": address,
+                        "activityName": name,
                         "avatarBase64": avatar[:page_size], "avatarLength": len(avatar),
                         "avatarDigest": avatar_hash, "avatarPlacement": 0,
                         "avatarCircular": False}
@@ -563,6 +565,7 @@ def run_password_recovery(service):
             ALTER TABLE account DROP COLUMN avatar_circular;
             ALTER TABLE challenge DROP COLUMN password_reset;
             ALTER TABLE activity_milestones DROP COLUMN total_seconds;
+            DROP TABLE account_username_history;
             PRAGMA user_version=2;
         """)
     service.start("密码恢复夹具")
@@ -570,7 +573,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (5,)
+        assert check.execute("PRAGMA user_version").fetchone() == (6,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -793,6 +796,69 @@ def run_sliding_session_and_avatar_display(service):
     assert service.request("profile", token=second)["error"] == "unauthorized"
 
 
+def run_username_change(service):
+    """在已有账号、创作时间和两个有效令牌上验证改名及重启恢复。
+
+    回归使用测试进程维护的账号库。两个独立登录代表一直保有令牌的两台设备，
+    最后重新签发令牌验证新设备取得的固定名与旧设备一致。
+    """
+    current = "recovery_writer"
+    password = "4321"
+    first = service.request("login", username=current, password=password)["token"]
+    second = service.request("login", username=current, password=password)["token"]
+    now = int(time.time())
+    days = [now - 6 * 86400 + index * 86400 for index in range(8)]
+    # 账号来自此前的找回和离线统计用例，有实际待保留的数据和原始凭据。
+    before = service.request("activity_week", token=first, dayBoundaries=days)
+    assert before["lifetimeSeconds"] == 65
+
+    # 无令牌、非法名字以及已占用用户名都不能修改现有账户。
+    assert service.request("change_username", username="new_writer")["error"] == "unauthorized"
+    assert service.request("change_username", token=first,
+                           username=" new_writer")["error"] == "invalid_username"
+    assert service.request("change_username", token=first,
+                           username="writer_1")["error"] == "username_unavailable"
+
+    # 模拟部署前的 v5 数据库，验证增表后仍保留原账号、时间与设备令牌。
+    service.stop()
+    with sqlite3.connect(service.root / "accounts.sqlite3") as database:
+        database.executescript("DROP TABLE account_username_history; PRAGMA user_version=5;")
+    service.start("用户名迁移测试")
+    # 后续查询仍使用迁移前签发的令牌，测试不会重新注册来重建状态。
+
+    # 请求中的 ASCII 大写使用与登录一致的规范化，旧名继续标识离线批次。
+    changed = service.request("change_username", token=first, username="New_Writer")
+    assert changed == {"version": 1, "username": "new_writer", "activityName": current}
+    profile = service.request("profile", token=second)
+    assert profile["username"] == "new_writer" and profile["activityName"] == current
+    # 忽略运行耗时造成的 serverNow 变化，检查已聚合的统计内容。
+    assert dict_without_server_clock(
+        service.request("activity_week", token=second, dayBoundaries=days)
+    ) == dict_without_server_clock(before)
+
+    # 旧名既不能继续登录，也不能被另一账号抢占，避免原批次同步给新账号。
+    assert service.request("login", username=current,
+                           password=password)["error"] == "invalid_credentials"
+    assert service.request("register", username=current,
+                           email="alias-rival@example.test")["error"] == "account_unavailable"
+    other = service.request("login", username="writer_1", password="1111")["token"]
+    # 活跃账户也不能利用自己的有效令牌接管别人已经改掉的名称。
+    assert service.request("change_username", token=other,
+                           username=current)["error"] == "username_unavailable"
+
+    service.stop()
+    service.start("用户名恢复测试")
+    # 从实际磁盘重启后，用规范化规则重新登录，避免只验证进程内状态。
+    fresh = service.request("login", username="NEW_WRITER", password=password)
+    assert fresh["username"] == "new_writer" and fresh["activityName"] == current
+    # 账号可以改回自己的旧名。再改名后，固定名仍然来自第一次改名。
+    # 包含非 ASCII 名称，确认大小写规范化不会改写 Unicode。
+    for name in (current, "谱师乙"):
+        # 两次请求沿用最早的令牌，覆盖已有多条历史记录时的固定名选择。
+        updated = service.request("change_username", token=first, username=name)
+        assert updated["username"] == name and updated["activityName"] == current
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -824,6 +890,7 @@ def main():
                 run_password_change(service)
                 run_offline_creation(service)
                 run_sliding_session_and_avatar_display(service)
+                run_username_change(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()

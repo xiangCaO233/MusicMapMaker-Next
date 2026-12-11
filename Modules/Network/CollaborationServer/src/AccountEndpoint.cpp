@@ -292,6 +292,8 @@ nlohmann::json profileResponse(const AccountProfile& profile)
     auto result        = avatarPage(profile.m_avatarBase64, 0, hash);
     result["username"] = profile.m_username;
     result["email"]    = profile.m_email;
+    // 固定名仅出现在账户认证响应，公开展览页仍读取发布时的署名快照。
+    result["activityName"] = profile.m_activityName;
     // 两个小字段随资料和头像提交回执返回，后续图像续页沿用原协议。
     // 缺省外观储存在账户行，不由客户端推断服务端是否曾设置过。
     result["avatarPlacement"] = profile.m_avatarDisplay.m_placement;
@@ -302,13 +304,17 @@ nlohmann::json profileResponse(const AccountProfile& profile)
 /// @brief 新设备会话响应。用户名与资料使用同一个持久化规范值。
 /// @param token 本次设备凭据，只在认证成功的响应输出。
 /// @param username 存储层确认的姓名，不能借用未经验证的输入。
+/// @param activityName 本机离线统计所属的固定名称，不作为登录名使用。
 /// @note 登录回复保持小型；头像由独立请求按需读取。
 nlohmann::json sessionResponse(std::string_view token,
-                               std::string_view username)
+                               std::string_view username,
+                               std::string_view activityName)
 {
+    if ( activityName.empty() ) return error("storage_error");
     return { { "token", token },
              { "expiresInSeconds", SESSION_IDLE_SECONDS },
-             { "username", username } };
+             { "username", username },
+             { "activityName", activityName } };
 }
 
 /// @brief 构建验证后的周汇总。若并列，展示周内第一个达到最大值的有效日。
@@ -581,7 +587,7 @@ private:
         // 客户端只能预填用户名，仍需走正常密码登录。
         if ( resetPassword )
             return { { "passwordReset", true }, { "username", username } };
-        return sessionResponse(token, username);
+        return sessionResponse(token, username, m_store.activityName(username));
     }
 
     /// @brief 限制登录尝试；全局额度限制后台派生负荷，名字额度限制连续猜测。
@@ -632,8 +638,28 @@ private:
         const auto  result = m_store.loginWithPassword(
             username, password, tokenDigest, now, canonical);
         // 规范用户名在会话持久化完成后才对客户端可见。
-        return result.empty() ? sessionResponse(token, canonical)
-                              : error(result);
+        return result.empty()
+                   ? sessionResponse(
+                         token, canonical, m_store.activityName(canonical))
+                   : error(result);
+    }
+
+    /// @brief 只修改已认证账号的登录名，使用与注册相同的规范化和长度约束。
+    /// @param input 仅接受新用户名；客户端提交的身份字段不参与账号选择。
+    /// @param user 由当前设备会话认证得到的账号编号。
+    /// @return 成功后返回规范名及本机统计的固定名称，继续使用当前令牌。
+    nlohmann::json changeUsername(const nlohmann::json& input,
+                                  std::int64_t          user)
+    {
+        const auto username = asciiLower(field(input, "username"));
+        if ( !validUsername(username) ) return error("invalid_username");
+        // 身份只由会话提供，客户端的请求仅包含想使用的新名称。
+        const auto result = m_store.changeUsername(user, username);
+        if ( !result.empty() ) return error(result);
+        // 事务提交后才回传名称，失败的名称不会覆盖客户端当前署名。
+        const auto activityName = m_store.activityName(username);
+        if ( activityName.empty() ) return error("storage_error");
+        return { { "username", username }, { "activityName", activityName } };
     }
 
     /// @brief 为已认证会话验证旧密码，成功时仅确认更新，不签发新会话。
@@ -986,6 +1012,7 @@ private:
         // 旧密码只允许修改当前已登录账号，邮件找回保留独立入口。
         if ( action == "change_password" )
             return changePassword(input, *user, now);
+        if ( action == "change_username" ) return changeUsername(input, *user);
         // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
         if ( action == "set_avatar" )
             return setAvatar(input, frame, *user, tokenDigest, now);
