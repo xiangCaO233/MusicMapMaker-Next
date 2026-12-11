@@ -798,33 +798,6 @@ std::string ActivityStore::accountName(std::int64_t user) const
     return std::string(row.string(0));
 }
 
-/// @brief 在同一查询快照内取得当前名和历史名，仅用于已验证的展览请求。
-/// @param user 已完成会话认证的账户编号，访客不存在对应记录。
-/// @return 规范名放在首位，调用者可直接用它作为新发布内容的署名。
-std::vector<std::string> ActivityStore::accountNames(std::int64_t user) const
-{
-    // 未登录的展览请求直接使用公开视图，无需读取账号库。
-    if ( user <= 0 ) return {};
-    // 编号可能由人工删除后复用。旧名称还必须属于同一个已验证邮箱。
-    // 当前账号没有历史行时，首条查询仍提供写入新发布内容所需的名称。
-    // SQL 的排序把当前名放在首位，并保持多个曾用名的持久插入顺序。
-    Statement row(
-        m_db.get(),
-        "SELECT username,0 FROM account WHERE id=? UNION ALL "
-        "SELECT h.username,h.id FROM account_username_history h "
-        "JOIN account a ON a.id=h.account_id AND a.email=h.owner_email "
-        "WHERE h.account_id=? ORDER BY 2");
-    if ( !row.bind(user, user) ) return {};
-    std::vector<std::string> names;
-    int                      status = SQLITE_OK;
-    while ( (status = row.step()) == SQLITE_ROW )
-        names.emplace_back(row.string(0));
-    // 读取中途失败不能把部分结果当作完整的已认证身份。
-    // 空结果无法通过展览作者权限校验，公开列表仍可按访客格式返回。
-    if ( status != SQLITE_DONE ) return {};
-    return names;
-}
-
 /// @brief 返回首次改名前的规范名，用于兼容以旧用户名分区的离线数据。
 /// @param username 服务端刚确认的当前名，调用方只能在认证成功后使用。
 /// @return 查询不到账号时为空；从未改名时返回当前名字。
@@ -832,6 +805,7 @@ std::string ActivityStore::activityName(std::string_view username) const
 {
     // 按记录顺序取第一次改名前的名称，之后改回曾用名也不会改变此值。
     // 已有出站记录使用原名称做本机分区；这里保留其原始大小写和字节形式。
+    // 当前名回退值只适用于没有符合归属条件的历史行的账户。
     // 该名称只从成功认证的协议路径返回，登录仍只核对当前用户名。
     Statement row(m_db.get(),
                   "SELECT coalesce((SELECT h.username "
@@ -871,7 +845,8 @@ std::string_view ActivityStore::changeUsername(std::int64_t     user,
                 username) )
         return "storage_error";
     if ( sqlite3_changes(db) != 1 ) return "username_unavailable";
-    // 更新失败或历史写入失败都回滚，本机和展览始终能用旧名找回原有归属。
+    // 更新失败或历史写入失败都回滚，旧名继续标识此前累积的离线统计。
+    // 记录的邮箱也参与归属校验，因为账号编号可能被人工删除后复用。
     // 改回历史名之后再离开它不会新增记录，从而保留首次使用的顺序。
     if ( !write(db,
                 "INSERT INTO "
@@ -883,6 +858,7 @@ std::string_view ActivityStore::changeUsername(std::int64_t     user,
         return "storage_error";
     // 已投递的找回码仍绑定同一邮箱和账号，只更新核对时使用的规范名称。
     // 注册挑战保持原名，兑换时仍会检查当前名和历史名的占用。
+    // 挑战内容随改名事务一起提交，任何失败都保留改名前可用的找回码。
     if ( !write(
              db,
              "UPDATE challenge SET username=? WHERE password_reset=1 "

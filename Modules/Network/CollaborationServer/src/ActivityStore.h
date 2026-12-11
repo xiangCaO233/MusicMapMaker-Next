@@ -9,7 +9,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 struct sqlite3;
 
@@ -100,9 +99,6 @@ public:
         std::string& canonical);
     /// @brief 读取已认证账户的规范名称，供密码重试限流使用。
     [[nodiscard]] std::string accountName(std::int64_t user) const;
-    /// @brief 返回当前用户名及可用于核验历史展览归属的旧名，当前名排在首位。
-    [[nodiscard]] std::vector<std::string> accountNames(
-        std::int64_t user) const;
     /// @brief 按已经认证的当前名读取本机创作时间所属的固定名称。
     [[nodiscard]] std::string activityName(std::string_view username) const;
     /// @brief 保留当前名的历史归属，并在同一事务中启用新用户名。
