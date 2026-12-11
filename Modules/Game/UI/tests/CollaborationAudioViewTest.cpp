@@ -3,6 +3,7 @@
 #include "canvas/Basic2DCanvas.h"
 #include "canvas/CanvasSnapshotPrepare.h"
 #include "common/render/RenderSnapshotBuffer.h"
+#include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -15,7 +16,10 @@
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
 #include "ui/workspace/IWorkspacePresentation.h"
+#include <filesystem>
 #include <future>
+#include <ice/manage/AudioPool.hpp>
+#include <ice/thread/ThreadPool.hpp>
 
 #include <memory>
 #include <string>
@@ -25,22 +29,52 @@ namespace MMM::UI
 {
 /// @brief 直接驱动生产状态机，确定性覆盖结果晚于时间线切换的交付。
 struct AudioSpectrumViewTestAccess {
-    /// @brief 同长度换轨、往返换轨和退出工程时都不能显示旧像素。
-    static bool checkSourceChanges()
+    /// @brief 同一解码结果应复用，重新解码、往返换轨和退出工程须撤回旧结果。
+    /// @param samplePath 用于建立真实音轨身份的短音效，不打开音频设备。
+    /// @return 纹理与后台计算均按音轨身份交接时返回 true。
+    /// @details 解码对象只用于来源比较，频谱交付由测试自行控制，
+    /// 因此不依赖 FFT 的运行时长或设备时钟。
+    static bool checkSourceChanges(const std::filesystem::path& samplePath)
     {
+        // 保证音频对象先于解码线程池析构，避免尚未处理的准备任务失去工作者。
+        ice::ThreadPool pool(2);
+        ice::AudioPool  audio;
+        const auto      path  = Config::pathToUtf8(samplePath);
+        const auto      first = audio.get_or_load(pool, path).lock();
+        // 同路径重新解码也必须重算。保留首个对象，避免地址复用误导检测。
+        audio.invalidate(path);
+        const auto second = audio.get_or_load(pool, path).lock();
+        if ( !first || !second || first == second ) {
+            XERROR("Unable to prepare distinct spectrum analysis tracks");
+            return false;
+        }
+
         AudioSpectrumView view("SpectrumSourceTest");
         // 已可见的旧图和未完成的旧计算同时存在，换轨时必须分别撤销。
         // 无纹理的占位绘制项足以检测状态清理，不依赖图形后端。
-        view.retarget(11, true);
-        view.m_spectrumReady      = true;
-        view.m_texturesNeedReload = true;
+        view.retarget(11, first);
+        view.m_recalculateRequested = false;
+        view.m_spectrumReady        = true;
+        view.m_texturesNeedReload   = true;
         view.m_spectrumDrawCmds.emplace_back();
         std::promise<bool> oldResult;
         view.m_calcFuture = oldResult.get_future();
 
-        // 模拟 A→B→A：最后一次仍是 A 的文件，但音频调度世代已经改变。
-        view.retarget(12, true);
-        view.retarget(13, true);
+        // 同一解码轨只更新调度和坐标，保留已显示的纹理与活动计算。
+        // 模拟调度重装已经发布新代次，音轨仍由现有 PCM 缓存提供。
+        view.retarget(12, first);
+        if ( view.m_sourceGeneration != 12 || !view.m_spectrumReady ||
+             !view.m_texturesNeedReload || view.m_spectrumDrawCmds.empty() ||
+             view.m_recalculateRequested ||
+             view.m_calcStopSource.stop_requested() ) {
+            XERROR("Timeline reinstall discarded the existing spectrum");
+            return false;
+        }
+
+        // 模拟 A→B→A：音轨实例真正变化后，即使切回 A 也不能提交旧任务。
+        // 交付资格按请求撤回，不能只比较交付时刻的当前音轨。
+        view.retarget(13, second);
+        view.retarget(14, first);
         // 换轨时立即校验旧渲染状态撤销，后台任务仍可留到下一轮回收。
         const bool hidden =
             !view.m_spectrumReady && !view.m_texturesNeedReload &&
@@ -71,7 +105,7 @@ struct AudioSpectrumViewTestAccess {
             return false;
 
         // 退出工程也要撤销已经就绪但尚未上传的分块。
-        view.retarget(0, false);
+        view.retarget(0, {});
         return !view.m_texturesNeedReload && view.m_pendingChunksL.empty() &&
                !view.m_spectrumReady;
     }
@@ -355,9 +389,15 @@ bool checkControllerWindowRouting(MMM::UI::UIManager& manager)
 }  // namespace
 
 /// @brief 使用隔离的真实 ImGui 上下文运行访客音轨浏览回归。
+/// @param argc 参数数，测试还需提供内置短音效路径。
+/// @param argv 测试运行器传入的资源参数。
 /// @return 所有检查通过为零。
-int main()
+int main(int argc, char** argv)
 {
+    if ( argc < 2 ) {
+        XERROR("Usage: CollaborationAudioViewTest <sample_path>");
+        return 1;
+    }
     // 配置根由 CTest 框架隔离，测试不读取用户保存的窗口位置。
     // 测试直接驱动 NewFrame 与 Render，不创建绑定用户桌面的系统窗口。
     ImGui::CreateContext();
@@ -380,10 +420,10 @@ int main()
         // 成为下一次初始化目标。 全部窗口先于 ImGui
         // 上下文析构，维持生产代码的资源释放顺序。
         MMM::UI::UIManager manager;
-        passed = checkGuestAudio(manager) &&
-                 checkHiddenCanvasPlayback(manager) &&
-                 checkControllerWindowRouting(manager) &&
-                 MMM::UI::AudioSpectrumViewTestAccess::checkSourceChanges();
+        passed =
+            checkGuestAudio(manager) && checkHiddenCanvasPlayback(manager) &&
+            checkControllerWindowRouting(manager) &&
+            MMM::UI::AudioSpectrumViewTestAccess::checkSourceChanges(argv[1]);
     }
     // 所有拥有 UI 窗口的对象已销毁，随后释放全局上下文。
     ImGui::DestroyContext();

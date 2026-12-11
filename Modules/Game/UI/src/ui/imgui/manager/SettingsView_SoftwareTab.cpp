@@ -453,9 +453,10 @@ bool SettingsView::applySkinSelection(const std::string& skinDirectoryName,
         return false;
     }
 
-    // SkinManager 负责解析 skin.lua 并建立新的运行态 SkinData。
+    // 逻辑会话会在更新中借用皮肤数据；锁只用于发布已完整解析的配置。
     if ( !Config::SkinManager::instance().loadSkin(
-             Config::pathToUtf8(skinLuaPath)) ) {
+             Config::pathToUtf8(skinLuaPath),
+             Logic::EditorEngine::instance().getSessionMutex()) ) {
         if ( auto ctx = Graphic::VKContext::get() ) {
             // 加载失败保持原皮肤，不执行后续资源清理。
             ctx->get().showCenterNotification("皮肤加载失败");
@@ -502,13 +503,14 @@ bool SettingsView::applySkinSelection(const std::string& skinDirectoryName,
         // 主题立即应用，字体图集通过重建请求在安全帧边界更新。
         ctx->get().applyTheme();
         ctx->get().requestFontRebuild();
-        // 成功通知使用稳定目录名，避免暴露冗长绝对路径。
-        ctx->get().showCenterNotification("皮肤已切换: " + skinDirectoryName);
     }
 
     if ( m_sourceManager ) {
-        // 其余纹理、图标和脚本资源由 UIManager 统一安排重载。
-        m_sourceManager->requestSkinResourceReload();
+        // 图形资源准备完毕后由 UIManager 显示切换成功通知。
+        m_sourceManager->requestSkinResourceReload(skinDirectoryName);
+    } else if ( auto ctx = Graphic::VKContext::get() ) {
+        // 没有视图级资源需要等待时，由当前上下文直接反馈。
+        ctx->get().showCenterNotification("皮肤已切换: " + skinDirectoryName);
     }
     // true 表示调用方应把设置页标记为已修改并保存选择。
     return true;

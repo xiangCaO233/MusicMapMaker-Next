@@ -218,9 +218,9 @@ public:
     void openSettingsWindow(MMM::Event::SettingsTab tab);
 
     /// @brief 请求下一次资源准备阶段重载皮肤相关图形资源。
-    /// @warning 低频资源重载路径：皮肤热切换后调用，只置脏位；实际 Vulkan
-    /// 资源释放和重建在 onPrepareResources 中执行。
-    void requestSkinResourceReload();
+    /// @param skinDirectoryName 已加载皮肤的目录名，重载完成后用于通知。
+    /// @warning 低频路径只保存请求，Vulkan 重建在 onPrepareResources 中执行。
+    void requestSkinResourceReload(const std::string& skinDirectoryName);
 
     /// @brief 打开音轨控制器并默认停靠到谱面画布标签组。
     /// @param trackId 音轨标识符。
@@ -383,7 +383,7 @@ private:
     /// @brief 上次应用的专业模式，首次普通编辑帧也必须清除恢复前的旧选择。
     bool m_lastProfessionalEditingMode{ true };
 
-    /// @brief 是否已请求重载皮肤相关图形资源。
-    bool m_skinResourceReloadRequested{ false };
+    /// @brief 等待图形重载的皮肤目录名，空值表示没有待处理请求。
+    std::string m_pendingSkinDirectory;
 };
 }  // namespace MMM::UI

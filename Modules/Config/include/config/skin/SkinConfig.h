@@ -5,7 +5,7 @@
 #include "translation/Translation.h"
 #include <cstdint>
 #include <filesystem>
-#include <sol/forward.hpp>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,13 +36,21 @@ public:
     /// @return 皮肤及默认翻译均载入成功时返回 true。
     bool loadSkin(const std::string& luaFilePath);
 
+    /// @brief 热切换时用逻辑会话的现有互斥锁发布完整皮肤。
+    /// @param readers 保护逻辑更新借用皮肤数据的互斥锁。
+    /// @warning Lua、磁盘读取和旧配置释放均在锁外执行。
+    bool loadSkin(const std::string&    luaFilePath,
+                  std::recursive_mutex& readers);
+
     /// @brief 使用指定默认翻译资源目录载入皮肤。
     /// @param luaFilePath 皮肤入口 Lua 文件路径。
     /// @param translationsRoot 默认翻译文件所在目录。
     /// @return 皮肤及默认翻译均载入成功时返回 true。
-    /// @warning 该重载用于测试和受控资源环境，常规调用应使用单参数入口。
+    /// @param readers 热切换时保护活跃逻辑读者；启动期和单线程测试可以为空。
+    /// @warning 同时存在逻辑读者时必须提供它们持有的互斥锁。
     bool loadSkin(const std::string&           luaFilePath,
-                  const std::filesystem::path& translationsRoot);
+                  const std::filesystem::path& translationsRoot,
+                  std::recursive_mutex*        readers = nullptr);
 
     ///@brief 直接获取皮肤数据
     const SkinData& getData() const { return m_data; }
@@ -149,39 +157,6 @@ private:
 
     ///@brief 翻译器
     Translation::Translator m_translator;
-
-    void parseAssetsRecursive(const sol::table&  currentTable,
-                              const std::string& prefix);
-
-    /// @brief 递归解析音频配置表。
-    /// @param currentTable 当前处理的 Lua 表。
-    /// @param prefix 键前缀。
-    void parseAudiosRecursive(const sol::table&  currentTable,
-                              const std::string& prefix);
-
-    /**
-     * @brief 递归解析颜色配置表
-     * @param currentTable 当前处理的 Lua 表
-     * @param prefix 键前缀（用于处理嵌套，如 "preview"）
-     */
-    void parseColorsRecursive(const sol::table&  currentTable,
-                              const std::string& prefix);
-
-    /**
-     * @brief 递归解析布局配置表
-     * @param currentTable 当前处理的 Lua 表
-     * @param prefix 键前缀（用于处理嵌套，如 "side_bar"）
-     */
-    void parseLayoutRecursive(const sol::table&  currentTable,
-                              const std::string& prefix);
-
-    /**
-     * @brief 递归解析数值配置表
-     * @param currentTable 当前处理的 Lua 表
-     * @param prefix 键前缀
-     */
-    void parseValuesRecursive(const sol::table&  currentTable,
-                              const std::string& prefix);
 
     SkinManager() = default;
 };

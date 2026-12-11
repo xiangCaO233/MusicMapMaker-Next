@@ -647,8 +647,10 @@ mmm_add_test_executable(UI CollaborationAudioViewTest
                         tests/CollaborationAudioViewTest.cpp)
 # 隐藏主画布的播放跟随回归驱动真实 Canvas；显式链接其实现而非只检查时间 helper。
 target_link_libraries(CollaborationAudioViewTest PRIVATE UI Canvas 3rd_imgui)
-mmm_register_test_case(NAME CollaborationAudioViewTest COMMAND
-                       CollaborationAudioViewTest)
+# 复用内置短音效验证同轨调度复用与同路径重解码后的频谱失效。
+mmm_register_test_case(
+  NAME CollaborationAudioViewTest COMMAND CollaborationAudioViewTest
+  "${CMAKE_SOURCE_DIR}/assets/skins/mmm-default/resources/audio/note.wav")
 
 # 波形回归复用正式分析入口，通过可控后台队列使关闭、切轨和参数代次变更发生在确定的阶段。 内存解码器提供可区分的长曲包络，避免测试依赖桌面、音频设备或额外的
 # LFS 资源。 通过私有源目录访问任务交付状态，正式 UI 头文件与组件使用方不需要感知测试细节。
