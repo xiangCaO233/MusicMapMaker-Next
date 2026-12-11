@@ -39,6 +39,8 @@ constexpr std::size_t MAX_FRAMES = 64;
 constexpr std::string_view HEX = "0123456789abcdef";
 /// @brief 普通账户消息仍按旧限制处理，大帧仅用于头像上传。
 constexpr std::size_t MAX_ACCOUNT_CONTROL_BYTES = 4096;
+/// @brief 留出 TLS 单记录内协议字段、会话令牌和应答元数据所需的空间。
+constexpr std::size_t MAX_CLOUD_SETTINGS_BYTES = 11 * 1024;
 /// @brief 单张 PNG 解码后的最大字节数，约束基础设施和 SQLite 占用。
 constexpr std::size_t MAX_AVATAR_PNG_BYTES = 120U * 1024U;
 /// @brief 头像宽高的共同上限，以像素计。
@@ -856,6 +858,51 @@ private:
                               : error(result);
     }
 
+    /// @brief 读取私有设置或用于二次确认的版本和时间。
+    nlohmann::json cloudSettings(const nlohmann::json& input, std::int64_t user,
+                                 bool download)
+    {
+        const auto snapshot = m_store.cloudSettings(user, download);
+        if ( !snapshot ) return error(snapshot.error());
+        auto result = nlohmann::json{ { "revision", snapshot->m_revision },
+                                      { "updatedAt", snapshot->m_updatedAt } };
+        if ( !download ) return result;
+        if ( snapshot->m_revision == 0 ) return error("settings_missing");
+
+        // 两次确认间如有其他设备修改，重新比较时间，避免应用用户未确认的版本。
+        const auto expected = input.find("revision");
+        if ( expected == input.end() ||
+             nonnegative(*expected) != snapshot->m_revision )
+            return error("settings_changed");
+        auto settings =
+            nlohmann::json::parse(snapshot->m_content, nullptr, false);
+        if ( !settings.is_object() ) return error("storage_error");
+        result["settings"] = std::move(settings);
+        return result;
+    }
+
+    /// @brief 检查上传内容大小和并发版本，返回已经提交到数据库的时间。
+    nlohmann::json saveCloudSettings(const nlohmann::json& input,
+                                     std::int64_t user, std::int64_t now)
+    {
+        const auto revision = input.find("revision");
+        const auto settings = input.find("settings");
+        if ( revision == input.end() || nonnegative(*revision) < 0 ||
+             settings == input.end() || !settings->is_object() ||
+             settings->empty() )
+            return error("invalid_settings");
+        // 数据使用 JSON
+        // 对象传输，存储为独立文本，避免服务按自身版本解释客户端偏好。
+        const auto content = settings->dump();
+        if ( content.size() > MAX_CLOUD_SETTINGS_BYTES )
+            return error("request_too_large");
+        const auto snapshot = m_store.saveCloudSettings(
+            user, nonnegative(*revision), content, now);
+        if ( !snapshot ) return error(snapshot.error());
+        return { { "revision", snapshot->m_revision },
+                 { "updatedAt", snapshot->m_updatedAt } };
+    }
+
     /// @brief 校验并替换完整头像；省略图片字段不能代替显式空串。
     /// @param avatar 已收齐的原始 Base64 文本，可来自单帧或多帧。
     /// @return 保持读取与写入成功后的资料协议一致，带头像第一页。
@@ -1090,9 +1137,9 @@ private:
                 .count();
         // 注册、登录和邮件挑战兑换不要求已有会话；密码重置不会产生新会话。
         const auto action = field(input, "type");
-        // 物理帧上限扩大只为上传头像，认证和统计仍沿用小消息限制。
+        // 大消息只用于头像和显式设置上传，认证和统计仍沿用小消息限制。
         if ( frame.m_body.size() > MAX_ACCOUNT_CONTROL_BYTES &&
-             action != "set_avatar" )
+             action != "set_avatar" && action != "creator_settings_put" )
             return error("request_too_large");
         // 公开资料仍经过版本和请求大小校验，但可在登录前查看。
         if ( action == "public_creator" ) return publicCreator(input);
@@ -1135,6 +1182,12 @@ private:
             return updateFriend(input, *user, false);
         if ( action == "creator_respond_friend" )
             return updateFriend(input, *user, true);
+        if ( action == "creator_settings_meta" ||
+             action == "creator_settings_get" )
+            return cloudSettings(
+                input, *user, action == "creator_settings_get");
+        if ( action == "creator_settings_put" )
+            return saveCloudSettings(input, *user, now);
         // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
         if ( action == "set_avatar" )
             return setAvatar(input, frame, *user, tokenDigest, now);

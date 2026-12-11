@@ -90,6 +90,13 @@ struct CreatorContact {
     bool                m_online;     ///< @brief 仅向已确认的好友提供。
 };
 
+/// @brief 私有设置快照，版本号用于确认时的并发保护，时间用于界面比对。
+struct CloudCreatorSettings {
+    std::int64_t m_revision  = 0;  ///< @brief 零表示尚未创建云端副本。
+    std::int64_t m_updatedAt = 0;  ///< @brief 服务器实际写入时的 UTC 秒。
+    std::string  m_content;        ///< @brief 独立设置文档，仅认证本人能读取。
+};
+
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
 enum class AccountChallengePurpose {
     LegacyLogin,    ///< @brief 邮箱登录与旧账户首次设密。
@@ -170,6 +177,14 @@ public:
     [[nodiscard]] std::string_view respondFriend(std::int64_t     user,
                                                  std::string_view creatorId,
                                                  bool             accept);
+    /// @brief 读取本人云端设置的当前版本，查看确认页时可仅取时间和版本号。
+    [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
+    cloudSettings(std::int64_t user, bool includeContent) const;
+    /// @brief
+    /// 仅在版本与用户确认时一致的情况下替换设置，防止覆盖其他设备的写入。
+    [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
+    saveCloudSettings(std::int64_t user, std::int64_t expectedRevision,
+                      std::string_view settings, std::int64_t now);
     /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
     /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
     /// @param username 发布时的规范署名，使用逐字节匹配。

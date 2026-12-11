@@ -214,6 +214,18 @@ CREATE INDEX session_by_account ON session(account_id);
 PRAGMA user_version=9;
 )sql";
 
+/// @brief 设置属于稳定账号，删除账户时一并撤下该私有文档。
+/// @details 修订号单独保存。即使同一秒发生两次同步，旧确认也不能覆盖新版。
+constexpr auto MIGRATE_CLOUD_CREATOR_SETTINGS = R"sql(
+CREATE TABLE creator_cloud_settings (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    updated_at INTEGER NOT NULL,
+    content TEXT NOT NULL
+);
+PRAGMA user_version=10;
+)sql";
+
 /// @brief 已发布署名的归属校验，同时供头像和公开链接读取。
 /// @details 旧名须仍属于同一个已验证邮箱；只复用内部编号不会关联到新账号。
 constexpr char PUBLISHED_CREATOR_MATCH[] = R"sql(
@@ -540,7 +552,8 @@ bool migrateSchema(sqlite3* db, int version)
     // 当前公开身份在原账户行上就地补齐，不需要再次重建曾用名和账户表。
     if ( version <= 7 && !execute(db, MIGRATE_PUBLIC_CREATOR_IDS) )
         return false;
-    if ( !execute(db, MIGRATE_CREATOR_CONTACTS) ) return false;
+    if ( version <= 8 && !execute(db, MIGRATE_CREATOR_CONTACTS) ) return false;
+    if ( !execute(db, MIGRATE_CLOUD_CREATOR_SETTINGS) ) return false;
     {
         // 有结果行意味着重建后存在失去所属账号的记录，提交前完整回滚。
         // 同时复核没有参与重建的设备会话和活动表仍引用到原账号编号。
@@ -598,8 +611,8 @@ bool ActivityStore::open(const char* path)
         if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
         version = static_cast<int>(schema.number(0));
     }
-    if ( version == 9 ) return true;
-    if ( version < 0 || version > 9 ) return false;
+    if ( version == 10 ) return true;
+    if ( version < 0 || version > 10 ) return false;
     // DROP 旧账号表期间保留所有被引用的编号，避免 SQLite 执行级联删除。
     // 外键开关须在事务外设置，迁移返回后事务已经提交或回滚。
     // 只有迁移完成且恢复正常外键约束后，服务才对外接受账户操作。
@@ -1299,6 +1312,55 @@ std::string_view ActivityStore::respondFriend(std::int64_t     user,
     auto*       db  = m_db.get();
     if ( !write(db, sql, creatorId, user) ) return "storage_error";
     return sqlite3_changes(db) == 1 ? "" : "not_found";
+}
+
+/// @brief 通过认证账户的主键读取设置。版本和正文来自同一次快照。
+/// @param includeContent 为假时不读取正文，便于在确认操作前比较时间。
+std::expected<CloudCreatorSettings, std::string_view>
+ActivityStore::cloudSettings(std::int64_t user, bool includeContent) const
+{
+    Statement row(m_db.get(),
+                  includeContent ? "SELECT revision,updated_at,content FROM "
+                                   "creator_cloud_settings WHERE account_id=?"
+                                 : "SELECT revision,updated_at,'' FROM "
+                                   "creator_cloud_settings WHERE account_id=?");
+    if ( !row.bind(user) ) return std::unexpected("storage_error");
+    const auto status = row.step();
+    // 空文档和读取出错必须分开，只有前者可以作为首次上传的预期版本。
+    if ( status == SQLITE_DONE ) return CloudCreatorSettings{};
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    return CloudCreatorSettings{ row.number(0),
+                                 row.number(1),
+                                 std::string(row.string(2)) };
+}
+
+/// @brief 使用乐观版本检查更新一份设置，SQL 成功与否决定客户端是否显示已同步。
+/// @param expectedRevision 最后一次发给客户端确认的版本。零只允许初次创建。
+/// @param settings 协议层校验过的有界 JSON 对象。
+std::expected<CloudCreatorSettings, std::string_view>
+ActivityStore::saveCloudSettings(std::int64_t     user,
+                                 std::int64_t     expectedRevision,
+                                 std::string_view settings, std::int64_t now)
+{
+    // 检查及更新在同一条 SQLite 语句内，避免两台设备都通过相同版本的检查。
+    Statement row(m_db.get(), R"sql(
+        INSERT INTO creator_cloud_settings(account_id,revision,updated_at,content)
+        SELECT ?1,1,?2,?3 WHERE ?4=0 OR EXISTS(
+            SELECT 1 FROM creator_cloud_settings WHERE account_id=?1 AND revision=?4)
+        ON CONFLICT(account_id) DO UPDATE SET
+            revision=revision+1,updated_at=excluded.updated_at,content=excluded.content
+        WHERE revision=?4
+        RETURNING revision,updated_at
+    )sql");
+    if ( !row.bind(user, now, settings, expectedRevision) )
+        return std::unexpected("storage_error");
+    const auto status = row.step();
+    if ( status == SQLITE_DONE ) return std::unexpected("settings_changed");
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    const CloudCreatorSettings result{ row.number(0), row.number(1), {} };
+    // RETURNING 第一行只代表语句已执行，提前离开还没确认最终提交是否成功。
+    if ( row.step() != SQLITE_DONE ) return std::unexpected("storage_error");
+    return result;
 }
 
 /// @brief 通过已校验公开状态的展览用户查询头像正文。
