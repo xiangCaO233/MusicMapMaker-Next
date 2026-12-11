@@ -2222,6 +2222,8 @@ public:
     /// @details 单一业务任务存在期间保留可阅读内容，并禁用触发重入的操作。
     /// 目录、发帖与详情切换时只修改页面枚举，整窗保持同一停靠身份。
     /// 结果状态始终位于正文滚动之外，便于用户了解较慢的资产网络传输。
+    /// 目录正文在滚动区内部保留四周留白，发布页和详情沿用各自布局。
+    /// 发布动作固定在滚动区外，长列表的滚动条不会改变按钮的点击区域。
     /// @warning 窗口可见时每帧调用，不同步等待后台工作。
     void draw(bool zh)
     {
@@ -2284,7 +2286,20 @@ public:
             32.0F * Config::AppConfig::instance().getWindowContentScale();
         const float footerHeight =
             feed ? buttonHeight + ImGui::GetStyle().ItemSpacing.y : 0.0F;
-        if ( ImGui::BeginChild("GalleryBody", { 0.0F, -footerHeight }) ) {
+        // 目录和发布按钮共用随字号缩放的外边距，列表顶部也与停靠标签留出距离。
+        const float feedInset = ImGui::GetFontSize() * 0.8F;
+        // 无边框子窗默认不采纳 WindowPadding，需要为目录显式开启。
+        if ( feed )
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                                ImVec2{ feedInset, feedInset });
+        const bool bodyVisible =
+            ImGui::BeginChild("GalleryBody",
+                              { 0.0F, -footerHeight },
+                              feed ? ImGuiChildFlags_AlwaysUseWindowPadding
+                                   : ImGuiChildFlags_None);
+        // BeginChild 已记录内边距，此处恢复样式，避免目录样式延伸到页脚。
+        if ( feed ) ImGui::PopStyleVar();
+        if ( bodyVisible ) {
             // 目录分页、帖子打开等显式边沿请求置顶，正常滚动不能被刷新覆盖。
             if ( m_top ) {
                 ImGui::SetScrollY(0);
@@ -2302,9 +2317,13 @@ public:
         ImGui::EndChild();
         if ( feed && m_page == GalleryPage::Feed ) {
             // 访客也可点击加号，以查看登录提示。后台刷新不占用发布操作。
+            // Indent 只让出左侧空间，按钮宽度还需扣除右侧相同的留白。
+            ImGui::Indent(feedInset);
             ImGui::BeginDisabled(busy);
             if ( fullWidthAddButton(
-                     { ImGui::GetContentRegionAvail().x, buttonHeight }) ) {
+                     { std::max(1.0F,
+                                ImGui::GetContentRegionAvail().x - feedInset),
+                       buttonHeight }) ) {
                 if ( m_signedIn ) {
                     m_page = GalleryPage::Publish;
                     m_error.clear();
@@ -2315,30 +2334,56 @@ public:
             }
             ImGui::EndDisabled();
             ImGui::SetItemTooltip("%s", label(zh, "发布", "Publish"));
+            ImGui::Unindent(feedInset);
         }
     }
 
     /// @brief 目录采用可读的主题行，封面独立位于每一行的左侧。
     /// @param zh 是否使用简体中文列标题和交互文案。
     /// @details 宽停靠窗口同时显示统计和最近活动，窄窗口把两项并入主题行。
+    /// 列间距、行内留白和封面位置使用渲染字号，与全局界面缩放一致。
+    /// 行高由缩略图和实际换行后的文字决定，两侧单元格共用这一尺寸。
+    /// 目录外边距由滚动子窗统一控制，表格样式只负责各列自身的边距。
     /// 分页由服务返回的键驱动，不在客户端扫描所有帖子计算排序。
     /// 列表应始终可浏览，封面失败时不隐藏相应帖子或图表操作。
     /// @warning 每帧只遍历有限服务分页，目录行不解码图像。
     void drawFeed(bool zh)
     {
         if ( m_feed.empty() ) {
+            // 载入和错误由上层呈现。空目录仍沿用相同的外边距。
             if ( m_feedLoaded && !m_job.valid() && m_error.empty() )
                 ImGui::TextDisabled(
                     "%s", label(zh, "还没有展览谱面", "No charts yet"));
             return;
         }
-        const float thumb = ImGui::GetFrameHeight() * 2.5F;
-        const bool  wide  = ImGui::GetContentRegionAvail().x > thumb * 7.0F;
-        // 宽停靠模式在主题右侧独立列出统计；窄画布优先保留标题可读区域。
+        const float font  = ImGui::GetFontSize();
+        const float width = std::max(0.0F, ImGui::GetContentRegionAvail().x);
+        // 抽屉较窄时约束缩略图占比，优先为主题和需要折行的操作按钮留出空间。
+        const float  thumb        = std::min(font * 3.75F, width * 0.22F);
+        const auto*  countsHeader = label(zh, "批注 / 回复", "Notes / replies");
+        const auto*  activityHeader = label(zh, "最近活动", "Activity");
+        const ImVec2 cellPadding{ font * 0.56F, font * 0.58F };
+        const ImVec2 itemSpacing{ ImGui::GetStyle().ItemSpacing.x,
+                                  font * 0.28F };
+        // 日期格式固定，计数也提前预留常用位数。翻页时右侧列不用重新定位。
+        const float countsWidth =
+            std::max(ImGui::CalcTextSize(countsHeader).x,
+                     ImGui::CalcTextSize("0000 / 0000").x);
+        const float activityWidth =
+            std::max(ImGui::CalcTextSize(activityHeader).x,
+                     ImGui::CalcTextSize("0000-00-00 00:00").x);
+        // 先给主题留出两枚短按钮的一行空间，再决定是否有足够宽度放独立统计列。
+        // 宽表两侧也计入 CellPadding，防止刚跨过阈值时仍然挤掉按钮的留白。
+        const bool wide = width >= thumb + countsWidth + activityWidth +
+                                       font * 13.0F + cellPadding.x * 8.0F;
+        // 样式只包围表格，分页入口与固定页脚沿用其他管理面板的按钮间距。
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, cellPadding);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, itemSpacing);
         if ( ImGui::BeginTable("GalleryFeed",
                                wide ? 4 : 2,
                                ImGuiTableFlags_RowBg |
                                    ImGuiTableFlags_BordersInnerH |
+                                   ImGuiTableFlags_PadOuterX |
                                    ImGuiTableFlags_SizingFixedFit) ) {
             ImGui::TableSetupColumn(label(zh, "封面", "Cover"),
                                     ImGuiTableColumnFlags_WidthFixed,
@@ -2346,32 +2391,55 @@ public:
             ImGui::TableSetupColumn(label(zh, "谱面主题", "Chart topic"),
                                     ImGuiTableColumnFlags_WidthStretch);
             if ( wide ) {
-                ImGui::TableSetupColumn(
-                    label(zh, "批注 / 回复", "Notes / replies"),
-                    ImGuiTableColumnFlags_WidthFixed);
-                ImGui::TableSetupColumn(label(zh, "最近活动", "Activity"),
-                                        ImGuiTableColumnFlags_WidthFixed);
+                ImGui::TableSetupColumn(countsHeader,
+                                        ImGuiTableColumnFlags_WidthFixed,
+                                        countsWidth);
+                ImGui::TableSetupColumn(activityHeader,
+                                        ImGuiTableColumnFlags_WidthFixed,
+                                        activityWidth);
             }
             // 只在宽模式放单独的列，窄窗则将计数并入主题文字区域。
             ImGui::TableHeadersRow();
             for ( const auto& post : m_feed ) {
                 ImGui::PushID(post.m_key.c_str());
-                ImGui::TableNextRow();
-                if ( ImGui::TableSetColumnIndex(0) ) cover(post.m_cover, thumb);
+                // TableNextRow 的最小高度包含上下内边距，图像本身不能占用留白。
+                ImGui::TableNextRow(ImGuiTableRowFlags_None,
+                                    thumb + cellPadding.y * 2.0F);
+                // 缺封面保留同样的行高，图片异步加载完成后不会改变当前阅读位置。
+                float contentHeight = thumb;
+                // 先绘制主题列，以换行后的实际内容高度对齐封面与右侧统计。
                 if ( ImGui::TableSetColumnIndex(1) ) {
+                    ImGui::BeginGroup();
                     wrapped(post.m_title);
                     const char* author =
                         post.m_anonymous || post.m_author.empty()
                             ? label(zh, "匿名", "Anonymous")
                             : post.m_author.c_str();
-                    ImGui::TextDisabled("%s", author);
+                    ImGui::PushStyleColor(
+                        ImGuiCol_Text,
+                        ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                    // 署名借用标题的换行边界，较长账号名不会遮挡其它列。
+                    wrapped(author);
                     // 窄模式用次要文本保存讨论量与批注量，全部列仍具有等价信息。
-                    if ( !wide )
-                        ImGui::TextDisabled(
-                            "%lld / %lld  ·  %s",
-                            static_cast<long long>(post.m_annotations),
-                            static_cast<long long>(post.m_comments),
-                            post.m_activity.c_str());
+                    if ( !wide ) {
+                        const float metaWidth =
+                            ImGui::GetContentRegionAvail().x;
+                        ImGui::Text("%lld / %lld",
+                                    static_cast<long long>(post.m_annotations),
+                                    static_cast<long long>(post.m_comments));
+                        // 日期作为独立项目布局。放不下时另起一行，避免行尾悬挂分隔符。
+                        // 按实际计数宽度测量，只在窄版为这一行计算日期文本的宽度。
+                        if ( !post.m_activity.empty() &&
+                             ImGui::GetItemRectSize().x + itemSpacing.x +
+                                     ImGui::CalcTextSize(
+                                         post.m_activity.c_str())
+                                         .x <=
+                                 metaWidth )
+                            ImGui::SameLine();
+                        // 旧帖若缺时间戳，wrapped 会保留计数行并跳过空项。
+                        wrapped(post.m_activity);
+                    }
+                    ImGui::PopStyleColor();
                     // 入口使用固定 ImGui ID，来自用户的贴名不进入控件身份。
                     // 行号只用于当前表格的遍历；打开以服务器的帖子身份发起请求。
                     if ( FeedbackButton(label(zh, "查看谱面", "Open topic")) )
@@ -2400,17 +2468,37 @@ public:
                         if ( FeedbackButton(toggle) )
                             togglePostVisibility(post);
                     }
+                    ImGui::EndGroup();
+                    // 复用分组的实际边界，不重复测量标题或计算按钮换行。
+                    contentHeight = std::max(thumb, ImGui::GetItemRectSize().y);
                 }
-                if ( wide && ImGui::TableSetColumnIndex(2) )
+                // 垂直居中以单元格起点为基准，行高自然随长标题或换行按钮撑开。
+                // 每次先切换单元格，再用该格的光标起点计算偏移，防止跨列累加。
+                const auto centerCell = [contentHeight](float itemHeight) {
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+                                         (contentHeight - itemHeight) * 0.5F);
+                };
+                if ( ImGui::TableSetColumnIndex(0) ) {
+                    // 以方形占位而非原图高度对齐，横向封面不会改变相邻栏的基线。
+                    centerCell(thumb);
+                    cover(post.m_cover, thumb);
+                }
+                if ( wide && ImGui::TableSetColumnIndex(2) ) {
+                    centerCell(ImGui::GetTextLineHeight());
                     ImGui::Text("%lld / %lld",
                                 static_cast<long long>(post.m_annotations),
                                 static_cast<long long>(post.m_comments));
-                if ( wide && ImGui::TableSetColumnIndex(3) )
+                }
+                if ( wide && ImGui::TableSetColumnIndex(3) ) {
+                    // 时间与计数共用文字行高，右侧两列的位置随主题行高同步变化。
+                    centerCell(ImGui::GetTextLineHeight());
                     ImGui::TextDisabled("%s", post.m_activity.c_str());
+                }
                 ImGui::PopID();
             }
             ImGui::EndTable();
         }
+        ImGui::PopStyleVar(2);
         // 浏览顺序由服务器的游标决定；当当前页有下一页时保留两个入口。
         if ( m_feedCursor > 0 ) {
             if ( FeedbackButton(label(zh, "返回首页", "First page")) )
