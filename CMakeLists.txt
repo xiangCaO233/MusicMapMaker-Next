@@ -196,6 +196,8 @@ include("test-suites")
 
 # 第三方依赖默认使用预编译库；需要重建依赖时显式开启。 OFF 模式缺失任何预编译内容都应由 Find 模块报错，不能自动回退源码。
 option(SOURCES_BUILD "Build Deps from sources." OFF)
+# 账号服务只在 Linux 交付时显式启用。依赖入口先读该开关，再选择是否导入 SQLite。
+option(MMM_SERVER_ACCOUNTS "Build SQLite accounts and activity service" OFF)
 # Android 与 iOS 尚未发布独立 ABI 预编译包。 在依赖入口前要求显式选择源码构建，避免移动目标拾取宿主平台的库。
 if((ANDROID OR IOS) AND NOT SOURCES_BUILD)
   message(

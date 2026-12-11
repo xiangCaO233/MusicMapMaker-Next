@@ -227,13 +227,16 @@ fi
 fmtOutputName="libfmt.a"
 freetypeOutputName="libfreetype.a"
 spdlogOutputName="libspdlog.a"
+curlCandidates=("lib/libcurl.a" "lib/libcurl_static.a")
 
 case "${buildType}" in
     Debug | debug)
-        # 当前仅三个库通过文件名区分 Debug 归档。
+        # 保持现有包的 Debug 命名，curl 的上游后缀归一为下方发布名。
         fmtOutputName="libfmtd.a"
         freetypeOutputName="libfreetyped.a"
         spdlogOutputName="libspdlogd.a"
+        # 只在 Debug 查找带调试后缀的输出，避免向发布配置复制该归档。
+        curlCandidates=("lib/libcurl-d.a" "${curlCandidates[@]}")
         ;;
 esac
 
@@ -241,8 +244,22 @@ esac
 copyMainLib "ImGuiFileDialog" "libImGuiFileDialog.a" "lib/libImGuiFileDialog.a"
 # 音频引擎本体只发布到主仓依赖根。
 copyMainLib "IonCachyEngine" "libIonCachyEngine-static.a" "lib/libIonCachyEngine-static.a"
-# curl 接受常规或显式 static 输出名。
-copyMainLib "curl" "libcurl.a" "lib/libcurl.a" "lib/libcurl_static.a"
+# Debug 和发布包路径已隔离，消费方在各自目录使用同一个规范文件名。
+copyMainLib "curl" "libcurl.a" "${curlCandidates[@]}"
+# SQLite 归档与公开头来自同一次合并源码生成。此包只随 Linux 产物发布。
+if [[ "${stageScope}" != "ice" ]] && shouldStagePackage "sqlite"; then
+    sqliteAmalgamation="${buildDir}/3rdpty/sources/sqlite_amalgamation"
+    # 归档落盘前先确认两个头都齐全，输出不接受不完整的构建树。
+    test -s "${sqliteAmalgamation}/sqlite3.h"
+    test -s "${sqliteAmalgamation}/sqlite3ext.h"
+    copyMainLib "sqlite" "libsqlite3.a" "lib/libsqlite3.a"
+    # 公开头不区分编译配置，Debug 和发布归档必须使用同一版本的接口。
+    for sqliteHeader in sqlite3.h sqlite3ext.h; do
+        # 不尝试拾取宿主头文件，生成头缺失应让当前批次失败。
+        install -D -m 0644 "${sqliteAmalgamation}/${sqliteHeader}" \
+            "${projectRoot}/3rdpty/prebuilts/headers/sqlite/include/${sqliteHeader}"
+    done
+fi
 # FFmpeg 五个归档来自引擎依赖安装前缀。
 copyMainLib "ffmpeg" "libavcodec.a" "3rdpty/sources/IonCachyEngine/3rdpty/sources/ffmpeg_install/lib/libavcodec.a"
 # avformat 提供容器封装与探测。

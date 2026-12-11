@@ -57,7 +57,7 @@ MusicMapMaker-Server --config /path/to/config.json
 
 ## 独立容器与 NAS
 
-1. 在 debsrv 的已配置构建目录用 `-DMMM_SERVER_ACCOUNTS=ON` 启用账户功能，安装 Debian 软件包 `libsqlite3-dev` 和 `libcurl4-openssl-dev`，构建 `MusicMapMaker-Server`。现有信令独立模式继续接受没有 `accounts` 字段的配置。
+1. 在 debsrv 的构建目录用 `-DMMM_SERVER_ACCOUNTS=ON` 启用账户功能并构建 `MusicMapMaker-Server`。默认链接仓库的 Linux 预编译 SQLite 与 curl。使用 `-DSOURCES_BUILD=ON` 时初始化固定的 SQLite、curl 等 Git 子模块，由源码生成依赖。Linux 的同一份 curl 同时支持客户端的 HTTP(S)/WebSocket 和服务器邮件所需的 SMTP(S)。信令独立模式继续接受没有 `accounts` 字段的配置。
 2. 以 debsrv 上编译出的 `build/bin/MusicMapMaker-Server` 为唯一构建上下文内容，用 `deploy/Containerfile` 构建 `localhost/musicmapmaker-server:local`。使用 rootless Podman 运行 `deploy/musicmapmaker-server.container`，配置与邮件环境放在 `~/.config/musicmapmaker-server/`（权限 0700，文件权限 0600），SQLite 在线目录放在应用宿主机的 `~/.local/share/musicmapmaker-server/`（权限 0700）。在 rootless 用户的 `~/.config/containers/systemd/` 安装 Quadlet 后重载用户 systemd，启动 `musicmapmaker-server.service`。
 3. 容器监听 `0.0.0.0:24864`，Quadlet 只发布到应用宿主机回环。由现有 HTTPS 入口代理 `/mmm-account` 和 `/mmm-collaboration`，保持路径与 WebSocket 升级头。账户配置的 `behindTlsProxy` 只用于受控的本机反代入口。
 4. 以 `config.example.json` 为底稿，将 `bindAddress` 改为 `0.0.0.0`，添加下方的 `accounts` 配置。邮件可使用与 [Fider](https://docs.fider.io/hosting-instance/#e-mail-sender) 相同的 SMTP 中继与 `EMAIL_SMTP_*` 变量，参见 `deploy/mail.env.example`。当前支持 STARTTLS 或隐式 TLS，并校验中继证书。每封邮件同时提供 HTML 卡片和纯文本正文。HTML 卡片使用配置标题，并将正文第一个 `{{code}}` 显示为可复制的大号验证码。模板和配置只在进程启动时读取，修改后需重启容器。

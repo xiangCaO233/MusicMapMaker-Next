@@ -48,10 +48,50 @@ endforeach()
 set(CURL_DISABLE_INSTALL
     ON
     CACHE BOOL "" FORCE)
-# HTTP 保留 HTTPS 支持，实际 TLS 后端由目标平台决定。
-set(HTTP_ONLY
-    ON
-    CACHE BOOL "" FORCE)
+# Linux 的账号服务与下载客户端共享这份 curl。预编译发布也使用同一协议集合， 因此不能把 SMTP 绑定到业务构建的
+# MMM_SERVER_ACCOUNTS 开关。
+# 预编译任务不启用账号业务目标，仍要产出能供账号构建使用的归档。
+# 保持此处与 Linux staging 的包名一致，客户端与服务端用相同的头文件。
+# 明确匹配 Linux 系统名；Android 虽也有 Unix 接口，却使用另一套 TLS 后端。
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(HTTP_ONLY
+      OFF
+      CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_SMTP
+      OFF
+      CACHE BOOL "" FORCE)
+  # HTTP_ONLY 会覆盖 SMTP 的单独配置；在 Linux 改为显式关闭其余协议。 WebSocket 仍经 HTTP 升级，SMTP 的明文到
+  # TLS 升级由邮件发送端要求。
+  # 这个列表对应固定 curl 版本的 HTTP_ONLY；升级 gitlink 时须检查上游变更。
+  # 保留邮件认证、MIME 和 TLS 所需配置，账号端会检查归档是否具备 SMTP(S)。
+  # 重新配置会重用缓存，显式固定禁用项以免沿用其他用途开启的协议。
+  foreach(
+    _protocol
+    DICT
+    FILE
+    FTP
+    GOPHER
+    IMAP
+    IPFS
+    LDAP
+    LDAPS
+    MQTT
+    POP3
+    RTSP
+    SMB
+    TELNET
+    TFTP)
+    set(CURL_DISABLE_${_protocol}
+        ON
+        CACHE BOOL "" FORCE)
+  endforeach()
+else()
+  # 其他平台仍沿用客户端的协议集合，避免为 Linux 服务重打这些平台的依赖。
+  # HTTP_ONLY 由上游覆盖单个协议选项，平台切换时不借用 SMTP 的缓存值。
+  set(HTTP_ONLY
+      ON
+      CACHE BOOL "" FORCE)
+endif()
 
 # TLS 提供者必须明确且互斥；移动平台不能沿用 Linux 默认 OpenSSL。
 # Windows 与 macOS 继续使用各自的系统证书和平台 TLS 实现。
@@ -146,6 +186,7 @@ endif()
 
 # Android 也满足 UNIX，但其 TLS 已由上面的 Mbed TLS 接口提供。
 # 这里排除 Android，防止配置成功后又把宿主 OpenSSL 混进最终链接。
+# Linux SMTP 和 HTTPS 共用此 TLS 后端，静态 libcurl 不自带 OpenSSL 归档。
 if(UNIX
    AND NOT APPLE
    AND NOT ANDROID)

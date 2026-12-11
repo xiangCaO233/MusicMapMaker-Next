@@ -525,6 +525,7 @@ if (( prebuiltTargets )); then
         lunasvg \
         plutovg \
         libcurl_static \
+        3rd_sqlite \
         fmt \
         spdlog \
         OpenAL \

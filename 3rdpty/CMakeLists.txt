@@ -31,6 +31,10 @@ else()
   find_package(lunasvg REQUIRED)
   # * 网络库的系统 TLS 依赖由各自包装维护，业务层不判断来源。
   find_package(curl REQUIRED)
+  # SQLite 只为 Linux 账号服务导入，普通客户端无需在其他平台交付此库。
+  if(MMM_SERVER_ACCOUNTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(sqlite MODULE REQUIRED)
+  endif()
   find_package(mbedtls REQUIRED)
   # * WebRTC 辅助库保持独立包，不能仅导入 libdatachannel 即省略校验。
   find_package(libjuice REQUIRED)
