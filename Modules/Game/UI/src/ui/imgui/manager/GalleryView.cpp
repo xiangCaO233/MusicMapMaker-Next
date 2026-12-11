@@ -3113,10 +3113,12 @@ public:
         return clicked;
     }
 
-    /// @brief 左列始终保留头像的圆形位置，匿名或无图时使用同尺寸占位。
+    /// @brief 按当前客户端的头像形状设置绘制讨论头像。
     /// @param entry 当前公开投影；匿名头像不查找或开始下载。
-    /// @param side 以当前字体尺度计算的头像直径。
-    /// @warning 每帧只提交圆形或已有纹理；缺失资源按可见区域异步获取。
+    /// @param side 以当前字体尺度计算的头像边长。
+    /// @details 形状由观看者的设置决定。主评论、回复和跳转预览共用此入口。
+    /// 匿名、无图和加载中的占位与实际头像占用相同空间。
+    /// @warning 每帧只读内存中的形状设置；缺失资源按可见区域异步获取。
     void drawEntryAvatar(const Entry& entry, float side)
     {
         // 在绘制纹理前做可见性裁剪，滚过的楼层始终保留布局但不触发头像下载。
@@ -3124,12 +3126,21 @@ public:
         const auto   min = ImGui::GetCursorScreenPos();
         const ImVec2 max{ min.x + side, min.y + side };
         if ( ImGui::IsRectVisible({ side, side }) ) {
+            // 每次绘制读取当前偏好，切换形状时直接重新裁剪已缓存的纹理。
+            const bool circular =
+                Config::AppConfig::instance().creatorAvatarCircular();
+            const float radius = side * 0.5F;
+            // 矩形沿用主题圆角上限，与工作区头像在小尺寸下保持同样的区分度。
+            const auto rounding =
+                circular
+                    ? radius
+                    : std::min(ImGui::GetStyle().FrameRounding, side * 0.2F);
             auto* draw = ImGui::GetWindowDrawList();
             if ( !entry.m_anonymous && !entry.m_avatarDigest.empty() ) {
                 const auto image = m_avatarTextures.find(entry.m_avatarDigest);
                 if ( image != m_avatarTextures.end() &&
                      image->second.m_texture ) {
-                    // 账号头像通常是方图；旧头像按中心取正方形，圆形显示不拉伸。
+                    // 旧头像按中心取正方形，两种形状都不拉伸原图。
                     const float aspect = image->second.m_aspect;
                     const float u =
                         (1.0F - std::min(1.0F, 1.0F / aspect)) * 0.5F;
@@ -3140,16 +3151,19 @@ public:
                                           { u, v },
                                           { 1.0F - u, 1.0F - v },
                                           IM_COL32_WHITE,
-                                          side * 0.5F);
+                                          rounding);
                     ImGui::Dummy({ side, side });
                     return;
                 }
                 queueEntryAvatar(entry);
             }
-            // 均使用同样的通用轮廓，避免按姓名或颜色把匿名条目关联到实名作者。
-            const ImVec2 mid{ min.x + side * 0.5F, min.y + side * 0.5F };
-            draw->AddCircleFilled(
-                mid, side * 0.5F, ImGui::GetColorU32(ImGuiCol_FrameBg));
+            // 通用占位只继承观看者的形状偏好，匿名作者不暴露个人外观。
+            const ImVec2 mid{ min.x + radius, min.y + radius };
+            const auto   color = ImGui::GetColorU32(ImGuiCol_FrameBg);
+            if ( circular )
+                draw->AddCircleFilled(mid, radius, color);
+            else
+                draw->AddRectFilled(min, max, color, rounding);
             constexpr char PERSON[] = "\uF007";
             const auto     size     = ImGui::CalcTextSize(PERSON);
             draw->AddText({ mid.x - size.x * 0.5F, mid.y - size.y * 0.5F },
