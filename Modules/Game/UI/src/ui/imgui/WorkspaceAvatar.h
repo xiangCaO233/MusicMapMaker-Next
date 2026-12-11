@@ -28,7 +28,7 @@ inline void drawDetachedWorkspaceAvatar(UIManager& manager, ImVec2& railPos,
     if ( side <= 0.0F || railSize.y < extent + side ) return;
     const ImVec2 position{ railPos.x + (railSize.x - side) * 0.5F,
                            top ? railPos.y : railPos.y + railSize.y - side };
-    // 即使两种头像形状共用窗口，窗口也没有底板、焦点或命中区。
+    // 窗口紧贴头像的正方形按钮，接受点击但没有底板。
     // 圆形之外的像素由工作区背景透出，窗口不会参与停靠或 ini 恢复。
     ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
     ImGui::SetNextWindowPos(position);
@@ -40,7 +40,7 @@ inline void drawDetachedWorkspaceAvatar(UIManager& manager, ImVec2& railPos,
     constexpr auto FLAGS =
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoInputs |
+        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus |
         ImGuiWindowFlags_NoFocusOnAppearing;
     if ( ImGui::Begin("###WorkspaceCreatorAvatar", nullptr, FLAGS) )
         manager.drawEditorAccountAvatar(side);

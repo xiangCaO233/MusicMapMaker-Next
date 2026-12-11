@@ -1,7 +1,9 @@
 #include "EditorAccountAvatar.h"
 
 #include "config/AppConfig.h"
+#include "config/skin/translation/Translation.h"
 #include "graphic/imguivk/VKTexture.h"
+#include "ui/utils/UIWidgetUtils.h"
 
 #include <imgui.h>
 #include <mbedtls/base64.h>
@@ -370,9 +372,36 @@ void EditorAccountAvatar::upload(vk::PhysicalDevice& physical,
 /// @warning UI 每帧渲染，仅使用预先注册的描述符，不修改纹理或图片文件。
 void EditorAccountAvatar::draw(float side)
 {
-    // Dummy 负责布局和裁剪范围，向 draw list 追加图像不改变控件的占位尺寸。
-    const auto size = ImVec2(side, side);
-    ImGui::Dummy(size);
+    // 资料页的预览只占位，上传及移除沿用各自的独立入口。
+    ImGui::Dummy({ side, side });
+    drawImage(side);
+}
+
+/// @brief 用统一反馈按钮承载工作区的头像，保留原来的矩形或圆形遮罩。
+/// @param side 独立头像窗的内容边长。
+/// @return 鼠标或键盘激活后的单帧导航请求。
+/// @warning UI 每帧只绘制当前预览，点击反馈使用已加载资源。
+bool EditorAccountAvatar::drawButton(float side)
+{
+    // 三种状态的底板都透明，避免在圆形图片外露出方形按钮色。
+    constexpr auto transparent = IM_COL32(0, 0, 0, 0);
+    ImGui::PushStyleColor(ImGuiCol_Button, transparent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, transparent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, transparent);
+    const bool clicked =
+        FeedbackButton("##WorkspaceCreatorProfile", { side, side });
+    ImGui::PopStyleColor(3);
+    // 纹理只覆盖按钮区域，按钮仍保有焦点、键盘激活及统一音效。
+    drawImage(side);
+    if ( ImGui::IsItemHovered() ) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImGui::SetItemTooltip("%s", TR_CACHE("ui.creator.account").data());
+    return clicked;
+}
+
+/// @brief 按账号偏好将当前头像放入最近提交的布局项。
+/// @warning 工作区和资料页每帧共用此绘制，无纹理或文件更新。
+void EditorAccountAvatar::drawImage(float side)
+{
     const auto min  = ImGui::GetItemRectMin();
     const auto max  = ImGui::GetItemRectMax();
     auto*      draw = ImGui::GetWindowDrawList();

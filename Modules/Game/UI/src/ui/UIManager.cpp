@@ -14,6 +14,7 @@
 #include "event/input/translators/UniversalCodepoint.h"
 #include "event/project/ProjectEvents.h"
 #include "event/ui/GLFWNativeEvent.h"
+#include "event/ui/UISettingsTabEvent.h"
 #include "event/ui/iwindow/UIWindowKeyEvent.h"
 #include "event/ui/iwindow/UIWindowMouseEvent.h"
 #include "event/ui/menu/ProjectLoadedEvent.h"
@@ -2131,13 +2132,15 @@ void UIManager::drawEditorAccountSettings()
     m_impl->m_editorActivity->drawAccountSettings();
 }
 
-/// @brief 供工作区复用现有账号头像预览，绘制前由栏位检查登录和位置。
-/// @param side 本次布局分配给头像的边长。
-/// @warning 只访问 UI 线程独占的现有面板，工作区绘制不会初始化账号会话。
+/// @brief 绘制现有账号的工作区头像，激活后打开创作者资料。
+/// @param side 本次布局分配给头像按钮的边长。
+/// @warning 每帧复用 UI 线程独占的头像资源，只有激活时请求切页。
 void UIManager::drawEditorAccountAvatar(float side)
 {
-    // 账号设置页与工作区共用上传后的纹理，不建立另一份 GPU 资源。
-    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->drawAvatar(side);
+    // 保留同一份头像纹理。只有实际激活才走设置的停靠与聚焦入口。
+    if ( m_impl->m_editorActivity &&
+         m_impl->m_editorActivity->drawAvatar(side) )
+        openSettingsWindow(Event::SettingsTab::Account);
 }
 
 /// @brief 检测 ImGui 根窗口焦点转移并提交低频自动保存事件。

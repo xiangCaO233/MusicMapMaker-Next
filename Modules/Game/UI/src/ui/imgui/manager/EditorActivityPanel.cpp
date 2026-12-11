@@ -618,10 +618,11 @@ public:
         m_activityClock.reset();
         m_report = {};
         // 已缓存的日历属于原账号。退出或会话失效后立即丢弃。
-        m_calendar        = {};
-        m_statisticsOpen  = false;
-        m_calendarVisible = false;
-        m_serverNow       = -1;
+        m_calendar             = {};
+        m_statisticsOpen       = false;
+        m_profileOpenRequested = false;
+        m_calendarVisible      = false;
+        m_serverNow            = -1;
         // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
         m_todaySeconds.reset();
     }
@@ -1293,6 +1294,8 @@ public:
     double m_calendarAt = 0.0;
     /// @brief 已登录创作者是否进入统计二级页。登出时回到默认页面。
     bool m_statisticsOpen = false;
+    /// @brief 工作区头像请求定位资料页，由设置正文消费并重新定位滚动条。
+    bool m_profileOpenRequested = false;
     // 以下字段属于会话，不参与画布热路径的活动计数。
     /// @brief 账号表单独立保留掩码输入及发码按钮状态。
     EditorAccountForm m_form;
@@ -1401,6 +1404,18 @@ void EditorActivityPanel::drawAccountSettings()
 {
     const bool zh =
         Config::AppConfig::instance().getEditorSettings().language == "zh_cn";
+    if ( std::exchange(m_impl->m_profileOpenRequested, false) ) {
+        // 滚动属于正在绘制的设置正文，头像窗只提交意图。
+        ImGui::SetScrollY(0.0F);
+        m_impl->m_statisticsOpen = false;
+        if ( m_impl->m_form.page() != EditorAccountForm::Page::Login ) {
+            // 与从凭据页返回资料一致，放弃表单输入与其本地验证码上下文。
+            m_impl->m_form.reset();
+            m_impl->m_challenge.clear();
+            m_impl->m_error.clear();
+            m_impl->m_passwordResetCompleted = false;
+        }
+    }
     // 详情占用相同的设置正文，与资料页互斥；两页共用一个报告缓存。
     // 清除会话时丢弃子页状态，下一位创作者不会打开之前的详情。
     if ( isSignedIn() && m_impl->m_statisticsOpen ) {
@@ -1415,12 +1430,17 @@ void EditorActivityPanel::drawAccountSettings()
     m_impl->drawAccount(zh);
 }
 
-/// @brief 把已登录会话的头像绘制到调用者分配的位置。
+/// @brief 在已登录的工作区栏位绘制头像按钮并记录资料定位请求。
 /// @param side 工作区栏位计算的正方形边长。
-/// @warning UI 每帧入口，只使用当前纹理或占位图；退出后不显示过期预览。
-void EditorActivityPanel::drawAvatar(float side)
+/// @return 头像在本帧被激活，需要打开创作者设置时为真。
+/// @warning UI 每帧借用当前纹理，只有激活时更新一次导航标记。
+bool EditorActivityPanel::drawAvatar(float side)
 {
-    if ( !m_impl->m_token.empty() ) m_impl->m_avatar.draw(side);
+    if ( !isSignedIn() || !m_impl->m_avatar.drawButton(side) ) return false;
+
+    // 设置正文可能在下一帧才绘制，保留请求直至进入正确的滚动容器。
+    m_impl->m_profileOpenRequested = true;
+    return true;
 }
 
 /// @brief 由渲染准备阶段检查头像是否待替换。
