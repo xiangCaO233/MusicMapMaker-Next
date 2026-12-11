@@ -742,6 +742,47 @@ private:
             value->m_avatarBase64, static_cast<std::size_t>(offset), hash);
     }
 
+    /// @brief 读取公开资料和头像首段，或按同一个公开标识续读头像。
+    /// @details 访客不携带个人会话；输出只投影公开类型中的字段。
+    /// @param input 首段只需要 creatorId，续段还需偏移和原图摘要。
+    /// @return 可公开的姓名、标识与头像第一页，后续只返回原图分片。
+    /// @note ID 是地址而非验证凭据，公开资料分派不借用设备登录状态。
+    nlohmann::json publicCreator(const nlohmann::json& input)
+    {
+        const auto id = field(input, "creatorId");
+        // 随机标识以固定长度的十六进制文本传输。拒绝用户名、邮箱和内部编号。
+        if ( id.size() != 32 || id.find_first_not_of("0123456789abcdef") !=
+                                    std::string_view::npos )
+            return error("not_found");
+        // 查询只选择公开类型所需的列。私有活动名与邮箱不进入此作用域。
+        const auto value = m_store.publicCreator(id);
+        if ( !value ) return error("not_found");
+
+        // 续段重查同一账户；头像变化时不让客户端拼接不同版本的图片。
+        const auto hash = digest(value->m_avatarBase64);
+        if ( hash.empty() ) return error("service_unavailable");
+        // 首段与续段显式区分，避免畸形续页退化成另一种响应。
+        if ( input.contains("offset") ) {
+            const auto offset   = nonnegative(input["offset"]);
+            const auto supplied = field(input, "avatarDigest");
+            if ( offset <= 0 || supplied.size() != 64 )
+                return error("invalid_avatar");
+            // 摘要相同后才解释索引，避免旧客户端拿到新图的局部数据。
+            if ( supplied != hash ) return error("avatar_changed");
+            if ( static_cast<std::uint64_t>(offset) >=
+                 value->m_avatarBase64.size() )
+                return error("invalid_avatar");
+            return avatarPage(
+                value->m_avatarBase64, static_cast<std::size_t>(offset), hash);
+        }
+
+        // 用户名只出现在首段，头像不可用时仍能显示公开身份。
+        auto result         = avatarPage(value->m_avatarBase64, 0, hash);
+        result["creatorId"] = id;
+        result["username"]  = value->m_username;
+        return result;
+    }
+
     /// @brief 校验并替换完整头像；省略图片字段不能代替显式空串。
     /// @param avatar 已收齐的原始 Base64 文本，可来自单帧或多帧。
     /// @return 保持读取与写入成功后的资料协议一致，带头像第一页。
@@ -980,6 +1021,8 @@ private:
         if ( frame.m_body.size() > MAX_ACCOUNT_CONTROL_BYTES &&
              action != "set_avatar" )
             return error("request_too_large");
+        // 公开资料仍经过版本和请求大小校验，但可在登录前查看。
+        if ( action == "public_creator" ) return publicCreator(input);
         if ( action == "login" && input.contains("password") )
             return login(input, now);
         if ( action == "register" )

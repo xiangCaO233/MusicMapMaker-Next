@@ -110,8 +110,8 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
                                                   std::string_view      digest)
 {
     // 摘要兼作请求版本和显示键，格式错误时不建立网络连接。
-    // 帖子和楼层必须同时有效；楼层号不能替代服务端的公开性校验。
-    if ( postId <= 0 || entryId <= 0 || !Internal::validGalleryDigest(digest) )
+    // 零保留给帖子发布者。实际目标的实名公开状态由服务器对每片确认。
+    if ( postId <= 0 || entryId < 0 || !Internal::validGalleryDigest(digest) )
         return {};
     // 接收上限与账号 PNG 的上传约定一致，缓冲不随服务端声明任意增长。
     // 续页按 Base64 字节定位，与二进制 PNG 的长度和像素数量均无关。
@@ -125,10 +125,13 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
         [&](const Internal::GalleryExchange& exchange) -> nlohmann::json {
             // 整张图只建立一次连接，但服务器仍对每一片独立检查公开状态。
             // 后续响应若由换图或匿名切换拒绝，之前收到的部分不会成为有效头像。
+            // 帖子头像沿用楼层的分片长度和摘要校验，只切换目标协议类型。
             std::size_t total = 0;
             do {
                 const auto response =
-                    exchange({ { "type", "gallery_entry_avatar" },
+                    exchange({ { "type",
+                                 entryId == 0 ? "gallery_post_avatar"
+                                              : "gallery_entry_avatar" },
                                { "id", postId },
                                { "entryId", entryId },
                                { "offset", encoded.size() },

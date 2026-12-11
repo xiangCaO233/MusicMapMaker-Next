@@ -475,6 +475,10 @@ def run(executable, probe, directory, backend_port):
         public = rpc(port, "gallery_get", id=post_id)["post"]
         assert public["anonymous"] and not public["author"] and not public["own"]
         assert "GalleryAlice" not in json.dumps(public) and "userId" not in public
+        # 同一检查覆盖公开 ID 与独立头像接口。
+        # 仅知道帖编号不足以从另一接口恢复匿名发布者的身份。
+        assert "creatorId" not in public
+        assert rpc(port, "gallery_post_avatar", id=post_id)["error"] == "not_found"
         assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
         # 单张背景自动出现在列表和详情。公开者身份和普通资源类型不因此改变。
         # 两个入口比较相同资产 ID，确保列表不会猜中其他帖子上的同名图片。
@@ -539,6 +543,22 @@ def run(executable, probe, directory, backend_port):
         # 即便共有多帧大的头像，只需一个定长键即可渲染讨论列表的可见区。
         assert "avatarDigest" not in entries[0] and "avatarBase64" not in entries[1]
         assert entries[1]["avatarDigest"] == hashlib.sha256(bob_avatar.encode("ascii")).hexdigest()
+        # 两个不同会话拿到同一个实名标识，匿名楼层始终不能通过标识关联到账号。
+        creator_id = entries[1]["creatorId"]
+        assert len(creator_id) == 32 and "creatorId" not in entries[0]
+        # 使用访客连接读取资料，验证没有依赖当前讨论者的登录令牌。
+        # 按完整字段精确比较响应，使活动、邮箱等私有属性不能混入。
+        creator = rpc(port, "public_creator", route="mmm-account", creatorId=creator_id)
+        assert creator == dict(
+            version=1, creatorId=creator_id, username="GalleryBob",
+            avatarBase64=bob_avatar[:8192], avatarLength=len(bob_avatar),
+            avatarDigest=entries[1]["avatarDigest"])
+        # 续段仍使用首段摘要，仅提供原图的字节和长度。
+        if len(bob_avatar) > 8192:
+            page = rpc(port, "public_creator", route="mmm-account", creatorId=creator_id,
+                       offset=8192, avatarDigest=creator["avatarDigest"])
+            assert page["avatarBase64"] == bob_avatar[8192:16384]
+            assert "username" not in page
         verify_public_avatar(port, directory, bob, post_id, reply, note,
                              bob_avatar, updated_avatar)
         nested = verify_comment_thread(port, alice, bob, post_id, comment, reply, note)
@@ -669,6 +689,8 @@ def run(executable, probe, directory, backend_port):
         # 改名走账号端点，下面的读取和写入仍走展览端点以覆盖两套数据库。
         assert renamed["username"] == "gallery-bob-renamed"
         assert renamed["activityName"] == "GalleryBob"
+        assert rpc(port, "public_creator", route="mmm-account",
+                   creatorId=creator_id)["username"] == "gallery-bob-renamed"
         mine = rpc(port, "gallery_entries", bob, id=post_id,
                    kind="annotation", filter="mine")["entries"]
         # 我的批注需要在分页前按历史名筛选，旧署名依旧来自原条目。
@@ -686,6 +708,18 @@ def run(executable, probe, directory, backend_port):
         # 主帖匿名更新也须匹配旧署名，只读取 own 标志不能覆盖写入条件。
         assert rpc(port, "gallery_set_anonymous", alice, id=post_id, target="post",
                    anonymous=False)["updated"]
+        # 解除匿名后分别重新查询详情和目录，避免用缓存状态证明接口。
+        public_post = rpc(port, "gallery_get", id=post_id)["post"]
+        public_card = next(item for item in rpc(port, "gallery_list")["posts"]
+                           if item["id"] == post_id)
+        # 从帖子和列表进入的是同一创作者。无头像也应足以打开公开详情。
+        # 与旧署名不同的是，详情链接始终读取账号当前名称。
+        # 没有上传过头像的发布者同样有可打开的稳定身份。
+        assert public_card["creatorId"] == public_post["creatorId"]
+        assert public_post["author"] == "GalleryAlice"
+        assert rpc(port, "public_creator", route="mmm-account",
+                   creatorId=public_post["creatorId"])["username"] == "gallery-alice-renamed"
+        assert rpc(port, "gallery_post_avatar", id=post_id)["avatarLength"] == 0
         assert rpc(port, "gallery_set_anonymous", bob, id=post_id, target="annotation",
                    entryId=note, anonymous=True)["updated"]
         with sqlite3.connect(directory / "accounts.db") as db:
@@ -720,6 +754,11 @@ def run(executable, probe, directory, backend_port):
         assert not comments[1]["own"]
         # 新账号已有实际图像，旧实名楼层也不能展示这个不同署名的头像。
         assert "avatarDigest" not in comments[1]
+        # 新账户复用了内部编号，但历史公开链接不能把访客导向该账户。
+        # 旧评论仍然显示原署名，此处独立检查旧公开键已经失效。
+        assert "creatorId" not in comments[1]
+        assert rpc(port, "public_creator", route="mmm-account",
+                   creatorId=creator_id)["error"] == "not_found"
         assert rpc(port, "gallery_entry_avatar", id=post_id,
                    entryId=reply)["error"] == "not_found"
         assert rpc(port, "gallery_entries", replacement, id=post_id,

@@ -593,7 +593,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (7,)
+        assert check.execute("PRAGMA user_version").fetchone() == (8,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -826,6 +826,10 @@ def restore_v6_username_schema(database):
     # 返回后由调用方提交，确保服务启动时读到的版本与表结构一致。
     database.execute("PRAGMA foreign_keys=OFF")
     database.execute("BEGIN")
+    # v6 没有公开 ID。移除索引和写入触发器后，才能恢复原列集。
+    database.execute("DROP TRIGGER account_assign_creator_id")
+    database.execute("DROP INDEX account_creator_id")
+    database.execute("ALTER TABLE account DROP COLUMN creator_id")
     for table in ("account", "account_username_history"):
         # 复用列和约束定义，只逆转用户名规则，邮箱的唯一性仍使用 NOCASE。
         schema = database.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
@@ -886,9 +890,10 @@ def run_username_change(service):
         # 校验真实主键、表行和关联约束，账号历史仍指向同一个账户。
         # 独立的展览库也保存账号编号，仅比对显示名无法覆盖这一关联。
         # 在发出资料请求之前检查，避免客户端续期改变现场后再判断迁移结果。
-        assert database.execute("PRAGMA user_version").fetchone() == (7,)
+        assert database.execute("PRAGMA user_version").fetchone() == (8,)
         assert not database.execute("PRAGMA foreign_key_check").fetchall()
-        assert database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone() == account
+        upgraded = database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone()
+        assert upgraded[:-1] == account and len(upgraded[-1]) == 32
         assert database.execute("SELECT * FROM account_username_history WHERE account_id=?",
                                 (account[0],)).fetchall() == history
         assert database.execute(session_query, (account[0],)).fetchall() == sessions

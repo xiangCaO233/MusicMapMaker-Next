@@ -51,9 +51,9 @@ using GalleryAssetProgress =
 [[nodiscard]] nlohmann::json requestGallery(const GallerySession& session,
                                             nlohmann::json        request);
 
-/// @brief 读取一条公开讨论或批注当前显示的 PNG 头像。
+/// @brief 读取公开展览发布者、讨论或批注当前显示的 PNG 头像。
 /// @param postId 帖子身份，根据服务端公开投影获取。
-/// @param entryId 非匿名条目身份，服务端在每一片重新检查可见性。
+/// @param entryId 非匿名条目身份，传零读取发布者。每片都重新检查可见性。
 /// @param digest 分页快照所给出的完整编码摘要，用于交叉检查续传。
 /// @return 已经验证、解码的 PNG 字节；头像变更、隐藏或请求失败时返回空。
 /// @warning 仅后台调用；一次头像复用同一个连接和固定总时限。

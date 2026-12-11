@@ -178,6 +178,31 @@ CREATE INDEX account_username_history_owner ON account_username_history(account_
 PRAGMA user_version=7;
 )sql";
 
+/// @brief 为旧账户和新账户提供同一类可公开的稳定标识。
+/// @details 随机标识与内部编号分开，人为删除账号后重用编号不会复用公开链接。
+/// 迁移一次回填旧账户，触发器随后覆盖注册及导入入口创建的空键。
+/// 历史行、会话及同步数据继续使用各自的原主键。
+constexpr auto MIGRATE_PUBLIC_CREATOR_IDS = R"sql(
+ALTER TABLE account ADD COLUMN creator_id TEXT NOT NULL DEFAULT '';
+UPDATE account SET creator_id=lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX account_creator_id ON account(creator_id);
+CREATE TRIGGER account_assign_creator_id AFTER INSERT ON account
+WHEN NEW.creator_id=''
+BEGIN
+    UPDATE account SET creator_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+END;
+PRAGMA user_version=8;
+)sql";
+
+/// @brief 已发布署名的归属校验，同时供头像和公开链接读取。
+/// @details 旧名须仍属于同一个已验证邮箱；只复用内部编号不会关联到新账号。
+constexpr char PUBLISHED_CREATOR_MATCH[] = R"sql(
+FROM account a WHERE id=? AND
+(a.username=? COLLATE BINARY OR EXISTS
+(SELECT 1 FROM account_username_history h WHERE h.account_id=a.id
+ AND h.owner_email=a.email AND h.username=? COLLATE BINARY))
+)sql";
+
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
 constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
 /// @brief 密码记录约定的 PBKDF2 轮数。
@@ -490,7 +515,10 @@ bool migrateSchema(sqlite3* db, int version)
     if ( version <= 4 && !execute(db, MIGRATE_AVATAR_DISPLAY) ) return false;
     // v6 可能已有曾用名，复制后客户端才可继续用原归属同步未提交的统计。
     if ( version <= 5 && !execute(db, MIGRATE_USERNAME_HISTORY) ) return false;
-    if ( !execute(db, MIGRATE_CASE_SENSITIVE_USERNAMES) ) return false;
+    if ( version <= 6 && !execute(db, MIGRATE_CASE_SENSITIVE_USERNAMES) )
+        return false;
+    // 当前公开身份在原账户行上就地补齐，不需要再次重建曾用名和账户表。
+    if ( !execute(db, MIGRATE_PUBLIC_CREATOR_IDS) ) return false;
     {
         // 有结果行意味着重建后存在失去所属账号的记录，提交前完整回滚。
         // 同时复核没有参与重建的设备会话和活动表仍引用到原账号编号。
@@ -548,8 +576,8 @@ bool ActivityStore::open(const char* path)
         if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
         version = static_cast<int>(schema.number(0));
     }
-    if ( version == 7 ) return true;
-    if ( version < 0 || version > 7 ) return false;
+    if ( version == 8 ) return true;
+    if ( version < 0 || version > 8 ) return false;
     // DROP 旧账号表期间保留所有被引用的编号，避免 SQLite 执行级联删除。
     // 外键开关须在事务外设置，迁移返回后事务已经提交或回滚。
     // 只有迁移完成且恢复正常外键约束后，服务才对外接受账户操作。
@@ -1079,6 +1107,36 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
                            std::move(stableName) };
 }
 
+/// @brief 只读取公开资料，避免把私有字段带入访客应答的构造范围。
+/// @param creatorId 服务端分配的公开标识，不是可登录的用户名或凭据。
+/// @return 不存在时为空。头像为空时仍会返回对应账户的规范名。
+std::optional<PublicCreatorProfile> ActivityStore::publicCreator(
+    std::string_view creatorId) const
+{
+    // 专用索引以随机标识点查，无需通过可变用户名扫描账户。
+    Statement row(
+        m_db.get(),
+        "SELECT username,avatar_base64 FROM account WHERE creator_id=?");
+    if ( !row.bind(creatorId) || row.step() != SQLITE_ROW ) return std::nullopt;
+    // SQLite 字段借用当前语句，跨工作线程发送前转成交付方自己的文本。
+    return PublicCreatorProfile{ std::string(row.string(0)),
+                                 std::string(row.string(1)) };
+}
+
+/// @brief 使用发布快照核验公开链接，避免把历史作品误归到新账户。
+/// @warning 只在冷路径读取；调用者须先校验发布内容当前为实名。
+std::string ActivityStore::publishedCreatorId(std::int64_t     user,
+                                              std::string_view username) const
+{
+    const auto query =
+        std::string("SELECT creator_id ") + PUBLISHED_CREATOR_MATCH;
+    Statement row(m_db.get(), query.c_str());
+    // 只读标识不依赖头像是否设置。无图用户仍然可以从署名打开公开资料。
+    if ( !row.bind(user, username, username) || row.step() != SQLITE_ROW )
+        return {};
+    return std::string(row.string(0));
+}
+
 /// @brief 通过已校验公开状态的展览用户查询头像正文。
 /// @param user 展览记录中的账户主键。
 /// @param username 该实名记录发表时冻结的规范名称。
@@ -1089,12 +1147,9 @@ std::optional<std::string> ActivityStore::avatarForPublishedAuthor(
     std::int64_t user, std::string_view username) const
 {
     // 逐字节核对发布时的署名；旧名命中后仍返回当前头像，历史表不存图像。
-    Statement row(m_db.get(),
-                  "SELECT avatar_base64 FROM account a WHERE id=? AND "
-                  "(a.username=? COLLATE BINARY OR EXISTS "
-                  "(SELECT 1 FROM account_username_history h WHERE "
-                  "h.account_id=a.id AND h.owner_email=a.email AND "
-                  "h.username=? COLLATE BINARY))");
+    const auto query =
+        std::string("SELECT avatar_base64 ") + PUBLISHED_CREATOR_MATCH;
+    Statement row(m_db.get(), query.c_str());
     if ( !row.bind(user, username, username) || row.step() != SQLITE_ROW )
         return std::nullopt;
     return std::string(row.string(0));

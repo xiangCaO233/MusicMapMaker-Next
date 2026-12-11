@@ -65,6 +65,13 @@ struct AccountProfile {
     std::string m_activityName;
 };
 
+/// @brief 可由访客读取的创作者资料，仅包含公开身份及头像。
+/// @details 类型不携带登录邮箱、工作区头像位置或创作活动明细。
+struct PublicCreatorProfile {
+    std::string m_username;      ///< @brief 当前规范用户名，保留原始大小写。
+    std::string m_avatarBase64;  ///< @brief 当前公开头像，空值代表占位图。
+};
+
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
 enum class AccountChallengePurpose {
     LegacyLogin,    ///< @brief 邮箱登录与旧账户首次设密。
@@ -120,6 +127,14 @@ public:
     /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
     [[nodiscard]] std::optional<AccountProfile> profile(
         std::int64_t user) const;
+    /// @brief 按稳定公开标识读取资料；改名不会改变该标识。
+    [[nodiscard]] std::optional<PublicCreatorProfile> publicCreator(
+        std::string_view creatorId) const;
+    /// @brief 核对已公开的署名与内部账户编号后返回公开标识。
+    /// @param user 来自已校验为实名的展览记录。
+    /// @param username 发布时冻结的用户名，允许归属已确认的曾用名。
+    [[nodiscard]] std::string publishedCreatorId(
+        std::int64_t user, std::string_view username) const;
     /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
     /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
     /// @param username 发布时的规范署名，使用逐字节匹配。

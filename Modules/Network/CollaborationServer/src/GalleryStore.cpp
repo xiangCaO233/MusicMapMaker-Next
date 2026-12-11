@@ -1627,7 +1627,7 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
 
 /// @brief 读取实时匿名状态并取得公开署名，头像查询不能用旧列表跳过校验。
 /// @param post 访客当前阅读的展览。
-/// @param entry 评论及批注共用的稳定标识。
+/// @param entry 评论及批注共用的稳定标识。零查询展览发布者。
 /// @return 仅供进程内部匹配账号库的主键和名称快照。
 /// @details 按楼层主键点查并核对帖编号，不读取楼层正文或父楼层。
 /// 匿名记录和其他帖的记录外部行为一致，不通过错误码区分存在性。
@@ -1635,10 +1635,15 @@ std::expected<GalleryStore::PublicEntryAuthor, std::string_view>
 GalleryStore::publicEntryAuthor(std::int64_t post, std::int64_t entry) const
 {
     if ( !m_db ) return std::unexpected("gallery_unavailable");
+    // 父帖和楼层均按主键定位。没有实名投影时不能返回账号查询条件。
+    // 两张表分别分配编号，因此必须先按请求类型选择作用域。
     Statement row(m_db.get(),
-                  "SELECT account_id,author FROM gallery_entry "
-                  "WHERE id=? AND post_id=? AND anonymous=0");
-    if ( !row.bind(entry, post) ) return std::unexpected("storage_error");
+                  entry == 0 ? "SELECT account_id,author FROM gallery_post "
+                               "WHERE id=? AND anonymous=0"
+                             : "SELECT account_id,author FROM gallery_entry "
+                               "WHERE post_id=? AND id=? AND anonymous=0");
+    if ( !(entry == 0 ? row.bind(post) : row.bind(post, entry)) )
+        return std::unexpected("storage_error");
     const auto status = row.step();
     if ( status == SQLITE_DONE ) return std::unexpected("not_found");
     if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
