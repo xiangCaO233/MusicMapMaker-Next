@@ -6,6 +6,11 @@
 #include <memory>
 #include <optional>
 
+namespace MMM::Network
+{
+struct GallerySession;
+}
+
 namespace MMM::UI
 {
 /// @brief 创作者会话、创作时间采集及设置内嵌的统计视图。
@@ -19,6 +24,9 @@ public:
     /// @brief 当前是否已有创作者会话。
     /// @warning UI 每帧调用，只读当前会话，无磁盘或网络访问。
     [[nodiscard]] bool isSignedIn() const;
+    /// @brief 冻结已登录会话及其签发入口，供后台展览请求使用。
+    /// @return 未登录时为空，调用方可使用公开浏览配置。
+    [[nodiscard]] std::optional<Network::GallerySession> gallerySession() const;
     /// @brief 返回本地今天的确认时长，未登录、未加载或已跨日时为空。
     /// @warning 状态栏每帧调用，只读已解析的秒数。
     [[nodiscard]] std::optional<int> todaySeconds() const;

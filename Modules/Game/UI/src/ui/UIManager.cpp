@@ -26,6 +26,7 @@
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
 #include "mmm/project/Project.h"
+#include "network/GalleryClient.h"
 #include "network/collaboration/CollaborationRoom.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/IAuxiliaryWindowView.h"
@@ -44,6 +45,7 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
 #include "ui/imgui/manager/SettingsView.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
@@ -235,6 +237,8 @@ constexpr const char* PROJECT_AUDIO_TOOL_VIEW_NAME = "ProjectAudioTool";
 ///
 /// 设置属于应用级视图，不随项目工作区动态清理。
 constexpr const char* SETTINGS_VIEW_NAME = "SettingsWindow";
+/// @brief 展览馆的视图注册键，标题随语言变化但键保持不变。
+constexpr const char* GALLERY_VIEW_NAME = "Gallery";
 
 /// @brief 独立批注表窗口的稳定 UIManager 视图名。
 ///
@@ -968,6 +972,38 @@ void UIManager::openSettingsWindow(MMM::Event::SettingsTab tab)
             ::MMM::UI::PlayPopupOpenFeedback();
         }
     }
+}
+
+/// @brief 惰性创建展览馆，重复点击只聚焦同一个停靠标签。
+/// @details 与设置页共用画布区域，不改变谱面和侧栏的当前页签。
+void UIManager::openGalleryWindow()
+{
+    // 已打开的展览保留当前帖子与滚动状态，重复入口不会创建第二份后台任务。
+    auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
+    if ( !gallery ) {
+        auto view = std::make_unique<GalleryView>();
+        gallery   = view.get();
+        registerView(GALLERY_VIEW_NAME, std::move(view));
+        PlayPopupOpenFeedback();
+    }
+    gallery->open();
+}
+
+/// @brief 登录状态使用会话签发者，访客使用全局协作配置读取公开展览。
+/// @details 把入口和令牌一起冻结，改变协作设置不会把账号令牌送给另一主机。
+std::optional<Network::GallerySession> UIManager::creatorGallerySession() const
+{
+    if ( m_impl->m_editorActivity ) {
+        if ( auto session = m_impl->m_editorActivity->gallerySession() )
+            return session;
+    }
+    const auto& server =
+        Config::AppConfig::instance().getEditorSettings().collaborationServer;
+    if ( server.address.empty() || server.signalingPort == 0 )
+        return std::nullopt;
+    return Network::GallerySession{
+        server.address, server.signalingPort, server.useTls, {}
+    };
 }
 
 /// @brief 请求下一次资源准备阶段重载皮肤相关图形资源。

@@ -17,6 +17,7 @@
 #include "config/skin/translation/Translation.h"
 #include "log/colorful-log.h"
 #include "network/EditorActivityClient.h"
+#include "network/GalleryClient.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
 
@@ -1459,6 +1460,19 @@ EditorActivityPanel::~EditorActivityPanel() = default;
 bool EditorActivityPanel::isSignedIn() const
 {
     return !m_impl->m_token.empty();
+}
+
+/// @brief 从同一会话获取展览任务的独立副本。
+/// @details 网络操作只借用任务持有的副本，凭据不进入 UI 字符串或日志。
+std::optional<Network::GallerySession>
+EditorActivityPanel::gallerySession() const
+{
+    if ( !isSignedIn() ) return std::nullopt;
+    // 从同一份会话读取入口和令牌，任务不会把旧签发者的凭据送往新地址。
+    const auto& server = m_impl->m_server;
+    return Network::GallerySession{
+        server.address, server.signalingPort, server.useTls, m_impl->m_token
+    };
 }
 
 /// @brief 借用当前已确认的当日累计，避免在状态栏重读周报 JSON。

@@ -97,3 +97,25 @@ python3 Modules/Network/CollaborationServer/tests/editor-activity-integration.py
 `deploy/musicmapmaker-coturn.service` 固定使用已经通过长期凭据 Allocate、ChannelBind 和双向 relay 验证的 `coturn/coturn:4.15.0-r0`。不要把生产 unit 改回浮动的 `latest`；升级 Coturn 时必须先在外网执行完整 TURN 认证与 relay 数据测试。Coturn 4.17 改变了 nonce 默认行为，不能只用 STUN Binding 成功作为升级验收。
 
 把 `deploy/turnserver.conf.example` 复制到 `~/.config/coturn/turnserver.conf` 后，替换公网地址、私网地址、realm 和随机长期凭据。相同用户名与密码需要写入协作服务器 JSON；凭据不得提交到仓库或输出到进程诊断日志，诊断完成后应立即轮换。
+
+## 谱面展览馆
+
+使用账户功能构建服务（`MMM_SERVER_ACCOUNTS=ON`）。部署时保留现有 `accounts` 配置，在同一 JSON 的顶层加入独立的 `gallery` 对象。公网反代将 WebSocket 路径 `/mmm-gallery` 转发到现有服务。协作路径、账户路径和监听端口继续按原配置运行。遗漏 `gallery` 时不开放展览服务。
+
+```json
+{
+  "gallery": {
+    "database": "/srv/mmm/gallery/gallery.sqlite3",
+    "spoolPath": "/srv/mmm/gallery/spool",
+    "storage": {
+      "path": "/mnt/nas/mmm-exhibits"
+    }
+  }
+}
+```
+
+`storage` 统一存放展览资产，包括谱面、音频、封面和其他附件。`database` 保存帖子、批注、评论与资产引用；它必须与账户库分开。`spoolPath` 收纳未完成的分块上传及回收日志，应使用本地可写目录。备份时同时保存展览数据库和资产存储。
+
+也可以将整个 `storage` 对象设为 `{"url":"https://objects.example.net/mmm-gallery","tokenEnv":"MMM_GALLERY_OBJECT_TOKEN"}`。对象服务在基础地址后接收 MMM 生成的对象键，须支持 `PUT`、带字节范围及 `Content-Range` 的 `GET`，以及回收用的 `DELETE`。`tokenEnv` 可省略；设置时由服务进程从该环境变量读取 Bearer 凭据。客户端通过 MMM 服务传输展览资产，既无需访问存储地址也无需持有存储凭据。这里的远端使用 HTTP 对象接口。若已有 Git LFS 存储，可在其后端另设这个对象入口或单独挂载目录。
+
+访客可浏览展览、下载资产及阅读讨论。登录创作者账户后可以发帖、编写按谱面时间定位的批注、回复帖子，并切换自己内容的匿名状态。匿名只隐藏公开作者身份；服务端仍保存所有权。用户选择发布的资源保留文件内容及名称，可能含有原作署名。

@@ -143,6 +143,8 @@ add_library(
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityCalendar.cpp
+  # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
+  src/ui/imgui/manager/GalleryView.cpp
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp

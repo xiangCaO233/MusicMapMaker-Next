@@ -12,7 +12,7 @@ namespace MMM::UI
 {
 
 /// @brief 侧边栏可激活的管理器页签。
-/// @note Settings 只打开独立设置窗口，不映射到 SideBarManager 子视图。
+/// @note 展览和设置只打开独立窗口，不映射到 SideBarManager 子视图。
 enum class SideBarTab {
     /// @brief 内容管理器收起，没有选中页签。
     None,
@@ -27,7 +27,9 @@ enum class SideBarTab {
     /// @brief 协作房间管理器。
     Collaboration,
     /// @brief 独立设置窗口入口。
-    Settings
+    Settings,
+    /// @brief 独立展览馆入口，与当前内容侧栏状态无关。
+    Gallery
 };
 
 /// @brief 将页签映射为 FloatingManagerUI 使用的稳定翻译键 ID。
@@ -42,7 +44,7 @@ static std::string TabToSubViewId(SideBarTab tab)
     case SideBarTab::AudioExplorer: return "title.audio_manager";
     case SideBarTab::BeatMapExplorer: return "title.beatmap_manager";
     case SideBarTab::Collaboration: return "title.collaboration_manager";
-    // Settings 与 None 均不属于侧栏浮动管理器的子视图。
+    // 展览、设置和 None 均不属于侧栏浮动管理器的子视图。
     default: return "";
     }
 }
@@ -63,6 +65,7 @@ static std::string TabToTooltip(SideBarTab tab)
         return TR("ui.sidebar.beatmap_explorer").toString();
     case SideBarTab::Collaboration:
         return TR("ui.sidebar.collaboration").toString();
+    case SideBarTab::Gallery: return TR("ui.gallery.sidebar").toString();
     case SideBarTab::Settings: return TR("ui.sidebar.settings").toString();
     // 收起状态没有可见按钮，不应显示提示。
     default: return "";
@@ -92,6 +95,7 @@ static std::string TabToShortLabel(SideBarTab tab)
     case SideBarTab::Collaboration:
         label = TR("ui.sidebar.collaboration.short").data();
         break;
+    case SideBarTab::Gallery: label = TR("ui.gallery.short").data(); break;
     case SideBarTab::Settings:
         label = TR("ui.sidebar.settings.short").data();
         break;
@@ -123,7 +127,7 @@ static SideBarTab SubViewIdToTab(const std::string& subViewId)
 
 /// @brief 绘制主视口左侧管理器页签条并同步内容管理器可见状态。
 /// @details 侧栏监听 UISubViewToggleEvent 以跟随其他入口的显示变化；用户点击
-/// 内容页签时发布同类事件，设置页签则直接打开独立窗口。
+/// 内容页签时发布同类事件，展览和设置则直接打开独立窗口。
 class SideBarUI : virtual public IUIView
 {
 public:

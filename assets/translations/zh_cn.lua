@@ -1167,6 +1167,9 @@ return {
 	["ui.sidebar.audio_explorer"] = "音频资源管理器",
 	["ui.sidebar.beatmap_explorer"] = "谱面资源管理器",
 	["ui.sidebar.collaboration"] = "协作",
+	["ui.gallery.title"] = "展览馆",
+	["ui.gallery.sidebar"] = "谱面展览馆",
+	["ui.gallery.short"] = "展览",
 	["ui.sidebar.settings"] = "设置",
 
 	-- 侧边栏简短描述

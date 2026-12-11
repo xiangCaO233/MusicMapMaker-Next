@@ -1,6 +1,7 @@
 #include "network/collaboration_server/CollaborationSignalingServer.h"
 
 #include "AccountEndpoint.h"
+#include "GalleryEndpoint.h"
 
 #include "log/colorful-log.h"
 
@@ -191,7 +192,7 @@ bool loadConfig(
     const std::string& path,
     MMM::Network::CollaborationServer::CollaborationSignalingServerConfig&
                     config,
-    nlohmann::json& accounts)
+    nlohmann::json& accounts, nlohmann::json& gallery)
 {
     // 二进制读取避免平台文本转换，JSON 解析器自行处理 UTF-8 内容。
     std::ifstream stream(path, std::ios::binary);
@@ -205,6 +206,10 @@ bool loadConfig(
     // 以免主进程日志或配置诊断意外输出验证模板和部署凭据。
     accounts = json.value("accounts", nlohmann::json{});
     if ( !accounts.is_null() && !accounts.is_object() ) return false;
+    // 展览与账户用独立配置和存储，但匿名发布仍依赖账户的所有权证明。
+    gallery = json.value("gallery", nlohmann::json{});
+    if ( !gallery.is_null() && (!gallery.is_object() || accounts.is_null()) )
+        return false;
 
     // 端口是可选覆盖；零值允许服务端请求操作系统分配临时端口。
     if ( const auto iterator = json.find("port");
@@ -291,7 +296,8 @@ int main(int argc, char** argv)
     MMM::Network::CollaborationServer::CollaborationSignalingServerConfig
                    config;
     nlohmann::json accountConfig;
-    if ( !loadConfig(configPath, config, accountConfig) ) {
+    nlohmann::json galleryConfig;
+    if ( !loadConfig(configPath, config, accountConfig, galleryConfig) ) {
         // 不输出解析到的凭据或 URI，只记录配置文件位置。
         XERROR("Failed to load collaboration signaling config: {}", configPath);
         XLogger::shutdown();
@@ -324,9 +330,32 @@ int main(int argc, char** argv)
         }
     }
 
+    // 展览最后启动、先于账户释放；两个后台都可以使用已初始化的 curl。
+    std::unique_ptr<MMM::Network::CollaborationServer::AccountEndpoint> gallery;
+    // 与既有账户共用 TLS 约束，不能另开一个明文公网认证入口。
+    // 访客只能浏览。持久发布归属和本人过滤仍依赖账户子服务。
+    if ( !galleryConfig.is_null() ) {
+#if defined(MMM_SERVER_ACCOUNTS)
+        // 当前已通过账户侧的 TLS 配置验证，展览沿用完全相同的监听边界。
+        gallery = MMM::Network::CollaborationServer::createGalleryEndpoint(
+            galleryConfig, accountConfig);
+#endif
+        // 配置文件显式开启展览时报告启动失败；不把存储地址、认证值或数据写入日志。
+        if ( !gallery ) {
+            XERROR(
+                "Cannot start gallery: check database and resource storage "
+                "settings");
+            // 先关闭工作线程，确保清理期间的诊断仍能写到异步日志后端。
+            accounts.reset();
+            XLogger::shutdown();
+            return 3;
+        }
+    }
+
     // 服务对象留在 main 栈上，确保正常路径的生命周期顺序清晰。
     MMM::Network::CollaborationServer::CollaborationSignalingServer server;
-    if ( !server.start(std::move(config), accounts.get()) ) {
+    // 展览可由配置独立关闭，空端点不注册路由也不分配展览线程。
+    if ( !server.start(std::move(config), accounts.get(), gallery.get()) ) {
         // 配置所有权仅在启动尝试时转移，失败后无需再次访问。
         XERROR("Failed to start collaboration signaling server");
         XLogger::shutdown();
@@ -351,6 +380,8 @@ int main(int argc, char** argv)
     server.stop();
     // 已停止网络接收，账户队列可以不再交付未发出的应答。
     // 当前 SMTP 任务受传输截止时间约束，数据库在工作线程结束后释放。
+    // 远端对象请求使用账户端点初始化的 curl，退出展览线程后才全局清理。
+    gallery.reset();
     accounts.reset();
     rtcCleanup();
     // 关闭完成后记录最终状态，随后刷新并停止项目日志系统。

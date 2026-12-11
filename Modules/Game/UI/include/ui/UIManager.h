@@ -32,6 +32,11 @@ namespace MMM::Event
 enum class SettingsTab;
 }  // namespace MMM::Event
 
+namespace MMM::Network
+{
+struct GallerySession;
+}
+
 namespace MMM::Network::Collaboration
 {
 class CollaborationRoom;
@@ -83,6 +88,12 @@ public:
     /// @brief 在已登录账号的工作区栏位内绘制头像。
     /// @warning 每帧只借用当前头像资源，不读取文件、创建纹理或发起请求。
     void drawEditorAccountAvatar(float side);
+    /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
+    void openGalleryWindow();
+    /// @brief 为一次显式展览操作冻结入口与会话，未登录时可匿名读取。
+    /// @warning 仅在 UI 线程准备后台任务时调用，不在绘制循环反复复制凭据。
+    [[nodiscard]] std::optional<Network::GallerySession>
+    creatorGallerySession() const;
     /// @brief 取得不依赖视图开关的演练服务。
     Walkthrough::Service& walkthroughService();
     /// @brief 取得用于任意控件上报屏幕矩形的突出引导层。

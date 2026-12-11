@@ -1,0 +1,336 @@
+"""使用真实信令进程和客户端检查展览持久化、权限以及独立资源存储。
+
+在进程外建立两个完整服务器夹具，分别使用本地目录和 HTTP 对象服务。
+客户端探针必须链接实际切片传输代码，避免脚本与生产双方各自实现后相互兼容。
+线程回复只核对稳定标识，明确排除以列表顺序猜测父帖或以展示身份推断权限。
+测试在重启前后都访问 SQLite 持久状态和对象，防止只通过单进程内存缓存。
+"""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from websockets.sync.client import connect
+
+
+class ObjectBackend(BaseHTTPRequestHandler):
+    """模拟管理员配置的独立对象服务，只接受经过鉴权的 PUT 和 Range。
+
+    对象服务与 MMM 子进程无共享文件。HTTP 读写是它们唯一的交互点。
+    夹具允许在回环使用明文 HTTP，真实远端由 MMM 的 TLS 策略验证。
+    """
+
+    # 独立后端在 MMM 子进程重启后继续保留已写对象。
+    # 仅测试服务器请求能改变这里的内容，不提供客户端访问对象服务的 URL。
+    objects = {}
+
+    def log_message(self, *_args):
+        """避免把本地请求路径和临时凭据写入测试日志。"""
+
+    def verify(self):
+        """断言生产组件给对象服务携带管理员侧凭据。"""
+        # 此认证只用于循环夹具；后端若没有收到管理员令牌立即拒绝资源操作。
+        # 访客能够从 MMM 下载，说明转发端确实代发了请求，而未要求访客持有凭据。
+        if self.headers.get("Authorization") == "Bearer test-gallery-objects":
+            return True
+        self.send_error(401)
+        return False
+
+    def do_PUT(self):
+        """完整接收一个对象，测试不依赖真实 NAS 或待发邮件。"""
+        if not self.verify():
+            return
+        # 实际接收的内容用于后续与原始二进制逐字节比较，能发现截断或分片错位。
+        # 以请求路径作为对象索引，阻断从其它目录或文件名误取已有对象。
+        size = int(self.headers["Content-Length"])
+        self.objects[self.path] = self.rfile.read(size)
+        self.send_response(201)
+        self.end_headers()
+
+    def do_GET(self):
+        """只按声明的范围返回原数据，并严谨标明整个对象长度。"""
+        if not self.verify():
+            return
+        # 不包含对应 PUT 的读取不能成功，确保下载没有用到本地临时上传文件。
+        data = self.objects.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        # Range 是双端闭区间。末端靠近 EOF 时用真实内容长度修正。
+        # 不允许全量读取作为替代品，固定夹具要求有界网络传输。
+        start, end = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers["Range"]).groups())
+        end = min(end, len(data) - 1)
+        piece = data[start : end + 1]
+        # 生产端可用 Content-Range 核对分页推进，Content-Length 只指当前片段。
+        self.send_response(206)
+        self.send_header("Content-Length", str(len(piece)))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.end_headers()
+        self.wfile.write(piece)
+
+
+@contextmanager
+def service(executable, directory, backend_port):
+    """按真实入口加载展览配置，子进程结束后释放回环端口。"""
+    # 端口由内核分配，可与同一个 CTest 批次的协作测试并行执行。
+    # 账号与展览必须始终使用不同数据库，重启时沿用同一路径。
+    config = directory / "server.json"
+    config.write_text(json.dumps({
+        "port": 0, "bindAddress": "127.0.0.1", "enableTls": False,
+        "accounts": {
+            "database": str(directory / "accounts.db"),
+            "mail": {"subject": "test {{code}}", "body": "{{code}}"},
+        },
+        "gallery": {
+            "database": str(directory / "gallery.db"),
+            "spoolPath": str(directory / "spool"),
+            # 两种配置都用同一位置存放所有类别的展览资产。
+            # 基础 URL 带非空路径，验证对象键追加到配置位置下。
+            # 凭据只在服务进程环境中传递，配置 JSON 不保存密钥。
+            "storage": ({"url": f"http://127.0.0.1:{backend_port}/assets",
+                         "tokenEnv": "MMM_GALLERY_FIXTURE_TOKEN"}
+                        if backend_port else {"path": str(directory / "assets")}),
+        },
+    }), encoding="utf-8")
+    # 夹具不发送邮件；将 SMTP 指向不会监听的回环端口，隔离本机开发邮箱配置。
+    # HOME 及状态根目录仅指向本次夹具，退出时不会接触实际账户会话。
+    env = dict(os.environ, HOME=str(directory), XDG_STATE_HOME=str(directory),
+               EMAIL="smtp", EMAIL_SMTP_HOST="127.0.0.1", EMAIL_SMTP_PORT="2",
+               EMAIL_NOREPLY="gallery@example.test", EMAIL_SMTP_USERNAME="",
+               EMAIL_SMTP_PASSWORD="", MMM_GALLERY_FIXTURE_TOKEN="test-gallery-objects")
+    with subprocess.Popen([executable, "--config", str(config)], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+        try:
+            # 读取服务端分配的端口作为就绪条件，避免固定 sleep 形成时序依赖。
+            for line in child.stdout:
+                match = re.search(r"listening on port (\d+)", line)
+                if match:
+                    # 子进程退出或后续断言失败时，finally 仍能终止已启动服务。
+                    yield int(match[1])
+                    break
+            else:
+                raise AssertionError("Gallery server did not start")
+        finally:
+            # 关闭监听后以 SQLite 持久化数据重启验证。
+            child.terminate()
+            child.wait(timeout=10)
+
+
+def seed_account(directory, name):
+    """模拟已注册的设备会话，隔离 SMTP 夹具和展览行为。"""
+    # 明文仅保留在请求进程，数据库使用和正常注册相同的 SHA-256 摘要格式。
+    token = secrets.token_hex(32)
+    with sqlite3.connect(directory / "accounts.db") as db:
+        # 只在服务准备好模式后插入测试账户，验证过程使用实际会话查询而非假认证。
+        user = db.execute("INSERT INTO account(username,email) VALUES(?,?) RETURNING id",
+                          (name, f"{name.lower()}@example.test")).fetchone()[0]
+        # 令牌的有效时间覆盖完整对象传输和重启，同一次测试重启仍使用原凭据。
+        db.execute("INSERT INTO session(digest,account_id,expires) VALUES(?,?,?)",
+                   (hashlib.sha256(token.encode()).hexdigest(), user, int(time.time()) + 900))
+    return token
+
+
+def rpc(port, action, token=None, route="mmm-gallery", **fields):
+    """发一条真实协议请求，分别验证访客和登录后响应的投影。"""
+    with connect(f"ws://127.0.0.1:{port}/{route}", proxy=None) as socket:
+        # 不在访客请求里补占位令牌，验证缺少令牌的公开只读入口。
+        # 每条命令使用新连接，保证整个发布流程不会依赖连接句柄充当身份。
+        request = {"version": 1, "type": action, **fields}
+        if token is not None:
+            request["token"] = token
+        # 客户端首先保留原始 Unicode 字段语义，服务器必须送回 JSON 而非内部日志。
+        socket.send(json.dumps(request))
+        response = json.loads(socket.recv(timeout=6))
+        # 即使拒绝写入或越权，协议应答也保留版本并返回机器可读错误。
+        assert response["version"] == 1
+        return response
+
+
+def native_file(probe, port, action, path, kind_or_id, token=""):
+    """以标准输入传递会话，调用生产 C++ 的连续分片传输。"""
+    # 进程参数不传令牌，避免夹具泄漏到进程列表。
+    # 超时限制为测试故障提供边界，探针成功时只在标准输出返回结果对象。
+    # 所有探针进程使用测试配置目录，与真实用户配置隔离。
+    env = dict(os.environ, MMM_CONFIG_ROOT=str(path.parent / "client-config"))
+    outcome = subprocess.run([probe, "GalleryClientProbe", str(port), action, str(path), kind_or_id],
+                             input=token, capture_output=True, text=True, env=env,
+                             timeout=25, check=False)
+    # 探针自身通过失败退出表示任意分片传输、长度校验或磁盘提交失败。
+    assert outcome.returncode == 0, (action, outcome.returncode, outcome.stdout[:400])
+    return json.loads(outcome.stdout)
+
+
+def run(executable, probe, directory, backend_port):
+    """覆盖资源上传、匿名开关、讨论线程、批注过滤和重启后的公开读取。"""
+    chart_path = directory / "示例谱面.mmm"
+    audio_path = directory / "audio.ogg"
+    # 多字节文件名通过本地路径、协议 JSON 和下载清单的三处转换。
+    # 循环字节包含零和不可作为 UTF-8 的字节，可发现文本化传输的破坏。
+    chart_path.write_bytes(bytes(range(256)) * 209)
+    # 两个真实对象都跨越分片边界，防止只验证单次收发。
+    audio_path.write_bytes(bytes(range(256)) * 401)
+    with service(executable, directory, backend_port) as port:
+        alice = seed_account(directory, "GalleryAlice")
+        bob = seed_account(directory, "GalleryBob")
+        # 空展览列表是合法结果，访客不得以 anonymous 为由跳过发表所需会话。
+        assert rpc(port, "gallery_list")["posts"] == []
+        # 鉴权必须先于判断目标是否存在，否则错误顺序会遗漏入口身份约束。
+        assert rpc(port, "gallery_add_comment", id=1, body="guest")["error"] == "unauthorized"
+        chart = native_file(probe, port, "upload", chart_path, "chart", alice)["asset"]
+        audio = native_file(probe, port, "upload", audio_path, "audio", alice)["asset"]
+        # 独立计算原文件哈希，不能用客户端和服务端转发的同一个错误值相互验证。
+        for resource, source in ((chart, chart_path), (audio, audio_path)):
+            assert resource["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+            # 即使知道对象 ID，未发表草稿也不公开下载校验清单。
+            assert rpc(port, "gallery_asset_info", assetId=resource["id"])["error"] == "not_found"
+        # 知道对象编号仍不能绕过未发表草稿的可见性约束。
+        assert rpc(port, "gallery_asset_chunk", assetId=chart["id"], offset=0)["error"] == "not_found"
+        # 将谱面和音频作为单一发布清单；另一账户不应能冒用已上传的附件。
+        post = dict(title="合奏 · 展览", body="已匿名", anonymous=True, assets=[chart, audio])
+        assert rpc(port, "gallery_publish", bob, **post)["error"] == "asset_not_ready"
+        # 失败不得销毁真正作者完整的上传，Alice 仍使用同一份清单发布。
+        post_id = rpc(port, "gallery_publish", alice, **post)["id"]
+        # 公开响应中没有能把匿名帖子同账户关联的身份字段。
+        # 作者自身只收到操作资格标志，还须使用同一份公用匿名展示。
+        public = rpc(port, "gallery_get", id=post_id)["post"]
+        assert public["anonymous"] and not public["author"] and not public["own"]
+        assert "GalleryAlice" not in json.dumps(public) and "userId" not in public
+        assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
+        # 展览列表与详情通过同一稳定 ID 关联，资源文件名只属于清单。
+        assert rpc(port, "gallery_list")["posts"][0]["id"] == post_id
+        # 验证附件名称未被后端对象键替换，也未因多字节文件名而丢失。
+        assert chart["name"] in [asset["name"] for asset in public["assets"]]
+        # 帖子详情和免登录校验接口都使用发布时的摘要，不能泄露存储供应方或账户信息。
+        details = {asset["id"]: asset for asset in public["assets"]}
+        for resource in (chart, audio):
+            manifest = rpc(port, "gallery_asset_info", assetId=resource["id"])["asset"]
+            assert manifest == {key: resource[key] for key in ("id", "size", "sha256")}
+            assert details[resource["id"]]["sha256"] == manifest["sha256"]
+        if backend_port:
+            # 同一个对象服务同时收到不同类型的完整内容。
+            assert chart_path.read_bytes() in ObjectBackend.objects.values()
+            assert audio_path.read_bytes() in ObjectBackend.objects.values()
+
+        # 评论可回复指定楼层，批注则独立锚定谱面毫秒；二者不能共享父项。
+        # 不同用户交叉发布，有助发现误用帖主 ID 作为所有条目作者的错误。
+        comment = rpc(port, "gallery_add_comment", alice, id=post_id,
+                      body="主题回复", anonymous=True)["id"]
+        # 公开身份和匿名身份可参与同一个讨论串，子回复不继承父楼层的模式。
+        reply = rpc(port, "gallery_add_comment", bob, id=post_id,
+                    body="回复该楼", anonymous=False, parentId=comment)["id"]
+        note = rpc(port, "gallery_add_annotation", bob, id=post_id, body="听切分",
+                   timeMs=1234.5, anonymous=True)["id"]
+        rpc(port, "gallery_add_annotation", alice, id=post_id, body="尾音", timeMs=2000,
+            anonymous=False)["id"]
+        # 回复引用匿名作者的楼层时，仍返回父楼层 ID 而不公开其署名。
+        entries = rpc(port, "gallery_entries", id=post_id, kind="comment")["entries"]
+        assert entries[1]["id"] == reply and entries[1]["parentId"] == comment
+        assert not entries[0]["author"] and entries[1]["author"] == "GalleryBob"
+        # 本人过滤依据服务端作者关系，匿名批注仍可从作者自己的列表找回。
+        # 小数毫秒的位置须原样往返，不可在数据库的 INTEGER 列上截断。
+        mine = rpc(port, "gallery_entries", bob, id=post_id, kind="annotation", filter="mine")["entries"]
+        assert len(mine) == 1 and mine[0]["id"] == note and mine[0]["timeMs"] == 1234.5
+        # 访客默认列表包含所有人的记录，过滤不会修改共享存储。
+        assert len(rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"]) == 2
+        # 评论和批注只能由自己的作者进行匿名切换。
+        denied = rpc(port, "gallery_set_anonymous", alice, id=post_id, target="annotation",
+                     entryId=note, anonymous=False)
+        # 帖主也不能替其他创作者改匿名标志，只有实际发表人能执行切换。
+        assert "error" in denied
+        # 三类记录各自维护发布时的作者和公开标志；逐项更新后再从访客视角核对。
+        for target, owner, entry_id in (("post", alice, None), ("comment", alice, comment),
+                                        ("annotation", bob, note)):
+            patch = dict(id=post_id, target=target, anonymous=False)
+            if entry_id is not None:
+                patch["entryId"] = entry_id
+            assert rpc(port, "gallery_set_anonymous", owner, **patch)["updated"]
+        # 切换以后用新访客连接验证投影，不能以登录作者手中的缓存作依据。
+        assert rpc(port, "gallery_get", id=post_id)["post"]["author"] == "GalleryAlice"
+        assert rpc(port, "gallery_entries", id=post_id, kind="comment")["entries"][0]["author"] == "GalleryAlice"
+        assert rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"][0]["author"] == "GalleryBob"
+        # 展览没有改变原有账户入口和现存会话。
+        assert rpc(port, "profile", alice, route="mmm-account")["username"] == "GalleryAlice"
+
+    with service(executable, directory, backend_port) as port:
+        # 启动进程已销毁掉首次发布时的全部缓存，以访客身份重读元数据和文件。
+        assert rpc(port, "gallery_get", id=post_id)["post"]["author"] == "GalleryAlice"
+        for asset, source in ((chart, chart_path), (audio, audio_path)):
+            # 未登录的 C++ 探针将多片内容直接写盘，并和原始二进制对比。
+            save_as = directory / f"saved-{source.name}"
+            assert native_file(probe, port, "download", save_as, asset["id"])["downloaded"]
+            assert save_as.read_bytes() == source.read_bytes()
+
+        # 让待验证历史记录恢复匿名：即使显示名被隐藏，身份比对仍需使用名字快照。
+        assert rpc(port, "gallery_set_anonymous", bob, id=post_id, target="annotation",
+                   entryId=note, anonymous=True)["updated"]
+        with sqlite3.connect(directory / "accounts.db") as db:
+            # SQLite 可在最高账号 ID 被管理员删除后复用该整数。
+            # 明确开启级联，模拟真实账号库清理旧账号及其会话。
+            db.execute("PRAGMA foreign_keys=ON")
+            bob_id = db.execute(
+                "SELECT id FROM account WHERE username=?", ("GalleryBob",)
+            ).fetchone()[0]
+            db.execute("DELETE FROM account WHERE id=?", (bob_id,))
+        replacement = seed_account(directory, "GalleryReplacement")
+        with sqlite3.connect(directory / "accounts.db") as db:
+            # 先验证构造了真实的编号复用，否则权限断言可能因夹具没有命中而虚过。
+            replacement_id = db.execute(
+                "SELECT id FROM account WHERE username=?", ("GalleryReplacement",)
+            ).fetchone()[0]
+        assert replacement_id == bob_id
+        # 只有新令牌有效，旧账户会话不能因编号复用被复活。
+        assert rpc(port, "gallery_list", bob)["error"] == "unauthorized"
+
+        # 新账号是可登录查看者，业务拒绝来自旧署名归属，不是缺少或无效令牌。
+        assert rpc(port, "profile", replacement, route="mmm-account")["username"] == "GalleryReplacement"
+        entries = rpc(port, "gallery_entries", replacement, id=post_id,
+                      kind="annotation", filter="all")["entries"]
+        # 用仍存在的稳定条目 ID 查找原记录，避免把记录删除误判为隐藏了作者名。
+        historical = next(item for item in entries if item["id"] == note)
+        assert historical["anonymous"] and not historical["own"] and not historical["author"]
+        # 编号复用也不应让公开讨论冒出作者操作；原署名快照继续照常显示。
+        comments = rpc(port, "gallery_entries", replacement, id=post_id,
+                       kind="comment", filter="all")["entries"]
+        assert comments[1]["id"] == reply and comments[1]["author"] == "GalleryBob"
+        assert not comments[1]["own"]
+        assert rpc(port, "gallery_entries", replacement, id=post_id,
+                   kind="annotation", filter="mine")["entries"] == []
+        # 匿名状态不能由同编号不同规范名的用户揭开。
+        denied = rpc(port, "gallery_set_anonymous", replacement, id=post_id,
+                     target="annotation", entryId=note, anonymous=False)
+        assert denied["error"] == "not_found"
+        # 被拒绝的修改不改变公开状态，访客仍只能收到匿名投影。
+        historical = rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"][0]
+        assert historical["id"] == note and historical["anonymous"] and not historical["author"]
+
+
+if __name__ == "__main__":
+    # 只在构建树输出本次夹具和文件，不改动预编译库或 LFS 测试资源。
+    with tempfile.TemporaryDirectory(prefix="gallery-integration-", dir=sys.argv[3]) as directory:
+        # HTTP 服务绑定回环并由内核选择端口，不向其它机器开放夹具。
+        with ThreadingHTTPServer(("127.0.0.1", 0), ObjectBackend) as http:
+            # 对象服务先于 MMM 启动且在两次进程间存活，模拟由运营者管理的独立后端。
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                root = Path(directory)
+                # 本地和远端各使用独立数据库，覆盖两种单一后端配置和重启。
+                for name, backend_port in (("local", None), ("remote", http.server_port)):
+                    mode = root / name
+                    mode.mkdir()
+                    run(sys.argv[1], sys.argv[2], mode, backend_port)
+            finally:
+                # 两个后端验证共享一个退出清理路径，即使中间断言失败也释放监听线程。
+                http.shutdown()
+                thread.join(5)

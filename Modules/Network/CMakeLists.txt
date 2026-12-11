@@ -1,8 +1,15 @@
 # Network 主库负责启动资源同步和版本更新检查。
 add_library(
   Network STATIC
-  src/AssetSyncService.cpp src/AssetZipExtraction.cpp src/UpdateChecker.cpp
-  src/CurlHandle.cpp src/DownloadRouting.cpp src/EditorActivityClient.cpp)
+  src/AssetSyncService.cpp
+  src/AssetZipExtraction.cpp
+  src/UpdateChecker.cpp
+  src/CurlHandle.cpp
+  src/DownloadRouting.cpp
+  # 账户模块持有通用 WSS 同步收发，资料、统计和展览分别构造自己的请求。
+  src/EditorActivityClient.cpp
+  # 展览传输将文件 I/O 与账户 WebSocket 的握手复用分开。
+  src/GalleryClient.cpp)
 
 # 联机写谱作为 Network 的内部子模块，统一承载信令、P2P 传输和房间协议。
 add_subdirectory("Collaboration")
@@ -11,22 +18,25 @@ add_subdirectory("Collaboration")
 add_subdirectory("Mcp")
 
 # 公网协作目录与信令中继使用独立可执行文件，部署时不依赖游戏 UI。 APK 只携带客户端，手机启动时不创建服务端命令行进程。
-# 此分支不裁掉编辑器已有的网络与房间客户端接口。
+# 此分支不裁掉编辑器已有的网络与房间客户端接口。 展览服务与账户服务共享服务端发布目标，移动端仅保留展览客户端。
 if(NOT MMM_MOBILE)
+  # 服务端独立处理展览存储和协作信令，工程本身的客户端目标不在此处分支。
   add_subdirectory("CollaborationServer")
 endif()
 
-# 对消费模块公开网络服务接口，不暴露 src 内部帮助器。
+# 对消费模块公开网络服务接口，不暴露 src 内部帮助器。 调用方获取展览会话与请求接口，连接应答交换仍保留在库的私有目录。
 target_include_directories(Network PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
-# 仅实现与更新器测试共享磁盘标记协议，不将更新器路径传播到 Network 消费者。
+# 仅实现与更新器测试共享磁盘标记协议，不将更新器路径传播到 Network 消费者。 升级标记只服务于更新子模块，展览协议拥有独立的帧语义。
 set(MMM_UPDATE_MARKER_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../Updater")
+# Updater 的私有元数据不会成为展览调用方的间接包含目录。
 target_include_directories(Network PRIVATE "${MMM_UPDATE_MARKER_INCLUDE}")
 
 # curl、miniz、JSON 与项目基础模块构成公开同步接口依赖。
 target_link_libraries(Network PUBLIC 3rd_curl 3rd_miniz 3rd_nlohmann_json
                                      Config Log Event)
-# Runtime 负责内部任务调度；资产校验仅在实现中使用 mbedTLS 的分块摘要。
+# Runtime 负责内部任务调度；资产校验仅在实现中使用 mbedTLS 的分块摘要。 JSON 分片只在实现中调用 mbedTLS
+# 处理二进制，不把编码库传播到视图头文件。
 target_link_libraries(Network PRIVATE Runtime 3rd_mbedtls)
 if(IOS)
   # iOS 通过 SDL 调用系统浏览器，更新器的桌面子进程入口不会编入应用。

@@ -88,10 +88,12 @@ float SideBarUI::GetSidebarWidth(float dpiScale)
         const std::array tabs = {
             SideBarTab::Search,        SideBarTab::FileExplorer,
             SideBarTab::AudioExplorer, SideBarTab::BeatMapExplorer,
-            SideBarTab::Collaboration, SideBarTab::Settings
+            SideBarTab::Collaboration, SideBarTab::Gallery,
+            SideBarTab::Settings
         };
         for ( auto tab : tabs ) {
             // 短标签已包含缺失翻译时的稳定回退文本。
+            // 展览文字参与最大宽度计算，使译名较长时按钮仍与其他入口对齐。
             std::string label = TabToShortLabel(tab);
             if ( !label.empty() ) {
                 // 只保留最大值，侧栏所有按钮共享统一宽度。
@@ -172,6 +174,8 @@ std::string SideBarUI::workspaceNameFromTab(SideBarTab tab)
     case SideBarTab::AudioExplorer: return "AudioExplorer";
     case SideBarTab::BeatMapExplorer: return "BeatMapExplorer";
     case SideBarTab::Collaboration: return "Collaboration";
+    // 展览是独立窗口，不保存为项目的活动子视图。
+    case SideBarTab::Gallery:
     case SideBarTab::Settings:
     case SideBarTab::None:
         // Settings 是独立窗口入口，不作为侧栏内容页签保存。
@@ -408,6 +412,9 @@ void SideBarUI::update(UIManager* sourceManager)
                     // 设置入口打开独立窗口，并默认定位软件设置页。
                     sourceManager->openSettingsWindow(
                         Event::SettingsTab::Software);
+                } else if ( tab == SideBarTab::Gallery ) {
+                    // 展览像设置一样定位到画布区域，侧栏内容不随之切换。
+                    sourceManager->openGalleryWindow();
                 } else {
                     // 点击活动页签收起内容，点击其他页签切换并展开。
                     m_activeTab = (m_activeTab == tab) ? SideBarTab::None : tab;
@@ -517,7 +524,7 @@ void SideBarUI::update(UIManager* sourceManager)
             }
         };
 
-        // 纵向 Clay 容器按固定顺序排列五个管理器入口和底部设置入口。
+        // 纵向 Clay 容器固定管理器的顺序，展览入口在最下方设置按钮上方。
         CLayVBox vbox;
         // 页面间距来自外观配置，容器自身不再增加内边距。
         vbox.setPadding(0, 0, 0, 0)
@@ -568,8 +575,17 @@ void SideBarUI::update(UIManager* sourceManager)
                                               SideBarTab::Collaboration,
                                               rect);
                         })
-            // 弹簧吸收剩余高度，使设置入口固定在侧栏底部。
+            // 弹簧吸收剩余高度，展览和设置留在底部，不占用管理器分组的位置。
             .addSpring()
+            // 使用同一行高和字体栈，展览在窄栏仍与设置共用图标模式。
+            .addElement("GalleryButton",
+                        Sizing::Grow(),
+                        Sizing::Fixed(btnHeight),
+                        [&](Clay_BoundingBox rect, bool) {
+                            DrawSidebarButton(
+                                ICON_MMM_GALLERY, SideBarTab::Gallery, rect);
+                        })
+            // 展览占一行。设置依然是侧栏最末的固定入口，方便按原位置操作。
             .addElement("SettingsButton",
                         Sizing::Grow(),
                         Sizing::Fixed(btnHeight),

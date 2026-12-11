@@ -1168,6 +1168,9 @@ return {
 	["ui.sidebar.audio_explorer"] = "Audio Explorer",
 	["ui.sidebar.beatmap_explorer"] = "Beatmap Explorer",
 	["ui.sidebar.collaboration"] = "Collaboration",
+	["ui.gallery.title"] = "Gallery",
+	["ui.gallery.sidebar"] = "Chart Gallery",
+	["ui.gallery.short"] = "Gallery",
 	["ui.sidebar.settings"] = "Settings",
 
 	-- Sidebar short labels

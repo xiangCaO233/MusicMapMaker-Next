@@ -1,6 +1,9 @@
 #include "network/EditorActivityClient.h"
 
+#include "GalleryTransport.h"
+
 #include "network/CurlHandle.h"
+#include "network/GalleryClient.h"
 
 #include <curl/curl.h>
 #include <curl/websockets.h>
@@ -143,8 +146,10 @@ std::string readFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
 /// @param port 与信令共用的端口。
 /// @param tls WSS 使用正常的证书链和域名校验。
 /// @note 只有显式回环地址允许 WS，供本机服务与集成测试使用。
-/// @return 无法构造固定账户路由时返回空值，不回退到信令路由。
-std::string accountUrl(std::string_view host, std::uint16_t port, bool tls)
+/// @param path 调用端选择的固定账户或展览路由，与用户输入无关。
+/// @return 无法构造固定路由时返回空值，不回退到信令路由。
+std::string accountUrl(std::string_view host, std::uint16_t port, bool tls,
+                       const char* path)
 {
     // 回环入口用于本地自托管。生产的账户会话不能通过连接设置降级为明文。
     if ( !tls && host != "127.0.0.1" && host != "::1" && host != "[::1]" &&
@@ -168,8 +173,7 @@ std::string accountUrl(std::string_view host, std::uint16_t port, bool tls)
              CURLUE_OK ||
          curl_url_set(url.get(), CURLUPART_PORT, portText.c_str(), 0) !=
              CURLUE_OK ||
-         curl_url_set(url.get(), CURLUPART_PATH, "/mmm-account", 0) !=
-             CURLUE_OK )
+         curl_url_set(url.get(), CURLUPART_PATH, path, 0) != CURLUE_OK )
         return {};
     // CURLU 输出使用 libcurl 自有分配器，缓冲区应由 curl_free 释放。
     char* raw = nullptr;
@@ -391,7 +395,7 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     if ( avatar && avatar->size() > MAX_AVATAR_BYTES )
         return { { "error", "request_too_large" } };
 
-    auto endpoint = accountUrl(host, port, tls);
+    auto endpoint = accountUrl(host, port, tls, "/mmm-account");
     if ( endpoint.empty() ) return { { "error", "invalid_endpoint" } };
     // 普通请求保持原有时限。一次头像往返最多四十个小消息，为远程连接留出余量。
     // 时限对整个事务生效，单块成功不会重置超时。
@@ -407,5 +411,27 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
                      : connection.exchange(request, MAX_PROFILE_MESSAGE_BYTES);
     // 重组过程只使用冻结于当前操作的请求。界面改动不会切换连接或会话。
     return completeAvatar(connection, request, std::move(reply));
+}
+/// @brief 将版本校验、TLS 验证和分帧收发复用到独立展览路由。
+/// @details 传输层只在一次事务的副本中携带令牌，不写入下载文件或诊断日志。
+nlohmann::json Internal::withGallerySocket(
+    const GallerySession& session, std::chrono::seconds timeout,
+    const std::function<nlohmann::json(const GalleryExchange&)>& task)
+{
+    auto url = accountUrl(
+        session.m_host, session.m_port, session.m_tls, "/mmm-gallery");
+    if ( url.empty() ) return { { "error", "invalid_endpoint" } };
+    // 固定入口只建立一次连接，多片文件上传复用同一条 TLS 会话。
+    // 公网明文地址在组装阶段即拒绝。任何错误都不会回退到其他路线。
+    AccountConnection connection(std::move(url), Clock::now() + timeout);
+    // 每片沿用原始账号，不依赖界面线程当前是否切换了已登录身份。
+    // 展览另用自己的消息上限。旧账户的控制和头像分片上限不动。
+    const GalleryExchange exchange = [&](nlohmann::json request) {
+        if ( !request.is_object() )
+            return Json{ { "error", "invalid_request" } };
+        if ( !session.m_token.empty() ) request["token"] = session.m_token;
+        return connection.exchange(std::move(request), 256U * 1024U);
+    };
+    return task(exchange);
 }
 }  // namespace MMM::Network
