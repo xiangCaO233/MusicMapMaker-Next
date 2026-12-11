@@ -238,6 +238,7 @@ std::optional<std::int64_t> lifetimeDuration(const nlohmann::json& report)
 /// @param today 独立按本地午夜校验的当日秒数，过期时可以为空。
 /// @details 明细固定分为概览、周趋势、平台和里程碑。
 /// 日均继续使用服务端周报计算结果，显示布局变化不会改变统计口径。
+/// 周趋势的悬浮详情沿用明细表的时长格式，从日数组直接读取秒数。
 void drawWeek(const nlohmann::json& week, std::optional<int> today,
               bool chinese)
 {
@@ -314,8 +315,31 @@ void drawWeek(const nlohmann::json& week, std::optional<int> today,
         const auto max = *std::ranges::max_element(hours);
         ImPlot::SetupAxisLimits(
             ImAxis_Y1, 0.0, std::max(0.25, max * 1.15), ImPlotCond_Always);
-        ImPlot::PlotBars(
-            "##Hours", hours.data(), static_cast<int>(hours.size()));
+        // 绘制和命中共用柱宽，并以绘制时的星期刻度作为中心。
+        constexpr double BAR_WIDTH = 0.67;
+        ImPlot::PlotBars("##Hours",
+                         ticks.data(),
+                         hours.data(),
+                         static_cast<int>(hours.size()),
+                         BAR_WIDTH);
+        // 禁用图表平移和缩放时，ImPlot 不更新自身的悬浮状态。
+        // 用当前设置窗口过滤遮挡，再将鼠标换算到绘图坐标以适应缩放。
+        if ( ImGui::IsWindowHovered() ) {
+            const auto mouse = ImPlot::GetPlotMousePos();
+            // 只在柱体内部显示详情，零时长、柱间空隙和柱顶上方不触发。
+            // 一次悬浮最多命中一根柱子，只格式化对应当天的时长。
+            for ( std::size_t day = 0; day < ticks.size(); ++day ) {
+                if ( std::abs(mouse.x - ticks[day]) <= BAR_WIDTH / 2.0 &&
+                     mouse.y > 0.0 && mouse.y <= hours[day] ) {
+                    // 直接格式化原始秒数，避免从小时换算回来时丢失一秒。
+                    const auto duration = std::llround(seconds((*days)[day]));
+                    ImGui::SetTooltip("%s\n%s",
+                                      labels[day],
+                                      formatDuration(duration, chinese).data());
+                    break;
+                }
+            }
+        }
         ImPlot::EndPlot();
     }
 
