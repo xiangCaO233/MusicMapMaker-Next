@@ -2308,8 +2308,10 @@ void UIManager::onUpdateUI()
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
         friendsView->update(this);
     // 本地项目关闭期间即使切换侧栏，仍持续推进已经确认过的访客加入。
-    if ( m_collaborationView )
+    if ( m_collaborationView ) {
         m_collaborationView->advancePendingGuestJoin(this);
+        m_collaborationView->updateChatAuthors(*this);
+    }
 
 #ifndef MMM_MOBILE
     // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。

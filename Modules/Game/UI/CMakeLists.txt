@@ -279,6 +279,7 @@ add_library(
   src/ui/imgui/manager/CollaborationRoomCoverImage.cpp
   # 聊天附件的文件读取、图集准备与 GPU 缓存各有独立的使用阶段。
   src/ui/imgui/manager/CollaborationChatMedia.cpp
+  src/ui/imgui/manager/CollaborationChatAuthors.cpp
   src/ui/imgui/manager/CollaborationView.cpp
   src/ui/imgui/manager/NewBeatmapWizard.cpp
   # 向导的资源改名只在确认后执行事务，与普通逐帧表单绘制分开维护。
