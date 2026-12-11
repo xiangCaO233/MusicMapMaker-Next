@@ -43,6 +43,8 @@ final class DocumentStorage {
     private static final int ASSET_PACKAGE = 3;
     /** MSK 只读导入请求，保持和 C++ 文档选择器请求号一致。 */
     private static final int SKIN_PACKAGE = 4;
+    /** 谱包只读预览请求，与原生 PROJECT_PACKAGE 请求号一致。 */
+    private static final int PROJECT_PACKAGE = 5;
     /** 项目分片目录名与 ProjectStorage 保持一致，不能匹配根目录下的 .mmm 谱面文件。 */
     private static final String PROJECT_METADATA_DIRECTORY = ".mmm";
     /** Activity 只用于系统选择器与 ContentResolver，不跨应用申请存储路径。 */
@@ -169,7 +171,7 @@ final class DocumentStorage {
                 : requestKind == 1 ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         // 资源包只读一次，授权和内容都不写入工程工作副本索引。
-        if (requestKind != ASSET_PACKAGE && requestKind != SKIN_PACKAGE)
+        if (requestKind != ASSET_PACKAGE && requestKind != SKIN_PACKAGE && requestKind != PROJECT_PACKAGE)
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         if (requestKind != 2) {
             // MMM 等自有扩展名未必有系统 MIME 类型，不能被错误过滤为不可选。
@@ -200,10 +202,10 @@ final class DocumentStorage {
         Uri uri = data.getData();
         int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         int selectedKind = kind;
-        if (selectedKind == ASSET_PACKAGE || selectedKind == SKIN_PACKAGE) {
-            // 每次导入都读取源归档最新内容，由原生端在使用后清理独占缓存。
+        if (selectedKind == ASSET_PACKAGE || selectedKind == SKIN_PACKAGE || selectedKind == PROJECT_PACKAGE) {
+            // 每次读取源归档最新内容，不从持久授权索引复用旧工程副本。
             worker.execute(() -> {
-                try { complete("OK\n" + copyReadOnlyPackage(uri, selectedKind == SKIN_PACKAGE)); }
+                try { complete("OK\n" + copyReadOnlyPackage(uri, selectedKind)); }
                 catch (Exception error) { complete("ERROR\n" + error.getMessage()); }
             });
             return true;
@@ -221,17 +223,31 @@ final class DocumentStorage {
     /**
      * @brief 将授权归档流式复制到本次请求独占的缓存文件。
      * @param uri 系统提供的临时只读文档授权。
-     * @param skinPackage 是否校验 MSK 文件名并使用皮肤包缓存后缀。
+     * @param requestKind 资源、皮肤或谱面归档选择器的类型。
      * @return 已经完整关闭的文件路径；不持久化该授权或路径。
      * @throws Exception 文件名不合法或提供器无法读取归档。
      * @warning 由文件线程调用；云端提供器可能需要等待内容下载。
      */
-    private String copyReadOnlyPackage(Uri uri, boolean skinPackage) throws Exception {
+    private String copyReadOnlyPackage(Uri uri, int requestKind) throws Exception {
+        boolean skinPackage = requestKind == SKIN_PACKAGE;
         // 保留归档类型，避免错误扩展名进入原生服务。内容完整性仍由导入服务校验。
         if (skinPackage && !nameOf(uri).toLowerCase(Locale.ROOT).endsWith(".msk"))
             throw new IOException("所选文件必须使用 .msk 扩展名");
-        File temporary = File.createTempFile(skinPackage ? "skin-import-" : "startup-assets-",
-                skinPackage ? ".msk" : ".zip", activity.getCacheDir());
+        Path directory = null;
+        File temporary;
+        if (requestKind == PROJECT_PACKAGE) {
+            // 谱包名称用于临时项目标题和另存时的默认名称。独立子目录隔离同名归档。
+            String name = nameOf(uri);
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!(lower.endsWith(".zip") || lower.endsWith(".mcz")
+                    || lower.endsWith(".osz") || lower.endsWith(".mpk")))
+                throw new IOException("不支持的谱面包扩展名");
+            directory = Files.createTempDirectory(activity.getCacheDir().toPath(), "chart-import-");
+            temporary = directory.resolve(name).toFile();
+        } else {
+            temporary = File.createTempFile(skinPackage ? "skin-import-" : "startup-assets-",
+                    skinPackage ? ".msk" : ".zip", activity.getCacheDir());
+        }
         boolean copied = false;
         try {
             try (InputStream input = activity.getContentResolver().openInputStream(uri)) {
@@ -242,7 +258,10 @@ final class DocumentStorage {
             copied = true;
             return temporary.getAbsolutePath();
         } finally {
-            if (!copied) Files.deleteIfExists(temporary.toPath());
+            if (!copied) {
+                Files.deleteIfExists(temporary.toPath());
+                if (directory != null) Files.deleteIfExists(directory);
+            }
         }
     }
 

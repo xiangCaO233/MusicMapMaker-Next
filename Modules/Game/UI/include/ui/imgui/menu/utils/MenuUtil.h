@@ -30,6 +30,10 @@ public:
         Event::ProjectOpenOrigin origin = Event::ProjectOpenOrigin::Unknown);
     /// @brief 提交当前项目选择器结果，保留菜单或快捷键入口。
     static void submitProjectFolderSelection(const std::filesystem::path& path);
+    /// @brief 将文件树或系统选择器选中的谱包交给临时项目打开流程。
+    /// @warning 只在用户选定文件后调用，不直接切换或修改当前项目。
+    static void submitProjectPackageSelection(
+        const std::filesystem::path& path);
 
     /// @brief 打开音频导入选择器并发布导入事件。
     /// @warning 用户触发的低频路径：原生选择器可能阻塞。

@@ -2,6 +2,7 @@
 #include "ArchiveReadLocale.h"
 #include "ProjectControllerState.h"
 #include "common/LogicCommands.h"
+#include "common/platform/DocumentStorage.h"
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
 #include "config/CreatorIdentity.h"
@@ -12,6 +13,7 @@
 #include "event/ui/menu/OpenProjectEvent.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/ProjectStorage.h"
 #include "mmm/project/PackageFileTypes.h"
 
 #include <archive.h>
@@ -1082,6 +1084,11 @@ bool copyDirectoryContents(const std::filesystem::path& sourceRoot,
         return false;
     }
 
+#ifdef __ANDROID__
+    // 两种配置路径由存储模块提供，复制时保留本地版本但推迟对外发布。
+    const auto metadataDirectory = ProjectStorage::storageDirectory({});
+    const auto legacyMetadata    = ProjectStorage::legacyProjectFilePath({});
+#endif
     while ( iterator != endIterator ) {
         const auto entryPath = iterator->path();
         auto       relativePath =
@@ -1110,6 +1117,16 @@ bool copyDirectoryContents(const std::filesystem::path& sourceRoot,
                     destinationPath,
                     std::filesystem::copy_options::overwrite_existing,
                     filesystemError);
+#ifdef __ANDROID__
+                // SAF 的目标路径是授权目录的本地镜像。谱面和媒体也要写回，
+                // 否则外部目录只有项目清单，重新打开时会缺少引用的文件。
+                // 分片配置和旧清单交给随后保存正式项目的流程，避免发布旧配置。
+                const auto rootEntry = *relativePath.begin();
+                if ( !filesystemError && rootEntry != metadataDirectory &&
+                     relativePath != legacyMetadata &&
+                     !Common::publishDocument(destinationPath, errorMessage) )
+                    return false;
+#endif
             }
         }
         if ( filesystemError ) {

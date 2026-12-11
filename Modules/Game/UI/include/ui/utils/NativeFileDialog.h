@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <nfd.h>
 #include <string>
@@ -83,6 +84,9 @@ void openFileAsync(const nfdu8filteritem_t* filters, nfdfiltersize_t count,
 /// @details 桌面返回用户文件原路径。Android 副本由调用方使用后移除。
 /// @warning 用户触发的低频路径；Android 结果由 pollAsyncDialogs 消费。
 void openAssetPackageAsync(DialogCompletion completion);
+/// @brief 只读选择 ZIP、MCZ、OSZ 或 MPK，返回可供临时解包的本地路径。
+/// @warning 用户触发的低频路径；完成前不改变活动项目。
+void openProjectPackageAsync(DialogCompletion completion);
 #ifdef MMM_MOBILE
 /// @brief 只读选取 MSK 皮肤包，返回独立缓存副本，由调用方使用后清理。
 /// @warning 用户触发的低频路径；结果由 UI 帧消费，不持久化源文档授权。
@@ -97,5 +101,11 @@ void pickFolderAsync(const char* directory, DialogCompletion completion);
 /// @brief 由 UI 组合根消费在途选择，取消时不执行文件操作或改变工程。
 /// @warning 每帧入口；无请求立即返回，不等待授权或后台 I/O。
 void pollAsyncDialogs();
+
+#ifdef MMM_IOS
+/// @brief 把已完成的沙盒导出件通过系统文件面板交给用户。
+/// @warning 仅在 UI 线程收到写入成功结果后调用。
+void presentIOSExportResult(const std::filesystem::path& path);
+#endif
 
 }  // namespace MMM::UI::NativeFileDialog

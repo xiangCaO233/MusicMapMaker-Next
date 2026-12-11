@@ -171,6 +171,21 @@ void MenuUtil::submitProjectFolderSelection(const std::filesystem::path& path)
     projectFolderPickerOrigin = Event::ProjectOpenOrigin::Unknown;
 }
 
+/// @brief 保留谱包路径和选择来源，统一处理移动入口的临时阅览。
+/// @param path 指向本地归档，系统提供器的复制已在平台入口完成。
+/// @warning 用户触发的低频入口。项目控制器负责校验、保存确认和解包。
+void MenuUtil::submitProjectPackageSelection(const std::filesystem::path& path)
+{
+    // 文件树和系统选择器都必须尊重当前教程的文件访问范围。
+    if ( path.empty() || !Walkthrough::openProjectGuideAllows(path) ) return;
+
+    // 保持与桌面拖放相同的只读项目事件，用来源区分拖放练习与菜单选取。
+    Event::OpenTemporaryProjectPackageEvent request;
+    request.m_packagePath = path;
+    request.m_origin      = Event::ProjectOpenOrigin::PackagePicker;
+    Event::EventBus::instance().publish(request);
+}
+
 /// @brief 打开项目目录选择器并发布交互开始事件。
 /// @param origin 本次打开入口来源。
 /// @warning 用户触发的低频路径：原生选择器可能阻塞 UI 线程。
@@ -274,8 +289,8 @@ void MenuUtil::openAudioImportPicker()
     fdConfig.countSelectionMax = 1;
     fdConfig.fileName          = "";
     fdConfig.flags             = ImGuiFileDialogFlags_Modal |
-                     ImGuiFileDialogFlags_HideColumnType |
-                     ImGuiFileDialogFlags_ReadOnlyFileNameField;
+                                 ImGuiFileDialogFlags_HideColumnType |
+                                 ImGuiFileDialogFlags_ReadOnlyFileNameField;
     // 记录已有打开状态，防止重复入口产生多次声音反馈。
     const bool wasOpen =
         ImGuiFileDialog::Instance()->IsOpened("AudioImportPicker");

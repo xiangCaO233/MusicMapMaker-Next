@@ -134,6 +134,22 @@ void openAssetPackageAsync(DialogCompletion completion)
 #endif
 }
 
+/// @brief 选择用于只读阅览的谱包，保持原始文件名供临时项目展示。
+/// @details Android 使用一次性文件读取，避免复用映射中可能已经过期的工作副本。
+/// 桌面按类型过滤。移动端选中文件后的扩展名和归档内容由业务层校验。
+/// @warning 仅由菜单激活触发；不在平台回调内解包或直接切换项目。
+void openProjectPackageAsync(DialogCompletion completion)
+{
+#ifdef __ANDROID__
+    // 请求号与 Android 文档选择器的 PROJECT_PACKAGE 保持一致。
+    beginAsync(5, nullptr, std::move(completion));
+#else
+    constexpr nfdu8filteritem_t package{ "Beatmap archives",
+                                         "zip,mcz,osz,mpk" };
+    openFileAsync(&package, 1, nullptr, std::move(completion));
+#endif
+}
+
 #ifdef __ANDROID__
 /// @brief 请求 MSK 的只读副本，重新选择同一文档时重新读取当前内容。
 /// @warning 只由用户操作触发，使用后由导入方清理缓存文件。

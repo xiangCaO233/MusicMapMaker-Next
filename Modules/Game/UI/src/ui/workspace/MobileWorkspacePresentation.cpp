@@ -792,17 +792,17 @@ void MobileWorkspacePresentation::drawLeftDrawer(UIManager& manager,
                       std::max(1.0f, rect.m_width - rail.m_width - m_gap),
                       rect.m_height };
     if ( sidebar && sidebar->getActiveTab() == SideBarTab::FileExplorer ) {
-        // 文件操作固定在文件页顶部，不要求用户发现右侧工具抽屉的折叠分组。
-        // 按真实列宽与字体预留两行，文件树仍由原管理器占用下方独立区域。
+        // 文件页顶部只保留菜单入口，导出、打包等操作展开时才占用弹层空间。
+        // 只为入口预留一行，文件树在打开菜单时也不移动。
         const float height =
-            mobileFileActionsHeight(
+            mobileFileMenuHeight(
                 std::max(1.f, m_contentRect.m_width - 2 * m_padding), m_scale) +
             2 * m_padding;
         auto actionsRect     = m_contentRect;
         actionsRect.m_height = std::min(height, m_contentRect.m_height);
         bool activated       = false;
         if ( beginPanel("MobileFileActions", actionsRect) )
-            activated = drawMobileFileActions(manager, m_scale);
+            activated = drawMobileFileMenu(manager, m_scale);
         ImGui::End();
         if ( activated ) {
             // 延迟模态与关闭确认由公共菜单推进，抽屉遮罩不能盖住新窗口。

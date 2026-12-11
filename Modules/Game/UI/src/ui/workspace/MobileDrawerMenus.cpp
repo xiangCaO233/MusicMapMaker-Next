@@ -2,11 +2,17 @@
 
 #include "config/AppConfig.h"
 #include "config/EditorSettings.h"
+#include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
+#include "event/core/EventBus.h"
+#include "event/project/ProjectEvents.h"
 #include "logic/EditorEngine.h"
 #include "ui/Icons.h"
+#include "ui/UIManager.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
 #include "ui/interaction/EditorInteraction.h"
+#include "ui/utils/NativeFileDialog.h"
+#include "ui/utils/UIWidgetUtils.h"
 #include "ui/workspace/MobileButton.h"
 
 #include <algorithm>
@@ -14,6 +20,7 @@
 #include <cstddef>
 #include <imgui.h>
 #include <span>
+#include <string>
 
 namespace MMM::UI
 {
@@ -41,7 +48,7 @@ struct Entry {
 /// @brief 文件页与工具抽屉共用动作身份，入口迁移不能遗漏关闭或导出。
 /// @details 谱面文件走原另存为流程，长截图走共用的图像导出动作。
 /// 两种导出均需有活动谱面，所以这里复用同一入口前置条件。
-/// 文件页尺寸由同一列表量出，增加导出项后仍能完整显示末行。
+/// 文件树上方只保留菜单按钮，展开后才绘制这一组操作。
 constexpr std::array FILE_ACTIONS{ Entry{ "SaveBeatmapAsAction",
                                           "ui.mobile.export_chart",
                                           ICON_MMM_SAVE,
@@ -58,6 +65,35 @@ constexpr std::array FILE_ACTIONS{ Entry{ "SaveBeatmapAsAction",
                                           "ui.file.close_pro",
                                           ICON_MMM_CLOSE,
                                           Requirement::Project } };
+
+/// @brief 打开系统选文件界面，然后交给桌面拖入谱包共用的临时项目流程。
+/// @details 取消不产生项目请求；选择失败沿用公共项目失败弹窗。
+/// 回调不持有本帧绘图状态，因此来自平台的延迟结果不会访问已收起的抽屉。
+/// 文件选择器返回的本地路径保留原包名，临时项目另存时可复用该名称。
+/// 业务层自行确认活动工程是否需要先保存，文件选择阶段不改变工程生命周期。
+/// @warning 用户触发的低频操作，解包由项目切换流程负责。
+void chooseProjectPackage()
+{
+    // 某些系统选择器会让应用暂时失焦，打开反馈在失焦发生前提交。
+    PlayPopupOpenFeedback();
+    NativeFileDialog::openProjectPackageAsync([](nfdresult_t        result,
+                                                 const std::string& selected) {
+        if ( result == NFD_CANCEL ) return;
+        if ( result != NFD_OKAY || selected.empty() ) {
+            // 平台复制失败时还没有可用于打开的本地路径，保留包类型提示，
+            // 让失败显示在公共项目弹窗而不误报为目录打开失败。
+            Event::ProjectOpenFailedEvent failed;
+            failed.m_isPackage = true;
+            failed.m_errorMessage =
+                TR("ui.mobile.open_package_picker_error").toString();
+            Event::EventBus::instance().publish(failed);
+            return;
+        }
+
+        // 路径先完成 UTF-8 转换，再按值交给与文件树共享的项目事件。
+        MenuUtil::submitProjectPackageSelection(Config::utf8ToPath(selected));
+    });
+}
 
 /// @brief 按实际文字和列宽量出一行动作高度，与文件页预留区域共用。
 /// @warning 可见帧只测量固定数量标签，不访问项目或文件系统。
@@ -152,34 +188,72 @@ bool section(const char* id, const char* key, float scale)
     }
     return open;
 }
-}  // namespace
 
-/// @brief 文件操作在移动文件页常驻，成功派发后由外壳关闭抽屉。
-/// @warning 每帧只渲染固定三项；业务启用条件及事务继续由公共动作复核。
+/// @brief 绘制二级文件操作，选中后由外壳退出当前抽屉。
+/// @param manager 用于访问本帧业务动作和项目切换状态。
+/// @param scale 当前设备的触摸尺寸倍率。
+/// @return 任一操作成功派发时返回 true，由外壳恢复背景交互。
+/// @details 谱包按钮横跨两列，长扩展名列表不缩小触摸区域。
+/// 导出、打包和关闭沿用同一个列表，项目状态变化不会重排按钮位置。
+/// @warning 仅菜单可见时绘制固定操作；文件授权只由明确点击启动。
 bool drawMobileFileActions(UIManager& manager, float scale)
 {
-    // 两处入口都以同一语义身份派发，禁用门禁也保持一致。
-    // 本函数不主动关闭项目，确保未保存提示和临时项目策略继续生效。
-    // 无项目时仅禁用按钮，固定布局不随启用状态跳动，便于找到同一入口。
-    return actions(FILE_ACTIONS, manager, scale);
+    // 从空工作区也可以选包。项目切换期间不启动第二个系统选择请求。
+    ImGui::BeginDisabled(manager.isProjectTransitionInProgress());
+    const bool package =
+        MobileActionButton("OpenTemporaryProjectPackage",
+                           ICON_MMM_FOLDER_OPEN,
+                           TR("ui.mobile.open_package").data(),
+                           { ImGui::GetContentRegionAvail().x, 48.0f * scale });
+    ImGui::EndDisabled();
+    // 平台选择器打开仍属于一次成功派发，最终结果由回调单独处理。
+    if ( package ) chooseProjectPackage();
+
+    // 保存、打包和关闭保留原有启用条件、未保存确认及导出任务。
+    return actions(FILE_ACTIONS, manager, scale) || package;
+}
+}  // namespace
+
+/// @brief 文件树顶部只预留一个与实际文字高度一致的二级菜单按钮。
+/// @param availableWidth 扣除抽屉左右内边距后的按钮宽度。
+/// @param scale 当前触摸尺寸倍率。
+/// @return 与文件页绘制时相同的按钮高度，不包含面板内边距。
+/// @warning 可见帧只测量一个标签，不访问文件系统。
+float mobileFileMenuHeight(float availableWidth, float scale)
+{
+    return mobileActionButtonSize(TR("ui.mobile.file_actions").data(),
+                                  { availableWidth, 48.0f * scale })
+        .y;
 }
 
-/// @brief 预留与真实按钮完全一致的高度，文件树不覆盖固定操作行。
-/// @param availableWidth 已扣除外壳左右内边距的内容宽度。
-/// @param scale 当前逻辑尺寸倍率，不改变用户字体。
-/// @warning 每帧固定三标签测量，不保存临时窗口或文件状态。
-float mobileFileActionsHeight(float availableWidth, float scale)
+/// @brief 点击文件操作后展开第二级操作，成功派发时关闭弹层。
+/// @param manager 提供活动项目状态与公用业务动作宿主。
+/// @param scale 当前触摸尺寸倍率。
+/// @return 用户派发实际文件动作时返回 true，单纯展开菜单保持抽屉打开。
+/// @details 弹层依附文件页。切到其他资源分类后不再提交该弹层，避免遮住新页面。
+/// 列宽与视口边界每帧重算，旋转后不沿用上次打开时的矩形。
+/// @warning UI 可见帧只访问当前控件和菜单，文件操作由用户激活触发。
+bool drawMobileFileMenu(UIManager& manager, float scale)
 {
-    const float gap    = ImGui::GetStyle().ItemSpacing.x;
-    const float width  = std::max(1.f, (availableWidth - gap) * .5f);
-    float       height = 0;
-    for ( std::size_t i = 0; i < FILE_ACTIONS.size(); i += 2 ) {
-        // 行间距只计一次；末行即使只有关闭按钮也占完整触摸高度。
-        if ( i ) height += ImGui::GetStyle().ItemSpacing.y;
-        height += actionRowSize(FILE_ACTIONS, i, width, scale).y;
-    }
-    // 父窗口再加自己的 padding，本文不把外壳尺寸写入业务文件视图。
-    return height;
+    // 弹层身份独立于翻译，切换语言时同一个菜单保留自己的滚动位置。
+    constexpr const char* MENU_ID = "MobileFileMenu";
+    const float           width   = ImGui::GetContentRegionAvail().x;
+    if ( MobileActionButton("MobileFileActionsButton",
+                            ICON_MMM_BARS,
+                            TR("ui.mobile.file_actions").data(),
+                            { width, 48.0f * scale }) )
+        FeedbackOpenPopup(MENU_ID);
+
+    // 窄屏按抽屉宽度换行，横屏高度不足时交给弹层自身滚动。
+    const auto work = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowSizeConstraints({ std::min(width, work.x), 0.0f },
+                                        work);
+    if ( !ImGui::BeginPopup(MENU_ID) ) return false;
+    const bool activated = drawMobileFileActions(manager, scale);
+    // 必须在弹层作用域内关闭，外壳随后才能解除抽屉遮罩。
+    if ( activated ) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    return activated;
 }
 
 /// @brief 仅组合移动菜单，工具生命周期与弹窗仍由公共动作拥有。

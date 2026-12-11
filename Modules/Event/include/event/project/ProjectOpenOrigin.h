@@ -22,6 +22,8 @@ enum class ProjectOpenOrigin : std::uint8_t {
     /// @brief 文件菜单新建并打开项目。
     CreateFileMenu,
     /// @brief 快捷键新建并打开项目。
-    CreateShortcut
+    CreateShortcut,
+    /// @brief 在文件操作菜单选择谱包并临时阅览。
+    PackagePicker
 };
 }  // namespace MMM::Event

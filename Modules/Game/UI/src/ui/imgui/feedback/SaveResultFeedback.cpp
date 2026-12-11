@@ -9,6 +9,9 @@
 #include "mmm/project/PackageFileTypes.h"
 #include "ui/Icons.h"
 #include "ui/imgui/status/IStatusMessageSink.h"
+#ifdef MMM_IOS
+#    include "ui/utils/NativeFileDialog.h"
+#endif
 
 #include <concurrentqueue.h>
 #include <filesystem>
@@ -23,14 +26,6 @@
 
 namespace MMM::UI
 {
-#ifdef MMM_IOS
-namespace NativeFileDialog
-{
-/// @brief 显式导出成功后将 iOS 工作副本交给系统文件界面。
-void presentIOSExportResult(const std::filesystem::path& path);
-}  // namespace NativeFileDialog
-#endif
-
 namespace
 {
 /// @brief 跨线程传递给 UI 帧内消费的保存反馈载荷。
