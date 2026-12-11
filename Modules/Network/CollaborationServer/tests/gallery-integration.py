@@ -240,6 +240,69 @@ def verify_public_avatar(port, directory, token, post, reply, hidden_note,
                avatarDigest=changed["avatarDigest"])["avatarBase64"] == replacement[:8192]
 
 
+def verify_comment_thread(port, alice, bob, post, root, reply, annotation):
+    """验证根楼层分页、固定的回复归属与同帖范围校验。
+
+    使用两个独立会话交叉回复。匿名行既应保留本人操作能力，也应隐藏署名。
+    串内分页游标取子回复而非根楼层，第二页不应重复第一批 ID。
+    """
+    # 先提交另一个根楼层，确保串内分页不能用简单的全局 ID 范围替代根关联。
+    other = rpc(port, "gallery_add_comment", alice, id=post, body="其他讨论",
+                anonymous=False)
+    assert other["threadRootId"] == other["id"]
+    # 回复预览的字符预算不可在 UTF-8 字符内部切断，详情应保留相同条目的原文。
+    nested_body = "回" * 520
+    nested = rpc(port, "gallery_add_comment", bob, id=post, body=nested_body,
+                 anonymous=True, parentId=reply)
+    assert nested["threadRootId"] == root
+    # 另一个根楼层也有回复，以验证计数和游标既不串楼也不跨到批注。
+    rpc(port, "gallery_add_comment", bob, id=post, body="其他串的回复",
+        anonymous=False, parentId=other["id"])
+    for index in range(7):
+        # 两条已有回复加七条新回复，触发八条的分页上限并覆盖尾页。
+        rpc(port, "gallery_add_comment", alice, id=post, body=f"分页回复 {index}",
+            anonymous=False, parentId=root)
+    main = rpc(port, "gallery_entries", id=post, kind="comment", rootsOnly=True)
+    assert [(item["id"], item["replyCount"]) for item in main["entries"]] == [
+        (root, 9), (other["id"], 1)]
+    # 主楼首屏的两项是该串最早回复，较新的回复不应抢占匿名楼层的稳定位置。
+    # 计数仍表示该串的总量，供客户端决定是否显示继续查看入口。
+    previews = main["entries"][0]["previews"]
+    assert [item["id"] for item in previews] == [reply, nested["id"]]
+    assert previews[1]["body"] == "回" * 512 + "…" and not previews[1]["author"]
+    # 展开前也能画实名头像。匿名预览即使与带头像的实名回复相邻，也不会复用其键。
+    assert len(previews[0]["avatarDigest"]) == 64 and "avatarDigest" not in previews[1]
+    assert len(main["entries"][1]["previews"]) == 1
+    first = rpc(port, "gallery_entries", bob, id=post, kind="comment", threadId=root)
+    last = rpc(port, "gallery_entries", bob, id=post, kind="comment", threadId=root,
+               cursor=first["nextCursor"])
+    # 每一页返回相同根与修订，正文和权限仍遵循与未过滤列表相同的匿名投影。
+    assert first["root"] == last["root"] and first["revision"] == last["revision"]
+    assert first["root"]["id"] == root and first["root"]["threadRootId"] == root
+    assert first["root"]["anonymous"] and not first["root"]["author"]
+    assert "avatarDigest" not in first["root"]
+    assert len(first["entries"]) == 8 and len(last["entries"]) == 1 and last["nextCursor"] is None
+    entries = first["entries"] + last["entries"]
+    assert [item["id"] for item in entries] == sorted({item["id"] for item in entries})
+    # 根关联一律相同，但回复子楼层时仍保留其直接编号用于展示引用。
+    assert all(item["threadRootId"] == root for item in entries)
+    assert entries[0]["avatarDigest"] == previews[0]["avatarDigest"]
+    assert entries[1]["parentId"] == reply
+    assert all(item["parentId"] == root for item in (*entries[:1], *entries[2:]))
+    assert entries[1]["id"] == nested["id"] and entries[1]["own"] and not entries[1]["author"]
+    assert entries[1]["body"] == nested_body
+    # 不能用子项或无关批注充当主楼，也不能把两种分页入口混合使用。
+    for invalid in (reply, annotation):
+        assert rpc(port, "gallery_entries", id=post, kind="comment",
+                   threadId=invalid)["error"] == "not_found"
+    for scope in (dict(threadId=0), dict(rootsOnly=1), dict(threadId=root, rootsOnly=True)):
+        assert rpc(port, "gallery_entries", id=post, kind="comment",
+                   **scope)["error"] == "invalid_thread"
+    assert rpc(port, "gallery_entries", id=post, kind="annotation",
+               threadId=root)["error"] == "invalid_thread"
+    return nested["id"]
+
+
 def run(executable, probe, directory, backend_port):
     """覆盖资源上传、匿名开关、讨论线程、批注过滤和重启后的公开读取。"""
     chart_path = directory / "示例谱面.mmm"
@@ -367,6 +430,7 @@ def run(executable, probe, directory, backend_port):
         assert entries[1]["avatarDigest"] == hashlib.sha256(bob_avatar.encode("ascii")).hexdigest()
         verify_public_avatar(port, directory, bob, post_id, reply, note,
                              bob_avatar, updated_avatar)
+        nested = verify_comment_thread(port, alice, bob, post_id, comment, reply, note)
         # 本人过滤依据服务端作者关系，匿名批注仍可从作者自己的列表找回。
         # 小数毫秒的位置须原样往返，不可在数据库的 INTEGER 列上截断。
         mine = rpc(port, "gallery_entries", bob, id=post_id, kind="annotation", filter="mine")["entries"]
@@ -417,9 +481,34 @@ def run(executable, probe, directory, backend_port):
         # 展览没有改变原有账户入口和现存会话。
         assert rpc(port, "profile", alice, route="mmm-account")["username"] == "GalleryAlice"
 
+    # 回到旧版数据库布局，测试启动迁移从实际存在的嵌套父编号装配索引。
+    # 只去除串级派生字段和触发器，已有各层回复、匿名状态及修订完全保留。
+    with sqlite3.connect(directory / "gallery.db") as db:
+        db.executescript("""
+            DROP TRIGGER gallery_entry_insert_thread;
+            DROP INDEX gallery_thread_page;
+            ALTER TABLE gallery_entry DROP COLUMN thread_reply_count;
+            ALTER TABLE gallery_entry DROP COLUMN thread_root_id;
+            PRAGMA user_version=3;
+        """)
+
     with service(executable, directory, backend_port) as port:
         # 启动进程已销毁掉首次发布时的全部缓存，以访客身份重读元数据和文件。
         assert rpc(port, "gallery_get", id=post_id)["post"]["author"] == "GalleryAlice"
+        restored = rpc(port, "gallery_entries", id=post_id, kind="comment", threadId=comment)
+        # 回填必须遍历超过一层的历史父编号，不能以直接父项充当整个回复串的根。
+        # 游标沿用恢复后的真实条目编号，迁移不应该重建身份或按新的顺序分配编号。
+        assert restored["root"]["replyCount"] == 9
+        previous = next(item for item in restored["entries"] if item["id"] == nested)
+        assert previous["parentId"] == reply and previous["threadRootId"] == comment
+        newer = rpc(port, "gallery_add_comment", alice, id=post_id, parentId=nested,
+                    anonymous=True, body="回复迁移后的旧子楼层")
+        assert newer["threadRootId"] == comment
+        # 旧版复合楼层的新增回复挂到已迁移的根，且该串计数继续在事务内更新。
+        tail = rpc(port, "gallery_entries", id=post_id, kind="comment", threadId=comment,
+                   cursor=restored["nextCursor"])
+        assert tail["root"]["replyCount"] == 10 and tail["entries"][-1]["parentId"] == nested
+        assert tail["entries"][-1]["threadRootId"] == comment
         for asset, source in ((chart, chart_path), (audio, audio_path)):
             # 未登录的 C++ 探针将多片内容直接写盘，并和原始二进制对比。
             save_as = directory / f"saved-{source.name}"

@@ -239,6 +239,12 @@ struct Entry {
     /// @see drawEntries
     /// @brief 回复引用的楼层标识；独立评论为零。
     std::int64_t m_parent = 0;
+    /// @brief 服务器归并得到的顶层评论编号，方便核对旧多级回复的楼层归属。
+    /// 与直接回复对象分别保存，使平铺的楼层还能跳到被回复的那一条。
+    std::int64_t m_threadRoot = 0;
+    /// @brief 仅顶层列表携带的前两条回复；预览对象本身不再包含子项。
+    /// 预览正文可能被截断；可写菜单只能使用回复层内的完整投影。
+    std::vector<Entry> m_previews;
     /// @brief 引用按钮所需的短编号，在响应消费时一次生成。
     std::string m_parentLabel;
     /// @brief 批注锚点，讨论标签不使用该值。
@@ -345,7 +351,8 @@ Entry readEntry(const Json& value)
     entry.m_body    = str(value, "body");
     entry.m_created = displayTime(integer(value, "createdAt"));
     // 父标识和匿名显示相互独立。即使父评论没有姓名，回复仍能引用它。
-    entry.m_parent = integer(value, "parentId");
+    entry.m_parent     = integer(value, "parentId");
+    entry.m_threadRoot = integer(value, "threadRootId");
     if ( entry.m_parent > 0 )
         entry.m_parentLabel = fmt::format("#{}", entry.m_parent);
     // 讨论返回的 timeMs 为 null。只给图条接受能有限落于图幅的时间。
@@ -1140,7 +1147,7 @@ public:
              { { "type", "gallery_get" }, { "id", m_postId } });
     }
 
-    /// @brief 构造当前讨论分页查询，前台翻页与后台刷新共用同一请求。
+    /// @brief 构造当前讨论分页查询，显式导航与后台刷新采用同一筛选。
     /// @param cursor 服务器提供的起始位置，零表示最早的楼层。
     /// @details 普通讨论只取公开投影；本人批注由账号令牌鉴别，和公开署名无关。
     Json makeEntryRequest(std::int64_t cursor) const
@@ -1148,6 +1155,11 @@ public:
         Json request = { { "type", "gallery_entries" },
                          { "id", m_postId },
                          { "kind", "comment" } };
+        // 主列表只读顶层，打开后仅按稳定根读回复；沿用各自的 ID 游标和快照。
+        if ( m_discussionRoot )
+            request["threadId"] = m_discussionRoot->m_id;
+        else
+            request["rootsOnly"] = true;
         if ( cursor > 0 ) request["cursor"] = cursor;
         return request;
     }
@@ -1207,7 +1219,9 @@ public:
         m_wantsOpen = true;
         m_post      = {};
         m_entries.clear();
-
+        m_discussionRoot.reset();
+        m_topLevelMessage.fill(0);
+        m_jumpThread  = 0;
         m_entryCursor = 0;
         m_entryNext   = 0;
         m_entryRevision.reset();
@@ -1383,7 +1397,10 @@ public:
                          { "id", m_postId },
                          { "body", m_message.data() },
                          { "anonymous", m_anonymous } };
-        if ( m_replyTarget > 0 ) request["parentId"] = m_replyTarget;
+        // 保留直接回复的对象。服务端独立解析所属楼层，让同一串里的回复平铺显示。
+        if ( m_discussionRoot )
+            request["parentId"] =
+                m_replyTarget > 0 ? m_replyTarget : m_discussionRoot->m_id;
         sendEntryMutation(GalleryAction::Discuss, std::move(request));
     }
 
@@ -1568,14 +1585,25 @@ public:
     }
 
     /// @brief 当前讨论面板只保存服务端返回的一页和下一条游标。
-    /// @param response 当前讨论分页的 gallery_entries 响应。
+    /// @param response 当前讨论列表或某楼层串的 gallery_entries 响应。
     /// @details 本次快照尚未写入前不修改原有楼层布局。
+    /// 根楼层独立于分页游标，读到较晚的回复时仍能展示讨论上下文。
     /// 服务端投影负责作者匿名状态与归属，客户端仅将字段用于交互。
     /// @return 完整页可用时返回真，网络或格式错误不覆盖已显示内容。
     bool acceptEntries(const Json& response)
     {
         const auto entries = response.find("entries");
         if ( entries == response.end() || !entries->is_array() ) return false;
+        if ( m_discussionRoot ) {
+            const auto root = response.find("root");
+            if ( root == response.end() || !root->is_object() ) return false;
+            auto head = readEntry(*root);
+            // 服务端应答带根投影；只接纳当前打开的串，避免覆盖上一级讨论快照。
+            if ( head.m_id != m_discussionRoot->m_id || head.m_parent != 0 )
+                return false;
+            // 不沿用旧头像键，避免换图、移除头像或切换匿名后继续显示旧图。
+            m_discussionRoot = std::move(head);
+        }
         // 入站数组只有在成功读取后替换，传输失败保留此前可以阅读的条目。
         // 构造完整新页后再交换。后端传输失败、格式不一致或断线不抹掉旧评论。
         // 因为本地头像键也属于展示模型，同一楼层换图时允许单独刷新视觉内容。
@@ -1585,6 +1613,28 @@ public:
             if ( !object.is_object() ) continue;
             auto entry = readEntry(object);
             if ( entry.m_id == 0 ) continue;
+            // 根查询和回复查询的内容均做边界校验，少量畸形行不能进入错误的楼层。
+            if ( m_discussionRoot ) {
+                if ( entry.m_threadRoot != m_discussionRoot->m_id ||
+                     entry.m_id == m_discussionRoot->m_id )
+                    continue;
+            } else {
+                if ( entry.m_parent != 0 ) continue;
+                // 预览是只读投影。按根校验且限制两条，编辑时改读整条回复。
+                // 缩略列表的有界数据同时限制了每帧可见头像请求和布局成本。
+                if ( const auto previews = object.find("previews");
+                     previews != object.end() && previews->is_array() ) {
+                    for ( const auto& preview : *previews ) {
+                        if ( !preview.is_object() ) continue;
+                        auto reply = readEntry(preview);
+                        if ( reply.m_id <= 0 || reply.m_parent <= 0 ||
+                             reply.m_threadRoot != entry.m_id )
+                            continue;
+                        entry.m_previews.push_back(std::move(reply));
+                        if ( entry.m_previews.size() == 2 ) break;
+                    }
+                }
+            }
             next.push_back(std::move(entry));
         }
         // 修订可能来自另一标签的写入。已展示内容完全相同时保留当前行，
@@ -1622,7 +1672,9 @@ public:
         m_entryRefresh    = {};
         m_entries.clear();
         // 主评论和回复草稿都属于原会话。登录变更后清除缓存，等待重新获取公开投影。
-
+        m_discussionRoot.reset();
+        m_topLevelMessage.fill(0);
+        m_jumpThread  = 0;
         m_entryCursor = 0;
         m_entryNext   = 0;
         m_message.fill(0);
@@ -1761,6 +1813,8 @@ public:
                     m_page   = GalleryPage::Feed;
                     m_postId = 0;
                     m_top    = true;
+                    m_discussionRoot.reset();
+                    m_jumpThread = 0;
                 }
             } else if ( id == m_postId ) {
                 m_waitingExhibition = false;
@@ -2582,7 +2636,58 @@ public:
         }
     }
 
+    /// @brief 等行容器绘制完成后再打开楼层串，避免使当前行引用失效。
+    /// @details 两个入口共用根 ID。直接点预览只定位回复，点回复动作则聚焦输入。
+    /// 切换过程中先保留已显示的根，直到服务器返回当前账号的完整权限投影。
+    /// @warning 只在点击导航时复制一个根楼层，后续请求交由后台。
+    void openDiscussionThread()
+    {
+        const auto id = std::exchange(m_jumpThread, 0);
+        if ( id == 0 ) return;
+        const bool reply  = std::exchange(m_replyOnEnter, false);
+        const auto target = std::exchange(m_threadPreviewTarget, 0);
+        const auto root   = std::ranges::find(m_entries, id, &Entry::m_id);
+        // 导航只能命中本页；失效点击不会被带入下一次楼层切换。
+        if ( root == m_entries.end() ) return;
+        m_discussionRoot = *root;
+        m_discussionRoot->m_previews.clear();
+        m_discussionCursor = m_entryCursor;
+        // 退出后恢复未发送的顶层评论。已有评论的编辑草稿属于当前行，不带入回复框。
+        if ( m_editEntry == 0 ) m_topLevelMessage = m_message;
+        m_message.fill(0);
+        m_editEntry    = 0;
+        m_replyTarget  = reply ? id : 0;
+        m_focusMessage = reply;
+        // 切换楼层时同时重置分页和版本，旧页数据不能用作新楼层的写入基线。
+        m_entries.clear();
+        m_entryNext = 0;
+        m_entryRevision.reset();
+        m_jumpEntry             = target;
+        m_resetDiscussionScroll = true;
+        requestEntries();
+    }
 
+    /// @brief 回到打开该楼层时的讨论列表分页和未发送的顶层草稿。
+    /// @details
+    /// 根据进入时的位置重新请求，才能显示其他访客在楼层里刚发布的回复。
+    /// 返回本身不提交正在查看的回复，主评论输入不会混入楼层内容。
+    /// @warning 只在点击返回时清除回复状态，重新读取根楼层由后台执行。
+    void leaveDiscussionThread()
+    {
+        m_discussionRoot.reset();
+        m_message = m_topLevelMessage;
+        m_topLevelMessage.fill(0);
+        m_editEntry    = 0;
+        m_replyTarget  = 0;
+        m_focusMessage = false;
+        // 不在列表中暂时显示来自上一层的条目，也不复用上一层的修订。
+        m_entries.clear();
+        m_entryNext = 0;
+        m_entryRevision.reset();
+        m_jumpEntry             = 0;
+        m_resetDiscussionScroll = true;
+        requestEntries(m_discussionCursor);
+    }
 
     /// @brief 将展览楼层限制在上方滚动区，将当前输入固定到侧栏底部。
     /// @warning 每帧只绘制已取得的楼层，提交和刷新都在后台执行。
@@ -2596,12 +2701,20 @@ public:
         // 侧栏只浏览讨论。画布与批注表触发的单独编辑窗口不会改变评论分页。
         const bool busy = m_job.valid();
         ImGui::BeginDisabled(busy);
-        if ( m_signedIn && m_post.m_own &&
-             FeedbackButton(
-                 m_post.m_anonymous
-                     ? label(zh, "公开发布者", "Show publisher name")
-                     : label(zh, "匿名发布者", "Hide publisher name")) )
+        if ( m_discussionRoot ) {
+            // 标题行与发布表单共用箭头绘制，保持背景和悬浮边线一致。
+            if ( galleryBackButton(
+                     "BackToDiscussion",
+                     label(zh, "返回讨论", "Back to discussion")) )
+                leaveDiscussionThread();
+        } else if ( m_signedIn && m_post.m_own &&
+                    FeedbackButton(
+                        m_post.m_anonymous
+                            ? label(zh, "公开发布者", "Show publisher name")
+                            : label(
+                                  zh, "匿名发布者", "Hide publisher name")) ) {
             setAnonymous(0, !m_post.m_anonymous);
+        }
         ImGui::EndDisabled();
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
@@ -2619,10 +2732,14 @@ public:
         // 也不重置子窗口的滚动、文本光标或正打开的管理菜单。
         ImGui::BeginDisabled(busy);
         // 按楼层 ID 导航发生在这个滚动容器，之后恢复父作用域绘制发送控件。
+        if ( std::exchange(m_resetDiscussionScroll, false) )
+            ImGui::SetNextWindowScroll({ -1.0F, 0.0F });
         if ( ImGui::BeginChild("GalleryDiscussionEntries", { 0, -footer }) )
             drawEntries(zh);
         ImGui::EndChild();
         ImGui::EndDisabled();
+        // 延迟到所有行绘制结束，避免导航修改当前正在迭代的分页。
+        openDiscussionThread();
         drawCommentForm(zh);
     }
 
@@ -2764,13 +2881,20 @@ public:
         if ( m_signedIn ) {
             ImGui::SameLine();
             if ( discussionButton(label(zh, "回复", "Reply")) ) {
-                // 切到回复时清掉未发送的编辑草稿，避免复用原条目的写入目标。
-                if ( m_editEntry != 0 ) {
-                    m_editEntry = 0;
-                    m_message.fill(0);
+                if ( !m_discussionRoot ) {
+                    // 顶层的回复操作直接打开该楼层串，并在串内聚焦输入框。
+                    m_jumpThread          = entry.m_id;
+                    m_threadPreviewTarget = 0;
+                    m_replyOnEnter        = true;
+                } else {
+                    // 在串内切换回复对象不会开启新层，仍用同一输入框。
+                    if ( m_editEntry != 0 ) {
+                        m_editEntry = 0;
+                        m_message.fill(0);
+                    }
+                    m_replyTarget  = entry.m_id;
+                    m_focusMessage = true;
                 }
-                m_replyTarget  = entry.m_id;
-                m_focusMessage = true;
             }
         }
 
@@ -2814,7 +2938,7 @@ public:
 
     /// @brief 按头像与正文两列呈现评论和可见的楼层导航。
     /// @param entry 当前根楼层或串内一条回复。
-    /// @details 回复缩进一层，直接父级通过引用表达。
+    /// @details 所有串内回复使用同样的缩进深度，直接父级通过引用表达。
     /// 正文、头像、时间与管理菜单在不同宽度下仍共享同一行作用域。
     /// @param zh 选择简体中文楼层控件文案。
     /// @warning 绘制单行，不等待网络或解码头像。
@@ -2842,7 +2966,10 @@ public:
                                  ? label(zh, "匿名", "Anonymous")
                                  : entry.m_author.c_str();
         ImGui::TextUnformatted(author);
-        if ( child ) drawEntryReference(entry, zh);
+        // 根已经固定在楼层串开头，只给直接回复其他回复的条目显示引用。
+        if ( child && m_discussionRoot &&
+             entry.m_parent != m_discussionRoot->m_id )
+            drawEntryReference(entry, zh);
         // 正文沿头像右边缘另起行。文字即使含有 ImGui 标签或 URL
         // 也按原文显示。
         wrapped(entry.m_body);
@@ -2853,15 +2980,84 @@ public:
         ImGui::PopID();
     }
 
+    /// @brief 每条主评论下展示两条回复摘要，并在末尾提供无边框的更多入口。
+    /// @param root 服务端给出的根评论及有界预览。
+    /// @param zh 预览文案所用语言。
+    /// @details 整条预览通向同一楼层，并留出可由键盘导航的文字入口。
+    /// 预览和展开页持有不同的正文快照，缩略内容不会进入回复编辑表单。
+    /// @warning 每帧只绘制已缓存的摘要；点击后再请求楼层串。
+    void drawReplyPreviews(const Entry& root, bool zh)
+    {
+        if ( root.m_previews.empty() ) return;
+        const float font = ImGui::GetFontSize();
+        // 缩进列按当前字体缩放，预览在窄侧栏下随父级一起折行。
+        const float inset = font * 1.65F + ImGui::GetStyle().FramePadding.x;
+        ImGui::PushID(root.m_key.c_str());
+        ImGui::Indent(inset);
+        for ( const auto& preview : root.m_previews ) {
+            ImGui::PushID(preview.m_key.c_str());
+            // 外组确定包括头像和正文的点击范围，内组让换行对齐到作者名字。
+            ImGui::BeginGroup();
+            drawEntryAvatar(preview, font * 1.5F);
+            ImGui::SameLine(0.0F, font * 0.65F);
+            ImGui::BeginGroup();
+            ImGui::TextUnformatted(preview.m_anonymous ||
+                                           preview.m_author.empty()
+                                       ? label(zh, "匿名", "Anonymous")
+                                       : preview.m_author.c_str());
+            wrapped(preview.m_body);
+            ImGui::EndGroup();
+            ImGui::EndGroup();
+            // 预览中没有编辑按钮，整条摘要可以点击。详情页再从完整投影提供操作。
+            if ( ImGui::IsItemHovered() )
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if ( ImGui::IsItemClicked() ) {
+                // 预览只浏览，不把选中条目误当成正在编写的回复目标。
+                m_jumpThread          = root.m_id;
+                m_threadPreviewTarget = preview.m_id;
+                m_replyOnEnter        = false;
+            }
+            ImGui::PopID();
+        }
+        // 文字按钮保留键盘导航和反馈，不受皮肤默认按钮底色或边框影响。
+        constexpr ImVec4 transparent{};
+        ImGui::PushStyleColor(ImGuiCol_Button, transparent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, transparent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, transparent);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
+        const bool more =
+            FeedbackSmallButton(label(zh, "更多##Thread", "More##Thread"));
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(3);
+        if ( ImGui::IsItemHovered() )
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if ( more ) {
+            m_jumpThread          = root.m_id;
+            m_threadPreviewTarget = 0;
+            m_replyOnEnter        = false;
+        }
+        ImGui::Unindent(inset);
+        ImGui::PopID();
+    }
 
-    /// @brief 绘制当前讨论分页及翻页入口，条目按服务端给出的顺序呈现。
-    /// @warning 每帧只遍历当前有界页。
+    /// @brief 顶层展示各独立楼层，串内展示一个根与同级缩进的全部分页回复。
+    /// @param zh 是否绘制简体中文操作文案。
+    /// @details 分页按钮仅更新当前模式的游标，不改变根楼层或编辑中的正文。
+    /// 当回复跨页时，根楼层仍使用独立的 ID 作用域和权限。
+    /// @warning 热路径仅遍历当前有界页，回复关系由服务端索引解析。
     void drawEntries(bool zh)
     {
+        if ( m_discussionRoot ) drawDiscussionEntry(*m_discussionRoot, zh);
+        // 只有请求结束才显示空态，避免打开楼层时短暂提示没有回复。
         if ( m_entries.empty() && !m_job.valid() )
-            ImGui::TextDisabled("%s",
-                                label(zh, "还没有评论", "No comments yet"));
-        for ( const auto& entry : m_entries ) drawDiscussionEntry(entry, zh);
+            ImGui::TextDisabled(
+                "%s",
+                m_discussionRoot ? label(zh, "还没有回复", "No replies yet")
+                                 : label(zh, "还没有评论", "No comments yet"));
+        for ( const auto& entry : m_entries ) {
+            drawDiscussionEntry(entry, zh);
+            if ( !m_discussionRoot ) drawReplyPreviews(entry, zh);
+        }
         // 返回首批可随时恢复，下一页不把以前的结果叠加到图层。
         if ( m_entryCursor > 0 ) {
             if ( FeedbackButton(label(zh, "返回首批", "First entries")) )
@@ -2873,7 +3069,9 @@ public:
             requestEntries(m_entryNext);
     }
 
-    /// @brief 绘制评论输入区，回复目标来自用户选中的一条评论。
+    /// @brief 写入区根据讨论列表和楼层串两种状态决定提交目标。
+    /// @details 串内没有显式选中对象时，回复默认附到可见的根评论。
+    /// 清除正在回复的指示只放弃子回复引用，不把内容转为新的主评论。
     /// @param zh 是否使用简体中文评论和批注表单。
     /// @details 访客可读全部公开内容，亮起的发帖入口须有创作者账号。
     /// 采用稳定控件 ID 和定长输入缓冲，支持多行短文并限制发布上限。
@@ -2907,7 +3105,9 @@ public:
                 m_message.fill(0);
             }
         }
-        ImGui::SeparatorText(label(zh, "发表评论", "Post a comment"));
+        ImGui::SeparatorText(m_discussionRoot
+                                 ? label(zh, "回复评论", "Reply to comment")
+                                 : label(zh, "发表评论", "Post a comment"));
         // 用户主动回复时才聚焦，无论编辑者是否已打开其他普通文本框。
         if ( m_focusMessage ) {
             // 只在明确点击回复时定位表单，也能在长帖中跨过剩余楼层。
@@ -2983,9 +3183,28 @@ public:
     std::unordered_map<std::string, Texture> m_avatarTextures;
     /// @brief 当前页唯一拥有的目录行。
     std::vector<Post> m_feed;
-    /// @brief 当前讨论页的评论和回复。
+    /// @brief 当前页的顶层评论或同一楼层串的回复。
     /// 画布上的批注从独立快照读取，与评论分页没有依赖。
     std::vector<Entry> m_entries;
+    /// @brief 串内固定显示的根评论，未打开楼层时为空。
+    std::optional<Entry> m_discussionRoot;
+    /// @brief 打开楼层前的根列表起始游标，用于返回浏览位置。
+    /// 展开后的回复游标沿用当前分页字段，返回时被此值恢复。
+    std::int64_t m_discussionCursor = 0;
+    /// @brief 进入楼层时暂存的未发送顶层评论。
+    /// 切换帖子或登录身份会清理该缓冲，避免把内容带到其他展览。
+    std::array<char, 8193> m_topLevelMessage{};
+    /// @brief 从行按钮发起的待处理楼层导航，零表示无切换请求。
+    /// 在滚动子窗口结束后消费，行内迭代器不会被点击操作提前撤销。
+    std::int64_t m_jumpThread = 0;
+    /// @brief 从预览进入时要定位的回复，零表示从楼层开头阅读。
+    /// 与正在编辑的回复对象独立，点击摘要本身没有写入效果。
+    std::int64_t m_threadPreviewTarget = 0;
+    /// @brief 导航源为回复按钮时立即在楼层串内聚焦输入。
+    bool m_replyOnEnter = false;
+    /// @brief 进入或离开楼层串后将滚动区复位一次。
+    /// 后续后台更新不设此标志，避免阅读时定时跳回顶部。
+    bool m_resetDiscussionScroll = false;
     /// @brief 被选中帖子的一份详情快照。
     Post m_post;
     /// @brief 编辑中的未发布谱面。
@@ -2995,7 +3214,7 @@ public:
     /// @brief 展开项目选谱时持有的目录快照，关闭项目也不会悬空。
     /// @details 选中谱面后由草稿保留其项目引用，选择器关闭不会使预检来源失效。
     std::shared_ptr<const Project> m_pickerProject;
-    /// @brief 当前评论或回复的输入缓冲。
+    /// @brief 主列表或当前楼层输入缓冲。
     /// 批注弹窗持有单独草稿，两个发送入口不会重用同一份内容。
     std::array<char, 8193> m_message{};
     /// @brief 本次操作的稳定失败代码。
@@ -3006,7 +3225,7 @@ public:
     /// @brief 下次刷新允许提交的 ImGui 时间；零表示下次获得焦点就可提交。
     double m_nextFeedRefresh = 0.0;
     /// @brief 用户显式选中的直接回复对象。
-    /// 零表示新建评论。
+    /// 零表示该串的根楼层；列表模式下由导航操作先进入楼层。
     std::int64_t m_replyTarget = 0;
     /// @brief 需定位的父楼层或刚发表的条目，画出对应行后清除。
     /// 可能在网络返回前设置，条目未加载时不消耗标记。

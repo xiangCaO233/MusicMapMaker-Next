@@ -183,24 +183,25 @@ private:
         return avatar;
     }
 
-    /// @brief 在已分页楼层附上小型头像快照键，图片正文由客户端按需拉取。
-    /// @param response 元数据层已经过滤并格式化的公开楼层。
-    /// @param post 与该页绑定的帖子编号。
-    /// @details 每页只为实名楼层查询头像，每个唯一身份最多读取一次完整图像。
-    /// 不能公开内部账号编号，也不能附带可把匿名楼层关联到实名记录的键。
+    /// @brief 为楼层、根评论和预览附上头像快照键，图片按需分片获取。
+    /// @param response 存储层产生的公开投影；不会接受客户端指定的作者字段。
+    /// @param post 与当前分页绑定的帖子编号。
+    /// @details
+    /// 从根列表点入讨论串，根评论仍走同一头像查询；每条根最多两条预览。
+    /// 每个实名身份最多读取一次完整图像，且不同请求的快照互不复用。
+    /// 不能公开内部账号编号，也不能附带能将匿名楼层关联到实名身份的键。
     void addEntryAvatarDigests(nlohmann::json& response,
                                std::int64_t    post) const
     {
         const auto entries = response.find("entries");
         if ( entries == response.end() ) return;
         std::map<std::pair<std::int64_t, std::string>, std::string> digests;
-        for ( auto& entry : *entries ) {
-            // 显示值由本进程的 GalleryStore 产生，不消费客户端提供的署名。
+        const auto append = [&](nlohmann::json& entry) {
             // 作者本人看匿名楼层也走同一分支，不通过附带字段绕过匿名。
-            if ( entry["anonymous"].get<bool>() ) continue;
+            if ( entry["anonymous"].get<bool>() ) return;
             const auto author = m_metadata.publicEntryAuthor(
                 post, entry["id"].get<std::int64_t>());
-            if ( !author ) continue;
+            if ( !author ) return;
             // 名称也参与去重，编号复用后的新作者不能借同页缓存绑定到旧楼层。
             // 缓存不跨请求。账号端可在下次读取前换头像，或删除原有账号。
             const auto [it, inserted] = digests.try_emplace(
@@ -211,6 +212,16 @@ private:
                     it->second = sha256Hex(*avatar);
             }
             if ( !it->second.empty() ) entry["avatarDigest"] = it->second;
+        };
+        // 回复页将根作为单独对象返回；根列表则为每一根返回有界的缩略投影。
+        // 两种模式共用同一份本次请求缓存，避免重复哈希同一个头像。
+        if ( const auto root = response.find("root"); root != response.end() )
+            append(*root);
+        for ( auto& entry : *entries ) {
+            append(entry);
+            if ( const auto previews = entry.find("previews");
+                 previews != entry.end() )
+                for ( auto& preview : *previews ) append(preview);
         }
     }
 
