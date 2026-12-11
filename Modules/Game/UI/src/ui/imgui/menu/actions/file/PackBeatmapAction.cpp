@@ -1328,7 +1328,9 @@ bool PackBeatmapAction::isEnabled(const MainMenuContext& context) const
 {
     // 启用条件不依赖上下文内的窗口或焦点状态。
     (void)context;
-    return static_cast<bool>(Logic::ProjectController::instance().uiSnapshot());
+    // 展览原谱面与临时副本使用同一资源根，不能把该根作为打包输入。
+    return Logic::EditorEngine::instance().currentGalleryPostId() == 0 &&
+           static_cast<bool>(Logic::ProjectController::instance().uiSnapshot());
 }
 
 /// @brief 打开打包格式选择流程。

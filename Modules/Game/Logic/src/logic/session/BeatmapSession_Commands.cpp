@@ -2523,6 +2523,16 @@ bool writeBeatmapPackage(
 
 namespace MMM::Logic
 {
+/// @brief 从只读展览基线建立独立模型，复用文件快照的折线引用修正。
+/// @warning 由持有注册表锁的创建入口调用，完整克隆不能放入逻辑轮询。
+std::shared_ptr<MMM::BeatMap> BeatmapSession::cloneGalleryBeatmap() const
+{
+    // 原谱面保持只读，基础模型与 ECS 一致。远端标记使用单独的显示快照。
+    if ( !m_galleryReadOnly.load(std::memory_order_relaxed) ||
+         !m_ctx->currentBeatmap )
+        return {};
+    return cloneBeatMapForSave(*m_ctx->currentBeatmap);
+}
 
 /// @brief 后台谱面写入完成后交还逻辑线程的结果与提交上下文。
 /// @details 该对象本身只由逻辑线程创建、轮询和销毁。future 的共享状态由文件池
@@ -4828,6 +4838,11 @@ void BeatmapSession::recordResourceRename(const std::filesystem::path& oldPath,
         // 键数编辑只覆盖当前模型的一列；旧 UI
         // 帧不再能覆盖队列中刚提交的标题和路径。
         auto updatedMeta = cmd.trackCountEdit ? oldMetadata : cmd.baseMeta;
+        if ( m_galleryComparison ) {
+            // 副本没有可写文件身份，保留展览投影的 Creator 和资源定位基准。
+            updatedMeta.author   = oldMetadata.author;
+            updatedMeta.map_path = oldMetadata.map_path;
+        }
         if ( cmd.trackCountEdit ) {
             updatedMeta.track_count =
                 cmd.trackCountEdit->target(oldMetadata.track_count);
@@ -4899,7 +4914,7 @@ void BeatmapSession::recordResourceRename(const std::filesystem::path& oldPath,
         m_ctx->currentBeatmap->m_baseMapMetadata = updatedMeta;
         // 元数据值提交后标记撤销栈脏，并安排用户停止编辑后的尾随保存。
         m_ctx->actionStack.markDirty();
-        m_persistence->scheduleMetadataSave();
+        if ( !m_galleryComparison ) m_persistence->scheduleMetadataSave();
         XINFO("BeatmapSession: Metadata updated for {}",
               m_ctx->currentBeatmap->m_baseMapMetadata.name);
         if ( oldMetadata.map_path != updatedMeta.map_path ) {

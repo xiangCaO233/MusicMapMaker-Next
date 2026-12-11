@@ -11,6 +11,7 @@
 #include "event/ui/UISettingsTabEvent.h"
 #include "graphic/mobile/MobileKeyboard.h"
 #include "graphic/window/InputDevices.h"
+#include "logic/EditorEngine.h"
 #include "ui/IEditorApplicationService.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
@@ -592,12 +593,25 @@ void MobileWorkspacePresentation::processTabMenu(std::string_view id,
     // 长按动作仍由当前 Dock 节点消费，防止一次触摸打开多个对比窗口。
     const bool chinese =
         Config::AppConfig::instance().getEditorSettings().language == "zh_cn";
+    // 展览标签和已打开的副本都使用同一入口从原谱面再建临时对比。
+    // 触摸端只编码当前标签的所有者，原展览由会话层解析。
+    // 这允许长按后台标签时与桌面得到相同基线，不必先切换焦点。
+    // 新标签使用正常移动画布登记流程，原标签仍能随时切回。
+    const auto& engine = Logic::EditorEngine::instance();
+    const bool  galleryComparison =
+        canCompare && engine.currentGalleryPostId() > 0;
     const auto action = m_dock.tabMenuAction(
         canClose ? TR_CACHE("ui.window.close").data() : nullptr,
         canCompare
             ? MMM::Translation::getActiveTranslator()
-                  .translate(MMM::Hash::hashString("canvas.comparison.open"),
-                             chinese ? "新建对比视图" : "New comparison view")
+                  .translate(
+                      MMM::Hash::hashString(
+                          galleryComparison ? "canvas.comparison.gallery_open"
+                                            : "canvas.comparison.open"),
+                      galleryComparison
+                          ? (chinese ? "新建临时对比谱面"
+                                     : "New temporary comparison chart")
+                          : (chinese ? "新建对比视图" : "New comparison view"))
                   .data()
             : nullptr,
         m_scale,

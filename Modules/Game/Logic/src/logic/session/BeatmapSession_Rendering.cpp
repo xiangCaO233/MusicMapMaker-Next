@@ -1279,7 +1279,8 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
             static_cast<double>(metadata.video_starttime) / 1000.0;
         snapshotBeatmapPathKey = Config::pathToUtf8(metadata.map_path);
         snapshotBeatmapName    = metadata.name;
-        snapshotIsDirty        = m_ctx->actionStack.isDirty();
+        // 副本仍保留撤销历史；文件脏标记只供可持久化画布显示和关闭确认。
+        snapshotIsDirty = !m_galleryComparison && m_ctx->actionStack.isDirty();
     }
 
     // 先给状态栏可用默认值，再从缓存取当前位置的 Timing。
@@ -1512,10 +1513,11 @@ void BeatmapSession::updateECSAndRender(const Config::EditorConfig& config,
                 snapshotBackgroundVideoStartTime;
             // 来源布局须先于几何生成发布，轨道标题不再访问活动谱面。
             // 与路径和标题来自同一批会话状态，避免切换相机时混用旧来源。
-            snapshot->bmsKeysPerSide = snapshotBmsKeysPerSide;
-            snapshot->beatmapPathKey = snapshotBeatmapPathKey;
-            snapshot->beatmapName    = snapshotBeatmapName;
-            snapshot->isDirty        = snapshotIsDirty;
+            snapshot->bmsKeysPerSide      = snapshotBmsKeysPerSide;
+            snapshot->beatmapPathKey      = snapshotBeatmapPathKey;
+            snapshot->beatmapName         = snapshotBeatmapName;
+            snapshot->isDirty             = snapshotIsDirty;
+            snapshot->isGalleryComparison = m_galleryComparison;
         }
 
         // 计算可见时间范围 (基于动画时间)

@@ -62,7 +62,8 @@ public:
     bool isEnabled(const MainMenuContext& context) const override
     {
         (void)context;
-        return MenuUtil::hasActiveBeatmap(false);
+        return Logic::EditorEngine::instance().currentGalleryPostId() == 0 &&
+               MenuUtil::hasActiveBeatmap(false);
     }
 
     /// @brief 打开另存为流程。
@@ -245,6 +246,9 @@ private:
     /// @pre ext 应为空或为 .mmm、.osu、.imd、.mc 之一。
     void openExportFilePicker(const std::string& ext)
     {
+        // 快捷键可绕过菜单的启用状态，不能在展览中打开另存为选择器。
+        if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 )
+            return;
         // 引用编辑器设置以读取选择器类型和最近目录。
         auto& config = Config::AppConfig::instance().getEditorSettings();
         if ( (NativeFileDialog::requiresSystemPicker() ||
@@ -623,7 +627,7 @@ private:
         // 居中作用域限制弹窗样式并负责离开时恢复。
         // 仅 BMS 兼容性页接管触控正文，保留其它格式既有临时选项语义。
         // 草稿仍由原命令按值复制，移动控件不写全局编辑器配置。
-        ExportTouchLayout              touchLayout(dpiScale,
+        ExportTouchLayout touchLayout(dpiScale,
                                       m_pendingExportShowBmsAlignmentOption);
         Utils::CenteredModalPopupScope popupStyle(dpiScale);
         if ( popupStyle.begin(popupId,

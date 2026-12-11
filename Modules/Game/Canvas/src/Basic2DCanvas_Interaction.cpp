@@ -5178,7 +5178,9 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
     // 是否处于展览通过项目发布的只读编号判断，与当前鼠标交互配置无关。
     // 编号读取不会等待逻辑线程正在绘制的会话。
     const auto galleryPostId =
-        Logic::EditorEngine::instance().currentGalleryPostId();
+        currentSnapshot.isGalleryComparison
+            ? 0
+            : Logic::EditorEngine::instance().currentGalleryPostId();
     const bool mouseAnnotationMenu =
         galleryPostId == 0 &&
         UI::Interaction::activeProfile().selectionContextMenu();

@@ -479,6 +479,8 @@ return {
 	["canvas.comparison.perspective"] = "3D view",
 	["canvas.collaboration.online"] = "(Online)",
 	["canvas.collaboration.offline"] = "(Offline)",
+	["canvas.comparison.gallery_open"] = "New temporary comparison chart",
+	["canvas.comparison.gallery_prefix"] = "Temporary comparison-",
 	["canvas.preview"] = "Preview",
 	["canvas.timeline"] = "Timeline",
 

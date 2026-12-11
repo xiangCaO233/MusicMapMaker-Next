@@ -2882,10 +2882,16 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
     }
     // 对比是工作区中的临时观察窗口，重启后不会凭旧 ini 再建一份会话。
     // 仍允许 ImGui 在本次运行期间保存当前窗口所在的停靠节点内存状态。
-    const auto windowFlags = comparison ? ImGuiWindowFlags_NoSavedSettings
-                             : keepWelcomeFocus
-                                 ? ImGuiWindowFlags_NoFocusOnAppearing
-                                 : ImGuiWindowFlags_None;
+    // 可编辑展览副本也不留下停靠恢复记录，关闭后相机 ID 随会话失效。
+    // 本机副本仍走主画布交互；这里只令其停靠位置成为一次性状态。
+    // 窗口标题继续用稳定相机后缀，不受本机副本标题或语言切换影响。
+    // 关闭后相机不会获得工作区恢复项，旧状态不能打开另一个临时稿。
+    const bool temporaryComparison =
+        titleHasBeatmap && m_currentSnapshot->isGalleryComparison;
+    const auto windowFlags =
+        comparison || temporaryComparison ? ImGuiWindowFlags_NoSavedSettings
+        : keepWelcomeFocus                ? ImGuiWindowFlags_NoFocusOnAppearing
+                                          : ImGuiWindowFlags_None;
     // ImGui 将 Begin 时的文字样式存入停靠标签。内容区仍使用皮肤原色。
     // 同一谱面的颜色是对比标签的分组标识；不把局部颜色传给相邻停靠窗。
     // 只有窗口 Begin 读取分组颜色，进入内容后恢复皮肤前景色。
@@ -2914,11 +2920,18 @@ void Basic2DCanvas::update(UI::UIManager* sourceManager)
         // 菜单选项必须交回标签管理器，真正的新窗口只能在下一轮创建。
         // 因而不会在遍历可见窗口时修改视图容器或重新建立 GPU 资源。
         if ( ImGui::BeginPopup("##BeatmapTabMenu") ) {
+            const bool gallery = engine.currentGalleryPostId() > 0;
             if ( UI::FeedbackMenuItem(
                      MMM::Translation::getActiveTranslator()
                          .translate(
-                             MMM::Hash::hashString("canvas.comparison.open"),
-                             chinese ? "新建对比视图" : "New comparison view")
+                             MMM::Hash::hashString(
+                                 gallery ? "canvas.comparison.gallery_open"
+                                         : "canvas.comparison.open"),
+                             gallery
+                                 ? (chinese ? "新建临时对比谱面"
+                                            : "New temporary comparison chart")
+                                 : (chinese ? "新建对比视图"
+                                            : "New comparison view"))
                          .data()) )
                 tabs->requestComparisonCanvas(owner);
             ImGui::EndPopup();

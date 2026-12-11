@@ -478,6 +478,8 @@ return {
 	["canvas.comparison.perspective"] = "3D 视角",
 	["canvas.collaboration.online"] = "(在线)",
 	["canvas.collaboration.offline"] = "(离线)",
+	["canvas.comparison.gallery_open"] = "新建临时对比谱面",
+	["canvas.comparison.gallery_prefix"] = "临时对比-",
 	["canvas.preview"] = "预览",
 	["canvas.timeline"] = "时间线",
 

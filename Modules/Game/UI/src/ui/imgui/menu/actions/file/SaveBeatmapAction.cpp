@@ -136,7 +136,8 @@ public:
     bool isEnabled(const MainMenuContext& context) const override
     {
         (void)context;
-        return MenuUtil::hasActiveBeatmap(false);
+        return Logic::EditorEngine::instance().currentGalleryPostId() == 0 &&
+               MenuUtil::hasActiveBeatmap(false);
     }
 
     /// @brief 请求保存当前谱面。
@@ -252,6 +253,9 @@ private:
                             Logic::BeatmapSaveFormatOverride formatOverride =
                                 Logic::BeatmapSaveFormatOverride::Configured)
     {
+        // 展览基线和内存对比均没有文件目标，快捷键不应打开保存弹窗。
+        if ( Logic::EditorEngine::instance().currentGalleryPostId() > 0 )
+            return;
         const bool useConfiguredPreference =
             formatOverride == Logic::BeatmapSaveFormatOverride::Configured;
         std::string path;
