@@ -299,6 +299,10 @@ private:
             user = *owner;
         }
         if ( action == "gallery_entry_avatar" ) return fetchEntryAvatar(input);
+        // 高频修订轮询已在上面验证令牌，只读取修订号，无需查询作者名称。
+        // 访客与已登录用户收到同一修订结果，这里不构造无用的历史名称列表。
+        if ( action == "gallery_entry_revision" )
+            return m_metadata.handle(input, user, {}, now);
         // 公开浏览只提供写入数据库的引用，不曝光仍处于草稿状态的对象。
         if ( action == "gallery_asset_chunk" ) {
             // 传输层后端只识别对象键，访问控制由已发布元数据约束。
@@ -351,7 +355,7 @@ private:
             }
             // SQLite 把正文与关联引用一起提交，成功后才释放暂存额度。
             auto result = m_metadata.handle(
-                input, user, m_accounts.accountName(user), now);
+                input, user, m_accounts.accountNames(user), now);
             if ( !result.contains("error") ) {
                 // 即使进程在此处中断，回收器也以已发布数据库为准。
                 // 图片引用也通过同一个存在性检查保留，不能依赖内存中的草稿状态。
@@ -360,10 +364,10 @@ private:
             }
             return result;
         }
-        // 读取及匿名切换都由存储层结合账户 ID 与规范名称确定归属。
+        // 读取及匿名切换都由存储层结合账户 ID 与已核验的历史名称确定归属。
         // 访客没有所有者标记，已匿名条目的公开作者字段始终为空。
-        auto response = m_metadata.handle(
-            input, user, user != 0 ? m_accounts.accountName(user) : "", now);
+        auto response =
+            m_metadata.handle(input, user, m_accounts.accountNames(user), now);
         // 延续现有分页和修订协议，空列表或错误应答不需要访问账户资料。
         // 能生成 entries 时，存储层已经验证帖编号及请求字段类型。
         if ( action == "gallery_entries" && response.contains("entries") )

@@ -662,7 +662,30 @@ def run(executable, probe, directory, backend_port):
         assert sum(x.stat().st_size for x in cache_root.iterdir()) <= cap
         assert (directory / f"saved-{chart_path.name}").read_bytes() == chart_path.read_bytes()
 
-        # 让待验证历史记录恢复匿名：即使显示名被隐藏，身份比对仍需使用名字快照。
+        # 改名后原作品保留发布署名，原有令牌仍可筛选和编辑旧条目。
+        # 这些条目已在改名前写入数据库，不能通过发表新条目通过所有权测试。
+        renamed = rpc(port, "change_username", bob, route="mmm-account",
+                      username="gallery-bob-renamed")
+        # 改名走账号端点，下面的读取和写入仍走展览端点以覆盖两套数据库。
+        assert renamed["username"] == "gallery-bob-renamed"
+        assert renamed["activityName"] == "GalleryBob"
+        mine = rpc(port, "gallery_entries", bob, id=post_id,
+                   kind="annotation", filter="mine")["entries"]
+        # 我的批注需要在分页前按历史名筛选，旧署名依旧来自原条目。
+        assert mine[0]["id"] == note and mine[0]["own"] and mine[0]["author"] == "GalleryBob"
+        assert rpc(port, "gallery_edit_entry", bob, id=post_id, kind="annotation",
+                   entryId=note, body="改名后仍可编辑")["updated"]
+        # 实名楼层还可使用原署名找到账号头像，匿名开关也继续验证同一归属。
+        # 用独立访客请求读图，防止带作者令牌的特例掩盖公开头像查询异常。
+        assert rpc(port, "gallery_entry_avatar", id=post_id,
+                   entryId=reply)["avatarLength"] == len(updated_avatar)
+        # 对帖子和评论使用另一位作者，验证两种表的匿名更新都接受原来的署名。
+        assert rpc(port, "change_username", alice, route="mmm-account",
+                   username="gallery-alice-renamed")["username"] == "gallery-alice-renamed"
+        assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
+        # 主帖匿名更新也须匹配旧署名，只读取 own 标志不能覆盖写入条件。
+        assert rpc(port, "gallery_set_anonymous", alice, id=post_id, target="post",
+                   anonymous=False)["updated"]
         assert rpc(port, "gallery_set_anonymous", bob, id=post_id, target="annotation",
                    entryId=note, anonymous=True)["updated"]
         with sqlite3.connect(directory / "accounts.db") as db:
@@ -670,7 +693,7 @@ def run(executable, probe, directory, backend_port):
             # 明确开启级联，模拟真实账号库清理旧账号及其会话。
             db.execute("PRAGMA foreign_keys=ON")
             bob_id = db.execute(
-                "SELECT id FROM account WHERE username=?", ("GalleryBob",)
+                "SELECT id FROM account WHERE username=?", ("gallery-bob-renamed",)
             ).fetchone()[0]
             db.execute("DELETE FROM account WHERE id=?", (bob_id,))
         replacement = seed_account(directory, "GalleryReplacement", bob_avatar)

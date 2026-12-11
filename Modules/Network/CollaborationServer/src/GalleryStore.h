@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -41,17 +42,19 @@ public:
     /// @brief 将展览元数据操作分派为有界查询或原子写入。
     /// @param request 已通过外层协议解析的 JSON 对象。
     /// @param user 可信会话确认的账户 ID，零表示访客。
-    /// @param username 由账户资料取得的规范名称；登录的读写请求都必须传入。
-    /// @details 新帖和回复固定发送时的名字，作者权限同时匹配账户编号和规范名。
+    /// @param names
+    /// 由账户库取得的名称，第一项为当前名称，随后为可校验的历史名称。
+    /// @details
+    /// 新帖和回复固定发送时的名字，作者权限同时匹配账户编号和当时的名称。
     /// @param now 服务端 UTC 秒。客户端提供的时间不能代替它。
     /// @return 经过匿名处理的公开字段与当前查看者的 own 标志，或稳定错误码。
     /// @note 发布帖子或图片评论前，调用方须验证每个上传已结束、实际大小与
     /// SHA-256 正确且属于当前用户。
     /// 已发布资源可由访客查询长度与摘要，未发表对象不会出现在此清单。
-    [[nodiscard]] nlohmann::json handle(const nlohmann::json& request,
-                                        std::int64_t          user,
-                                        std::string_view      username,
-                                        std::int64_t          now);
+    [[nodiscard]] nlohmann::json handle(const nlohmann::json&        request,
+                                        std::int64_t                 user,
+                                        std::span<const std::string> names,
+                                        std::int64_t                 now);
 
     /// @brief 只对当前实名显示的楼层解析其署名，匿名楼层没有头像入口。
     /// @param post 目标帖子编号。

@@ -12,6 +12,7 @@
 #include <expected>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -27,11 +28,13 @@ using Json = nlohmann::json;
 /// @brief 元数据读写时借用的可信账号身份。无账户或规范名时不授予作者能力。
 /// @details 账户表使用普通 INTEGER PRIMARY KEY，管理员删除行后编号可能被重用。
 /// 将规范名作为第二道匹配条件，防止新账户继承同编号但使用其它名字的历史作品。
-/// 当前账户协议没有变更规范名的入口；匿名属性只控制呈现，匹配仍覆盖实名快照。
+/// 账号改名后可使用服务端保存的旧名校验，匿名属性只控制最终呈现。
 struct Actor {
     std::int64_t m_id;  ///< @brief 服务端验证得到的账户编号，访客为零。
     std::string_view
         m_username;  ///< @brief 账户库查出的规范名，只借用到请求结束。
+    std::span<const std::string>
+        m_names;  ///< @brief 当前名和可核验的历史名称，均来自服务端。
 
     /// @brief 查看此身份是否同时取得账户库分配的编号与规范名。
     /// @return 填写两个非空身份值时才允许筛选和写入。
@@ -47,8 +50,12 @@ struct Actor {
     [[nodiscard]] bool owns(std::int64_t     ownerId,
                             std::string_view ownerName) const
     {
-        return authenticated() && m_id == ownerId && m_username == ownerName;
+        return authenticated() && m_id == ownerId &&
+               std::ranges::find(m_names, ownerName) != m_names.end();
     }
+
+    /// @brief 将服务器确认的名称绑定成单个 SQL 参数，避免拼接动态查询条件。
+    [[nodiscard]] std::string nameSet() const { return Json(m_names).dump(); }
 };
 
 /// @brief SQLite 展览库文件类型 MMMG，用于防止误将账户库作为展览库使用。
@@ -1022,20 +1029,20 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
         query += "kind='comment' AND thread_root_id IS NULL";
     else
         query += "kind=?";
-    if ( mine ) query += " AND account_id=? AND author=?";
+    if ( mine )
+        query +=
+            " AND account_id=? AND author IN (SELECT value FROM json_each(?))";
     query += " ORDER BY id LIMIT ?";
     Statement select(db, query.c_str());
     // 查询只取固定页长加一，可区分刚好满页与后面还有内容。
-    constexpr auto limit = static_cast<std::int64_t>(ENTRY_PAGE_SIZE + 1);
-    const auto     bind  = [&](const auto&... scope) {
+    constexpr auto limit       = static_cast<std::int64_t>(ENTRY_PAGE_SIZE + 1);
+    const auto     authorNames = mine ? viewer.nameSet() : std::string{};
+    const auto     bind        = [&](const auto&... scope) {
         // 作用域参数在游标和作者参数之间，可能是楼层编号、类型或省略。
-        return mine ? select.bind(id,
-                                  *cursor,
-                                  scope...,
-                                  viewer.m_id,
-                                  viewer.m_username,
-                                  limit)
-                    : select.bind(id, *cursor, scope..., limit);
+        return mine
+                   ? select.bind(
+                         id, *cursor, scope..., viewer.m_id, authorNames, limit)
+                   : select.bind(id, *cursor, scope..., limit);
     };
     if ( !(hasThread ? bind(thread) : rootsOnly ? bind() : bind(kind)) )
         return error("storage_error");
@@ -1342,9 +1349,9 @@ Json editEntry(sqlite3* db, const Json& request, std::int64_t id, Actor actor,
         db,
         "UPDATE gallery_entry SET body=?,time_ms=coalesce(?,time_ms) "
         "WHERE post_id=? AND id=? AND kind=? AND account_id=? AND "
-        "author=?");
+        "author IN (SELECT value FROM json_each(?))");
     if ( !update.bind(
-             body, timestamp, id, entry, kind, actor.m_id, actor.m_username) ||
+             body, timestamp, id, entry, kind, actor.m_id, actor.nameSet()) ||
          update.step() != SQLITE_DONE )
         return error("storage_error");
     if ( sqlite3_changes(db) == 0 ) return error("not_found");
@@ -1394,19 +1401,21 @@ Json setAnonymous(sqlite3* db, const Json& request, std::int64_t id,
     }
     // 判断归属与更新以一条 UPDATE 完成。错误不区分未找到或权限不足，
     // 防止请求者利用匿名切换入口枚举其它人的作者归属。
-    Statement update(db,
-                     post ? "UPDATE gallery_post SET anonymous=? "
-                            "WHERE id=? AND account_id=? AND author=? AND "
-                            "(?=0 OR EXISTS(SELECT 1 FROM gallery_asset a "
-                            "WHERE a.post_id=gallery_post.id "
-                            "AND a.kind='anonymous_chart'))"
-                          : "UPDATE gallery_entry SET anonymous=? "
-                            "WHERE post_id=? AND account_id=? AND author=? AND "
-                            "id=? AND kind=?");
-    if ( !(post
-               ? update.bind(value, id, actor.m_id, actor.m_username, value)
-               : update.bind(
-                     value, id, actor.m_id, actor.m_username, entry, target)) ||
+    Statement  update(db,
+                      post ? "UPDATE gallery_post SET anonymous=? "
+                             "WHERE id=? AND account_id=? AND "
+                             "author IN (SELECT value FROM json_each(?)) AND "
+                             "(?=0 OR EXISTS(SELECT 1 FROM gallery_asset a "
+                             "WHERE a.post_id=gallery_post.id "
+                             "AND a.kind='anonymous_chart'))"
+                           : "UPDATE gallery_entry SET anonymous=? "
+                             "WHERE post_id=? AND account_id=? AND "
+                             "author IN (SELECT value FROM json_each(?)) AND "
+                             "id=? AND kind=?");
+    const auto authorNames = actor.nameSet();
+    if ( !(post ? update.bind(value, id, actor.m_id, authorNames, value)
+                : update.bind(
+                      value, id, actor.m_id, authorNames, entry, target)) ||
          update.step() != SQLITE_DONE )
         return error("storage_error");
     // 只有实际匹配该账户已有记录才公开成功；条目触发器在同一事务记录更新。
@@ -1556,17 +1565,19 @@ bool GalleryStore::validCommentImages(const nlohmann::json& images)
 /// @brief 将有限协议操作交给查询或事务入口。
 /// @param request 解析成功的外层对象，动态字段仍需按类型取值。
 /// @param user 由账户服务验证的当前身份。匿名展示不清空此身份。
-/// @param username 经过校验的规范名，用于快照和区分名不同但编号相同的身份。
+/// @param names 经过账户库校验的当前名和历史名，用于署名和归属校验。
 /// @param now 后台线程获得的 UTC 时间，与录谱的本地时间无关。
 /// @return 入库结果或不泄露真实身份的公开表示。
 Json GalleryStore::handle(const Json& request, std::int64_t user,
-                          std::string_view username, std::int64_t now)
+                          std::span<const std::string> names, std::int64_t now)
 {
     if ( !m_db ) return error("gallery_unavailable");
     if ( !request.is_object() ) return error("invalid_request");
-    auto*       db     = m_db.get();
-    const auto  action = textField(request, "type");
-    const Actor actor{ user, username };
+    auto*      db     = m_db.get();
+    const auto action = textField(request, "type");
+    const auto username =
+        names.empty() ? std::string_view{} : std::string_view(names.front());
+    const Actor actor{ user, username, names };
     // 只识别协议中规定的操作，正文允许忽略未来新增字段以便独立演进入口。
 
     // 访客只能读取，已登录身份只用于自己的过滤和响应中的 own 标志。
