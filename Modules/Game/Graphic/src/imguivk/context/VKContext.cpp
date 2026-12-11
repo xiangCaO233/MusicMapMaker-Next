@@ -929,7 +929,7 @@ void VKContext::ToggleFullscreen()
     m_swapchain->markDirty();
 }
 
-/// @brief 更新中央通知文本及其基于 GLFW 单调时间的过期点。
+/// @brief 更新中央通知文本及其基于单调时钟的过期点。
 /// @param message 下一帧开始显示的通知文本。
 /// @param durationSeconds 从当前时刻起保持可见的秒数。
 /// @warning UI 交互路径：只更新内存状态，不创建窗口资源或执行阻塞操作。
@@ -946,14 +946,15 @@ void VKContext::showCenterNotification(const std::string& message,
 
 /// @brief 在主视口中央绘制当前未过期通知，并在最后 0.3 秒淡出。
 ///
-/// 使用无输入、无保存状态的临时 ImGui 窗口承载文本，并在窗口范围外扩绘制半透明
-/// 背板。函数始终保持 Begin/End 配对，即使 Begin 返回 false。
+/// 使用主视口前景绘制列表，不建立窗口或竞争交互焦点。绘制顺序独立于设置页、
+/// 下拉菜单和停靠窗口的层级，背板也不会被临时窗口的裁剪范围截断。
+/// @pre 已开始 ImGui 帧，最近一次字体重建已经应用到当前帧。
 ///
 /// @warning 热路径：渲染循环每帧调用；禁止加入文件系统访问、阻塞等待、完整遍历
 /// 或需要异常处理的操作。
 void VKContext::drawCenterNotification()
 {
-    // 过期或空文本直接退出，常态下不建立 ImGui 窗口也不分配绘制命令。
+    // 过期或空文本直接退出，常态下不生成绘制命令。
     double currentTime =
         std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch())
@@ -970,47 +971,40 @@ void VKContext::drawCenterNotification()
         alpha = timeLeft / 0.3f;
     }
 
-    // 锚点设为主视口中心，pivot 取 0.5 让自动尺寸窗口围绕中心展开。
+    // 以文字的实际尺寸为基准居中，换肤后的首帧不依赖旧的窗口尺寸。
+    // 主视口的位置可能包含系统缩放和平台窗口偏移，不能用 framebuffer 像素计算。
     ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(
-        viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.0f);
+    const ImVec2   center   = viewport->GetCenter();
+    const ImVec2 textSize = ImGui::CalcTextSize(m_notificationMessage.c_str());
+    const ImVec2 textPos(center.x - textSize.x * 0.5f,
+                         center.y - textSize.y * 0.5f);
 
-    // 禁止输入、导航、焦点和 ini 持久化，通知只贡献当前帧视觉内容。
-    ImGuiWindowFlags flags =
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoInputs;
+    // 背板尺寸由文字与内边距决定，前景列表只按主视口边界裁剪。
+    constexpr float PADDING_X = 24.0f;
+    constexpr float PADDING_Y = 16.0f;
+    const ImVec2    bgMin(textPos.x - PADDING_X, textPos.y - PADDING_Y);
+    const ImVec2    bgMax(textPos.x + textSize.x + PADDING_X,
+                          textPos.y + textSize.y + PADDING_Y);
+    auto*           drawList = ImGui::GetForegroundDrawList(viewport);
 
-    if ( ImGui::Begin("##CenterNotification", nullptr, flags) ) {
-        // ImGui 窗口本身透明，使用其 draw list 在文本边界外绘制自定义背板。
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        ImVec2      minPos   = ImGui::GetWindowPos();
-        ImVec2      maxPos   = ImVec2(minPos.x + ImGui::GetWindowWidth(),
-                                      minPos.y + ImGui::GetWindowHeight());
-
-        // 背景和边框共享淡出 Alpha，但保留不同基准透明度以维持层次。
-        ImU32 bgColor = ImGui::ColorConvertFloat4ToU32(
-            ImVec4(0.07f, 0.07f, 0.11f, 0.85f * alpha));
-        ImU32 borderColor = ImGui::ColorConvertFloat4ToU32(
-            ImVec4(0.25f, 0.45f, 0.95f, 0.6f * alpha));
-
-        // 向文本窗口四周外扩固定像素，避免额外修改全局 ImGui WindowPadding。
-        float  paddingX = 24.0f;
-        float  paddingY = 16.0f;
-        ImVec2 bgMin    = ImVec2(minPos.x - paddingX, minPos.y - paddingY);
-        ImVec2 bgMax    = ImVec2(maxPos.x + paddingX, maxPos.y + paddingY);
-
-        drawList->AddRectFilled(bgMin, bgMax, bgColor, 12.0f);
-        drawList->AddRect(bgMin, bgMax, borderColor, 12.0f, 0, 1.5f);
-
-        // 文本颜色只在局部 style 栈生效，绘制后立即恢复调用方主题状态。
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 1.0f, alpha));
-        ImGui::TextUnformatted(m_notificationMessage.c_str());
-        ImGui::PopStyleColor();
-    }
-    ImGui::End();
+    // 三层绘制使用同一个淡出系数，颜色不写入全局主题。
+    // 文字最后提交，确保半透明背板不会降低字形本身的对比度。
+    drawList->AddRectFilled(bgMin,
+                            bgMax,
+                            ImGui::ColorConvertFloat4ToU32(
+                                ImVec4(0.07f, 0.07f, 0.11f, 0.85f * alpha)),
+                            12.0f);
+    drawList->AddRect(bgMin,
+                      bgMax,
+                      ImGui::ColorConvertFloat4ToU32(
+                          ImVec4(0.25f, 0.45f, 0.95f, 0.6f * alpha)),
+                      12.0f,
+                      0,
+                      1.5f);
+    drawList->AddText(
+        textPos,
+        ImGui::ColorConvertFloat4ToU32(ImVec4(0.95f, 0.96f, 1.0f, alpha)),
+        m_notificationMessage.c_str());
 }
 
 }  // namespace MMM::Graphic

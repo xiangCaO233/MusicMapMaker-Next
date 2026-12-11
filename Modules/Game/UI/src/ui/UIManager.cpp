@@ -972,12 +972,11 @@ void UIManager::openSettingsWindow(MMM::Event::SettingsTab tab)
 
 /// @brief 请求下一次资源准备阶段重载皮肤相关图形资源。
 ///
-/// 多次请求合并为一个布尔脏位，资源阶段会先等待 GPU 再失效 shader 与纹理缓存。
-/// @warning 低频资源重载路径：皮肤热切换后调用，只置脏位；实际 Vulkan
-/// 资源释放和重建在 onPrepareResources 中执行。
-void UIManager::requestSkinResourceReload()
+/// 多次请求合并为最后一次选择，完成重载后用目录名提示用户。
+/// @warning 低频资源重载路径：只记录请求，实际释放和重建在准备阶段执行。
+void UIManager::requestSkinResourceReload(const std::string& skinDirectoryName)
 {
-    m_skinResourceReloadRequested = true;
+    m_pendingSkinDirectory = skinDirectoryName;
 }
 
 /// @brief 为新打开的音轨控制器选择默认 Dock 节点。
@@ -1744,17 +1743,9 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
          m_impl->m_editorActivity->needsAvatarUpload() )
         m_impl->m_editorActivity->uploadAvatar(
             physicalDevice, logicalDevice, cmdPool, queue);
-    // exchange 消费一次皮肤重载请求。
-    bool forceSkinResourceReload =
-        std::exchange(m_skinResourceReloadRequested, false);
-    if ( forceSkinResourceReload && isProjectTransitionInProgress() ) {
-        /// 项目动态视图在切换失败后可能继续存活，强制皮肤重载必须延迟到
-        /// 切换结束后统一执行，不能在占位期间丢弃这次请求。
-        m_skinResourceReloadRequested = true;
-        forceSkinResourceReload       = false;
-    }
-
-    if ( forceSkinResourceReload ) {
+    // 项目过渡期间保留请求，等动态视图稳定后才消费并更新图形资源。
+    if ( !m_pendingSkinDirectory.empty() && !isProjectTransitionInProgress() ) {
+        auto skinDirectoryName = std::exchange(m_pendingSkinDirectory, {});
         // 强制资源替换前确保 GPU 不再引用旧纹理与 framebuffer。
         (void)logicalDevice.waitIdle();
         // 先刷新渲染器共享皮肤纹理。
@@ -1791,6 +1782,11 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
                     physicalDevice, logicalDevice, cmdPool, queue);
                 (void)textureLoader->needReload();
             }
+        }
+        // 资源准备阶段可能耗时。到此才启动通知计时，让用户能读到完整提示。
+        if ( auto context = Graphic::VKContext::get() ) {
+            context->get().showCenterNotification("皮肤已切换: " +
+                                                  skinDirectoryName);
         }
         // 强制路径已覆盖普通脏检查，本帧直接结束。
         return;
