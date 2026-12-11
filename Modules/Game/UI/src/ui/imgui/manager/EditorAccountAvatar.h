@@ -43,8 +43,17 @@ public:
     /// @param side 设置页布局计算出的边长，单位是 ImGui 的逻辑像素。
     /// @warning 仅绘制当前纹理，不进行文件读取、解码或创建纹理。
     void draw(float side);
+    /// @brief 绘制能跳到创作者资料页的工作区头像按钮。
+    /// @return 通过鼠标或导航激活按钮时为真。
+    /// @details 复用普通头像的纹理与形状，导航由调用方执行。
+    /// @warning 每帧仅使用当前纹理和 ImGui 项目状态。
+    [[nodiscard]] bool drawButton(float side);
 
 private:
+    /// @brief 在刚提交的布局项矩形内绘制当前头像。
+    /// @pre 已用普通占位或按钮确定可裁剪的正方形区域。
+    /// @warning 只输出绘制指令，不改变项目布局和坐标。
+    void drawImage(float side);
     class Impl;
     /// @brief 隔离 CPU 像素、GPU 纹理与账号事务的实现依赖。
     std::unique_ptr<Impl> m_impl;

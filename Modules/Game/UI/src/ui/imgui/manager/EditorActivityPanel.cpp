@@ -33,7 +33,6 @@
 #include <ctime>
 #include <filesystem>
 #include <future>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -229,103 +228,6 @@ std::optional<std::int64_t> lifetimeDuration(const nlohmann::json& report)
     if ( duration < 0 ) return std::nullopt;
     return duration;
 }
-
-/// @brief 创作熟练度的最低时长与对应翻译入口。
-/// @details 门槛与显示名成对维护。首次取得时长后才显示等级，累计零小时是新手。
-struct CreationProficiency {
-    /// @brief 整小时下限，达到该值时即进入本级。
-    std::int64_t m_hours;
-    /// @brief 返回当前语言下的稳定字符串，仅执行选中等级的缓存查找。
-    const char* (*m_title)();
-    /// @brief 深色背景提供白字的可读对比，与皮肤颜色无关。
-    std::uint32_t m_fill;
-    /// @brief 描边用于表现颜色等级，并勾勒深色主题中的黑色徽标。
-    std::uint32_t m_border;
-
-    /// @brief 取出当前帧显示所需的配色和本地化名称。
-    /// @warning 每帧只为已选中的等级调用一次对应的翻译缓存。
-    [[nodiscard]] CreatorProficiencyView view() const
-    {
-        return { m_title(), m_fill, m_border };
-    }
-};
-
-/// @brief 按从低到高排列的八个指数分级整点。
-/// @details 等级使用明确的整点门槛，客户端不计算浮点曲线或利用显示值反推等级。
-/// 外边缘采用同色系的较亮色，深色底板保留正文对比度。
-/// 配色与门槛放在同一个条目中，调整方案时不需要同步另一份等级顺序。
-/// 译文切换只影响标签的测量宽度，等级颜色保持稳定。
-constexpr std::array<CreationProficiency, 8> CREATION_PROFICIENCY{ {
-    // 低段由绿经黄绿过渡到暗金，避免相邻段都呈同一种深绿色。
-    { 0,
-      [] { return TR_CACHE("ui.creator.proficiency.novice").data(); },
-      IM_COL32(28, 101, 66, 255),
-      IM_COL32(75, 169, 111, 255) },
-    { 20,
-      [] { return TR_CACHE("ui.creator.proficiency.beginner").data(); },
-      IM_COL32(71, 99, 35, 255),
-      IM_COL32(140, 170, 66, 255) },
-    { 60,
-      [] { return TR_CACHE("ui.creator.proficiency.skilled").data(); },
-      IM_COL32(113, 91, 23, 255),
-      IM_COL32(199, 158, 58, 255) },
-    // 中段依次增加橙红色，维持底色与白色等级文字的对比。
-    { 100,
-      [] { return TR_CACHE("ui.creator.proficiency.professional").data(); },
-      IM_COL32(145, 78, 22, 255),
-      IM_COL32(226, 142, 58, 255) },
-    { 150,
-      [] { return TR_CACHE("ui.creator.proficiency.expert").data(); },
-      IM_COL32(155, 58, 29, 255),
-      IM_COL32(240, 117, 67, 255) },
-    { 230,
-      [] { return TR_CACHE("ui.creator.proficiency.veteran").data(); },
-      IM_COL32(158, 38, 53, 255),
-      IM_COL32(238, 98, 109, 255) },
-    // 大师使用酒红，最高一档底板转黑并保留清晰的红色轮廓。
-    { 350,
-      [] { return TR_CACHE("ui.creator.proficiency.master").data(); },
-      IM_COL32(105, 28, 50, 255),
-      IM_COL32(205, 84, 113, 255) },
-    { 500,
-      [] { return TR_CACHE("ui.creator.proficiency.divine").data(); },
-      IM_COL32(24, 15, 20, 255),
-      IM_COL32(235, 69, 88, 255) },
-} };
-
-/// @brief 用服务端累计秒数找出已达到的最高等级。
-/// @param duration 预先验证的非负累计秒数。
-/// @return 对应的门槛与显示名入口，最高级没有时长上限。
-/// @warning 每帧至多查找一次固定大小的表，不读取账户或网络状态。
-constexpr const CreationProficiency& creationProficiencyAt(
-    std::int64_t duration)
-{
-    // 秒数向下取整即可比较整小时门槛。门槛前一秒仍属于上一级。
-    // 首个门槛为零，已校验的秒数总能取得至少一项。
-    // 超过末项门槛时，查找指向表尾，前一项仍是最高级。
-    const auto higher = std::ranges::upper_bound(CREATION_PROFICIENCY,
-                                                 duration / 3600,
-                                                 {},
-                                                 &CreationProficiency::m_hours);
-    return *std::prev(higher);
-}
-
-// 编译时覆盖每个门槛与刚好差一秒的情况，并检查超过最高门槛后的等级。
-// 保证零小时落在第一项，且取上界的前一项不会越过表首。
-static_assert(CREATION_PROFICIENCY.front().m_hours == 0);
-// 同时比较每个等级前后相邻秒，防止边界处理改成严格大于。
-static_assert([] {
-    for ( std::size_t index = 0; index < CREATION_PROFICIENCY.size();
-          ++index ) {
-        const auto& tier     = CREATION_PROFICIENCY[index];
-        const auto  boundary = tier.m_hours * 3600;
-        if ( &creationProficiencyAt(boundary) != &tier ) return false;
-        if ( index > 0 && &creationProficiencyAt(boundary - 1) !=
-                              &CREATION_PROFICIENCY[index - 1] )
-            return false;
-    }
-    return &creationProficiencyAt(501 * 3600) == &CREATION_PROFICIENCY.back();
-}());
 
 /// @brief 渲染周报总览；一天的显示单位为小时，累计值按秒保存。
 /// @param week 最近成功读取的服务端报告，日数组顺序对应查询边界。
@@ -716,10 +618,11 @@ public:
         m_activityClock.reset();
         m_report = {};
         // 已缓存的日历属于原账号。退出或会话失效后立即丢弃。
-        m_calendar        = {};
-        m_statisticsOpen  = false;
-        m_calendarVisible = false;
-        m_serverNow       = -1;
+        m_calendar             = {};
+        m_statisticsOpen       = false;
+        m_profileOpenRequested = false;
+        m_calendarVisible      = false;
+        m_serverNow            = -1;
         // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
         m_todaySeconds.reset();
     }
@@ -1194,20 +1097,17 @@ public:
         const auto lifetime  = lifetimeDuration(m_report);
         const auto totalText = formatDuration(lifetime.value_or(0), zh);
         // 只根据同一份已确认的秒数查等级，不受格式化、跨午夜或本周范围影响。
-        // 缺少时长时也缺少等级视图，避免首次加载阶段短暂显示新手的绿色。
-        // 表单只借用已经确定的时长文本与等级显示数据。
-        const auto action =
-            m_form.draw(zh,
-                        busy,
-                        { m_profileName,
-                          m_profileEmail,
-                          m_hasAvatar,
-                          lifetime ? totalText.data() : nullptr,
-                          lifetime ? creationProficiencyAt(*lifetime).view()
-                                   : CreatorProficiencyView{} },
-                        m_avatar,
-                        m_calendar,
-                        status);
+        // 缺少时长时不显示摘要，表单收到秒数后才按本地等级门槛绘制徽标。
+        const auto action = m_form.draw(zh,
+                                        busy,
+                                        { m_profileName,
+                                          m_profileEmail,
+                                          m_hasAvatar,
+                                          lifetime ? totalText.data() : nullptr,
+                                          lifetime.value_or(0) },
+                                        m_avatar,
+                                        m_calendar,
+                                        status);
         // 仍在结算时允许取消，恢复计时从下一次编辑开始。吊销请求发出后则无法撤回。
         if ( m_logoutRequested && !revoking &&
              FeedbackButton(zh ? "取消退出" : "Cancel sign-out") ) {
@@ -1394,6 +1294,8 @@ public:
     double m_calendarAt = 0.0;
     /// @brief 已登录创作者是否进入统计二级页。登出时回到默认页面。
     bool m_statisticsOpen = false;
+    /// @brief 工作区头像请求定位资料页，由设置正文消费并重新定位滚动条。
+    bool m_profileOpenRequested = false;
     // 以下字段属于会话，不参与画布热路径的活动计数。
     /// @brief 账号表单独立保留掩码输入及发码按钮状态。
     EditorAccountForm m_form;
@@ -1502,6 +1404,18 @@ void EditorActivityPanel::drawAccountSettings()
 {
     const bool zh =
         Config::AppConfig::instance().getEditorSettings().language == "zh_cn";
+    if ( std::exchange(m_impl->m_profileOpenRequested, false) ) {
+        // 滚动属于正在绘制的设置正文，头像窗只提交意图。
+        ImGui::SetScrollY(0.0F);
+        m_impl->m_statisticsOpen = false;
+        if ( m_impl->m_form.page() != EditorAccountForm::Page::Login ) {
+            // 与从凭据页返回资料一致，放弃表单输入与其本地验证码上下文。
+            m_impl->m_form.reset();
+            m_impl->m_challenge.clear();
+            m_impl->m_error.clear();
+            m_impl->m_passwordResetCompleted = false;
+        }
+    }
     // 详情占用相同的设置正文，与资料页互斥；两页共用一个报告缓存。
     // 清除会话时丢弃子页状态，下一位创作者不会打开之前的详情。
     if ( isSignedIn() && m_impl->m_statisticsOpen ) {
@@ -1516,12 +1430,17 @@ void EditorActivityPanel::drawAccountSettings()
     m_impl->drawAccount(zh);
 }
 
-/// @brief 把已登录会话的头像绘制到调用者分配的位置。
+/// @brief 在已登录的工作区栏位绘制头像按钮并记录资料定位请求。
 /// @param side 工作区栏位计算的正方形边长。
-/// @warning UI 每帧入口，只使用当前纹理或占位图；退出后不显示过期预览。
-void EditorActivityPanel::drawAvatar(float side)
+/// @return 头像在本帧被激活，需要打开创作者设置时为真。
+/// @warning UI 每帧借用当前纹理，只有激活时更新一次导航标记。
+bool EditorActivityPanel::drawAvatar(float side)
 {
-    if ( !m_impl->m_token.empty() ) m_impl->m_avatar.draw(side);
+    if ( !isSignedIn() || !m_impl->m_avatar.drawButton(side) ) return false;
+
+    // 设置正文可能在下一帧才绘制，保留请求直至进入正确的滚动容器。
+    m_impl->m_profileOpenRequested = true;
+    return true;
 }
 
 /// @brief 由渲染准备阶段检查头像是否待替换。
