@@ -54,7 +54,8 @@ public:
     [[nodiscard]] nlohmann::json handle(const nlohmann::json&        request,
                                         std::int64_t                 user,
                                         std::span<const std::string> names,
-                                        std::int64_t                 now);
+                                        std::int64_t                 now,
+                                        std::string_view creatorId = {});
 
     /// @brief 只对当前实名显示的楼层解析其署名，匿名楼层没有头像入口。
     /// @param post 目标帖子编号。

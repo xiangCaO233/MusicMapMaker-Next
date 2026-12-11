@@ -61,6 +61,13 @@ using GalleryAssetProgress =
     const GallerySession& session, std::int64_t postId, std::int64_t entryId,
     std::string_view digest);
 
+/// @brief 读取独立公开创作者身份的图像，例如点赞者与消息来源。
+/// @details 使用账户公开端点，不读或发送当前设备会话。
+/// @warning 后台调用，校验投影摘要后才交付解码后的 PNG。
+[[nodiscard]] std::vector<unsigned char> readPublicCreatorAvatar(
+    const GallerySession& session, std::string_view creatorId,
+    std::string_view digest);
+
 /// @brief 分块上传本地文件，以完整服务端确认返回 {asset:{id,name,kind,size}}。
 /// @param kind chart、audio、cover 或 resource，对应服务端配置的存储后端。
 /// @param progress 可选进度通知，只有确认每块写入边界后才累加。

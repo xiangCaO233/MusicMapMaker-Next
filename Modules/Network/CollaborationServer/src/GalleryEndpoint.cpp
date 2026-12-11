@@ -247,6 +247,54 @@ private:
         }
     }
 
+    /// @brief 展开可公开互动身份的当前规范名与头像摘要。
+    /// @details 账号删除后不展示新账号替代旧身份。回复若切换为匿名，须在这次
+    /// 请求重新检查来源条目的可见性，避免从旧消息恢复被隐藏的公开键。
+    void projectInteractionCreators(nlohmann::json& response) const
+    {
+        const auto creatorFields = [this](std::string_view id) {
+            nlohmann::json fields  = nlohmann::json::object();
+            const auto     creator = m_accounts.publicCreator(id);
+            if ( creator ) {
+                fields["creatorId"] = id;
+                fields["author"]    = creator->m_username;
+                if ( !creator->m_avatarBase64.empty() &&
+                     creator->m_avatarBase64.size() <=
+                         GALLERY_AVATAR_MAX_BYTES )
+                    fields["avatarDigest"] = sha256Hex(creator->m_avatarBase64);
+            }
+            return fields;
+        };
+        if ( const auto ids = response.find("creatorIds");
+             ids != response.end() ) {
+            // 原始索引键只用于分页，响应列表改用账号库仍允许公开的资料。
+            nlohmann::json items = nlohmann::json::array();
+            for ( const auto& id : *ids ) {
+                auto fields = creatorFields(id.get_ref<const std::string&>());
+                if ( !fields.empty() ) items.push_back(std::move(fields));
+            }
+            response.erase(ids);
+            response["likers"] = std::move(items);
+        }
+        if ( const auto items = response.find("notifications");
+             items != response.end() ) {
+            for ( auto& item : *items ) {
+                // 点赞者是主动公开的互动方。匿名回复只保留回复正文和导航位置。
+                auto creatorId = item["creatorId"].get<std::string>();
+                item.erase("creatorId");
+                if ( item["kind"] == "reply" ) {
+                    const auto author = m_metadata.publicEntryAuthor(
+                        item["postId"].get<std::int64_t>(),
+                        item["entryId"].get<std::int64_t>());
+                    if ( author )
+                        creatorId = m_accounts.publishedCreatorId(
+                            author->m_id, author->m_username);
+                }
+                if ( !creatorId.empty() ) item.update(creatorFields(creatorId));
+            }
+        }
+    }
+
     /// @brief 查询指定公开楼层作者的头像分片。
     /// @param input 展览请求，楼层编号和所属帖共同限定查询范围。
     /// @param postAvatar 为真时，仅访问展览发布者。匿名帖仍不可查询。
@@ -393,8 +441,14 @@ private:
         }
         // 读取及匿名切换都由存储层结合账户 ID 与已核验的历史名称确定归属。
         // 访客没有所有者标记，已匿名条目的公开作者字段始终为空。
-        auto response =
-            m_metadata.handle(input, user, m_accounts.accountNames(user), now);
+        const auto names = m_accounts.accountNames(user);
+        // 互动身份由认证会话解析。请求里的身份字段无权代替反应者或消息接收者。
+        const auto creatorId =
+            !names.empty() && (action == "gallery_set_reaction" ||
+                               action == "gallery_entries")
+                ? m_accounts.publishedCreatorId(user, names.front())
+                : std::string{};
+        auto response = m_metadata.handle(input, user, names, now, creatorId);
         // 延续现有分页和修订协议，空列表或错误应答不需要访问账户资料。
         // 能生成 entries 时，存储层已经验证帖编号及请求字段类型。
         // 只为公开署名的读取追加字段。计数、修订号和写入回执不需要重新查找头像。
@@ -403,6 +457,9 @@ private:
             addCreatorFields(response, 0);
         else if ( action == "gallery_entries" && response.contains("entries") )
             addCreatorFields(response, input["id"].get<std::int64_t>());
+        else if ( action == "gallery_likers" ||
+                  action == "gallery_notifications" )
+            projectInteractionCreators(response);
         return response;
     }
 

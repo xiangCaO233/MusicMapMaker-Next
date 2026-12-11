@@ -414,6 +414,60 @@ def verify_comment_thread(port, alice, bob, post, root, reply, annotation):
     return nested["id"]
 
 
+def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
+    """覆盖持久回复通知、单值反应、取消和消息权限。"""
+    # 回复记录属于接收者，定位的是实际回复及其主楼，不是帖子的第一页。
+    replies = rpc(port, "gallery_notifications", owner, kind="reply")["notifications"]
+    incoming = replies[0]
+    assert incoming["postId"] == post and incoming["entryId"] == reply
+    assert incoming["threadRootId"] == comment and not incoming["seen"]
+    assert incoming["author"] == "GalleryBob"
+    assert rpc(port, "gallery_notifications", other, kind="reply")["notifications"] == []
+    assert rpc(port, "gallery_read_notification", other,
+               notificationId=incoming["id"])["seen"] is False
+    assert rpc(port, "gallery_claim_notifications", owner)["delivered"] == 1
+    # 第二台连接只看到相同的未读数，不再收到提醒。
+    repeated = rpc(port, "gallery_claim_notifications", owner)
+    assert repeated["delivered"] == 0 and repeated["unread"] == 1
+    assert rpc(port, "gallery_read_notification", owner,
+               notificationId=incoming["id"])["seen"]
+    assert rpc(port, "gallery_notifications", owner, kind="reply")["notifications"][0]["seen"]
+    assert rpc(port, "gallery_claim_notifications", owner)["unread"] == 0
+
+    # 单票接口既不能作用于批注，也不能借另一帖的条目编号跨帖写入。
+    assert rpc(port, "gallery_set_reaction", id=post, entryId=comment,
+               reaction=1)["error"] == "unauthorized"
+    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=note,
+               reaction=1)["error"] == "not_found"
+    assert rpc(port, "gallery_set_reaction", other, id=post + 1, entryId=comment,
+               reaction=1)["error"] == "not_found"
+    reaction = lambda value: rpc(port, "gallery_set_reaction", other, id=post,
+                                 entryId=comment, reaction=value)
+    assert reaction(1)["likes"] == 1
+    assert reaction(1)["likes"] == 1
+    assert rpc(port, "gallery_claim_notifications", owner)["delivered"] == 1
+    likes = rpc(port, "gallery_notifications", owner, kind="like")["notifications"]
+    assert len(likes) == 1 and likes[0]["entryId"] == comment
+    assert likes[0]["author"] == "GalleryBob"
+    assert rpc(port, "gallery_likers", other, id=post, entryId=comment)["error"] == "not_found"
+    people = rpc(port, "gallery_likers", owner, id=post, entryId=comment)["likers"]
+    assert [person["author"] for person in people] == ["GalleryBob"]
+
+    # 点踩替换赞并立即撤回已经交付的消息。列表仍提供聚合数量。
+    changed = reaction(-1)
+    assert changed["likes"] == 0 and changed["dislikes"] == 1
+    assert rpc(port, "gallery_notifications", owner, kind="like")["notifications"] == []
+    assert rpc(port, "gallery_claim_notifications", owner)["unread"] == 0
+    assert rpc(port, "gallery_likers", owner, id=post, entryId=comment)["likers"] == []
+    guest_row = rpc(port, "gallery_entries", id=post, kind="comment")["entries"][0]
+    assert guest_row["reaction"] == 0 and guest_row["dislikes"] == 1
+    self_row = rpc(port, "gallery_entries", other, id=post, kind="comment")["entries"][0]
+    assert self_row["reaction"] == -1
+    assert reaction(0)["dislikes"] == 0
+    assert reaction(1)["reaction"] == 1 and reaction(0)["reaction"] == 0
+    assert rpc(port, "gallery_claim_notifications", owner)["delivered"] == 0
+
+
 def run(executable, probe, directory, backend_port):
     """覆盖资源上传、匿名开关、讨论线程、批注过滤和重启后的公开读取。"""
     chart_path = directory / "示例谱面.mmm"
@@ -536,6 +590,7 @@ def run(executable, probe, directory, backend_port):
                    timeMs=1234.5, anonymous=True)["id"]
         rpc(port, "gallery_add_annotation", alice, id=post_id, body="尾音", timeMs=2000,
             anonymous=False)["id"]
+        verify_reactions_and_inbox(port, post_id, comment, reply, note, alice, bob)
         # 回复引用匿名作者的楼层时，仍返回父楼层 ID 而不公开其署名。
         entries = rpc(port, "gallery_entries", id=post_id, kind="comment")["entries"]
         assert entries[1]["id"] == reply and entries[1]["parentId"] == comment
@@ -616,6 +671,9 @@ def run(executable, probe, directory, backend_port):
     # 只去除串级派生字段和触发器，已有各层回复、匿名状态及修订完全保留。
     with sqlite3.connect(directory / "gallery.db") as db:
         db.executescript("""
+            DROP TRIGGER gallery_notify_reply;
+            DROP TABLE gallery_notification;
+            DROP TABLE gallery_reaction;
             DROP TABLE gallery_comment_image;
             DROP TRIGGER gallery_entry_insert_thread;
             DROP INDEX gallery_thread_page;
@@ -775,8 +833,14 @@ def run(executable, probe, directory, backend_port):
     # 切回旧版时尚未写入任何图片，已有楼层和修订仍由前文建立的两代进程持有。
     # 下一次打开只在真实 v4 元数据布局上创建附表，不能重新运行会覆盖历史的迁移。
     with sqlite3.connect(directory / "gallery.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
-        db.executescript("DROP TABLE gallery_comment_image; PRAGMA user_version=4;")
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        db.executescript("""
+            DROP TRIGGER gallery_notify_reply;
+            DROP TABLE gallery_notification;
+            DROP TABLE gallery_reaction;
+            DROP TABLE gallery_comment_image;
+            PRAGMA user_version=4;
+        """)
     png = base64.b64decode(bob_avatar)
     # 复用体积较小的真实 PNG 夹具，下载同时覆盖已发表摘要和分片读取。
     with service(executable, directory, backend_port) as port:
