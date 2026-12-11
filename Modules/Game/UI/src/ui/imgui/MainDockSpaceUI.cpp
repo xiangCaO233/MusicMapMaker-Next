@@ -1030,8 +1030,8 @@ void MainDockSpaceUI::consumeTemporaryProjectQueues()
 
 /// @brief 请求选择临时项目正式保存位置。
 ///
-/// Native 模式立即调用平台目录选择器；Unified 模式只打开 IGFD，并由 update
-/// 后续帧处理结果。两条路径最终都发布 CmdSaveTemporaryProject，逻辑层负责
+/// 平台选择器通过回调交付目录，Unified 模式在后续帧处理 IGFD 的结果。
+/// 两条路径最终都发布 CmdSaveTemporaryProject，逻辑层负责
 /// 复制工程内容及返回保存结果。
 /// @warning 用户触发的低频路径；Native 选择器可能阻塞 UI 直到用户关闭。
 void MainDockSpaceUI::requestTemporaryProjectSaveFolder()
@@ -1040,19 +1040,37 @@ void MainDockSpaceUI::requestTemporaryProjectSaveFolder()
     m_temporaryProjectSaveError.clear();
 
     auto& editorSettings = Config::AppConfig::instance().getEditorSettings();
-    if ( editorSettings.filePickerStyle == Config::FilePickerStyle::Native ) {
-        // 平台对话框不经过 ImGui Popup，显式播放一次弹出反馈。
-        ::MMM::UI::PlayPopupOpenFeedback();
-        nfdu8char_t* outPath = nullptr;
-        nfdresult_t  result  = NativeFileDialog::pickFolder(&outPath, nullptr);
-        if ( result == NFD_OKAY ) {
-            // 只有确认路径后才进入保存中状态；取消不发布逻辑命令。
-            m_temporaryProjectSaveInProgress = true;
-            Interaction::dispatchCommand(Event::LogicCommandEvent(
-                Logic::CmdSaveTemporaryProject{ outPath }));
-            NFD_FreePathU8(outPath);
-        }
-        // Native 路径已完整处理，不再打开 Unified 对话框。
+    if ( NativeFileDialog::requiresSystemPicker() ||
+         editorSettings.filePickerStyle == Config::FilePickerStyle::Native ) {
+        // 移动端由平台授权目录。目录返回前不能承诺已启动复制。
+        PlayPopupOpenFeedback();
+        NativeFileDialog::pickFolderAsync(
+            nullptr,
+            [this, cache = m_temporaryProjectCachePath](
+                nfdresult_t result, const std::string& path) {
+                // 不让迟到的文件选择结果用于已经切换到的另一份临时工程。
+                const auto info = Logic::EditorEngine::instance()
+                                      .currentTemporaryProjectInfo();
+                if ( !info.m_isTemporary ||
+                     Config::pathToUtf8(info.m_cacheProjectPath) != cache )
+                    return;
+                if ( result == NFD_OKAY && !path.empty() ) {
+                    m_temporaryProjectSaveInProgress = true;
+                    Interaction::dispatchCommand(Event::LogicCommandEvent(
+                        Logic::CmdSaveTemporaryProject{ path }));
+                    return;
+                }
+
+                // 返回原来的只读或关闭提示，用户可以重新选择或继续浏览。
+                if ( result != NFD_CANCEL )
+                    m_temporaryProjectSaveError =
+                        TR("ui.mobile.temporary_save_folder_error").toString();
+                if ( m_temporaryProjectAfterSaveAction ==
+                     TemporaryProjectAfterSaveAction::None )
+                    m_showTemporaryProjectReadOnlyModal = true;
+                else
+                    m_showTemporaryProjectCloseModal = true;
+            });
         return;
     }
 

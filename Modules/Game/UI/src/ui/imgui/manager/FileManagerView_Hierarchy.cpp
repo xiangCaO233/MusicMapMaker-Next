@@ -13,6 +13,7 @@
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/project/PackageFileTypes.h"
 #include "mmm/project/Project.h"
 #include "ui/layout/LayoutContext.h"
 // 层级视图直接读取项目资源与工作区，完整模型依赖归属于此实现文件。
@@ -23,6 +24,7 @@
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/manager/FileManagerView.h"
 #include "ui/imgui/manager/NewBeatmapWizard.h"
+#include "ui/imgui/menu/utils/MenuUtil.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/layout/box/CLayBox.h"
 #include "ui/utils/DesktopPathUtils.h"
@@ -1640,9 +1642,13 @@ void FileManagerView::renderFileEntryContextMenu(
     const auto targetDirectory =
         entry.isDirectory ? entry.path : entry.path.parent_path();
 
-    if ( !entry.isDirectory && (isBeatmapExtension(entry.extension) ||
-                                isAudioExtension(entry.extension) ||
-                                isImageViewerExtension(entry.extension)) ) {
+    if ( !entry.isDirectory &&
+         (isBeatmapExtension(entry.extension) ||
+#ifdef MMM_MOBILE
+          MMM::isProjectArchiveExtension(entry.extension) ||
+#endif
+          isAudioExtension(entry.extension) ||
+          isImageViewerExtension(entry.extension)) ) {
         // 只有已知可激活文件类型显示打开入口。
         if ( ::MMM::UI::FeedbackMenuItem(
                  TR("ui.file_manager.context.open").data()) ) {
@@ -2297,6 +2303,13 @@ void FileManagerView::activateFileEntry(const DirectoryEntryInfo& entry,
         // 目录展开由 TreeNode open 状态处理，不创建编辑会话。
         return;
     }
+#ifdef MMM_MOBILE
+    // 文件树中的谱包同样走临时项目事件。这里不登记到当前项目，也不修改源归档。
+    if ( MMM::isProjectArchiveExtension(entry.extension) ) {
+        MenuUtil::submitProjectPackageSelection(entry.path);
+        return;
+    }
+#endif
     // 图片无需解析项目清单或改变侧栏，中央查看页在后台读取文件。
     if ( isImageViewerExtension(entry.extension) ) {
         if ( sourceManager )

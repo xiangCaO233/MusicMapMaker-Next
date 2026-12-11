@@ -366,8 +366,16 @@ public:
                 // 发布结果是线程的最后一步；此处回收句柄时无剩余磁盘工作。
                 // 回收只发生在工作线程已经结束所有发布、清理操作之后。
                 m_worker.join();
-                if ( const auto* message =
-                         resultMessage(static_cast<ScreenshotResult>(result)) )
+                const auto outcome = static_cast<ScreenshotResult>(result);
+#ifdef MMM_IOS
+                // 系统文件面板只接收已关闭的 PNG，取消复制仍保留沙盒成品。
+                // 在 UI 消费完成标志时展示，后台 writer 不直接调用 UIKit。
+                // 失败时只保留现有导出错误反馈，不打开空文件的选择界面。
+                if ( outcome == ScreenshotResult::Saved )
+                    NativeFileDialog::presentIOSExportResult(m_iosExportPath);
+                m_iosExportPath.clear();
+#endif
+                if ( const auto* message = resultMessage(outcome) )
                     m_status = message;
             }
         }
@@ -806,6 +814,10 @@ private:
     {
         m_waiting = false;
         auto path = Config::utf8ToPath(filename);
+#ifdef MMM_IOS
+        // UI 单独保留要交给系统面板的路径，编码线程仍独占自己的输出参数。
+        m_iosExportPath = path;
+#endif
         // 原窗口可在选择文件的过程中失效；不要降级到另一个活动谱面。
         // 若会话已经被断线保护限制，仍由后台清理空的系统目标。
         const auto source = m_source.lock();
@@ -847,6 +859,10 @@ private:
         if ( blocked ) m_status = "ui.long_screenshot.offline";
     }
 
+#ifdef MMM_IOS
+    /// @brief 当前 PNG 输出件的系统展示身份，写入失败时直接清空。
+    std::filesystem::path m_iosExportPath;
+#endif
     /// @brief 记录打开选项时的分拍与物件样式。
     Config::EditorConfig m_config;
     /// @brief 选择期间拥有的正式轨道快照。

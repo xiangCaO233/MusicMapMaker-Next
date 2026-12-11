@@ -3,7 +3,7 @@
 #include "logic/ProjectController.h"
 
 /// @brief 验证入口随异步项目请求、旧画布关闭和替换请求正确传递，取消不残留。
-/// @return 全部阶段通过时返回 0，1～7 分别定位失败的请求转换阶段。
+/// @return 全部阶段通过时返回 0，非零值定位具体失败阶段。
 /// @note 测试消费待处理动作，不实际打开这些路径或解压谱包。
 /// @note 来源用于区分操作入口，不能在异步排队后丢失或沿用上一请求。
 /// @note 用例顺序刻意共享控制器，覆盖连续请求间的状态转移而非独立字段赋值。
@@ -52,6 +52,18 @@ int main()
          action.m_projectOpenMode !=
              MMM::Logic::ProjectController::ProjectOpenMode::TemporaryPackage )
         return 4;
+    // 从文件选择器打开同样进入临时模式，同时不能被记作完成桌面拖放练习。
+    // 复用包路径，只改变来源，避免把识别扩展名和路由来源这两个条件混在一起。
+    // 上一个请求已经消费；本次发布必须重新派发，不能复用上轮活动状态。
+    // 校验本轮事件的路径仍是原包，解压缓存应该由后续准备阶段创建。
+    event.m_origin = ProjectOpenOrigin::PackagePicker;
+    MMM::Event::EventBus::instance().publish(event);
+    action = controller.consumePendingProjectAction(false);
+    if ( action.m_origin != ProjectOpenOrigin::PackagePicker ||
+         action.m_projectPathToOpen != event.m_packagePath ||
+         action.m_projectOpenMode !=
+             MMM::Logic::ProjectController::ProjectOpenMode::TemporaryPackage )
+        return 8;
     controller.requestOpenProject("/test/cancel",
                                   ProjectOpenOrigin::FolderDrop);
     // 取消必须在下一次消费前清空请求，不能因来源为拖入而保留隐式重试。
