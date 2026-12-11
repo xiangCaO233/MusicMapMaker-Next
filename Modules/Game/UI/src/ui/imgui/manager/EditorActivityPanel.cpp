@@ -26,7 +26,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <future>
@@ -132,28 +134,108 @@ double seconds(const nlohmann::json& value)
                : 0.0;
 }
 
-/// @brief 显示准确到秒的创作时长，跨日的累计小时不取模。
-/// @param label 当前指标的本地化名称。
-/// @param duration 服务端确认的非负秒数。
-/// @param chinese 用简体中文还是英语显示单位。
-/// @warning 只执行文本布局；窄设置栏允许自动换行。
+/// @brief 构建具有统一行距和列比例的统计明细表。
+/// @return 表格打开时为真，调用方用 endStatisticsTable 恢复行样式。
+/// @warning 只在统计页每帧调用，不对数据执行排序。
+/// @param id 区分概览、平台小计和里程碑，隔离 ImGui 内部状态。
+/// @details 两列宽度和行填充统一，印出完整 64 位秒数时仍能在窄栏折行。
+bool beginStatisticsTable(const char* id)
+{
+    const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                       ImGuiTableFlags_SizingStretchSame |
+                       ImGuiTableFlags_NoSavedSettings |
+                       ImGuiTableFlags_PadOuterX;
+    // 表格没有外框时默认可能省略两侧留白。显式启用外边缘填充，
+    // 让贴行左对齐的标签和靠列右对齐的时长都至少留出同样的距离。
+    // 水平边距跟随字体缩放，字号变大时文字不会重新贴边。
+    // 保留原有垂直边距，明细行与设置里其他控件的高度保持协调。
+    const auto padding = ImGui::GetStyle().CellPadding;
+    ImGui::PushStyleVar(
+        ImGuiStyleVar_CellPadding,
+        { std::max(padding.x, ImGui::GetFontSize() * 0.75F), padding.y });
+    if ( ImGui::BeginTable(id, 2, flags) ) return true;
+    // 父窗口裁剪整张表时没有 EndTable 调用，立即恢复样式。
+    ImGui::PopStyleVar();
+    return false;
+}
+
+/// @brief 在整张表绘制结束后恢复调用方的单元格边距。
+/// @warning 每个可见统计表末尾调用，避免表格内边距传播到相邻图表。
+void endStatisticsTable()
+{
+    ImGui::EndTable();
+    ImGui::PopStyleVar();
+}
+
+/// @brief 用两列分别显示指标和值，窄栏允许各自换行。
+/// @warning 在已打开的明细表内每帧调用，只布局本行文字。
+/// @param label 该行指标名，允许使用本地化长文本。
+/// @param value 已格式化的值，函数返回后可释放调用者的缓冲。
+/// @pre 当前已有打开的两列统计表。
+void drawStatistic(const char* label, const char* value)
+{
+    // 两列各自使用表格的文字可用范围，而不是按固定像素假设设置栏宽度。
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::TextWrapped("%s", label);
+    ImGui::TableSetColumnIndex(1);
+    // 右对齐便于纵向比较同单位数据。内容过长时保持从列左侧自然换行。
+    const auto space = ImGui::GetContentRegionAvail().x;
+    const auto width = ImGui::CalcTextSize(value).x;
+    if ( space > width )
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + space - width);
+    ImGui::TextWrapped("%s", value);
+}
+
+/// @brief 格式化准确到秒的时长，历史累计小时不按日取模。
+/// @warning 只在设置正文显示时调用，使用定长缓冲。
+/// @param duration 服务端已确认的非负秒数。
+/// @param chinese 为真时按简体中文显示时、分、秒单位。
+/// @return 账号概览和统计详情部件共用的零结尾时长文本。
+std::array<char, 80> formatDuration(std::int64_t duration, bool chinese)
+{
+    const auto           total = static_cast<long long>(duration);
+    std::array<char, 80> value{};
+    std::snprintf(
+        value.data(),
+        value.size(),
+        chinese ? "%lld 小时 %02lld 分 %02lld 秒" : "%lld h %02lld m %02lld s",
+        total / 3600,
+        (total / 60) % 60,
+        total % 60);
+    return value;
+}
+
+/// @brief 以同一格式绘制详细统计的时长值。
+/// @warning 只在可见明细表布局该行，不会访问网络或改变统计状态。
 void drawDuration(const char* label, std::int64_t duration, bool chinese)
 {
-    // 文本与单位放在同一项，使翻译变长时能沿设置页可用宽度整体换行。
-    const auto total = static_cast<long long>(duration);
-    ImGui::TextWrapped(chinese ? "%s  %lld 小时 %02lld 分 %02lld 秒"
-                               : "%s  %lld h %02lld m %02lld s",
-                       label,
-                       total / 3600,
-                       (total / 60) % 60,
-                       total % 60);
+    drawStatistic(label, formatDuration(duration, chinese).data());
+}
+
+/// @brief 从已确认的周报读取历史累计秒数，供一级页和详情共享。
+/// @return 明确的零秒有效，缺失或非法字段返回空值。
+/// @warning 设置绘制时只访问报告中的一个字段，不处理原始活动区间。
+std::optional<std::int64_t> lifetimeDuration(const nlohmann::json& report)
+{
+    const auto total = report.find("lifetimeSeconds");
+    if ( total == report.end() || !total->is_number_integer() )
+        return std::nullopt;
+    // 早期服务端可能没有累计字段。拒绝负数，包括越过有符号范围的无符号值。
+    const auto duration = total->get<std::int64_t>();
+    if ( duration < 0 ) return std::nullopt;
+    return duration;
 }
 
 /// @brief 渲染周报总览；一天的显示单位为小时，累计值按秒保存。
 /// @param week 最近成功读取的服务端报告，日数组顺序对应查询边界。
 /// @param chinese 是否使用简体中文的界面标签。
 /// @warning 只在创作者设置正文可见时绘制，使用已确认的内存快照。
-void drawWeek(const nlohmann::json& week, bool chinese)
+/// @param today 独立按本地午夜校验的当日秒数，过期时可以为空。
+/// @details 明细固定分为概览、周趋势、平台和里程碑。
+/// 日均继续使用服务端周报计算结果，显示布局变化不会改变统计口径。
+void drawWeek(const nlohmann::json& week, std::optional<int> today,
+              bool chinese)
 {
     // 日数组是周图横轴与峰值索引的共同基础。
     // 协议结构不完整时整段跳过，避免以七个零伪装成已确认的空周。
@@ -171,40 +253,50 @@ void drawWeek(const nlohmann::json& week, bool chinese)
     for ( std::size_t day = 0; day < hours.size(); ++day ) {
         hours[day] = seconds((*days)[day]) / 3600.0;
     }
-    // 历史总计和周报在同一远端快照中返回，不能用本周数据代替历史缺省值。
-    if ( const auto lifetime = week.find("lifetimeSeconds");
-         lifetime != week.end() && lifetime->is_number_integer() ) {
-        // 历史可能覆盖多年，使用 64 位秒数保留精确累计时间。
-        // 小时部分保持总小时数，不在达到 24 小时后取模。
-        const auto total = lifetime->get<long long>();
-        drawDuration(
-            chinese ? "累计创作时间" : "Total creation time", total, chinese);
+    // 指标与值通过表格分列。移动端和分屏能借用当前卡片宽度，
+    // 桌面则能沿同一右边界扫描时长，不受中英文指标名字长短影响。
+    ImGui::SeparatorText(chinese ? "创作概览" : "Creation overview");
+    if ( beginStatisticsTable("##CreationOverview") ) {
+        if ( today )
+            drawDuration(
+                chinese ? "今日创作" : "Creation today", *today, chinese);
+        // 历史总计与周报来自同一快照，缺失的历史字段不拿本周数字替代。
+        if ( const auto lifetime = lifetimeDuration(week) )
+            drawDuration(TR_CACHE("ui.creator.activity.total").data(),
+                         *lifetime,
+                         chinese);
+        drawDuration(chinese ? "本周创作时间" : "This week",
+                     static_cast<std::int64_t>(
+                         seconds(week.value("totalSeconds", nlohmann::json{}))),
+                     chinese);
+        // 日均按整周七天计算。只在显示成秒时四舍五入，图表保持原值。
+        drawDuration(chinese ? "本周日均" : "Daily average this week",
+                     std::llround(seconds(
+                         week.value("dailyAverageSeconds", nlohmann::json{}))),
+                     chinese);
+
+        // 峰值与其他概览指标共享同一行样式，只在同一处格式化星期和小时数。
+        const auto* peakLabel = chinese ? "最活跃日" : "Most active day";
+        const auto  peak      = week.find("mostActiveDay");
+        if ( peak != week.end() && peak->is_number_integer() && *peak >= 0 &&
+             *peak < 7 ) {
+            const auto           index = peak->get<std::size_t>();
+            std::array<char, 80> value{};
+            std::snprintf(value.data(),
+                          value.size(),
+                          chinese ? "%s · %.2f 小时" : "%s · %.2f h",
+                          labels[index],
+                          hours[index]);
+            drawStatistic(peakLabel, value.data());
+        } else {
+            // 服务端用 -1 表示真实空周，保留一个明确的空值。
+            drawStatistic(peakLabel, "—");
+        }
+        endStatisticsTable();
     }
-    // 总计与日均沿用服务端口径。日均的秒数在显示时舍入，柱状图仍按原始时长绘制。
-    // 服务端按整周七天求日均，本周尚未发生的日期仍属于这七天。
-    drawDuration(chinese ? "本周创作时间" : "This week",
-                 static_cast<std::int64_t>(
-                     seconds(week.value("totalSeconds", nlohmann::json{}))),
-                 chinese);
-    drawDuration(chinese ? "本周日均" : "Daily average this week",
-                 std::llround(seconds(
-                     week.value("dailyAverageSeconds", nlohmann::json{}))),
-                 chinese);
-    // 服务端在全零时返回 -1，并负责多个日期并列时的选择。
-    // 先检查类型、符号和范围，再转成数组下标，以免无效值回绕到无符号范围。
-    const auto peak = week.find("mostActiveDay");
-    if ( peak != week.end() && peak->is_number_integer() && *peak >= 0 &&
-         *peak < 7 ) {
-        const auto index = peak->get<std::size_t>();
-        ImGui::TextWrapped(chinese ? "最活跃日：%s · %.2f 小时"
-                                   : "Most active day: %s · %.2f h",
-                           labels[index],
-                           hours[index]);
-    } else {
-        // 旧窗口省略这一项。页内保留空态，避免把无活动误认为未取得报告。
-        ImGui::TextDisabled(
-            "%s", chinese ? "本周暂无最活跃日" : "No active day this week");
-    }
+    ImGui::Spacing();
+    // 趋势图维持独立区域，图高不支配账号概览的位置或滚动范围。
+    ImGui::SeparatorText(chinese ? "本周趋势" : "This week’s activity");
     if ( ImPlot::BeginPlot("##EditorActivityWeek",
                            ImVec2(-1.0F, 190.0F),
                            ImPlotFlags_NoLegend | ImPlotFlags_NoInputs) ) {
@@ -229,26 +321,14 @@ void drawWeek(const nlohmann::json& week, bool chinese)
     if ( platforms == week.end() || !platforms->is_object() ) return;
     ImGui::SeparatorText(chinese ? "各平台创作时间"
                                  : "Creation time by platform");
-    if ( ImGui::BeginTable(
-             "##EditorActivityPlatforms",
-             2,
-             ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame) ) {
-        // 以固定平台顺序绘制，用户不会因本周没有使用某个平台而丢失对应行。
-        // 平台行以时、分、秒呈现，短时活动不因周图的小时精度而变成零。
+    if ( beginStatisticsTable("##EditorActivityPlatforms") ) {
+        // 固定平台顺序与概览共用行样式。零时长的平台仍保留对应行。
         for ( const auto* os :
               { "Windows", "Linux", "macOS", "Android", "iOS" } ) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(os);
-            ImGui::TableSetColumnIndex(1);
             const auto value = seconds(platforms->value(os, nlohmann::json{}));
-            ImGui::Text(
-                chinese ? "%d 小时 %02d 分 %02d 秒" : "%d h %02d m %02d s",
-                static_cast<int>(value / 3600),
-                static_cast<int>(value / 60) % 60,
-                static_cast<int>(value) % 60);
+            drawDuration(os, static_cast<std::int64_t>(value), chinese);
         }
-        ImGui::EndTable();
+        endStatisticsTable();
     }
     // 首次活动时间存在时才有里程碑；它不要求本周数组内也有记录。
     // 历史平台数按协议支持的平台数校验，避免显示与可用平台矛盾的计数。
@@ -257,14 +337,22 @@ void drawWeek(const nlohmann::json& week, bool chinese)
          milestones->value("firstActiveAt", nlohmann::json{})
              .is_number_integer() ) {
         ImGui::SeparatorText(chinese ? "创作里程碑" : "Creation milestones");
-        ImGui::TextUnformatted(chinese ? "已记录首次创作"
-                                       : "First creation activity recorded");
-        // 首次日期可与使用平台数独立绘制，计数缺失不影响首次活动提示。
-        const auto used = milestones->value("platformCount", nlohmann::json{});
-        if ( used.is_number_integer() && used >= 1 && used <= 5 ) {
-            ImGui::Text(
-                chinese ? "累计使用 %d 个平台" : "Created on %d platform(s)",
-                used.get<int>());
+        if ( beginStatisticsTable("##CreationMilestones") ) {
+            // 里程碑复用同样的标签与值对齐。计数缺失不影响首次活动提示。
+            drawStatistic(chinese ? "首次创作" : "First creation activity",
+                          chinese ? "已记录" : "Recorded");
+            const auto used =
+                milestones->value("platformCount", nlohmann::json{});
+            if ( used.is_number_integer() && used >= 1 && used <= 5 ) {
+                std::array<char, 20> value{};
+                std::snprintf(value.data(),
+                              value.size(),
+                              chinese ? "%d 个" : "%d",
+                              used.get<int>());
+                drawStatistic(chinese ? "累计使用平台" : "Platforms used",
+                              value.data());
+            }
+            endStatisticsTable();
         }
     }
 }
@@ -524,8 +612,10 @@ public:
         m_logoutRequested = false;
         m_outbox.bind({});
         m_activityClock.reset();
-        m_report    = {};
-        m_serverNow = -1;
+        m_report = {};
+        // 登出后回到创作者登录页，下一次登录从概览开始。
+        m_statisticsOpen = false;
+        m_serverNow      = -1;
         // 账号切换必须立即清除状态栏的时长，避免向另一个账号展示旧汇总。
         m_todaySeconds.reset();
     }
@@ -684,7 +774,7 @@ public:
             m_refreshAt = std::min(m_refreshAt, now + 2.0);
             m_uploadAt  = now + 0.2;
             break;
-        case Operation::Logout: break;  // 吊销结果在进入业务分支前处理。
+        case Operation::Logout: break;  // 吊销结果已提前处理。
         }
     }
 
@@ -958,10 +1048,17 @@ public:
         // 错误和在途状态优先；成功提示仅在等待用户以新密码登录时可见。
         else if ( m_passwordResetCompleted )
             status = TR_CACHE("ui.creator.reset.completed").data();
+        // 资料页与统计页读同一已确认快照。周报刷新或同步失败时沿用最后一次确认值，
+        // 退出时现有的报告清理同时收回这里的摘要，避免显示其他账号的时长。
+        const auto lifetime  = lifetimeDuration(m_report);
+        const auto totalText = formatDuration(lifetime.value_or(0), zh);
         const auto action =
             m_form.draw(zh,
                         busy,
-                        { m_profileName, m_profileEmail, m_hasAvatar },
+                        { m_profileName,
+                          m_profileEmail,
+                          m_hasAvatar,
+                          lifetime ? totalText.data() : nullptr },
                         m_avatar,
                         status);
         // 仍在结算时允许取消，恢复计时从下一次编辑开始。吊销请求发出后则无法撤回。
@@ -1035,38 +1132,45 @@ public:
                    { "avatarCircular", m_form.avatarCircular() } });
             break;
         case Action::Logout: beginLogout(); break;
+        // 切换内容不会退出账号、取消同步或清空任何已加载统计。
+        case Action::OpenStatistics:
+            m_statisticsOpen = true;
+            ImGui::SetScrollY(0.0F);
+            break;
         case Action::None: break;
         }
     }
 
-    /// @brief 在已登录的创作者设置正文中绘制统计与记录偏好。
-    /// @pre 调用者处在账号资料页，外层设置已管理滚动、字体和停靠。
-    /// @warning 每帧只读报告快照。显式刷新复用既有请求槽，不等待后台。
-    void drawStatistics(bool zh)
+    /// @brief 绘制登录后的独立统计正文，返回是否请求回到资料页。
+    /// @warning 每帧只读取已确认报告。交互只安排后台刷新。
+    /// @return 用户点击返回资料时为真，卡片作用域在返回前已结束。
+    /// @pre 设置正文正在绘制，已登录且导航已打开本页。
+    /// @details 返回和刷新留在标题区域，下面按主题分组呈现已确认的报告。
+    bool drawStatistics(bool zh)
     {
-        // 标题与数据项都属于设置视图的正文，无需另开子窗口或独立滚动条。
-        ImGui::SeparatorText(zh ? "创作统计" : "Creation statistics");
-
-        // 关闭本机采集只影响新的区间，已保存且归属于账号的时间仍可同步。
-        bool tracking = m_outbox.tracking();
-        ImGui::BeginDisabled(m_logoutRequested);
-        if ( ImGui::Checkbox(zh ? "记录创作时间" : "Track creation time",
-                             &tracking) ) {
-            // 切换时抹掉旧锚点，避免将暂停的时间连接到下一次编辑。
-            m_outbox.setTracking(tracking);
-            m_activityClock.reset();
-        }
-        ImGui::TextWrapped(
-            "%s",
-            zh ? "断网时在本机记录，联网后同步。只累计相邻操作间隔不超过 45 "
-                 "秒的时间。"
-               : "Offline records sync when the connection returns. Only gaps "
-                 "of up to 45 seconds between editing actions count.");
-        // 手动刷新和会话操作共用一个请求槽，避免覆盖正在提交的数据。
-        ImGui::BeginDisabled(m_job.valid());
-        if ( FeedbackButton(zh ? "刷新统计" : "Refresh statistics") ) refresh();
+        const CreatorSettingsCard card("EditorCreationStatistics");
+        if ( !card.visible() ) return false;
+        const auto* back = TR_CACHE("ui.creator.activity.back").data();
+        const auto* refreshLabel =
+            TR_CACHE("ui.creator.activity.refresh").data();
+        ImGui::TextUnformatted(TR_CACHE("ui.creator.activity.open").data());
+        // 返回只改变导航状态，不取消在途请求，保留已经验证的周报数据。
+        if ( FeedbackButton(back) ) return true;
+        // 空间足够时右侧放刷新，窄窗口自然换行并复用账号卡片间距。
+        const auto width = ImGui::CalcTextSize(refreshLabel).x +
+                           ImGui::GetStyle().FramePadding.x * 2.0F;
+        const auto right =
+            ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        const auto left = ImGui::GetItemRectSize().x +
+                          ImGui::GetStyle().ItemSpacing.x +
+                          ImGui::GetCursorPosX();
+        if ( right - width >= left ) ImGui::SameLine(right - width);
+        // 刷新与账号操作共享请求槽，期间继续展示原数据。
+        // 账号退出结算期间同样不能发起一轮手动周报刷新。
+        ImGui::BeginDisabled(m_job.valid() || m_logoutRequested);
+        if ( FeedbackButton(refreshLabel) ) refresh();
         ImGui::EndDisabled();
-        ImGui::EndDisabled();
+        ImGui::Spacing();
 
         // 刷新期间沿用上次确认的报告，避免切换标签或定时更新时图表闪烁。
         // 账号反馈已经显示退出结算，常规周报和补传的进度则归统计区显示。
@@ -1095,13 +1199,11 @@ public:
             ImGui::TextDisabled(
                 "%s",
                 zh ? "尚未取得创作统计" : "Statistics are not available yet");
-            return;
+            return false;
         }
-        // 当天跨午夜会先清除日值，复用状态栏已校验的结果，避免把昨天当作今日。
-        if ( m_todaySeconds )
-            drawDuration(
-                zh ? "今日创作" : "Creation today", *m_todaySeconds, zh);
-        drawWeek(m_report, zh);
+        // 跨日后状态栏会清除旧日值，二级页也直接复用已校验的当日值。
+        drawWeek(m_report, m_todaySeconds, zh);
+        return false;
     }
 
     /// @brief 退出结算中暂停采集，保留会话直至待传区间确认。
@@ -1136,6 +1238,8 @@ public:
     double m_uploadAt = 0.0;
     /// @brief 共享周报与状态栏的下次刷新时间，确认上传后可以提前。
     double m_refreshAt = 0.0;
+    /// @brief 已登录创作者是否进入统计二级页。登出时回到默认页面。
+    bool m_statisticsOpen = false;
     // 以下字段属于会话，不参与画布热路径的活动计数。
     /// @brief 账号表单独立保留掩码输入及发码按钮状态。
     EditorAccountForm m_form;
@@ -1239,16 +1343,23 @@ void EditorActivityPanel::update()
 
 /// @brief 在设置窗口已有的内容区域绘制账号与登录后的统计。
 /// @warning 每帧读取内存快照，显式交互才会安排手动刷新。
-/// @details 账号资料与统计连续排版，使用同一个设置滚动容器。
+/// @details 账号概览和统计二级页共享设置滚动容器，由导航切换正文。
 void EditorActivityPanel::drawAccountSettings()
 {
     const bool zh =
         Config::AppConfig::instance().getEditorSettings().language == "zh_cn";
+    // 详情占用相同的设置正文，与资料页互斥；两页共用一个报告缓存。
+    // 清除会话时丢弃子页状态，下一位创作者不会打开之前的详情。
+    if ( isSignedIn() && m_impl->m_statisticsOpen ) {
+        if ( m_impl->drawStatistics(zh) ) {
+            m_impl->m_statisticsOpen = false;
+            // 当前已返回外层设置容器，卡片不拥有自己的纵向滚动。
+            // 切回较短的账号资料前重置旧详情页的滚动位置。
+            ImGui::SetScrollY(0.0F);
+        }
+        return;
+    }
     m_impl->drawAccount(zh);
-    // 改密会替换本页资料区域。返回资料页后可以继续看到同一会话的报告。
-    if ( isSignedIn() &&
-         m_impl->m_form.page() == EditorAccountForm::Page::Login )
-        m_impl->drawStatistics(zh);
 }
 
 /// @brief 把已登录会话的头像绘制到调用者分配的位置。

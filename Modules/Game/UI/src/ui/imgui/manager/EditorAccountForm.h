@@ -7,6 +7,30 @@ namespace MMM::UI
 {
 class EditorAccountAvatar;
 
+/// @brief 账号概览及二级详情共用的设置卡片与皮肤样式。
+/// @details 复用外层设置滚动，窗口太窄时不创建子窗口。
+/// @warning UI 每帧成对管理 ImGui 状态，无存储访问。
+class CreatorSettingsCard
+{
+public:
+    /// @brief 在当前设置正文创建使用稳定 ID 的卡片。
+    explicit CreatorSettingsCard(const char* id);
+    /// @brief 结束卡片并恢复调用者原有的皮肤样式。
+    ~CreatorSettingsCard();
+    /// @brief 成对管理 ImGui 作用域，禁止复制。
+    CreatorSettingsCard(const CreatorSettingsCard&) = delete;
+    /// @brief 禁止用另一张卡片替换活动作用域。
+    CreatorSettingsCard& operator=(const CreatorSettingsCard&) = delete;
+    /// @brief 返回 ImGui 当前帧是否允许继续绘制卡片正文。
+    [[nodiscard]] bool visible() const { return m_visible; }
+
+private:
+    /// @brief 已经创建子窗口时，即使正文被裁剪也需要结束。
+    bool m_begun = false;
+    /// @brief 当前帧正文没有被外层滚动完全裁剪。
+    bool m_visible = false;
+};
+
 /// @brief 供账号设置绘制的已确认资料，生命周期仅覆盖当前绘制。
 struct EditorAccountProfileView {
     /// @brief 为空时显示未登录表单。
@@ -15,6 +39,9 @@ struct EditorAccountProfileView {
     std::string_view m_email;
     /// @brief 当前服务端头像是否存在，独立于 Vulkan 预览状态。
     bool m_hasAvatar = false;
+    /// @brief 周报确认的累计创作时间，空指针表示尚未取得有效数据。
+    /// @details 借用调用方本帧的零结尾文本，不持有报告或发起额外请求。
+    const char* m_totalCreationTime = nullptr;
 };
 
 /// @brief 账号页表单只产生用户动作，网络与会话状态由调用者处理。
@@ -34,6 +61,7 @@ public:
         RemoveAvatar,     ///< 请求删除服务端保存的头像。
         AvatarPlacement,  ///< 请求保存新的头像所在位置。
         AvatarShape,      ///< 请求保存新的头像轮廓。
+        OpenStatistics,   ///< 打开当前账号的统计二级页。
         Logout            ///< 清除会话并恢复本地 Creator。
     };
 
@@ -74,7 +102,7 @@ private:
     bool m_avatarCircular = false;
     /// @brief 绘制资料与头像操作，打开密码重置时锁定绑定邮箱。
     /// @warning 设置页每帧绘制，只使用已有纹理并返回用户操作。
-    [[nodiscard]] Action drawProfile(bool                     chinese,
+    [[nodiscard]] Action drawProfile(bool chinese, bool busy,
                                      EditorAccountProfileView profile,
                                      EditorAccountAvatar&     avatar);
     /// @brief 绘制凭据输入，已登录重置时邮箱只读，取消后返回详情。
