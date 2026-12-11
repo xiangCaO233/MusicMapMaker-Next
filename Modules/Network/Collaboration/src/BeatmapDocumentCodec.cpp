@@ -1061,9 +1061,7 @@ bool decodeAnnotations(const Json& source, ::MMM::BeatMap& beatmap)
              annotation.m_targetId.size() >
                  ::MMM::MAX_BEATMAP_ANNOTATION_ID_BYTES ||
              !std::isfinite(annotation.m_timestamp) ||
-             annotation.m_content.empty() ||
-             annotation.m_content.size() >
-                 ::MMM::MAX_BEATMAP_ANNOTATION_CONTENT_BYTES ||
+             !::MMM::validBeatmapAnnotationContent(annotation.m_content) ||
              (!annotation.m_author.empty() &&
               Config::normalizeCreatorIdentity(annotation.m_author) !=
                   annotation.m_author) ||

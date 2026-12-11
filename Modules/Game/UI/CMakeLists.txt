@@ -170,6 +170,8 @@ add_library(
   src/ui/imgui/menu/MainMenuRegistry.cpp
   src/ui/imgui/markdown/MarkdownRenderer.cpp
   src/ui/imgui/markdown/MarkdownImageCache.cpp
+  # 本机批注附件只解码有界内嵌数据，并由 UIManager 统一接管纹理回收。
+  src/ui/imgui/markdown/AnnotationImageCache.cpp
   # 导出与项目文件共用的图片查看器。
   src/ui/image/ImageViewer.cpp
   # 编辑菜单动作：模式切换、剪贴板、元数据和撤销重做。

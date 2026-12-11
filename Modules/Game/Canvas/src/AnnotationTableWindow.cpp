@@ -15,6 +15,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "imgui.h"
 #include "log/colorful-log.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/TimeFormatUtils.h"
@@ -564,7 +565,8 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
 
             // 详情区占可用高度的固定比例，并限制上下界；表格获得剩余空间，
             // 从而在矮窗口中仍保留至少一段可滚动的行区域。
-            if ( !m_presentation->render(m_data, m_selectedRow) ) {
+            if ( !m_presentation->render(
+                     m_data, m_selectedRow, sourceManager) ) {
                 const float availableHeight = ImGui::GetContentRegionAvail().y;
                 const float detailHeight =
                     // 比例用于适配常规窗口，上下界分别保障详情可读性与表格容量。
@@ -924,10 +926,12 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                     // 正文保留完整 Markdown 语义，包括链接、图片和换行。
                     // 远端正文是来自其他用户的纯文本；只有本地批注沿用可交互
                     // Markdown。
-                    if ( m_data.gallery() )
-                        ImGui::TextWrapped("%s", selected.content.c_str());
-                    else
-                        UI::renderMarkdown(selected.content);
+                    const auto options = UI::annotationMarkdownOptions(
+                        sourceManager,
+                        selected.content,
+                        { .interactiveLinks = !m_data.gallery() });
+                    UI::renderMarkdown(
+                        beatmapAnnotationMarkdown(selected.content), options);
                     // MarkdownRenderer 在当前 Child
                     // 的裁剪矩形内输出，滚动状态由 Child
                     // 自己保存，不会改变上方表格的滚动位置。

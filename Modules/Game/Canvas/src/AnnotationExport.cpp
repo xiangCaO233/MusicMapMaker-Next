@@ -1,6 +1,8 @@
 #include "canvas/AnnotationExport.h"
+
 #include "common/ClockTimeText.h"
 #include "config/StagedFile.h"
+#include "mmm/annotation/BeatmapAnnotation.h"
 
 #include "ui/utils/TimeFormatUtils.h"
 
@@ -118,6 +120,46 @@ std::string escapeXml(std::string_view value)
         }
     }
     return escaped;
+}
+
+/// @brief 仅导出批注可读正文，移除 MMM 内部图片存储与缓存引用。
+/// @details TXT、DOCX、XLSX 共用纯文本记录。内嵌 Base64 和内部摘要不能成为文档
+/// 正文；普通用户 Markdown 原样保留。附件仍可从原谱面或展览中查看。
+/// @warning 显式导出时调用，只遍历已裁剪的 Markdown，不解码图片或访问网络。
+std::string annotationExportText(std::string_view stored)
+{
+    // 本机附件的尾部永远不交给文本写入器。旧 Markdown
+    // 和展览正文仍从原字符串借用。 导出无需加载 GPU
+    // 纹理；连接故障也不阻止导出其他批注文字。
+    const auto markdown = beatmapAnnotationMarkdown(stored);
+    // 无附件是常态，可以直接建立记录，不将正文拆成逐行的中间结果。
+    if ( markdown.size() == stored.size() &&
+         markdown.find("mmm-gallery-image:") == std::string_view::npos )
+        return std::string(markdown);
+
+    std::string text;
+    std::size_t start{};
+    for ( ;; ) {
+        const auto end  = markdown.find('\n', start);
+        const auto line = markdown.substr(
+            start, end == std::string_view::npos ? end : end - start);
+        // 仅移除完整独立的一行内部图片标记。其他链接和用户文字不是内部附件。
+        // 保留普通作者输入的图片 Markdown；仅移除内部缓存地址的独立行。
+        // 压缩附件始终留在源谱面或展览，Word 和表格仅接收可读正文。
+        const auto address = line.starts_with("![") && line.ends_with(')')
+                                 ? line.find("](")
+                                 : std::string_view::npos;
+        if ( address == std::string_view::npos ||
+             (!line.substr(address + 2)
+                   .starts_with(BEATMAP_ANNOTATION_IMAGE_SCHEME) &&
+              !line.substr(address + 2).starts_with("mmm-gallery-image:")) ) {
+            if ( !text.empty() ) text.push_back('\n');
+            text.append(line);
+        }
+        if ( end == std::string_view::npos ) break;
+        start = end + 1U;
+    }
+    return text;
 }
 
 /// @brief 拼装 TXT 与 Word 共用的单条人类可读前缀。
@@ -314,7 +356,7 @@ std::vector<AnnotationExportRecord> buildAnnotationExportRecords(
               row.galleryEntryId > 0 && row.author.empty()
                   ? labels.anonymousAuthor
                   : row.author,
-              row.content });
+              annotationExportText(row.content) });
     }
     return records;
 }

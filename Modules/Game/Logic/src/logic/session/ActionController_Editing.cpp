@@ -4440,9 +4440,9 @@ void ActionController::handleCommand(const CmdSetNoteAnnotation& cmd)
 void ActionController::handleCommand(const CmdUpsertBeatmapAnnotation& cmd)
 {
     // 正文为空或超限都不能创建可序列化批注。
-    if ( !m_ctx.currentBeatmap || cmd.content.empty() ||
-         cmd.content.size() > ::MMM::MAX_BEATMAP_ANNOTATION_CONTENT_BYTES ) {
-        m_ctx.lastActionMessage = "批注正文不能为空且不能超过 8192 字节";
+    if ( !m_ctx.currentBeatmap ||
+         !::MMM::validBeatmapAnnotationContent(cmd.content) ) {
+        m_ctx.lastActionMessage = "批注正文为空或附件超限";
         return;
     }
 

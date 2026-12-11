@@ -58,6 +58,7 @@ class IEditorApplicationService;
 class IRenderableView;
 class ITextureLoader;
 class IParallelUiPreparable;
+class AnnotationImageCache;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
 {
@@ -95,6 +96,9 @@ public:
     [[nodiscard]] bool isGalleryDiscussionAvailable() const;
     /// @brief 在已打开的侧栏区域绘制展览讨论。
     void drawGalleryDiscussion();
+    /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
+    /// @warning 只查已注册纹理视图，不发起解码或上传。
+    [[nodiscard]] AnnotationImageCache* annotationImages();
     /// @brief 为一次显式展览操作冻结入口与会话，未登录时可匿名读取。
     /// @warning 仅在 UI 线程准备后台任务时调用，不在绘制循环反复复制凭据。
     [[nodiscard]] std::optional<Network::GallerySession>

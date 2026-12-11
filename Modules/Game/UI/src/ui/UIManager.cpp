@@ -49,6 +49,7 @@
 #include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
 #include "ui/imgui/manager/SettingsView.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/imgui/menu/actions/tools/BpmMeasurementToolView.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
@@ -605,6 +606,8 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     CLayWrapperCore::instance().setupClayTextMeasurement();
     // 工具插件视图随应用生存；脚本扫描只在构造和显式重载时发生。
     registerView("ToolPluginView", std::make_unique<ToolPluginView>());
+    // 批注内容与任意已打开谱面关联，缓存随 UI 一起创建并在 GPU 停止后回收。
+    registerView("AnnotationImages", std::make_unique<AnnotationImageCache>());
 
     // 保存所有订阅 ID，析构时逐项精确注销。
     auto& eventBus = Event::EventBus::instance();
@@ -1016,6 +1019,14 @@ void UIManager::openGalleryWindow()
 bool UIManager::isGalleryDiscussionAvailable() const
 {
     return Logic::EditorEngine::instance().currentGalleryPostId() != 0;
+}
+
+/// @brief 借用统一纹理阶段登记的本机批注附件缓存。
+/// @return UI 初始化尚未登记视图时返回空。
+/// @warning 可见批注按需查询；禁止复制纹理或等待后台任务。
+AnnotationImageCache* UIManager::annotationImages()
+{
+    return getView<AnnotationImageCache>("AnnotationImages");
 }
 
 /// @brief 将侧栏绘制委托给持有展览请求与草稿状态的视图。

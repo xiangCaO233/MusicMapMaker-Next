@@ -59,6 +59,7 @@
 #include "ui/imgui/ShortcutUtils.h"
 #include "ui/imgui/SideBarUI.h"
 #include "ui/imgui/audio/ProjectAudioPreviewControls.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/utils/AnnotationTextInput.h"
@@ -1227,7 +1228,9 @@ const char* annotationTargetLabelKey(
 /// 避免未悬浮详情持续遮挡谱面物件。
 /// @warning UI 热路径：只线性遍历当前快照最多 48 条可见批注，不排序、不访问
 /// ECS 或文件系统。
+/// @param sourceManager 当前画布的纹理宿主，仅借用至本帧结束。
 AnnotationDetailCardHit renderConnectedAnnotationDetails(
+    UI::UIManager*                                             sourceManager,
     const std::vector<Common::Render::AnnotationRenderMarker>& markers,
     const Logic::CanvasLaneProjection& projection, float canvasScreenX,
     float canvasScreenY, float targetWidth, float targetHeight, float topY,
@@ -1333,8 +1336,13 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
                 const auto& item = marker.items[index];
                 // 先完整测量正文；空间允许时全部展示，超过半画布高度才滚动。
                 // 完整高度保留在 entry 中用于滚动条比例和最大偏移。
-                const auto contentLayout =
-                    UI::measureMarkdown(item.content, markdownOptions);
+                // 可见内容只有轻量 Markdown，压缩附件仅借给提供器按需准备。
+                // 纹理尚未就绪先使用替代文字，已有布局继续维持卡片的边界钳制。
+                // 测量不会读取磁盘或内联解码图片，避免影响其他画布帧。
+                const auto contentLayout = UI::measureMarkdown(
+                    item.content,
+                    UI::annotationMarkdownOptions(
+                        sourceManager, item.document(), markdownOptions));
                 const float visibleContentHeight =
                     std::clamp(contentLayout.size.y,
                                std::min(fontSize, maxVisibleContentHeight),
@@ -1524,7 +1532,10 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
             result.wheelConsumed = wheelResult.consumed;
         }
 
-        auto renderOptions = markdownOptions;
+        // 同时间可能有多项批注，每一项的纹理由自己的内容身份确定。
+        // 本段只调整裁剪与滚动，其余选项和上方测量使用同一缓存。
+        auto renderOptions = UI::annotationMarkdownOptions(
+            sourceManager, entry.item->document(), markdownOptions);
         // 绘制阶段补充视口高度与垂直偏移，仍复用测量时的换行样式。
         renderOptions.maxHeight      = visibleContentHeight;
         renderOptions.verticalOffset = cardScrollY;
@@ -2180,6 +2191,8 @@ void Basic2DCanvasInteraction::update(
         UI::Interaction::Surface::MainCanvas);
     // pending drop 已在平台回调中收集，本阶段按当前窗口 hover 决定归属。
     handleDrops(sourceManager);
+    // 两端输入呈现都可绘制批注。借用管理器仅保持到本次同步绘制返回。
+    m_annotationManager = sourceManager;
 
     if ( currentSnapshot ) {
         // 快捷键先于鼠标交互，工具切换可在同帧被后续手势观察到。
@@ -2211,6 +2224,7 @@ void Basic2DCanvasInteraction::update(
                                           targetHeight);
     }
 
+    m_annotationManager = nullptr;
     // 瞬态 UI 与谱面快照无关，即使项目刚关闭也要自然结束计时。
     updateTransientUi();
 }
@@ -5085,6 +5099,7 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
             // 详情卡布局函数负责同时间戳多条批注的堆叠、内部滚动和链接
             // 命中，本层只消费其交互结果并维护编辑选择。
             const auto detailHit = renderConnectedAnnotationDetails(
+                m_annotationManager,
                 currentSnapshot.annotationMarkers,
                 projection,
                 canvasScreenX,
@@ -5174,9 +5189,8 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
 
     // 右键菜单独立于 hover 保持；移动到菜单后仍由冻结的稳定身份校验归属。
     // 纯鼠标模式不再要求详情卡 Shift+右键，经典入口完全保留。
-    // 展览标记及空白右键直接使用讨论栏，不能调用本地批注菜单中的编辑和删除。
-    // 是否处于展览通过项目发布的只读编号判断，与当前鼠标交互配置无关。
-    // 编号读取不会等待逻辑线程正在绘制的会话。
+    // 原展览批注连到服务；临时对比稿改用自己的批注，关闭时与模型一并丢弃。
+    // 读取当前画布快照的模式，避免与同一展览项目的其他画布混用。
     const auto galleryPostId =
         currentSnapshot.isGalleryComparison
             ? 0
@@ -5348,7 +5362,9 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
             ImGui::Separator();
             // Markdown 渲染器处理链接和富文本；其链接命中会在上层阻止
             // 编辑手势，避免点击链接同时打开编辑器。
-            UI::renderMarkdown(detail.content);
+            UI::renderMarkdown(detail.content,
+                               UI::annotationMarkdownOptions(
+                                   m_annotationManager, detail.document()));
             ImGui::EndTooltip();
         }
 
@@ -5381,7 +5397,8 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                     m_annotationEditor.author       = selected.author;
                     m_annotationEditor.timestamp    = hoveredMarker->timestamp;
                     m_annotationEditor.content.fill('\0');
-                    const auto& content = selected.content;
+                    const auto content =
+                        m_annotationEditor.images.open(selected.document());
                     // 编辑缓冲区固定容量，始终为结尾 NUL 留出一个字节。
                     std::copy_n(
                         content.data(),
@@ -5401,6 +5418,7 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                 m_annotationEditor.author.clear();
                 m_annotationEditor.timestamp = hoveredMarker->timestamp;
                 m_annotationEditor.content.fill('\0');
+                m_annotationEditor.images.open();
                 m_annotationEditor.requestOpen = true;
             }
         }
@@ -5421,6 +5439,7 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
         m_annotationEditor.timestamp = std::max(0.0, hoveredTime);
         // 时间轴左侧的负时间只用于视觉预卷，批注持久化时间不得为负。
         m_annotationEditor.content.fill('\0');
+        m_annotationEditor.images.open();
         m_annotationEditor.requestOpen = true;
     } else if ( gutterHovered && !hoveredMarker &&
                 UI::workspaceAllowsHoverFeedback() ) {
@@ -5526,8 +5545,14 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
         UI::keepMobileInputItemVisible();
         inputBody.end();
 
-        // 空正文不能保存；新增还要求规范化后的创作者非空。
-        const bool canSave = m_annotationEditor.content.front() != '\0' &&
+        // 附件通过原生选择器后台预检。仅含图片也可提交，草稿在等待时不可部分保存。
+        // 附件按钮位于文字安全区之后，触屏键盘焦点继续归属当前输入。
+        // 取消图片或整个批注都不会写模型，只有明确提交才进入历史动作。
+        // 保存时一次性冻结普通正文与附件，第三方只会看到完整批注操作。
+        m_annotationEditor.images.render();
+        const bool canSave = !m_annotationEditor.images.pending() &&
+                             (m_annotationEditor.content.front() != '\0' ||
+                              m_annotationEditor.images.hasImage()) &&
                              (editingExisting || !creator.empty());
         ImGui::BeginDisabled(!canSave);
         const bool saveClicked = ::MMM::UI::FeedbackButton(
@@ -5542,7 +5567,8 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                     .targetKind = ::MMM::BeatmapAnnotationTargetKind::TIMESTAMP,
                     .timestamp  = m_annotationEditor.timestamp,
                     .author     = creator,
-                    .content    = m_annotationEditor.content.data(),
+                    .content    = m_annotationEditor.images.build(
+                        m_annotationEditor.content.data()),
                 }));
             // 命令进入事件队列后即可关闭弹窗，快照更新由逻辑线程回流。
             ImGui::CloseCurrentPopup();

@@ -165,7 +165,15 @@ void rebuildAnnotationRenderCacheIfNeeded(SessionContext& ctx)
         entry.item.id         = annotation.m_id;
         entry.item.targetKind = annotation.m_targetKind;
         entry.item.author     = annotation.m_author;
-        entry.item.content    = annotation.m_content;
+        // 两部分共享同一索引版本，压缩包不为每个相机重新物化。
+        // 快照不依赖图片文件与 UI 解码器，持久化内容仍由原谱面拥有。
+        const auto plain   = beatmapAnnotationMarkdown(annotation.m_content);
+        entry.item.content = plain;
+        if ( plain.size() != annotation.m_content.size() ) {
+            // 只在批注索引重建时复制压缩负载，各相机的显示快照只共享所有权。
+            entry.item.attachmentDocument =
+                std::make_shared<const std::string>(annotation.m_content);
+        }
         if ( annotation.m_targetKind ==
              ::MMM::BeatmapAnnotationTargetKind::PLAYER_OBJECT ) {
             const auto target = playerObjects.find(annotation.m_targetId);
@@ -250,7 +258,7 @@ std::vector<AnnotationTableRow> annotationRows(
                 .exportTrack    = item.track,
                 .targetMissing  = item.targetMissing,
                 .author         = item.author,
-                .content        = item.content,
+                .content        = std::string(item.document()),
                 .galleryEntryId = item.m_galleryEntryId,
                 .galleryOwned   = item.m_galleryOwned,
             };

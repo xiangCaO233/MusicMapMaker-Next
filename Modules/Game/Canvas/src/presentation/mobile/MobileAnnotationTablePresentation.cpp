@@ -7,7 +7,9 @@
 #include "config/VisualConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "event/logic/LogicCommandEvent.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "presentation/AnnotationTablePresentation.h"
+#include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
@@ -59,6 +61,7 @@ public:
     {
         m_id.clear();
         m_original.clear();
+        m_images.open();
         m_instance = 0;
         m_request  = false;
         m_press.cancel();
@@ -69,7 +72,8 @@ public:
     /// @brief 同一时间戳多条批注各自保留稳定行与完整 Markdown 阅读位置。
     /// @warning 每帧只遍历可见行，不读会话或磁盘；文本只在编辑起笔复制。
     bool render(const AnnotationTableData&  data,
-                std::optional<std::size_t>& selected) override
+                std::optional<std::size_t>& selected,
+                UI::UIManager*              manager) override
     {
         if ( !touchLayout() ) {
             // 方案切换时仍结束本窗口的旧模态栈，不能留下不可操作的遮罩。
@@ -210,10 +214,15 @@ public:
                 // 不将悬浮提示作为阅读正文或发现操作按钮的唯一入口。
                 // 展览正文来自网络，仅按文字阅读，不加载外部媒体或运行链接。
                 // 仍在相同子窗口中折行，远端正文长度不会调整上方行区域。
-                if ( data.gallery() )
-                    ImGui::TextWrapped("%s", row.content.c_str());
-                else
-                    UI::renderMarkdown(row.content);
+                // 图像和表情正文在同一个滚动阅读区，表格行的固定高度不受影响。
+                // 展览附件只从既有缓存取得，外链仍禁用，触摸只影响阅读位置。
+                // 压缩数据不交给 Markdown，而是交给具有尺寸预算的附件缓存。
+                const auto options = UI::annotationMarkdownOptions(
+                    manager,
+                    row.content,
+                    { .interactiveLinks = !data.gallery() });
+                UI::renderMarkdown(beatmapAnnotationMarkdown(row.content),
+                                   options);
             }
             ImGui::EndChild();
         } else
@@ -288,8 +297,11 @@ private:
         m_id       = row.id;
         m_original = row.content;
         m_text.fill('\0');
-        std::copy_n(row.content.data(),
-                    std::min(row.content.size(), m_text.size() - 1),
+        // 移动输入只持有纯文本；已有图片不因键盘缓冲上限被截断。
+        // 冲突检查仍保留完整旧版，另一客户端只修改图片也可被识别。
+        const auto text = m_images.open(row.content);
+        std::copy_n(text.data(),
+                    std::min(text.size(), m_text.size() - 1),
                     m_text.data());
         m_request = true;
     }
@@ -342,20 +354,24 @@ private:
                     ImGui::TextWrapped(
                         "%s", TR("ui.mobile.annotation.changed").data());
                 // 不使用 Enter 即保存，移动输入法的换行与确认按钮职责明确。
-                UI::EditorActivity::editControl(ImGui::InputTextMultiline(
-                    "##Content",
-                    m_text.data(),
-                    m_text.size(),
-                    { -1,
-                      std::max(ImGui::GetFrameHeight() * 2,
-                               std::min(area.m_size.y * .3f,
-                                        ImGui::GetFontSize() * 10)) }));
+                UI::EditorActivity::editControl(
+                    Graphic::emojiInputTextMultiline(
+                        "##Content",
+                        m_text.data(),
+                        m_text.size(),
+                        { -1,
+                          std::max(ImGui::GetFrameHeight() * 2,
+                                   std::min(area.m_size.y * .3f,
+                                            ImGui::GetFontSize() * 10)) }));
                 // 收起键盘只改变高度，正文 ID 与草稿保持；提交仍需明确按钮。
                 // 只让活动正文保持可见，保存与取消继续固定在父窗。
                 UI::keepMobileInputItemVisible();
+                // 系统选择器或预检尚未结束时，不能提交仍残缺的草稿。
+                m_images.render();
                 inputBody.end();
                 ImGui::BeginDisabled(!data.writable() || conflict ||
-                                     !m_text.front());
+                                     m_images.pending() ||
+                                     (!m_text.front() && !m_images.hasImage()));
                 // 确认只发布一次 Upsert，界面随即关闭，不等待后台执行。
                 // 空正文不能进入更新，清除整条批注应使用列表明确的删除动作。
                 // 点击取消始终可用，播放或只读不能把用户锁在编辑窗口内。
@@ -363,7 +379,8 @@ private:
                 if ( UI::FeedbackButton(TR("ui.annotation.save").data()) ) {
                     UI::Interaction::dispatchCommand(Event::LogicCommandEvent(
                         Logic::CmdUpsertBeatmapAnnotation{
-                            .annotationId = m_id, .content = m_text.data() }));
+                            .annotationId = m_id,
+                            .content      = m_images.build(m_text.data()) }));
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::EndDisabled();
@@ -400,6 +417,8 @@ private:
         m_text{};
     /// @brief 显式请求消费一次，关闭后不因状态持久而重新打开。
     bool m_request{};
+    /// @brief 图片独立于定长输入缓冲。
+    UI::AnnotationImageDraft m_images;
 };
 }  // namespace
 /// @brief 移动平台和 CPU 测试构造同一生产呈现对象。

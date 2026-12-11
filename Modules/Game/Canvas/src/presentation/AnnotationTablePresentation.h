@@ -3,6 +3,10 @@
 #include <memory>
 #include <optional>
 
+namespace MMM::UI
+{
+class UIManager;
+}
 namespace MMM::Canvas
 {
 class AnnotationTableData;
@@ -21,7 +25,9 @@ public:
     virtual void prepareWindow() const {}
     /// @brief 返回真时本帧列表与详情已由平台呈现，桌面继续原八列表格。
     /// @warning 每帧借用窗口自持快照，不访问会话锁或文件系统。
-    virtual bool render(const AnnotationTableData&, std::optional<std::size_t>&)
+    /// @param manager 可借用的纹理宿主，CPU 回归允许为空。
+    virtual bool render(const AnnotationTableData&, std::optional<std::size_t>&,
+                        UI::UIManager* = nullptr)
     {
         return false;
     }
