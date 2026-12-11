@@ -147,6 +147,11 @@ CREATE UNIQUE INDEX gallery_asset_anonymous_chart ON gallery_asset(post_id)
     WHERE kind = 'anonymous_chart';
 )sql";
 
+/// @brief 匿名副本在清单中的名称前缀，与普通资源的可见名称隔离。
+/// @details
+/// 上传接口只接受没有起始斜线的相对名称，因此普通资源无权占用此名称空间。
+constexpr char ANONYMOUS_ASSET_NAME_PREFIX = '/';
+
 /// @brief 为已有展览和新库安装条目修订号。
 /// @details 已存在的条目从修订零作为同步基线，既有条目及原始资产保持原样。
 /// 插入和更新使用同一递增计数。触发器与条目写入共享事务，回滚时修订号一起回滚。
@@ -699,9 +704,14 @@ Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
             return error("storage_error");
         // 两种公开投影在客户端都是同一用途的谱面，ID 和摘要始终相互独立。
         const auto kind = assets.text(2);
+        auto       name = assets.text(1);
+        // 副本在临时项目中仍使用标准文件名。旧版本写入的副本未带前缀，可直接读取。
+        if ( kind == "anonymous_chart" &&
+             name.starts_with(ANONYMOUS_ASSET_NAME_PREFIX) )
+            name.remove_prefix(1);
         items.push_back(
             { { "id", assets.text(0) },
-              { "name", assets.text(1) },
+              { "name", name },
               { "kind", kind == "anonymous_chart" ? "chart" : kind },
               { "anonymousProjection", kind == "anonymous_chart" },
               { "size", assets.number(3) },
@@ -868,11 +878,20 @@ Json publish(sqlite3* db, const Json& request, std::int64_t user,
         "INSERT INTO gallery_asset(id,post_id,name,kind,size,sha256) "
         "VALUES(?,?,?,?,?,?)");
     for ( const auto& input : *assets ) {
+        const auto kind = textField(input, "kind");
+        auto       name = std::string(textField(input, "name"));
+        // 原谱与匿名副本互斥地投影成同一张谱面，允许共享用户可见名称。
+        // 只改数据库内名称，资产对象键仍用上传时的
+        // ID；普通附件的重名保护保持有效。
+        // 前缀是普通资源校验拒绝的字符位置，SQLite
+        // 的不区分大小写索引仍有确定结果。
+        if ( kind == "anonymous_chart" )
+            name.insert(name.begin(), ANONYMOUS_ASSET_NAME_PREFIX);
         // 大小与摘要在发布前已由传输入口核对，这里一并纳入回滚边界。
         if ( !asset.bind(textField(input, "id"),
                          id,
-                         textField(input, "name"),
-                         textField(input, "kind"),
+                         name,
+                         kind,
                          numberField(input, "size").value_or(0),
                          textField(input, "sha256")) )
             return error("storage_error");

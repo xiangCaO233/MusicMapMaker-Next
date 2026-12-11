@@ -197,6 +197,9 @@ def run(executable, probe, directory, backend_port):
         audio = native_file(probe, port, "upload", audio_path, "audio", alice)["asset"]
         projection = native_file(probe, port, "upload", public_chart_path,
                                  "anonymous_chart", alice)["asset"]
+        # 用户可以选择与匿名导出同名的原谱。两种公开投影的文件名相同，存储对象仍不同。
+        # 匿名切换时每次只对外返回其中一个，普通附件的重名约束不需要放宽。
+        projection["name"] = chart["name"]
         # 独立计算原文件哈希，不能用客户端和服务端转发的同一个错误值相互验证。
         for resource, source in ((chart, chart_path), (audio, audio_path)):
             assert resource["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
@@ -222,6 +225,7 @@ def run(executable, probe, directory, backend_port):
         assert chart["id"] not in details
         assert details[projection["id"]]["kind"] == "chart"
         assert details[projection["id"]]["anonymousProjection"]
+        assert details[projection["id"]]["name"] == projection["name"]
         # 发表者自己也读取同一份公开投影，带本人凭据不能绕过资产路由。
         # 再用另一个创作者阻止仅依赖“已登录”的错误实现。
         for token in (None, alice, bob):
