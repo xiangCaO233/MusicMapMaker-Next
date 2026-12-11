@@ -11,6 +11,7 @@
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
 #include "config/CreatorAvatarPlacement.h"
+#include "config/CreatorIdentity.h"
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
@@ -377,6 +378,12 @@ const char* errorText(std::string_view error, bool chinese)
     if ( error == "invalid_account" )
         return chinese ? "请检查创作者名称和邮箱格式。"
                        : "Check the creator name and email format.";
+    if ( error == "invalid_username" )
+        return chinese ? "请输入 1 至 32 个字符，用户名首尾不能留空格。"
+                       : "Use 1 to 32 characters with no leading or trailing "
+                         "spaces.";
+    if ( error == "username_unavailable" )
+        return chinese ? "这个用户名不可用。" : "This username is unavailable.";
     // 密码和头像分别走认证与资料更新流程，失败时提示应修正的具体字段。
     if ( error == "invalid_password" )
         return chinese ? "密码至少需要 4 个字符。"
@@ -432,8 +439,10 @@ public:
             m_server.address       = std::move(saved->m_host);
             m_server.signalingPort = saved->m_port;
             m_server.useTls        = saved->m_tls;
-            startSession(
-                std::move(saved->m_token), std::move(saved->m_username), 0.0);
+            startSession(std::move(saved->m_token),
+                         std::move(saved->m_username),
+                         std::move(saved->m_activityName),
+                         0.0);
         }
     }
 
@@ -445,6 +454,8 @@ public:
         Authenticate,
         /// @brief 处理重置确认，成功后只返回登录页。
         PasswordReset,
+        /// @brief 确认规范用户名已改变，继续使用原会话和离线出站箱。
+        ChangeUsername,
         Profile,
         Avatar,
         AvatarDisplay,
@@ -480,6 +491,11 @@ public:
     /// @param operation 供 UI 线程识别应答用途的类型。
     /// @param request 单次请求的协议字段，提交时加入本次会话凭据。
     /// @note 已有任务时保持旧任务及其用途，调用方在下一次空闲时重新调度。
+    /// @details 恢复资料可收到另一设备改过的名称。仍使用登录时的原始归属
+    /// 核对回复后再更新凭据文件，使旧文件也可以通过原令牌验证新名称。
+    /// 固定名和原显示名只在本机比对，服务端从认证过的账户记录读取身份。
+    /// 首次登录从回应取得新令牌，改名时继续保存本设备已持有的令牌。
+    /// @warning UI 线程提交，不等待网络或凭据文件写入；完成后再由轮询采纳。
     void send(Operation operation, nlohmann::json request)
     {
         // UI
@@ -491,9 +507,15 @@ public:
         m_operation = operation;
         m_job       = std::async(
             std::launch::async,
-            [server        = m_server,
-             request       = std::move(request),
-             saveDirectory = operation == Operation::Authenticate
+            [server  = m_server,
+             request = std::move(request),
+             operation,
+             previousName  = m_profileName,
+             activityName  = m_activityName,
+             token         = m_token,
+             saveDirectory = operation == Operation::Authenticate ||
+                                     operation == Operation::Profile ||
+                                     operation == Operation::ChangeUsername
                                  ? m_sessionDirectory
                                  : std::filesystem::path{}]() mutable {
                 auto reply =
@@ -501,20 +523,31 @@ public:
                                                    server.signalingPort,
                                                    server.useTls,
                                                    std::move(request));
-                // 令牌只在登录时落盘。后台续期不改令牌，也不必频繁写本机磁盘。
+                // 已有令牌只在服务端确认改名后重写；普通资料刷新无需写磁盘。
                 if ( !saveDirectory.empty() && !reply.contains("error") ) {
-                    // HTTP 传输成功仍可能只有错误应答。只有规范账号和令牌一并
-                    // 返回才有恢复所需的身份，当次会话的内存接纳也遵守同一约束。
-                    EditorAccountSession session{ server.address,
-                                                  server.signalingPort,
-                                                  server.useTls,
-                                                  stringField(reply,
-                                                              "username"),
-                                                  stringField(reply, "token") };
-                    if ( !session.m_token.empty() &&
-                         !session.m_username.empty() &&
-                         !saveEditorAccountSession(saveDirectory, session) )
-                        XWARN("Could not persist the creator session");
+                    // 持久化在请求任务中完成，表单不承担文件写入。
+                    auto       name  = stringField(reply, "username");
+                    auto       owner = stringField(reply, "activityName");
+                    const bool authenticating =
+                        operation == Operation::Authenticate;
+                    // 只认可与出站箱现有归属相同的改名，避免恢复时把另一个账号落盘。
+                    // 名字与上次一致时，旧版文件也足以恢复同一出站箱，
+                    // 因此首次查询资料不必为了补填一个等值字段而重写磁盘。
+                    if ( authenticating ||
+                         (name != previousName && owner == activityName) ) {
+                        if ( authenticating )
+                            token = stringField(reply, "token");
+                        if ( !token.empty() &&
+                             Config::isCreatorIdentityValid(name) &&
+                             !saveEditorAccountSession(saveDirectory,
+                                                       { server.address,
+                                                         server.signalingPort,
+                                                         server.useTls,
+                                                         std::move(name),
+                                                         std::move(token),
+                                                         std::move(owner) }) )
+                            XWARN("Could not persist the creator session");
+                    }
                 }
                 return reply;
             });
@@ -522,18 +555,24 @@ public:
 
     /// @brief 登录或启动恢复共用的设备身份。只在登录边沿重置活动归属。
     /// @param token 服务端生成的不透明令牌，不参与创作时间所有者标识。
-    /// @param username 认证时确认的规范名称，显示和出站箱使用同一名称。
+    /// @param username 认证时确认的规范名称，用于界面和默认署名。
+    /// @param activityName 出站箱的固定名称；旧服务和旧文件用用户名向后兼容。
     /// @param now 调度基准。构造阶段尚没有 ImGui 时钟，用零即可在首帧触发。
     /// @details 本地身份使离线采集连续；所有远端操作仍需通过服务端校验。
-    void startSession(std::string token, std::string username, double now)
+    void startSession(std::string token, std::string username,
+                      std::string activityName, double now)
     {
         m_token       = std::move(token);
         m_profileName = std::move(username);
+        m_activityName =
+            activityName.empty() ? m_profileName : std::move(activityName);
         // 离线数据仍归原服务端账号。文件中的身份来自前一次成功登录。
+        // 绑定时沿用既有出站箱分区规则，服务端使用原始名称即可读取改名前的分区。
+        // 同一账号在不同服务器上的数据还由地址、端口和 TLS 方式隔离。
         m_outbox.bind(EditorActivityOutbox::ownerKey(m_server.address,
                                                      m_server.signalingPort,
                                                      m_server.useTls,
-                                                     m_profileName));
+                                                     m_activityName));
         // 登录及启动恢复是新编辑进程的操作锚点。不能把重启之前的空闲算作创作。
         m_activityClock.reset();
         m_serverNow    = -1;
@@ -543,9 +582,19 @@ public:
         m_profileAt    = now;
         m_fetchProfile = true;
         ++m_sessionGeneration;
+        publishCreatorName();
+        m_challenge.clear();
+    }
+
+    /// @brief 将已验证名称同步到默认署名和账号设置表单。
+    /// @details
+    /// 谱面已有的作者字段由编辑命令管理。此处只更新新编辑所用的默认值。
+    /// 回到资料页也会清掉旧表单的草稿和敏感输入，避免关闭后留存。
+    /// @warning 仅在登录、恢复或改名确认时调用，不在每帧重置表单。
+    void publishCreatorName()
+    {
         Config::AppConfig::instance().setAccountCreator(m_profileName);
         m_form.reset(m_profileName);
-        m_challenge.clear();
     }
 
     /// @brief 应用服务端确认的账号外观，旧服务缺少字段时保留当前值。
@@ -593,6 +642,7 @@ public:
             Config::CreatorAvatarPlacement::Hidden, false);
         // 清除的内容只属于当前账户，未保存的上传不能留到下一次登录。
         m_profileName.clear();
+        m_activityName.clear();
         m_profileEmail.clear();
         m_avatarPath.clear();
         m_hasAvatar = false;
@@ -700,25 +750,59 @@ public:
             // 只采用服务端在验证密码或邮件后返回的规范用户名，不以表单文本署名。
             // 新会话使用已确认的规范用户名关联署名与待同步时段。
             // 无法取得用户名的应答不具备发布 Creator 的前置条件。
+            // 没有固定名表示旧协议。若带有固定名，则必须同样符合已有出站箱的约束。
             auto token    = stringField(reply, "token");
             auto username = stringField(reply, "username");
-            if ( token.empty() || username.empty() ) {
+            auto owner    = stringField(reply, "activityName");
+            if ( token.empty() || !Config::isCreatorIdentityValid(username) ||
+                 (!owner.empty() && !Config::isCreatorIdentityValid(owner)) ) {
                 m_error = "invalid_response";
                 break;
             }
-            startSession(std::move(token), std::move(username), now);
+            startSession(
+                std::move(token), std::move(username), std::move(owner), now);
+            break;
+        }
+        case Operation::ChangeUsername: {
+            const auto username = stringField(reply, "username");
+            // 拒绝不完整回执，保留当前会话和用户草稿供重试。
+            if ( !Config::isCreatorIdentityValid(username) ||
+                 stringField(reply, "activityName") != m_activityName ) {
+                m_error = "invalid_response";
+                break;
+            }
+            // 改名不重置计时或重绑待同步批次；只替换已经确认的显示名。
+            // 会话代次也继续有效，本机改名不应使同一账号的其他异步工作过期。
+            m_profileName = username;
+            publishCreatorName();
             break;
         }
         case Operation::Profile:
         case Operation::Avatar: {
-            // 服务端只给当前会话返回自己的资料。保持与已发布的署名相同，
-            // 防止不一致响应把别的账号头像覆盖到当前用户。
-            // 磁盘里的名称可支持离线展示，服务器产生的规范名称仍是最终校验。
-            // 如果结果对应另一用户，关联的离线队列也不能转移给该用户。
-            if ( stringField(reply, "username") != m_profileName ) {
-                if ( m_operation == Operation::Profile ) clearSession();
-                m_error = "invalid_response";
-                break;
+            // 服务端只给当前会话返回自己的资料。旧服务仍按原有显示名比对，
+            // 支持改名的版本还要核对固定名，避免名称变更后混用头像或离线批次。
+            // 磁盘里的名字用于连接前展示，服务端完整资料才可更新本地署名。
+            const auto username = stringField(reply, "username");
+            const auto owner    = stringField(reply, "activityName");
+            if ( username != m_profileName ||
+                 (!owner.empty() && owner != m_activityName) ) {
+                // 另一台设备可能已改名。完整资料应答只有匹配固定名称时才可更新本机。
+                if ( m_operation == Operation::Avatar ) {
+                    // 头像可能已上传成功，补取完整资料来核对当前规范名。
+                    m_fetchProfile = true;
+                    m_profileAt    = now;
+                    break;
+                }
+                // 固定名不符时，即使昵称恰好一致也不能接管本机的历史数据。
+                // 退出只收回正在使用的身份，未确认批次仍保存在原来的出站分区。
+                if ( owner != m_activityName ||
+                     !Config::isCreatorIdentityValid(username) ) {
+                    clearSession();
+                    m_error = "invalid_response";
+                    break;
+                }
+                m_profileName = username;
+                publishCreatorName();
             }
             m_fetchProfile = false;
             acceptAvatarDisplay(reply);
@@ -1136,6 +1220,16 @@ public:
                        { "username", m_form.username() },
                        { "password", m_form.password() } });
             break;
+        case Action::ChangeUsername:
+            // 改名使用同一个请求槽，采集器仍按原账号累计当前编辑时段。
+            // 请求尚未确认时保留现有默认署名，服务器可能因名称已被占用拒绝修改。
+            // 表单只提供目标名称，当前设备凭据由统一请求入口附加。
+            // 其余设备可在下次请求完整资料时取得更新后的身份。
+            m_error.clear();
+            send(Operation::ChangeUsername,
+                 { { "type", "change_username" },
+                   { "username", m_form.username() } });
+            break;
         case Action::Verify: {
             // 确认密码不离开表单；只有经过本地比对的第一个输入进入请求。
             // 旧密码方式借当前令牌定位账号，不使用邮箱挑战。
@@ -1300,7 +1394,10 @@ public:
     /// @brief 账号表单独立保留掩码输入及发码按钮状态。
     EditorAccountForm m_form;
     /// @brief 本次认证返回的规范账号名，用于资料显示和默认 Creator。
+    /// @brief 当前规范登录名及显示名，服务端确认后才替换。
     std::string m_profileName;
+    /// @brief 本机活动批次的固定归属，改名时保持原值。
+    std::string m_activityName;
     /// @brief 当前账户资料中已验证的邮箱。
     std::string m_profileEmail;
     /// @brief 服务端当前保存的头像是否存在，供移除按钮判断。

@@ -44,6 +44,8 @@ bool valid(const EditorAccountSession& session)
     return allowsEditorAccountServer(session.m_host, session.m_tls) &&
            session.m_port != 0 &&
            Config::isCreatorIdentityValid(session.m_username) &&
+           (session.m_activityName.empty() ||
+            Config::isCreatorIdentityValid(session.m_activityName)) &&
            session.m_token.size() == 64 &&
            std::ranges::all_of(session.m_token, [](char value) {
                return (value >= '0' && value <= '9') ||
@@ -156,11 +158,19 @@ std::optional<EditorAccountSession> loadEditorAccountSession(
     // 在缩窄转换前验证范围，防止数值截断改变签发地址。
     const auto port = json["port"].get<std::uint64_t>();
     if ( port == 0 || port > 65535 ) return std::nullopt;
+    // 固定名也来自同一份受保护的会话数据，存在时须完成相同类型校验。
+    const auto activityName = json.find("activityName");
+    if ( activityName != json.end() && !activityName->is_string() )
+        return std::nullopt;
+    // 旧文件没有固定名字段，控制器用登录时已确认的名称恢复旧出站箱。
     EditorAccountSession session{ json["host"].get<std::string>(),
                                   static_cast<std::uint16_t>(port),
                                   json["tls"].get<bool>(),
                                   json["username"].get<std::string>(),
-                                  json["token"].get<std::string>() };
+                                  json["token"].get<std::string>(),
+                                  activityName == json.end()
+                                      ? std::string{}
+                                      : activityName->get<std::string>() };
     return valid(session) ? std::optional{ std::move(session) } : std::nullopt;
 }
 
@@ -192,10 +202,13 @@ bool saveEditorAccountSession(const Fs::path&             directory,
     error.clear();
     // 记录使用受约束的服务端字段即可恢复；密码和验证码完全不经过此处。
     // 字段名也由加载端固定解释，文件路径和令牌适用的目的地互不推导。
+    // 当前名供连接前展示，固定名用于定位本地队列。改名确认后原子替换两者。
+    // 旧服务器未提供固定名时写入空值，加载端仍可用当次登录名恢复原有数据。
     const nlohmann::json json{ { "host", session.m_host },
                                { "port", session.m_port },
                                { "tls", session.m_tls },
                                { "username", session.m_username },
+                               { "activityName", session.m_activityName },
                                { "token", session.m_token } };
     const auto           encoded = protect(json.dump(), true);
     if ( !encoded ) return false;

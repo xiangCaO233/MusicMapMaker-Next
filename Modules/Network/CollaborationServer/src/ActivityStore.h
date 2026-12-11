@@ -60,6 +60,8 @@ struct AccountProfile {
     std::string m_avatarBase64;
     /// @brief 布局与头像图像独立保存，供账号在各设备恢复。
     AvatarDisplay m_avatarDisplay;
+    /// @brief 账号首次使用的名称，用于恢复本机未同步的创作时间。
+    std::string m_activityName;
 };
 
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
@@ -97,6 +99,11 @@ public:
         std::string& canonical);
     /// @brief 读取已认证账户的规范名称，供密码重试限流使用。
     [[nodiscard]] std::string accountName(std::int64_t user) const;
+    /// @brief 按已经认证的当前名读取本机创作时间所属的固定名称。
+    [[nodiscard]] std::string activityName(std::string_view username) const;
+    /// @brief 保留当前名的历史归属，并在同一事务中启用新用户名。
+    [[nodiscard]] std::string_view changeUsername(std::int64_t     user,
+                                                  std::string_view username);
     /// @brief 验证旧密码，原子更新密码并吊销该账号的设备会话与找回码。
     [[nodiscard]] std::string_view changePassword(std::int64_t     user,
                                                   std::string_view current,

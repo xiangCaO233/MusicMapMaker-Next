@@ -120,6 +120,22 @@ ALTER TABLE account ADD COLUMN avatar_circular INTEGER NOT NULL DEFAULT 0 CHECK(
 PRAGMA user_version=5;
 )sql";
 
+/// @brief 保留发布署名的归属，同时维持本机创作时间的原始命名空间。
+/// @details 邮箱快照让后台手工删除后被复用的账号编号不能单独匹配旧名。
+/// 插入顺序只在一个账号内用于定位首次名称；用户名唯一约束也保留旧名。
+/// 表不复制已有账号行，只在第一次改名时为账号预留初始名称。
+/// 现有账目继续通过主键查看，不重写历史活动、头像或设备令牌。
+constexpr auto MIGRATE_USERNAME_HISTORY = R"sql(
+CREATE TABLE account_username_history (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    owner_email TEXT NOT NULL,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE
+);
+CREATE INDEX account_username_history_owner ON account_username_history(account_id,id);
+PRAGMA user_version=6;
+)sql";
+
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
 constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
 /// @brief 密码记录约定的 PBKDF2 轮数。
@@ -456,12 +472,14 @@ bool ActivityStore::open(const char* path)
     }
     // 模式和版本号在同一事务更新，防止掉电后出现已标记但不完整的表。
     // 不重建旧备份中的表，保存已有账户标识和历史活动主键。
-    if ( version == 5 ) return true;
-    if ( version < 0 || version > 5 ) return false;
+    if ( version == 6 ) return true;
+    if ( version < 0 || version > 6 ) return false;
     Transaction txn(db);
     if ( !txn ) return false;
     // 从版本一依次加列，但必须统一提交，备份恢复不会暴露中间版本。
-    if ( version == 0 ) return execute(db, SCHEMA) && txn.commit();
+    if ( version == 0 )
+        return execute(db, SCHEMA) && execute(db, MIGRATE_USERNAME_HISTORY) &&
+               txn.commit();
     if ( version == 1 && !execute(db, MIGRATE_PASSWORDS_AND_AVATARS) )
         return false;
     if ( version <= 2 && !execute(db, MIGRATE_PASSWORD_RESET) ) return false;
@@ -473,7 +491,10 @@ bool ActivityStore::open(const char* path)
         return false;
     // v4 已维护历史总量，只附加账号外观。重算总量会扩大启动时的 SQLite 写事务。
     // 新字段使用隐藏和矩形确保已存在账户的首次升级不意外改变工作区布局。
-    return execute(db, MIGRATE_AVATAR_DISPLAY) && txn.commit();
+    if ( version <= 4 && !execute(db, MIGRATE_AVATAR_DISPLAY) ) return false;
+    // v5 已经具备头像和活动字段，直接附加历史名字表即可。
+    // 两个路径都在写事务内更新 schema，避免异常退出后半升级。
+    return execute(db, MIGRATE_USERNAME_HISTORY) && txn.commit();
 }
 
 /// @brief 为注册、旧登录或密码重置预扣邮件额度并保存合格挑战。
@@ -523,6 +544,15 @@ std::string_view ActivityStore::beginChallenge(
             return "storage_error";
         // 已验证的账户先于新注册请求，同邮箱或同名都不能覆盖旧记录。
         if ( signup && result == SQLITE_ROW ) return "account_unavailable";
+        if ( signup ) {
+            // 旧名仍用于离线创作时间和公开署名，不能由另一个账号注册。
+            Statement reserved(
+                db, "SELECT 1 FROM account_username_history WHERE username=?");
+            if ( !reserved.bind(username) ) return "storage_error";
+            const auto state = reserved.step();
+            if ( state == SQLITE_ROW ) return "account_unavailable";
+            if ( state != SQLITE_DONE ) return "storage_error";
+        }
         // 查重大小写不敏感；派发给已验证邮箱时须精确匹配本地部分。
         // 这也阻止输入有效用户名配其他邮箱来取得账户会话。
         // 有密码账户不发旧版邮箱登录码，避免登录方式降级。
@@ -663,13 +693,16 @@ std::string_view ActivityStore::verifyChallenge(
             return "storage_error";
     } else if ( row.number(2) != 0 ) {
         // UNIQUE 是最终裁决；两个待验证邮箱可能选择了相同用户名。
+        // 验证期间的改名也会占用名称。这里复查曾用名，以覆盖已发送的注册邮件。
         if ( !write(db,
                     "INSERT INTO account(username,email,password_hash) "
-                    "VALUES(?,?,?) "
+                    "SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 "
+                    "FROM account_username_history WHERE username=?) "
                     "ON CONFLICT DO NOTHING",
                     row.string(1),
                     row.string(0),
-                    passwordHash) ) {
+                    passwordHash,
+                    row.string(1)) ) {
             return "storage_error";
         }
         if ( sqlite3_changes(db) != 1 ) return "account_unavailable";
@@ -763,6 +796,78 @@ std::string ActivityStore::accountName(std::int64_t user) const
     Statement row(m_db.get(), "SELECT username FROM account WHERE id=?");
     if ( !row.bind(user) || row.step() != SQLITE_ROW ) return {};
     return std::string(row.string(0));
+}
+
+/// @brief 返回首次改名前的规范名，用于兼容以旧用户名分区的离线数据。
+/// @param username 服务端刚确认的当前名，调用方只能在认证成功后使用。
+/// @return 查询不到账号时为空；从未改名时返回当前名字。
+std::string ActivityStore::activityName(std::string_view username) const
+{
+    // 按记录顺序取第一次改名前的名称，之后改回曾用名也不会改变此值。
+    // 已有出站记录使用原名称做本机分区；这里保留其原始大小写和字节形式。
+    // 当前名回退值只适用于没有符合归属条件的历史行的账户。
+    // 该名称只从成功认证的协议路径返回，登录仍只核对当前用户名。
+    Statement row(m_db.get(),
+                  "SELECT coalesce((SELECT h.username "
+                  "FROM account_username_history h "
+                  "WHERE h.account_id=a.id AND h.owner_email=a.email "
+                  "ORDER BY h.id LIMIT 1),a.username) "
+                  "FROM account a WHERE a.username=?");
+    if ( !row.bind(username) || row.step() != SQLITE_ROW ) return {};
+    return std::string(row.string(0));
+}
+
+/// @brief 一次事务内验证新名的所有权、保留旧名并切换登录名。
+/// @details 仅改账号表的名称字段，按账号编号关联的令牌和创作统计继续有效。
+/// @param user 由已认证的令牌解析的账号编号。
+/// @param username 按注册协议规范化并预检的新名称。
+/// @return 成功时为空，其他账户占用当前名或旧名时返回冲突。
+std::string_view ActivityStore::changeUsername(std::int64_t     user,
+                                               std::string_view username)
+{
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    const auto previous = accountName(user);
+    if ( previous.empty() ) return "storage_error";
+    // 同名提交是一次成功的空更新，也覆盖改名已提交但回复丢失的重试。
+    if ( previous == username ) return "";
+    // 改回本人曾用名时复用该历史记录。已被其他账号占用的名称不能接管。
+    // 当前名由 account 的唯一约束负责，历史名必须同时匹配账号编号和邮箱。
+    // 在同一写事务内核对两处名称，注册或另一个改名不能插入竞争记录。
+    if ( !write(db,
+                "UPDATE OR IGNORE account SET username=? WHERE id=? "
+                "AND NOT EXISTS(SELECT 1 FROM account_username_history h "
+                "WHERE h.username=? AND (h.account_id<>account.id "
+                "OR h.owner_email<>account.email))",
+                username,
+                user,
+                username) )
+        return "storage_error";
+    if ( sqlite3_changes(db) != 1 ) return "username_unavailable";
+    // 更新失败或历史写入失败都回滚，旧名继续标识此前累积的离线统计。
+    // 记录的邮箱也参与归属校验，因为账号编号可能被人工删除后复用。
+    // 改回历史名之后再离开它不会新增记录，从而保留首次使用的顺序。
+    if ( !write(db,
+                "INSERT INTO "
+                "account_username_history(account_id,owner_email,username) "
+                "SELECT id,email,? FROM account WHERE id=? "
+                "ON CONFLICT(username) DO NOTHING",
+                previous,
+                user) )
+        return "storage_error";
+    // 已投递的找回码仍绑定同一邮箱和账号，只更新核对时使用的规范名称。
+    // 注册挑战保持原名，兑换时仍会检查当前名和历史名的占用。
+    // 挑战内容随改名事务一起提交，任何失败都保留改名前可用的找回码。
+    if ( !write(
+             db,
+             "UPDATE challenge SET username=? WHERE password_reset=1 "
+             "AND username=? AND email=(SELECT email FROM account WHERE id=?)",
+             username,
+             previous,
+             user) )
+        return "storage_error";
+    return txn.commit() ? "" : "storage_error";
 }
 
 /// @brief 使用当前密码证明身份后更新已有账户。
@@ -874,11 +979,15 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
     if ( !row.bind(user) || row.step() != SQLITE_ROW ) return std::nullopt;
     // 返回独立文本，确保 SQLite 释放本语句后仍可序列化应答。
     // 用户资料体积由上传上限限定。复制三个字段后即可释放本次查询。
+    // 同一数据库读取快照涵盖资料和固定名，在并发改名时两者不会来自不同版本。
+    auto stableName = activityName(row.string(0));
+    if ( stableName.empty() ) return std::nullopt;
     return AccountProfile{ std::string(row.string(0)),
                            std::string(row.string(1)),
                            std::string(row.string(2)),
                            { static_cast<int>(row.number(3)),
-                             row.number(4) != 0 } };
+                             row.number(4) != 0 },
+                           std::move(stableName) };
 }
 
 /// @brief 更新会话对应账户的头像文本，在单语句中完成替换。
