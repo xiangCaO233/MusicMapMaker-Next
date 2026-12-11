@@ -107,12 +107,14 @@ nlohmann::json requestGallery(const GallerySession& session,
 /// @param session 持续到最后确认的入口和已绑定账户设备令牌。
 /// @param path 本机由用户选择的资源文件。
 /// @param kind 协议资源类别，服务器以此选择大小规则而非磁盘位置。
+/// @param progress 由本线程通知已确认的写入边界，空回调不影响传输结果。
 /// @return 经服务器确认的资产描述，或完整错误对象。
 /// @note 上传与展览公开分成两个阶段。上传响应只有引用，普通访客无法拿到草稿。
 /// @warning 仅在后台访问文件系统和网络，函数不保留界面对象。
 nlohmann::json uploadGalleryAsset(const GallerySession&        session,
                                   const std::filesystem::path& path,
-                                  std::string_view             kind)
+                                  std::string_view             kind,
+                                  const GalleryAssetProgress&  progress)
 {
     // 显式检查普通文件，避免把设备、目录或无界管道作为上传输入。
     std::error_code error;
@@ -125,6 +127,10 @@ nlohmann::json uploadGalleryAsset(const GallerySession&        session,
     // 固定绝对输入流允许调用者文件名含任意本地字符；传输使用 UTF-8 短名称。
     std::ifstream input(path, std::ios::binary);
     if ( !input ) return { { "error", "file_read_failed" } };
+    // 调用线程的观察者可以立即显示文件总量。上传开始请求未确认时进度仍为零，
+    // 并且不会因源文件已经存在而在打开网络连接前虚增确认字节。
+    // 文件长度已就绪，但只有服务端逐块确认后才能增加进度。
+    if ( progress ) progress(0, size, GalleryAssetTransferStage::Transferring);
     return Internal::withGallerySocket(
         session,
         TRANSFER_TIMEOUT,
@@ -160,11 +166,18 @@ nlohmann::json uploadGalleryAsset(const GallerySession&        session,
                 offset += length;
                 if ( number(reply, "offset") != offset )
                     return { { "error", "invalid_response" } };
+                // 回调只观察服务端确认的偏移；失败应答不会把已经读取的本机字节算成功。
+                if ( progress )
+                    progress(
+                        offset, size, GalleryAssetTransferStage::Transferring);
             }
             // 文件在开始后增长也算失败。未发表的半成品最终由服务端清理。
             if ( input.peek() != std::char_traits<char>::eof() )
                 return { { "error", "file_changed" } };
+            // 始终分开报告末片确认与完整对象提交。两者之间后端仍可能校验失败。
             // 服务端完成落盘前，不能将临时 ID 当作可发表的资源。
+            if ( progress )
+                progress(size, size, GalleryAssetTransferStage::Finalizing);
             reply = exchange(
                 { { "type", "gallery_upload_finish" }, { "assetId", id } });
             if ( reply.contains("error") ) return reply;
@@ -192,11 +205,13 @@ namespace
 /// @param manifest 固定长度和预期 SHA-256；二者都已通过元数据接口校验。
 /// @param assetId 只用于请求资源，不能作为本地文件名或数组下标。
 /// @param destination 成功时交付完整资源；断线、损坏或短写不会替换既有文件。
+/// @param progress 可选观察者，分片写入暂存文件后才推进，不等于正式交付。
 /// @note 单个对象通过有界分块流向暂存输出。哈希在写入时计算，不另保留完整缓冲。
 nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
                                  const Internal::GalleryAssetManifest& manifest,
                                  std::string_view                      assetId,
-                                 const std::filesystem::path& destination)
+                                 const std::filesystem::path& destination,
+                                 const GalleryAssetProgress&  progress)
 {
     // 正式文件在最终校验之后才会创建或替换。既有文件失败时可继续使用。
     Config::StagedOutputFile output(destination, std::ios::binary);
@@ -204,6 +219,9 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
     std::array<unsigned char, CHUNK_BYTES> piece{};
     // 直接消费 Base64 解码后的实际数据。服务端元数据字段不参与本地哈希。
     Internal::GalleryAssetDigest hash;
+    // 同一个对象即使本地缓存不存在，也在拿到合法清单之后才显示可信总量。
+    if ( progress )
+        progress(0, manifest.m_size, GalleryAssetTransferStage::Transferring);
     // 各轮消费上一片确认的边界，收尾时用固定 manifest 大小判断结束。
     for ( std::uint64_t offset = 0; offset < manifest.m_size; ) {
         const auto reply = exchange({ { "type", "gallery_asset_chunk" },
@@ -234,8 +252,17 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
                               static_cast<std::streamsize>(decoded));
         if ( !output.stream() ) return { { "error", "file_write_failed" } };
         offset += decoded;
+        // 发布给 UI 的是已写入暂存文件的数量。校验和重命名仍由后续阶段负责。
+        if ( progress )
+            progress(offset,
+                     manifest.m_size,
+                     GalleryAssetTransferStage::Transferring);
     }
     // 长度足够仍无法证明内容正确。哈希不匹配时，同卷暂存文件被析构回收。
+    if ( progress )
+        progress(manifest.m_size,
+                 manifest.m_size,
+                 GalleryAssetTransferStage::Finalizing);
     if ( !hash.matches(manifest.m_sha256) )
         return { { "error", "asset_digest_mismatch" } };
     // 再检查暂存文件的关闭和重命名，避免把写入缓存中的内容当作已同步到目标。
@@ -250,6 +277,7 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
 /// @param session 展览服务器和本次私有或公开访问会话。
 /// @param assetId 兼容封面列表和详情资产的服务器引用。
 /// @param destination 预览或用户下载所需的正式本地路径。
+/// @param progress 可选观察者，只在已取得合法摘要或处理分片时通知。
 /// @return 完整下载或读取缓存时返回 downloaded；失败时给出稳定错误。
 /// @details 只从服务器获取一次短摘要，命中时不产生资源分片请求。
 /// 若客户端缓存不可写或已达到限额，仍可交付经过摘要验证的下载。
@@ -258,7 +286,8 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
 /// 已验证的缓存可以复用到附带相同内容的其他条目。
 nlohmann::json downloadGalleryAsset(const GallerySession&        session,
                                     std::string_view             assetId,
-                                    const std::filesystem::path& destination)
+                                    const std::filesystem::path& destination,
+                                    const GalleryAssetProgress&  progress)
 {
     return Internal::withGallerySocket(
         session,
@@ -289,11 +318,20 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
             };
             // 内容键可跨帖子复用，只有 size 和 SHA-256 全部吻合才报告命中。
             // 多窗口并发读取仍会复制到各自的本机目标。
-            if ( Internal::readGalleryCache(manifest, destination) )
+            // 检查缓存与接收网络分片分属两个阶段。复制或摘要验证失败只回到同一对象
+            // 的下载流程，不会复用损坏的字节推进进度。
+            if ( progress )
+                progress(0, *size, GalleryAssetTransferStage::CheckingCache);
+            if ( Internal::readGalleryCache(manifest, destination) ) {
+                // 本机文件已经校验并交付。检查期间不会先显示为下载完成。
+                if ( progress )
+                    progress(*size, *size, GalleryAssetTransferStage::Cached);
                 return { { "downloaded", true }, { "cached", true } };
+            }
 
-            auto result =
-                fetchGalleryAsset(exchange, manifest, assetId, destination);
+            // 缓存缺失和校验失败走相同传输路径，从零报告网络写入偏移。
+            auto result = fetchGalleryAsset(
+                exchange, manifest, assetId, destination, progress);
             // 用户文件首先成功交付，再尝试把同一内容加入有空间上限的持久缓存。
             if ( !result.contains("error") )
                 Internal::storeGalleryCache(manifest, destination);

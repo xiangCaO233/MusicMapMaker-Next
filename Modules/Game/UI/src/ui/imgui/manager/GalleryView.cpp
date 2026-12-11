@@ -1,6 +1,12 @@
 #include "ui/imgui/manager/GalleryView.h"
 
 #include "FullWidthAddButton.h"
+#include "GalleryPublishResources.h"
+#include "GalleryTransferProgress.h"
+#include "logic/ProjectUiState.h"
+#include "mmm/project/Project.h"
+#include "ui/Icons.h"
+#include "ui/project/ProjectOpenProgressState.h"
 
 #include "common/LogicCommands.h"
 #include "config/AppConfig.h"
@@ -36,11 +42,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -167,6 +176,8 @@ struct Asset {
     std::string m_name;
     /// @brief 展览资产的内容类型。
     std::string m_kind;
+    /// @brief 公开清单中的资产大小；旧响应缺少时在对应文件验证后取得。
+    std::uint64_t m_size{};
     /// @brief 服务端明确证明它选择的是匿名稿，而不是原始谱面。
     /// 旧服务没有此证明，匿名态不会用原谱下载作为兼容回退。
     bool m_anonymousProjection = false;
@@ -263,6 +274,8 @@ Asset readAsset(const Json& value)
     return { std::string(str(value, "id")),
              std::string(str(value, "name")),
              std::string(str(value, "kind")),
+             static_cast<std::uint64_t>(
+                 std::max<std::int64_t>(0, integer(value, "size"))),
              flag(value, "anonymousProjection") };
 }
 
@@ -356,19 +369,6 @@ bool chartExtension(std::string_view type)
     return std::ranges::find(SUPPORTED, type) != SUPPORTED.end();
 }
 
-/// @brief 识别用于展示的音频种类，所有文件仍归属于同一展览资产库。
-/// @param path 用户确认添加的配套资产路径。
-/// @return 只用于协议元数据的 audio 或 resource 字符串。
-/// @details 根据文件扩展名猜测即可。文件不因分类被自动打开或播放。
-const char* resourceKind(const Fs::path& path)
-{
-    constexpr std::array<std::string_view, 12> AUDIO{
-        ".mp3", ".wav",  ".flac", ".ogg", ".opus", ".m4a",
-        ".aac", ".aiff", ".aif",  ".wma", ".ape",  ".alac"
-    };
-    return std::ranges::find(AUDIO, extension(path)) == AUDIO.end() ? "resource"
-                                                                    : "audio";
-}
 
 /// @brief 后台临时目录。远端名称不能参与目录构造或清理。
 /// @details 作用域结束同时覆盖下载失败、无效谱面和正常预览。
@@ -518,22 +518,36 @@ struct JobResult {
     std::unique_ptr<TemporaryGalleryDirectory> m_projectDirectory;
     /// @brief 交给项目控制器的实际谱面文件。
     Fs::path m_projectChart;
+    /// @brief 文件线程完成的发布预检。缺失文件也会返回清单供用户补选。
+    /// @note 与网络回复分开，避免本机文件路径进入普通 JSON 协议日志。
+    std::optional<GalleryPublishResources> m_publishResources;
 };
 
 /// @brief 下载公开谱面和项目资源到独占的临时目录。
 /// @param session 本次阅读使用的同一个展览端点。
 /// @param assets 服务端公开投影的资产清单。
+/// @param progress 在文件线程发布下载和谱面解析阶段，不持有 UI 对象。
 /// @return 成功时保留目录的清理权，等待控制器接管。
 /// @warning 文件线程执行。先完成下载再提示关闭用户原有项目。
 JobResult downloadExhibition(const GallerySession&     session,
-                             const std::vector<Asset>& assets)
+                             const std::vector<Asset>& assets,
+                             GalleryTransferProgress&  progress)
 {
+    // 独占目录涵盖整次打开事务。下载阶段不会写入到用户仍在编辑的项目。
+    // 只有最后读谱成功时才由返回值延长其生命周期。
     auto directory = std::make_unique<TemporaryGalleryDirectory>();
     if ( directory->path().empty() ) return { { { "error", "io_error" } } };
     Fs::path chart;
     // 每份临时项目只接收已经发表的清单。下载失败时局部目录也不暴露给管理器。
     // 目录权限由应用数据路径决定，资源名不得指定缓存之外的写入目标。
     std::error_code error;
+    // 数量和总量都来自本次实际还原的文件。忽略的附件不应留在进度分母里。
+    // 候选清单始终由后台任务持有，此处只借用元数据指针，路径则存为独立值。
+    // 先构建计划再请求网络，可在不完整或错误的清单消耗任何分片带宽之前拒绝。
+    std::vector<std::pair<const Asset*, Fs::path>> files;
+    files.reserve(assets.size());
+    std::uint64_t bytes     = 0;
+    bool          knownSize = true;
     for ( const auto& asset : assets ) {
         // 只按已验证的清单布局写入。远端不能指定本机项目目录、盘符或资源虚拟路径。
         const auto name = Config::utf8ToPath(asset.m_name);
@@ -552,12 +566,27 @@ JobResult downloadExhibition(const GallerySession&     session,
              (chartExtension(ext) || ext == ".lua" ||
               name.filename() == "mmm_project.json") )
             continue;
-        const auto target =
-            directory->path() /
-            (asset.m_kind == "chart" ? Fs::path("exhibition" + ext) : name);
+        // IMD 依赖谱面原文件名前缀定位曲目。其它导入格式同样可能依赖谱面目录。
+        const auto target = directory->path() / name;
         // 未知格式不以备用扩展名打开，避免浏览端成功进入一个无法解释的临时目录。
         if ( asset.m_kind == "chart" && !chartExtension(ext) )
             return { { { "error", "invalid_assets" } } };
+        // 旧清单缺少文件大小时降级为按文件数计数；总和溢出时也不能使用该分母。
+        knownSize =
+            knownSize && asset.m_size != 0 &&
+            asset.m_size <= std::numeric_limits<std::uint64_t>::max() - bytes;
+        if ( knownSize ) bytes += asset.m_size;
+        files.emplace_back(&asset, target);
+    }
+    // 旧版服务器可能不含字节总量。此时进度条拥有文件分母，
+    // 单文件拿到对象摘要后仍然可以显示已处理字节及缓存校验阶段。
+    progress.start(
+        GalleryTransferStage::Downloading, files.size(), knownSize ? bytes : 0);
+    const Network::GalleryAssetProgress observe =
+        [&progress](auto completed, auto total, auto stage) {
+            progress.report(completed, total, stage);
+        };
+    for ( const auto& [asset, target] : files ) {
         // 创建目录及写入发生在同一个独占临时根下；冲突文件名视为不完整清单。
         // 不能覆盖另一个附件的占位，否则哈希验证过的两个清单会对应到同一路径。
         Fs::create_directories(target.parent_path(), error);
@@ -565,14 +594,21 @@ JobResult downloadExhibition(const GallerySession&     session,
             return { { { "error", "invalid_assets" } } };
         // 下载客户端先查当前授权再命中缓存，即便本机已有同摘要也不能旁路可见性。
         // 同步传输按资产顺序进行，失败时立即交由目录持有者撤销整份准备结果。
-        auto reply = Network::downloadGalleryAsset(session, asset.m_id, target);
+        progress.beginFile(asset->m_name, asset->m_size);
+        auto reply = Network::downloadGalleryAsset(
+            session, asset->m_id, target, observe);
         if ( !flag(reply, "downloaded") ) return { std::move(reply) };
+        // 只有校验和正式写入都成功后，才把当前文件计为完成。
+        progress.finishFile();
         // 唯一谱面路径用于初次选中画布；配套文件只作为项目资源被后续登记。
-        if ( asset.m_kind == "chart" ) chart = target;
+        if ( asset->m_kind == "chart" ) chart = target;
     }
     // 旧匿名帖可能只有附件，没有可公开的谱面。保留原项目而不是打开空画布。
     if ( chart.empty() ) return { { { "error", "preview_unavailable" } } };
     // 在移交目录前探测文档；损坏的展览不能触发原工作区切换。
+    // 传输完成仍需解析入口文件；此步骤与同目录的资源读写状态无关。
+    // 将状态切到解析，以免完整字节数让用户误以为画布已完成切换。
+    progress.finishBatch(GalleryTransferStage::VerifyingChart);
     const auto map = MMM::BeatMap::loadFromFile(chart);
     if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
         return { { { "error", "preview_unavailable" } } };
@@ -603,6 +639,24 @@ void wrapped(std::string_view text)
 /// @warning 每帧仅对当前状态分支，无网络、电邮或登录自动操作。
 const char* errorMessage(std::string_view error, bool zh)
 {
+    // 主音轨缺失由预检和服务器共用一个错误码，保留当前草稿以便补正。
+    if ( error == "missing_main_audio" )
+        return label(zh,
+                     "请补齐谱面引用的主音轨后再发布。",
+                     "Add the chart's required main audio before publishing.");
+    if ( error == "asset_conflict" )
+        return label(zh,
+                     "配套文件的路径重复，请移除同名附件。",
+                     "Companion files have conflicting paths.");
+    if ( error == "too_many_assets" )
+        return label(zh,
+                     "配套文件过多，展览最多支持 61 个配套文件。",
+                     "An exhibition supports up to 61 companion files.");
+    if ( error == "invalid_cover" )
+        return label(
+            zh,
+            "封面需要是可读取且不超过 8 MiB 的 PNG 或 JPEG。",
+            "Choose a readable PNG or JPEG up to 8 MiB for the cover.");
     if ( error == "unauthorized" )
         return label(zh, "会话已失效，请重新登录", "Sign in again to continue");
     if ( error == "preview_unavailable" )
@@ -641,6 +695,8 @@ enum class GalleryAction {
     Detail,
     /// @brief 当前分页内的讨论或批注。
     Entries,
+    /// @brief 探测已选谱面的引用，在用户确认上传前展示配套文件。
+    PreparePublish,
     /// @brief 上传谱面附属文件并提交帖子。
     Publish,
     /// @brief 添加独立评论或引用回复。
@@ -675,6 +731,8 @@ enum class GalleryPage {
 enum class Attachment {
     /// @brief 唯一的谱面文档，决定时间预览的解析格式。
     Chart,
+    /// @brief 补选现有谱面引用所需的主音轨文件。
+    MainAudio,
     /// @brief 可选图像，允许在列表和详情展示。
     Cover,
     /// @brief 公开附属文件，不会被浏览端自动加载。
@@ -702,51 +760,52 @@ struct GalleryDraft {
     std::array<char, 8193> m_body{};
     /// @brief 必选谱面源文件。
     Fs::path m_chart;
+    /// @brief 项目入口选中的谱面使用选中时的只读资源索引。
+    std::shared_ptr<const Project> m_project;
+    /// 只允许当前选中的这份谱面使用保留的项目索引。
+    /// @brief 用户从外部补选的单个主音轨。
+    Fs::path m_mainAudio;
     /// 仅在发送成功后展示给其他用户，选择本地图像不会自动上传。
     /// @brief 可选的列表封面图像。
     Fs::path m_cover;
-    /// @brief 发布者明确选择的资源；不会隐式收集项目文件。
+    /// @brief 发布者单独选择的附件。自动引用每次根据保存的谱面重新计算。
     std::vector<Fs::path> m_resources;
     /// @brief 发布后的身份展示模式。
     bool m_anonymous = false;
 };
+
+/// @brief 在选谱或补充附件后预检，准备 UI 将展示的清单。
+/// @warning 只在文件线程调用，等待期间发布按钮保持关闭。
+JobResult inspectPublishDraft(const GalleryDraft& draft)
+{
+    // 发布使用磁盘上的已保存谱面，即使同一张谱面仍在画布上编辑也不改用实时数据。
+    // 预检与真正提交始终约定同一来源，不混入尚未保存的物件或私有临时文件。
+    const auto map = BeatMap::loadFromFile(draft.m_chart);
+    if ( map.m_baseMapMetadata.map_path.empty() )
+        return { { { "error", "preview_unavailable" } } };
+    JobResult result;
+    result.m_publishResources =
+        resolveGalleryPublishResources(map,
+                                       draft.m_chart,
+                                       draft.m_project.get(),
+                                       draft.m_resources,
+                                       draft.m_mainAudio);
+    return result;
+}
 
 /// 文件线程生成两种完整谱面。主音轨和其他附件只需上传一次，发布事务会同时引用它们。
 /// 列表封面与谱面原作者不关联，用户仍应检查附件内容中的手写署名。
 /// @brief 按协议顺序将本地稿件转换成已接收的资源清单。
 /// @param session 用户确认发布时冻结的账号和目标端点。
 /// @param draft 任务独占的表单快照，视图销毁后仍可安全访问。
+/// @param progress 在后台标记文件总量、上传确认和发表阶段。
 /// @return 即时发布响应，或第一个失败资产的错误，绝不发布部分资源。
 /// @details 只提取服务确认的资产 ID。配套内容采用可能的谱面相对路径。
 /// 未提交的上传由服务端按其保留策略回收，客户端不猜测文件系统位置。
 /// @warning 专用后台文件线程执行，不调用 ImGui 或消费视图状态。
-JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft)
+JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
+                       GalleryTransferProgress& progress)
 {
-    // 任何资源未完整接收都不能把不完整的帖子放进公共列表。
-    Json       assets = Json::array();
-    const auto upload = [&](const Fs::path& path, std::string_view kind) {
-        // 必须从完成响应接收对象编号。上传的本地路径只用于打开具体文件。
-        // 未取得服务端确认的文件不允许作为发布清单的一项。
-        auto       response = Network::uploadGalleryAsset(session, path, kind);
-        const auto asset    = response.find("asset");
-        if ( asset == response.end() || !asset->is_object() )
-            return response.contains("error")
-                       ? response
-                       : Json{ { "error", "invalid_response" } };
-        if ( kind == "audio" || kind == "resource" ) {
-            const auto relative = path.lexically_normal().lexically_relative(
-                draft.m_chart.parent_path().lexically_normal());
-            // 只保留谱面目录下的配套层级。其他来源可能来自移动端授权缓存，
-            // 一律保留叶名称，避免公开用户目录中的父路径片段。
-            if ( !relative.empty() && !relative.is_absolute() &&
-                 std::ranges::none_of(relative, [](const auto& part) {
-                     return part == ".." || part == "." || part.empty();
-                 }) )
-                (*asset)["name"] = Config::pathToUtf8Generic(relative);
-        }
-        assets.push_back(std::move(*asset));
-        return Json{};
-    };
     // 原谱保持原字节；从独立解析值生成匿名版本，供匿名发布和后续可见性切换。
     // 固定文件名，不让原路径或来源格式的额外作者字段随匿名谱面进入客户端。
     TemporaryGalleryDirectory projection;
@@ -754,34 +813,118 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft)
     // 发表时从用户确认的文件读取。当前编辑器尚未保存的内存版本不向服务端上传。
     // 原始数据通过另一路上传完全保留，这份临时对象只用于公开匿名投影。
     auto map = MMM::BeatMap::loadFromFile(draft.m_chart);
-    if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
+    if ( map.m_baseMapMetadata.map_path.empty() )
         return { { { "error", "preview_unavailable" } }, {} };
+    // 预检之后文件仍可能消失或谱面被另存覆盖。重新核对保存版本，缺失时不上传草稿。
+    // 清单计算完成前不会发出上传请求。缺少主音轨时仍保留表单，
+    // 用户可以重新选择配套文件或修改并保存谱面绑定。
+    const auto resources = resolveGalleryPublishResources(map,
+                                                          draft.m_chart,
+                                                          draft.m_project.get(),
+                                                          draft.m_resources,
+                                                          draft.m_mainAudio);
+    if ( resources.m_conflictingPaths )
+        return { { { "error", "asset_conflict" } } };
+    if ( !resources.m_hasMain || !resources.m_missingMain.empty() )
+        return { { { "error", "missing_main_audio" } } };
+    if ( resources.m_assets.size() > MAX_COMPANION_FILES )
+        return { { { "error", "too_many_assets" } } };
+    // 手工指定优先。自动封面已在清单中，仍按原有相对路径还原到谱面目录。
+    const auto& coverSource =
+        draft.m_cover.empty() ? resources.m_cover : draft.m_cover;
+    // 主动选择的封面需在产生任何远端草稿之前检查格式和大小。
+    if ( !draft.m_cover.empty() && !canUploadGalleryCover(coverSource) )
+        return { { { "error", "invalid_cover" } } };
+    // 同一图片还可能被谱面引用为背景。原相对路径必须继续随项目还原；
+    // 这里只决定哪个上传对象具有封面类别，浏览端仍能同时把它作为背景载入。
+    const auto coverEntry = std::ranges::find(
+        resources.m_assets, coverSource, &GalleryCompanion::m_source);
     // 授权署名与发布账户不是同一个字段。这里清理文件内部作者，不触及本地作者。
     // 扩展来源属性可能镜像 Creator 或原格式评论，不能随匿名公开副本保留。
     map.m_baseMapMetadata.author = "匿名";
     map.m_metadata.map_properties.clear();
     // 展览批注在服务端单独保存。原谱自己的批注与署名不发布到匿名副本。
     map.m_annotations.clear();
+    bindGalleryProjectionResources(map, resources);
     // 原始上传与派生上传的标识不同。服务器后续可换展示版本而不用修改原始字节。
     // 谱面元数据与实际音符使用常规序列化，浏览端沿用编辑器对这种格式的解析路径。
     const auto publicChart = projection.path() / "exhibition.mmm";
     if ( !map.saveToFile(publicChart) )
         return { { { "error", "io_error" } }, {} };
-    // 本地解析失败不占用服务器的待发表额度，两个版本准备成功才发起上传。
-    if ( auto error = upload(draft.m_chart, "chart"); !error.is_null() )
-        return { std::move(error), {} };
-    if ( auto error = upload(publicChart, "anonymous_chart"); !error.is_null() )
-        return { std::move(error), {} };
-    if ( !draft.m_cover.empty() ) {
-        if ( auto error = upload(draft.m_cover, "cover"); !error.is_null() )
-            return { std::move(error), {} };
+    // 传输和进度共用同一序列。先完成两个谱面及附件的预检，
+    // 避免某个文件缺失时先占用服务端待发布资产额度。
+    struct UploadFile {
+        /// @brief 本机来源，路径不会从清单上传。
+        Fs::path m_source;
+        /// @brief 展览接收端还原时使用的相对文件名。
+        Fs::path m_name;
+        /// @brief 协议资产类型。
+        std::string_view m_kind;
+        /// @brief 预检时测得的文件大小，传输前会再次核对。
+        std::uint64_t m_size{};
+    };
+    // 匿名稿和原谱是两个独立对象。即使当前帖子实名，后续仍可切换可见性。
+    // 规划传输顺序时保留这两个阶段，不让单个谱面传完直接跳到发表状态。
+    std::vector<UploadFile> files;
+    files.reserve(resources.m_assets.size() + 3);
+    files.push_back({ draft.m_chart, resources.m_chartName, "chart" });
+    files.push_back({ publicChart,
+                      resources.m_chartName.parent_path() / "exhibition.mmm",
+                      "anonymous_chart" });
+    // 额外选中的封面有独立名称。已引用的封面仅提升资产类型并上传一次。
+    if ( !coverSource.empty() && coverEntry == resources.m_assets.end() ) {
+        // 封面目标名独立于本地文件，不公开用户从系统对话框使用的源文件名。
+        files.push_back({ coverSource,
+                          Fs::path("gallery-cover" + extension(coverSource)),
+                          "cover" });
     }
-    for ( const auto& resource : draft.m_resources ) {
-        if ( auto error = upload(resource, resourceKind(resource));
-             !error.is_null() )
-            return { std::move(error), {} };
+    for ( auto asset = resources.m_assets.begin();
+          asset != resources.m_assets.end();
+          ++asset ) {
+        // 只提升一个资产。存在同文件不同相对名时，其它引用继续按配套资源上传。
+        const auto kind = asset == coverEntry ? "cover"
+                          : asset->m_audio    ? "audio"
+                                              : "resource";
+        files.push_back({ asset->m_source, asset->m_name, kind });
+    }
+    std::uint64_t bytes = 0;
+    for ( auto& file : files ) {
+        // 总大小从准备就绪的真实文件读取，匿名副本不预估为原谱大小。
+        std::error_code error;
+        const auto      size = Fs::file_size(file.m_source, error);
+        if ( error || size == 0 ||
+             size > std::numeric_limits<std::uint64_t>::max() - bytes )
+            return { { { "error", "invalid_file_size" } } };
+        file.m_size = size;
+        bytes += size;
+    }
+    // 清单形成后确定总分母。之后进度仅随服务端确认的帧推进，
+    // 读文件、压缩或编码等待期间保持真实的已上传数量。
+    progress.start(GalleryTransferStage::Uploading, files.size(), bytes);
+    const Network::GalleryAssetProgress observe =
+        [&progress](auto completed, auto total, auto stage) {
+            progress.report(completed, total, stage);
+        };
+    Json assets = Json::array();
+    for ( const auto& file : files ) {
+        // 沿用已安排的展示名称，仅记录文件线程会打开的本地来源。
+        auto name = Config::pathToUtf8Generic(file.m_name);
+        progress.beginFile(name, file.m_size);
+        auto response = Network::uploadGalleryAsset(
+            session, file.m_source, file.m_kind, observe);
+        const auto asset = response.find("asset");
+        if ( asset == response.end() || !asset->is_object() )
+            return { response.contains("error")
+                         ? std::move(response)
+                         : Json{ { "error", "invalid_response" } } };
+        // 必须有服务端确认的对象编号、长度和摘要才能加入发表清单。
+        (*asset)["name"] = std::move(name);
+        assets.push_back(std::move(*asset));
+        progress.finishFile();
     }
     // HTTP 或活动会话切换不影响本次上传；所有文件与最终请求使用同一会话快照。
+    // 服务端只有接受整份清单后才让帖子进入目录；全部资源已确认仍不是发布成功。
+    progress.finishBatch(GalleryTransferStage::Publishing);
     return { Network::requestGallery(session,
                                      { { "type", "gallery_publish" },
                                        { "title", draft.m_title.data() },
@@ -845,6 +988,27 @@ public:
         m_action = action;
         // AppThreadPool::enqueue 返回普通结果 future，析构不等待执行线程。
         m_job = pool->enqueue(std::move(operation));
+    }
+
+    /// @brief 把批次进度绑定到一项现有业务任务，不把调用者或视图交给后台。
+    /// @param action 发布或打开项目请求，用于选择完成结果的处理分支。
+    /// @param phase 用户提交后立即看到的准备阶段。
+    /// @param operation 在文件线程消费进度引用的任务对象。
+    /// @warning 仅在显式动作后创建一份进度共享状态，不在普通绘制帧分配。
+    template<typename Operation>
+    void enqueueTransfer(GalleryAction action, GalleryTransferStage phase,
+                         Operation operation)
+    {
+        if ( m_job.valid() ) return;
+        auto progress = std::make_shared<GalleryTransferProgress>(phase);
+        enqueue(action, [progress, operation = std::move(operation)]() mutable {
+            return operation(*progress);
+        });
+        // 池未启动时保留 enqueue 的错误反馈，不显示永远不会推进的任务。
+        if ( m_job.valid() ) {
+            m_transferProgress = std::move(progress);
+            m_transferView     = {};
+        }
     }
 
     /// @brief 序列化网络写入，同时冻结该任务所需的端点与令牌。
@@ -1000,10 +1164,12 @@ public:
             return;
         }
         if ( auto snapshot = session(false) )
-            enqueue(
+            enqueueTransfer(
                 GalleryAction::OpenExhibition,
-                [snapshot = std::move(*snapshot), assets = m_post.m_assets] {
-                    return downloadExhibition(snapshot, assets);
+                GalleryTransferStage::PreparingDownload,
+                [snapshot = std::move(*snapshot),
+                 assets = m_post.m_assets](GalleryTransferProgress& progress) {
+                    return downloadExhibition(snapshot, assets, progress);
                 });
     }
 
@@ -1153,6 +1319,9 @@ public:
             return;
         // 只有零等待检查已经得到 ready 才调用 get，关闭页不反向等待工作线程。
         auto result = m_job.get();
+        // 下载成功后的画布状态由项目生命周期接管。
+        // 传输进度与业务任务同生共灭，取消或失败也必须先释放本轮视图。
+        m_transferProgress.reset();
         if ( m_refreshIdentity ) {
             // 账号切换期间不可用旧响应更新界面。已提交的操作仍由原服务器处理。
             m_refreshIdentity = false;
@@ -1195,19 +1364,29 @@ public:
             }
             break;
         case GalleryAction::Entries: acceptEntries(result.m_response); break;
+        // 同一任务槽串行处理选谱与发布，完成结果始终属于当前稿件的某次预检。
+        // 预检不改变窗口页签，标题和匿名选择仍可继续编辑。
+        case GalleryAction::PreparePublish:
+            // 下次修改文件选择会作废这里的结果，以免沿用旧稿件的资源校验。
+            m_publishResources = std::move(result.m_publishResources);
+            break;
         case GalleryAction::Publish:
             // 只有服务端确认整份帖子后才清空表单，部分上传不会使输入丢失。
             m_draft = {};
-            m_page  = GalleryPage::Feed;
-            m_top   = true;
+            m_publishResources.reset();
+            m_page = GalleryPage::Feed;
+            m_top  = true;
             requestFeed(0);
             break;
         // 展览项目的回调不直接修改当前会话注册表，所有切换由逻辑线程执行。
         case GalleryAction::OpenExhibition:
             // 项目控制器通过已有保存确认流程决定何时关闭原有项目。
+            // 根目录随入口一并移交，配套资源可以分布在入口谱面之外的目录。
             if ( result.m_projectDirectory &&
                  Logic::ProjectController::instance().requestOpenGalleryProject(
-                     result.m_projectChart, m_postId) ) {
+                     result.m_projectChart,
+                     result.m_projectDirectory->path(),
+                     m_postId) ) {
                 // 控制器得到所有权后，即使用户在未保存确认选择取消，也由控制器回收。
                 result.m_projectDirectory->release();
                 m_waitingExhibition = true;
@@ -1325,8 +1504,10 @@ public:
             m_nextEntriesPoll = 0.0;
             return;
         }
-        m_page      = GalleryPage::Feed;
-        m_draft     = {};
+        m_page  = GalleryPage::Feed;
+        m_draft = {};
+        // 账号变化丢弃预检结果，不能在新稿件中显示旧账号的资源清单。
+        m_publishResources.reset();
         m_jumpEntry = 0;
         m_top       = true;
     }
@@ -1475,6 +1656,34 @@ public:
         }
     }
 
+    /// @brief 重算当前稿件的配套资源并替换过期的预检结果。
+    /// @warning 只在选择或移除文件时调用；谱面读取和路径探测由文件线程执行。
+    /// @details
+    /// 界面不保留上次成功结果作为发布资格。如果新检查失败或没有线程池，
+    /// 表单仍保留文件选择及标题，仅会显示错误。第二张谱面不能借用第一张的检查结果。
+    void refreshPublishResources()
+    {
+        m_publishResources.reset();
+        if ( m_draft.m_chart.empty() ) return;
+        enqueue(GalleryAction::PreparePublish,
+                [draft = m_draft] { return inspectPublishDraft(draft); });
+    }
+
+    /// @brief 两种入口共用选谱流程，旧谱面的补选音轨不会带进新谱面。
+    /// @param project 只有选中项目里的谱面时才使用对应资源索引。
+    /// @param path 已经由两种入口确定的本机谱面路径。
+    /// @note
+    /// 文件线程只读快照，不绑定活动会话。项目后来关闭时，待选资源仍可正常预检。
+    void setPublishChart(Fs::path path, std::shared_ptr<const Project> project)
+    {
+        // 换谱后重新检查引用，不沿用可能属于上一张谱面的手工附件。
+        if ( path != m_draft.m_chart ) m_draft.m_resources.clear();
+        m_draft.m_chart   = std::move(path);
+        m_draft.m_project = std::move(project);
+        m_draft.m_mainAudio.clear();
+        refreshPublishResources();
+    }
+
     /// @brief 启动平台文件选择器，只有用户确认才更改表单。
     /// @param kind 本次请求填充谱面、封面或配套文件。
     /// @details 过滤扩展名仅限引导选择，需要时对实际返回路径再次检查。
@@ -1487,9 +1696,14 @@ public:
             "Beatmaps", "mmm,mc,imd,osu,bms,bme,bml,pms"
         };
         static constexpr nfdu8filteritem_t COVERS{ "Images", "png,jpg,jpeg" };
-        const auto* filter = kind == Attachment::Chart   ? &CHARTS
-                             : kind == Attachment::Cover ? &COVERS
-                                                         : nullptr;
+        // 主音轨过滤与项目资源登记一致。过滤仅简化选择，实际文件仍需通过预检。
+        static constexpr nfdu8filteritem_t AUDIO{
+            "Audio", "mp3,ogg,wav,flac,opus,aac,m4a"
+        };
+        const auto* filter = kind == Attachment::Chart       ? &CHARTS
+                             : kind == Attachment::Cover     ? &COVERS
+                             : kind == Attachment::MainAudio ? &AUDIO
+                                                             : nullptr;
         // 相邻附件的默认目录沿用已选择谱面的父目录，不会扫描兄弟文件。
         const auto from = Config::pathToUtf8(m_draft.m_chart.parent_path());
         m_dialogPending = true;
@@ -1507,14 +1721,19 @@ public:
                 if ( result == NFD_ERROR ) m_error = "file_dialog";
                 if ( result != NFD_OKAY || selected.empty() ) return;
                 auto path = Config::utf8ToPath(selected);
+                m_error.clear();
                 // 主谱面与封面替换自有的单项槽。配套资产重复选择没有副作用。
                 if ( kind == Attachment::Chart ) {
                     if ( !chartExtension(extension(path)) ) {
                         m_error = "unsupported_chart";
                         return;
                     }
-                    std::erase(m_draft.m_resources, path);
-                    m_draft.m_chart = std::move(path);
+                    // 文件入口用谱面目录作基准，避免借用当前项目中同名但无关的附件。
+                    setPublishChart(std::move(path), {});
+                } else if ( kind == Attachment::MainAudio ) {
+                    // 补选保存本机来源，不直接把文件名写入谱面。预检决定是否能补齐引用。
+                    m_draft.m_mainAudio = std::move(path);
+                    refreshPublishResources();
                 } else if ( kind == Attachment::Cover ) {
                     std::erase(m_draft.m_resources, path);
                     m_draft.m_cover = std::move(path);
@@ -1524,8 +1743,8 @@ public:
                             std::ranges::find(m_draft.m_resources, path) ==
                                 m_draft.m_resources.end() ) {
                     m_draft.m_resources.push_back(std::move(path));
+                    refreshPublishResources();
                 }
-                m_error.clear();
             });
     }
 
@@ -1650,21 +1869,38 @@ public:
     {
         // 文件选择和网络任务共用禁用状态，避免同一份草稿并行进入两个任务。
         // 仍然保留关闭按钮及正文滚动，不把慢传输变成无法退出的应用状态。
-        const bool busy = m_job.valid() || m_dialogPending;
+        // 禁用区不包含进度详情。传输时间较长时，数值始终保持正常对比度。
+        const bool busy =
+            m_job.valid() || m_dialogPending || m_waitingExhibition;
         const bool feed = m_page == GalleryPage::Feed;
         if ( !feed ) {
             // 详情和发帖页在同一个停靠标签内返回目录。
             ImGui::BeginDisabled(busy);
-            if ( FeedbackButton(label(zh, "返回展览馆", "Back to gallery")) ) {
+            if ( galleryBackButton(
+                     "GalleryBack",
+                     label(zh, "返回展览馆", "Back to gallery")) ) {
                 m_page = GalleryPage::Feed;
                 m_top  = true;
                 requestFeed(0);
             }
             ImGui::EndDisabled();
-            if ( busy ) ImGui::SameLine();
+            // 传输进度占独立行，不与返回控件争夺可用宽度。
+            if ( busy && !m_transferProgress && !m_waitingExhibition )
+                ImGui::SameLine();
         }
         // 加载状态置于滚动区之外，上传和保存开始后始终提供明显反馈。
-        if ( busy ) {
+        if ( m_transferProgress ) {
+            // read 只尝试取得进度槽，当前帧无需等待分片报告者。
+            m_transferProgress->read(m_transferView);
+            drawGalleryTransferProgress(m_transferView, zh);
+        } else if ( m_waitingExhibition ) {
+            drawGalleryOpenProgress(m_manager->getProjectOpenProgress(), zh);
+        } else if ( m_job.valid() && m_action == GalleryAction::Detail &&
+                    m_wantsOpen ) {
+            ImGui::TextDisabled(
+                "%s",
+                label(zh, "正在读取展览详情…", "Loading exhibition details…"));
+        } else if ( busy ) {
             ImGui::TextDisabled("%s", label(zh, "正在处理…", "Working…"));
         } else if ( feed && !m_feedLoaded && m_feedRefresh.valid() &&
                     m_feedError.empty() ) {
@@ -1828,7 +2064,13 @@ public:
             m_draft.m_body.size(),
             { -1, ImGui::GetTextLineHeightWithSpacing() * 5.0F });
         ImGui::Separator();
-        if ( FeedbackButton(label(zh, "选择谱面", "Choose chart")) )
+        // 两个入口并列。用户可以在保持原项目打开的情况下选择独立文件，
+        // 也可以从项目目录里选择尚未打开的谱面。
+        // 文件与项目入口保留同一草稿标题和介绍，只有资源计划随选中的谱面变化。
+        // 展示文件名供用户核对选中项，避免把绝对路径绘制到共享演示画面。
+        drawProjectChartPicker(zh);
+        ImGui::SameLine();
+        if ( FeedbackButton(label(zh, "从文件选择谱面", "Choose chart file")) )
             chooseAttachment(Attachment::Chart);
         if ( !m_draft.m_chart.empty() ) {
             ImGui::SameLine();
@@ -1843,13 +2085,66 @@ public:
                 m_draft.m_cover.clear();
             ImGui::SameLine();
             wrapped(Config::pathToUtf8(m_draft.m_cover.filename()));
+        } else if ( m_publishResources &&
+                    !m_publishResources->m_cover.empty() ) {
+            // 用户能在确认前看见自动采用的图像，也可以用选择对话框覆盖它。
+            ImGui::SameLine();
+            wrapped(fmt::format(
+                "{}  {}",
+                label(zh, "自动使用", "Using"),
+                Config::pathToUtf8(m_publishResources->m_cover.filename())));
         }
 
-        // 表单不再接受超过帖子协议上限的路径。删除已有项后可重新选择。
-        ImGui::BeginDisabled(m_draft.m_resources.size() >= MAX_COMPANION_FILES);
+        // 单独补齐主音轨和普通附件均走原生文件选择，预检可在这里再次计算。
+        // 已找到和缺失的资源一起展示，列表与发布资格使用同一轮结果。
+        // 后台正在计算新稿件时结果会清空，不允许沿用旧音轨。
+        if ( m_publishResources && !m_draft.m_chart.empty() ) {
+            // 已正确解析的项目主音轨不开放随意替换入口。补选结果保留文件名，
+            // 用户可以在第一次选择错误文件时直接重新选择。
+            if ( !m_publishResources->m_hasMain ||
+                 !m_publishResources->m_missingMain.empty() ||
+                 !m_draft.m_mainAudio.empty() ) {
+                if ( FeedbackButton(
+                         label(zh, "选择主音轨", "Choose main audio")) )
+                    chooseAttachment(Attachment::MainAudio);
+                if ( !m_draft.m_mainAudio.empty() ) {
+                    ImGui::SameLine();
+                    wrapped(Config::pathToUtf8(m_draft.m_mainAudio.filename()));
+                }
+            }
+            // 已登记但已丢失的音轨也显示具体引用，用户可按名称从别处补齐。
+            // 单独选择的无关附件不能消除这项提示。
+            for ( const auto& missing : m_publishResources->m_missingMain )
+                wrapped(
+                    fmt::format("{} {}",
+                                label(zh, "缺少主音轨", "Missing main audio"),
+                                missing));
+            if ( !m_publishResources->m_hasMain &&
+                 m_publishResources->m_missingMain.empty() )
+                wrapped(label(zh,
+                              "此谱面未找到可用的主音轨引用。",
+                              "No usable main audio reference was found."));
+            // 自动命中的附件展示清单路径，方便辨认带相同文件名的子目录。
+            // 显示的是接收端会创建的相对位置。子目录提供同名资源之间的区别。
+            for ( const auto& asset : m_publishResources->m_assets )
+                wrapped(fmt::format(
+                    "{}  {}",
+                    asset.m_main ? label(zh, "主音轨", "Main audio")
+                                 : label(zh, "配套资产", "Companion asset"),
+                    Config::pathToUtf8Generic(asset.m_name)));
+            if ( m_publishResources->m_conflictingPaths )
+                wrapped(errorMessage("asset_conflict", zh));
+            if ( m_publishResources->m_assets.size() > MAX_COMPANION_FILES )
+                wrapped(errorMessage("too_many_assets", zh));
+        }
+        // 手工添加项可从表单移除；项目引用在下一次预检仍会自动纳入。
+        ImGui::BeginDisabled(m_draft.m_chart.empty() ||
+                             m_draft.m_resources.size() >= MAX_COMPANION_FILES);
         if ( FeedbackButton(label(zh, "添加配套资产", "Add companion asset")) )
             chooseAttachment(Attachment::Resource);
         ImGui::EndDisabled();
+        // 本机不同目录可以具有同名文件。按钮使用草稿索引，发生同名冲突时
+        // 仍能独立移除其中任何一项，交给预检重新计算。
         for ( std::size_t i = 0; i < m_draft.m_resources.size(); ++i ) {
             ImGui::PushID(static_cast<int>(i));
             const bool remove = FeedbackButton(label(zh, "移除", "Remove"));
@@ -1860,6 +2155,7 @@ public:
                 // 不在本次迭代保留路径引用，删除后下一帧重新用索引布局。
                 m_draft.m_resources.erase(m_draft.m_resources.begin() +
                                           static_cast<std::ptrdiff_t>(i));
+                refreshPublishResources();
                 break;
             }
         }
@@ -1873,17 +2169,72 @@ public:
                       "Creator。请确认标题和附件本身不包含署名。",
                       "The publisher and chart Creator are hidden. Check "
                       "titles and attachments for identifying information."));
-        ImGui::BeginDisabled(!m_signedIn || !m_draft.m_title.front() ||
-                             m_draft.m_chart.empty());
+        // 服务端还会检查清单有音频。具体的主音轨关联由本地预检负责，
+        // 有音效的谱面是否可发送，仍取决于所有识别出的必需主音轨。
+        const bool ready =
+            m_publishResources && m_publishResources->m_hasMain &&
+            m_publishResources->m_missingMain.empty() &&
+            m_publishResources->m_assets.size() <= MAX_COMPANION_FILES &&
+            !m_publishResources->m_conflictingPaths;
+        // 预检和提交分成两次文件任务，文件在两者之间被删除仍会阻止生产草稿。
+        // 这个禁用状态只用于即时反馈，不能代替后台提交门槛。
+        ImGui::BeginDisabled(!m_signedIn || !m_draft.m_title.front() || !ready);
         if ( FeedbackButton(label(zh, "发布到展览馆", "Publish to gallery")) ) {
             if ( auto snapshot = session(true) ) {
-                enqueue(GalleryAction::Publish,
-                        [snapshot = std::move(*snapshot), draft = m_draft] {
-                            return publishDraft(snapshot, draft);
-                        });
+                enqueueTransfer(
+                    GalleryAction::Publish,
+                    GalleryTransferStage::PreparingUpload,
+                    [snapshot = std::move(*snapshot),
+                     draft    = m_draft](GalleryTransferProgress& progress) {
+                        return publishDraft(snapshot, draft, progress);
+                    });
             }
         }
         ImGui::EndDisabled();
+    }
+
+    /// @brief 列出当前项目所有已登记的谱面，包括未打开的谱面。
+    /// @warning 仅在用户点击或弹出选择器时遍历快照，不在每帧扫描目录。
+    /// @param zh 决定按钮及空状态的显示语言。
+    /// @details 弹窗只借用工程目录中已登记的数据，不逐一加载谱面元数据。
+    /// 资源检查只在确认一行后排队，展开或滚动不会打开谱面。
+    void drawProjectChartPicker(bool zh)
+    {
+        if ( FeedbackButton(
+                 label(zh, "从当前项目选择", "Choose from current project")) ) {
+            const auto project =
+                Logic::ProjectController::instance().uiSnapshot();
+            // 只读展览缓存不参与当前项目发布入口，当前工程的原始文件可正常选择。
+            m_pickerProject = project && !project->m_isTemporaryProject
+                                  ? project->m_details
+                                  : nullptr;
+            ImGui::OpenPopup("GalleryProjectCharts");
+        }
+        // 项目可以尚无受支持谱面。保留空状态提示，用户仍能用旁边的独立选择。
+        if ( !ImGui::BeginPopup("GalleryProjectCharts") ) return;
+        if ( !m_pickerProject || m_pickerProject->m_beatmaps.empty() )
+            ImGui::TextDisabled(
+                "%s",
+                label(zh,
+                      "当前没有可选的项目谱面。",
+                      "No charts are available in the current project."));
+        else {
+            // 使用相对路径区分不同目录下同名谱面，展开选择器不会改变画布焦点。
+            // 路径取自相同一代工程。筛除查看端不支持的格式，
+            // 不改变现有项目目录，也不新建或切换编辑会话。
+            for ( const auto& entry : m_pickerProject->m_beatmaps ) {
+                const auto path = Config::utf8ToPath(entry.m_filePath);
+                if ( !chartExtension(extension(path)) ) continue;
+                if ( FeedbackSelectableButton(entry.m_filePath.c_str(),
+                                              false) ) {
+                    setPublishChart(m_pickerProject->m_projectRoot / path,
+                                    m_pickerProject);
+                    ImGui::CloseCurrentPopup();
+                    break;
+                }
+            }
+        }
+        ImGui::EndPopup();
     }
 
     /// @brief 展览正文以帖子介绍、配套资源、批注和讨论组织。
@@ -2019,6 +2370,35 @@ public:
         m_editEntry   = 0;
         m_message.fill(0);
         requestEntries();
+    }
+
+    /// @brief 发布页、详情页和回复层共享的返回箭头。
+    /// @param id 稳定控件作用域，用于区分不同的返回目标。
+    /// @param tooltip 当前返回目的地的文案。
+    /// @return 本帧由鼠标或键盘触发时为真。
+    /// @warning 每帧只调整按钮局部样式并绘制边界。
+    static bool galleryBackButton(const char* id, const char* tooltip)
+    {
+        // 与面板融合，只在鼠标指向时补画边框；键盘继续使用 ImGui 的导航反馈。
+        constexpr ImVec4 transparent{};
+        ImGui::PushStyleColor(ImGuiCol_Button, transparent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, transparent);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
+        ImGui::PushID(id);
+        const bool back = FeedbackSmallButton(ICON_MMM_ARROW_LEFT);
+        ImGui::PopID();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+        // 边线与按钮使用同一裁剪区，不额外创建会参与布局或抢走焦点的控件。
+        if ( ImGui::IsItemHovered() ) {
+            ImGui::GetWindowDrawList()->AddRect(
+                ImGui::GetItemRectMin(),
+                ImGui::GetItemRectMax(),
+                ImGui::GetColorU32(ImGuiCol_Border),
+                ImGui::GetStyle().FrameRounding);
+            ImGui::SetItemTooltip("%s", tooltip);
+        }
+        return back;
     }
 
     /// @brief 从目前看到的楼层初始化草稿和修订基线。
@@ -2256,6 +2636,10 @@ public:
     /// @brief 线程池结果，不持有视图地址。
     // 任务值不携带接收者地址。窗口失效后释放 future 即可放弃其响应。
     std::future<JobResult> m_job;
+    /// @brief 仅由正在运行的发布或下载任务共享，不随讨论刷新任务创建。
+    std::shared_ptr<GalleryTransferProgress> m_transferProgress;
+    /// @brief 只在界面消费时更新；后台写入占用时可继续绘制本帧现有内容。
+    GalleryTransferView m_transferView;
     /// @brief 独立的列表自动查询结果，避免后台查询占用交互任务。
     std::future<Json> m_feedRefresh;
     std::future<CoverPixels>
@@ -2277,6 +2661,11 @@ public:
     Post m_post;
     /// @brief 编辑中的未发布谱面。
     GalleryDraft m_draft;
+    /// @brief 当前表单的只读预检结果，发送前会重新核对。
+    std::optional<GalleryPublishResources> m_publishResources;
+    /// @brief 展开项目选谱时持有的目录快照，关闭项目也不会悬空。
+    /// @details 选中谱面后由草稿保留其项目引用，选择器关闭不会使预检来源失效。
+    std::shared_ptr<const Project> m_pickerProject;
     /// @brief 单条评论或批注的输入缓冲。
     std::array<char, 8193> m_message{};
     /// @brief 本次操作的稳定失败代码。
@@ -2431,6 +2820,7 @@ void GalleryView::update(UIManager* sourceManager)
     }
     // 挂起时不再次触发同一项目保存确认。控制器撤回挂起后仍允许用户重试。
     if ( m_impl->m_waitingExhibition &&
+         !sourceManager->getProjectOpenProgress().active &&
          !Logic::ProjectController::instance().hasPendingProjectSwitch() &&
          !Logic::ProjectController::instance().hasPendingProjectAction() )
         // 取消或打开失败后释放等待提示，允许从原来的详情仍然重试。

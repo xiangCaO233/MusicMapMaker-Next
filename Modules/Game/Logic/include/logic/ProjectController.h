@@ -143,10 +143,12 @@ public:
 
     /// @brief 请求通过正常的旧项目保存确认流程进入只读展览。
     /// @param stagedBeatmapPath 独占暂存目录中的入口谱面绝对路径。
+    /// @param stagedRoot 文件准备任务创建的独占项目目录绝对路径。
     /// @param postId 经过验证的展览帖子编号。
-    /// @return 成功调度时接管所在目录；拒绝时由调用方回收。
+    /// @return 成功调度时接管项目暂存根；拒绝时由调用方回收。
     bool requestOpenGalleryProject(
-        const std::filesystem::path& stagedBeatmapPath, std::int64_t postId);
+        const std::filesystem::path& stagedBeatmapPath,
+        const std::filesystem::path& stagedRoot, std::int64_t postId);
 
     /// @brief 请求创建并打开项目，必要时等待 UI 完成旧画布关闭。
     /// @param projectPath 要创建的项目根目录。

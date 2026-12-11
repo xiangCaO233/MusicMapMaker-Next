@@ -66,8 +66,10 @@ struct ProjectCreationOptions {
 /// @details 一旦成功入队，仅由项目切换事务持有；取消或关闭时回收本次暂存目录。
 /// @warning 析构删除本次私有目录，仅发生在低频项目切换或退出路径。
 struct StagedGalleryProject {
-    /// @brief 本次只读项目的入口谱面，父目录为独占暂存位置。
+    /// @brief 本次只读项目的入口谱面，可以位于暂存根的子目录。
     std::filesystem::path m_chartPath;
+    /// @brief 本次清单还原的独占项目根，同时作为资源解析和清理边界。
+    std::filesystem::path m_root;
     /// @brief 远端帖子标识，页面仅在相同编号的项目完成后展示讨论入口。
     std::int64_t m_postId{};
 

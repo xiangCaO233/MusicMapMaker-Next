@@ -3,6 +3,7 @@
 #include "ProjectControllerState.h"
 #include "common/LogicCommands.h"
 #include "config/AppConfig.h"
+#include "config/AppPaths.h"
 #include "config/CreatorIdentity.h"
 #include "config/EditorSettings.h"
 #include "config/Utf8Path.h"
@@ -1474,11 +1475,11 @@ void ProjectController::requestOpenTemporaryProjectPackage(
 /// @details 普通持久资产缓存不在这里；目录只能来源于准备阶段创建的专用根。
 StagedGalleryProject::~StagedGalleryProject()
 {
-    if ( m_chartPath.empty() ) return;
-    // 准备方只把本次会话的临时目录交给打开请求。
-    // 资产缓存由网络模块单独持有和裁剪，取消展览不触及缓存内容。
+    if ( m_root.empty() ) return;
+    // 按整份清单的暂存根清理，谱面之外的兄弟子目录也属于此会话。
+    // 资产缓存由网络模块单独持有和裁剪，关闭展览不触及缓存内容。
     std::error_code error;
-    std::filesystem::remove_all(m_chartPath.parent_path(), error);
+    std::filesystem::remove_all(m_root, error);
     if ( error ) {
         XWARN("Failed to remove staged gallery project: {}", error.message());
     }
@@ -1486,14 +1487,26 @@ StagedGalleryProject::~StagedGalleryProject()
 
 /// @brief 将已准备的展览谱面交给项目的保存确认和切换事务。
 /// @param stagedBeatmapPath 文件准备任务创建的私有目录内的入口谱面。
+/// @param stagedRoot 展览清单下载后还原到的独占项目根。
 /// @param postId 与该资源清单对应的展览编号。
 /// @return 接管前拒绝返回 false；接管后无论取消或关闭都由本控制器清理。
 bool ProjectController::requestOpenGalleryProject(
-    const std::filesystem::path& stagedBeatmapPath, std::int64_t postId)
+    const std::filesystem::path& stagedBeatmapPath,
+    const std::filesystem::path& stagedRoot, std::int64_t postId)
 {
-    // 只接纳已分配的展览身份和绝对文件路径，根目录不能成为清理对象。
     if ( postId <= 0 || !stagedBeatmapPath.is_absolute() ||
-         stagedBeatmapPath.parent_path() == stagedBeatmapPath.root_path() )
+         !stagedRoot.is_absolute() )
+        return false;
+    // 只接管预览目录的直接子级。判断用规范路径，以免清理范围受 .. 影响。
+    const auto previewRoot =
+        (Config::AppPaths::configRootPath() / "gallery-preview")
+            .lexically_normal();
+    const auto root  = stagedRoot.lexically_normal();
+    const auto chart = stagedBeatmapPath.lexically_normal();
+    if ( root.parent_path() != previewRoot ) return false;
+    const auto relative = chart.lexically_relative(root);
+    // 同时拒绝暂存根本身和根外的入口；允许资源清单包含多层子目录。
+    if ( relative.empty() || relative == "." || *relative.begin() == ".." )
         return false;
     if ( isLocalProjectOpeningBlockedByCollaboration() ) {
         // 调用方还保留目录所有权，可立即回收失败请求留下的准备文件。
@@ -1503,9 +1516,10 @@ bool ProjectController::requestOpenGalleryProject(
     // 从接管开始，经请求、确认、已开启三个阶段持有同一份所有权。
     // 在保存提示内取消时，只回收候选目录，原有工作区和文件仍归原项目管理。
     auto gallery         = std::make_unique<StagedGalleryProject>();
-    gallery->m_chartPath = stagedBeatmapPath;
+    gallery->m_chartPath = chart;
+    gallery->m_root      = root;
     gallery->m_postId    = postId;
-    enqueueOpenProjectPath(stagedBeatmapPath,
+    enqueueOpenProjectPath(chart,
                            Event::ProjectOpenOrigin::Unknown,
                            ProjectOpenMode::Normal,
                            std::move(gallery));
@@ -1985,12 +1999,14 @@ ProjectController::OpenProjectResult ProjectController::openProject(
             std::filesystem::is_regular_file(requestedProjectPath,
                                              requestedPathError) &&
             !requestedPathError;
-        // 拖入谱面时项目根取其父目录，同时保留文件作为打开项目后的目标谱面。
         if ( requestedPathIsFile ) {
-            // 此处仅识别普通文件，不验证它能否加载成谱面；目标会话由后续流程打开。
+            // 普通文件以父目录为项目根。展览按清单的共同根扫描，
+            // 保证入口在子目录时也能解析放在其它目录的配套资产。
             targetBeatmapPath = requestedProjectPath;
-            actualProjectPath =
-                makeAbsoluteNormalizedPath(requestedProjectPath.parent_path());
+            actualProjectPath = galleryOpen
+                                    ? gallery->m_root
+                                    : makeAbsoluteNormalizedPath(
+                                          requestedProjectPath.parent_path());
         }
     }
 

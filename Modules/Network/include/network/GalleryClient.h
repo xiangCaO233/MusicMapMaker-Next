@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +24,27 @@ struct GallerySession {
     std::string m_token;
 };
 
+/// @brief 资产传输期间可观察的本地阶段，不改变线上协议。
+enum class GalleryAssetTransferStage : std::uint8_t {
+    /// @brief 摘要已取得，正在校验并复制已有缓存。
+    CheckingCache,
+    /// @brief 正在传输已经确认可读或可写的文件片。
+    Transferring,
+    /// @brief 正在核对摘要、提交目标文件或等待服务端完成写入。
+    Finalizing,
+    /// @brief 完整内容已由缓存交付，未发送任何分片请求。
+    Cached
+};
+
+/// @brief 一次资源传输的确认边界，仅在运行任务的线程上通知。
+/// @param completed 已确认的上传偏移或已成功写入暂存文件的下载偏移。
+/// @param total 服务器和本地传输一致使用的文件大小。
+/// @param stage 当前阶段，用于区分缓存、传输和最终确认。
+/// @warning 进度可以每个文件分片更新，不可从回调同步等待 UI。
+using GalleryAssetProgress =
+    std::function<void(std::uint64_t completed, std::uint64_t total,
+                       GalleryAssetTransferStage stage)>;
+
 /// @brief 请求展览列表、详情或写入一条帖子、批注或回复。
 /// @warning 由后台任务调用，生产路径使用同一主机的 /mmm-gallery。
 [[nodiscard]] nlohmann::json requestGallery(const GallerySession& session,
@@ -30,15 +52,18 @@ struct GallerySession {
 
 /// @brief 分块上传本地文件，以完整服务端确认返回 {asset:{id,name,kind,size}}。
 /// @param kind chart、audio、cover 或 resource，对应服务端配置的存储后端。
+/// @param progress 可选进度通知，只有确认每块写入边界后才累加。
 /// @warning 文件和连接由后台任务独占，失败时由服务器回收未发布数据。
 [[nodiscard]] nlohmann::json uploadGalleryAsset(
     const GallerySession& session, const std::filesystem::path& path,
-    std::string_view kind);
+    std::string_view kind, const GalleryAssetProgress& progress = {});
 
 /// @brief 将已发布的资源下载至用户选择的目的地。
+/// @param progress 可选进度通知，缓存命中与网络读取可区分。
 /// @return 成功返回 {downloaded:true}；失败不替换已有文件。
 /// @warning 后台 I/O；只消耗固定大小的分块和同卷暂存文件。
 [[nodiscard]] nlohmann::json downloadGalleryAsset(
     const GallerySession& session, std::string_view assetId,
-    const std::filesystem::path& destination);
+    const std::filesystem::path& destination,
+    const GalleryAssetProgress&  progress = {});
 }  // namespace MMM::Network
