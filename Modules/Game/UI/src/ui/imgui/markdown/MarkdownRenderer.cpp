@@ -1,5 +1,7 @@
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 
+#include "graphic/imguivk/EmojiText.h"
+
 #include "ui/imgui/markdown/MarkdownParser.h"
 #include "ui/utils/DesktopPathUtils.h"
 
@@ -420,8 +422,12 @@ private:
                 visitor(text.substr(offset, end - offset));
                 offset = end;
             } else if ( byte >= 0x80U ) {
-                // 非 ASCII 按单个 UTF-8 码点提供，支持无空格语言逐字换行。
-                const auto end = nextCodepointEnd(text, offset);
+                // 表情序列包含连接符和肤色等修饰，必须作为单个排版单元换行。
+                // 普通 CJK 仍按码点放置，保持原来的无空格逐字换行策略。
+                const auto emoji =
+                    Graphic::emojiGlyphLength(text.substr(offset));
+                const auto end = emoji != 0U ? offset + emoji
+                                             : nextCodepointEnd(text, offset);
                 visitor(text.substr(offset, end - offset));
                 offset = end;
             } else {
@@ -456,8 +462,14 @@ private:
     {
         // 空片段和已截断状态不改变布局。
         if ( piece.empty() || m_truncated ) return;
-        const bool  whitespace     = isLayoutSpace(piece.front());
-        const float pieceWidth     = textWidth(piece, fontSize);
+        const bool whitespace = isLayoutSpace(piece.front());
+        // 系统表情未准备好时也保留一个方形字形槽，后台返回不重排行高。
+        // 表情修饰符和连接符随主码点一起绘制，不进入普通逐字折行规则。
+        // 普通英文单词仍可在超过整行空间时细分，不改变现有布局语义。
+        const bool emoji =
+            !whitespace && Graphic::emojiGlyphLength(piece) == piece.size();
+        // 字体不存在彩色字形时也预留相同空间，后台就绪不会改变整行布局。
+        const float pieceWidth = emoji ? fontSize : textWidth(piece, fontSize);
         const float availableWidth = std::max(1.0F, m_width - inset);
 
         // 非空白片段放不下且当前行已有内容时先整体换行。
@@ -469,7 +481,8 @@ private:
         // 丢弃每行开头的空白，避免换行后产生视觉缩进。
         if ( whitespace && x <= inset + 0.01F ) return;
 
-        if ( !whitespace && pieceWidth > availableWidth && piece.size() > 1U ) {
+        if ( !whitespace && !emoji && pieceWidth > availableWidth &&
+             piece.size() > 1U ) {
             // 超宽单词无法整体放入任何行时按 UTF-8 码点递归拆分。
             std::size_t offset = 0U;
             while ( offset < piece.size() && !m_truncated ) {
@@ -503,13 +516,19 @@ private:
         if ( m_drawList && !whitespace ) {
             // 空白只推进 x，不生成独立文字 draw command。
             const ImVec2 position{ m_origin.x + x, m_origin.y + lineY };
-            m_drawList->AddText(m_font,
-                                fontSize,
-                                position,
-                                color,
-                                piece.data(),
-                                piece.data() + piece.size());
-            if ( strong ) {
+            if ( emoji ) {
+                // 复用系统表情图集，Markdown 粗体无需叠加一份相同彩色图案。
+                Graphic::drawEmojiGlyph(
+                    *m_drawList, position, fontSize, piece, color);
+            } else {
+                m_drawList->AddText(m_font,
+                                    fontSize,
+                                    position,
+                                    color,
+                                    piece.data(),
+                                    piece.data() + piece.size());
+            }
+            if ( strong && !emoji ) {
                 // 横向偏移 0.45 像素的第二次绘制模拟更粗字重。
                 m_drawList->AddText(m_font,
                                     fontSize,

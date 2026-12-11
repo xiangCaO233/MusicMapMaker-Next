@@ -49,10 +49,32 @@ int main(int argc, char** argv)
              image.duration <= 0.0 ||
              image.pixels.front() == image.pixels[(image.frames - 1U) * 4U] )
             return 2;
+        // 用户附件进入更严格的内存路径。保留时间差和两个颜色帧，
+        // 并以已上传的非零纹理代号检查 UI 会切换 UV 而非只绘制首帧。
+        // 复用上面的两帧夹具，专门走协作、展览和批注共用的附件入口。
+        auto attachment = decodeInlineMedia(GIF);
+        if ( attachment.frames < 2U || attachment.duration <= 0.0 ||
+             attachment.pixels.empty() )
+            return 12;
+        // 伪句柄只验证坐标计算；回归不依赖有可用的 Vulkan 设备。
+        const auto start = inlineMediaFrame(attachment, 1, 0.0);
+        const auto end =
+            inlineMediaFrame(attachment, 1, attachment.duration * 0.9);
+        // Vulkan 上传阶段释放像素后仍保留完整的逐帧排版元数据。
+        attachment.pixels.clear();
+        // 完整周期的整数倍应重新选择首帧，像素已不在 CPU 内存中。
+        const auto loop =
+            inlineMediaFrame(attachment, 1, attachment.duration * 2.0);
+        if ( !start.texture || start.uv0.x == end.uv0.x ||
+             start.uv0.x != loop.uv0.x || start.uv1.y != loop.uv1.y )
+            return 13;
     }
     // 无有效图片头的短字节序列必须返回空像素结果。
     constexpr std::array<unsigned char, 4> INVALID{ 0, 1, 2, 3 };
-    if ( !decodeUpdateImage(INVALID).pixels.empty() ) return 3;
+    // 入口间保持失败语义一致，不让附件选择器接管未识别的格式。
+    if ( !decodeUpdateImage(INVALID).pixels.empty() ||
+         !decodeInlineMedia(INVALID).pixels.empty() )
+        return 3;
     // 本地教程 scheme 只接受打包目录内的单文件名；目录穿越在排队前
     // 就必须进入失败状态，不能由网络 URL 解析意外接管。
     MarkdownImageCache cache;

@@ -1,11 +1,14 @@
 #include "font/AsciiFontRasterizer.h"
 #include "common/UnicodeCodepoint.h"
+#include "font/EmojiRasterizer.h"
+#include "font/SystemFontResolver.h"
 
 #include "log/colorful-log.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -81,6 +84,7 @@ struct LoadedFreeTypeFace {
 /// @brief 通过 std::filesystem 原生路径读取字体并创建内存 Face。
 /// @param library 已初始化的 FreeType 库。
 /// @param fontPath 字体文件路径。
+/// @param faceIndex 字体集合索引；普通字体用零。
 /// @return 文件完整可读且 FreeType 可以解析时返回持有对象。
 /// @details 文件大小必须同时能由 `FT_Long`
 /// 和流接口完整表示；任何短读都视为失败，
@@ -88,7 +92,8 @@ struct LoadedFreeTypeFace {
 ///          之前声明， 以便析构时先销毁借用字节的 Face，再回收底层存储。
 /// @warning 会读取完整字体文件并分配等量内存，只能用于低频资源准备路径。
 std::optional<LoadedFreeTypeFace> loadFreeTypeFace(
-    FT_Library library, const std::filesystem::path& fontPath)
+    FT_Library library, const std::filesystem::path& fontPath,
+    int faceIndex = 0)
 {
     // 带 error_code 的查询不会抛出文件系统异常，失败统一映射为空结果。
     std::error_code fileSizeError;
@@ -119,7 +124,7 @@ std::optional<LoadedFreeTypeFace> loadFreeTypeFace(
     if ( FT_New_Memory_Face(library,
                             bytes.data(),
                             static_cast<FT_Long>(bytes.size()),
-                            0,
+                            faceIndex,
                             &rawFace) != 0 ||
          !rawFace ) {
         return std::nullopt;
@@ -389,3 +394,143 @@ std::optional<RasterizedUnicodeFont> AsciiFontRasterizer::rasterizeUnicode(
 }
 
 }  // namespace MMM::Graphic
+
+#ifndef __APPLE__
+namespace MMM::Font
+{
+namespace
+{
+/// @brief 单字图集的最长边。高 DPI 显示时仍有充足的纹理采样余量。
+constexpr int EMOJI_PIXELS = 48;
+
+/// @brief 优先匹配常规轮廓尺寸，位图字体改选最接近的内置像素档。
+/// @param face 已打开的 FreeType 字体，本函数更新其当前像素档和度量。
+/// @return 至少存在一个可用的字形尺寸时为 true。
+/// @details 系统彩色表情常有固定的位图 strike，与普通轮廓字体不同。
+bool selectEmojiSize(FT_Face face)
+{
+    if ( FT_IS_SCALABLE(face) &&
+         FT_Set_Pixel_Sizes(face, 0, EMOJI_PIXELS) == 0 )
+        return true;
+    if ( face->num_fixed_sizes == 0 ) return false;
+
+    // y_ppem 带有六位小数，直接比较后可避免相邻尺寸先取整再误选。
+    // 字体可能只提供远大于正文字号的一个颜色档，先选最近档再独立缩小。
+    const auto distance = [face](int index) {
+        return std::abs(face->available_sizes[index].y_ppem -
+                        EMOJI_PIXELS * 64L);
+    };
+    int best = 0;
+    for ( int index = 1; index < face->num_fixed_sizes; ++index ) {
+        if ( distance(index) < distance(best) ) best = index;
+    }
+    return FT_Select_Size(face, best) == 0;
+}
+
+/// @brief 将 FreeType 位图缩至有界尺寸并转成图形后端接受的直通 RGBA。
+/// @details 彩色字体的 FreeType 像素是预乘 BGRA，单色轮廓使用普通覆盖率。
+/// @param bitmap 当前字形槽持有的像素，仅借用至函数返回。
+/// @return 最长边不超过像素预算的彩色或覆盖率图块。
+/// @note Vulkan 使用普通 Alpha 混合字体，因此在 CPU 侧统一准备非预乘像素。
+EmojiBitmap copyEmojiBitmap(const FT_Bitmap& bitmap)
+{
+    // 请求字号本身不保证位图尺寸，需另验返回范围以约束坐标计算。
+    if ( !bitmap.buffer || bitmap.width == 0 || bitmap.rows == 0 ||
+         bitmap.width > 4096 || bitmap.rows > 4096 ||
+         (bitmap.pixel_mode != FT_PIXEL_MODE_BGRA &&
+          bitmap.pixel_mode != FT_PIXEL_MODE_GRAY &&
+          bitmap.pixel_mode != FT_PIXEL_MODE_MONO) )
+        return {};
+
+    // 部分系统只有较大的固定档。先限住缓存体积，再按长宽比缩小。
+    const auto  width        = static_cast<int>(bitmap.width);
+    const auto  height       = static_cast<int>(bitmap.rows);
+    const auto  extent       = std::max({ width, height, EMOJI_PIXELS });
+    const auto  targetWidth  = std::max(1, width * EMOJI_PIXELS / extent);
+    const auto  targetHeight = std::max(1, height * EMOJI_PIXELS / extent);
+    EmojiBitmap result{ targetWidth, targetHeight, {} };
+    result.m_pixels.resize(
+        static_cast<std::size_t>(targetWidth * targetHeight * 4));
+
+    // 小图使用最近邻缩小，最终由 GPU 按正文的实际字号平滑缩放。
+    for ( int y = 0; y < targetHeight; ++y ) {
+        const int sourceY = y * height / targetHeight;
+        // 位图可能自底向上排列，但输出始终是自顶向下的图集行。
+        const auto* source =
+            bitmap.pitch >= 0
+                ? bitmap.buffer + sourceY * bitmap.pitch
+                : bitmap.buffer - (height - 1 - sourceY) * bitmap.pitch;
+        for ( int x = 0; x < targetWidth; ++x ) {
+            const auto sourceX = x * width / targetWidth;
+            auto*      out = result.m_pixels.data() + 4 * (y * targetWidth + x);
+            if ( bitmap.pixel_mode != FT_PIXEL_MODE_BGRA ) {
+                // 退到单色轮廓仍保留字形，且不把轮廓边缘误认为黑色像素。
+                out[0] = out[1] = out[2] = 255;
+                out[3] = Graphic::bitmapCoverage(bitmap, sourceX, sourceY);
+                continue;
+            }
+            const auto*    in    = source + sourceX * 4;
+            const unsigned alpha = in[3];
+            out[3]               = in[3];
+            // 解除预乘，避免用常规 ImGui 透明混合时重复计算 Alpha。
+            // 透明像素保持初始化后的零色值，无需参与解除预乘。
+            if ( alpha == 0 ) continue;
+            for ( int channel = 0; channel < 3; ++channel ) {
+                out[channel] = static_cast<unsigned char>(std::min(
+                    255U, (in[2 - channel] * 255U + alpha / 2) / alpha));
+            }
+        }
+    }
+    return result;
+}
+}  // namespace
+
+/// @brief 保证内存 Face 总是在其 FreeType 库前销毁。
+/// @details 栅格器独立于画布字体初始化。同一 Face 由串行后台任务复用。
+/// 无法打开系统字体时保留空状态，避免下一帧再次读取同一位置。
+struct EmojiRasterizer::Impl {
+    /// @brief Emoji 带独立的 FreeType Library，不与其他线程共享 Face 或字形槽。
+    Graphic::UniqueFreeTypeLibrary m_library;
+    /// @brief 解析或打开失败时保持为空，本次运行不再重复查找文件。
+    std::optional<Graphic::LoadedFreeTypeFace> m_face;
+};
+
+/// @brief 创建延迟打开系统表情字体的会话。
+EmojiRasterizer::EmojiRasterizer() = default;
+/// @brief 逆序释放 Face、字体文件副本及 FreeType 库。
+/// @brief 先释放字形，再回收文件副本和 FreeType 库。
+EmojiRasterizer::~EmojiRasterizer() = default;
+
+/// @brief 在文件池中加载一次系统字体，并栅格化调用者给定的单个标量。
+/// @param codepoint 排版方已确认为完整 Unicode 标量。
+/// @return 可直接上传的有界图块，缺字或栅格化失败时为空。
+/// @warning 同一会话只允许一个在途任务，FreeType 字形槽会在每次调用时被覆盖。
+EmojiBitmap EmojiRasterizer::rasterize(std::uint32_t codepoint)
+{
+    if ( !m_impl ) {
+        m_impl = std::make_unique<Impl>();
+        // 确认需要绘制时才加载字体，其他窗口无需初始化这一份会话。
+        const auto font    = resolveSystemEmojiFont();
+        FT_Library library = nullptr;
+        if ( !font || FT_Init_FreeType(&library) != 0 ) return {};
+
+        // 系统字体可能在 TTC 集合内，必须选用定位时返回的具体槽位。
+        m_impl->m_library.reset(library);
+        auto face = Graphic::loadFreeTypeFace(
+            library, font->m_filePath, font->m_faceIndex);
+        if ( !face || !selectEmojiSize(face->face.get()) ) return {};
+        m_impl->m_face = std::move(face);
+    }
+    if ( !m_impl->m_face ) return {};
+    auto*      face  = m_impl->m_face->face.get();
+    const auto glyph = FT_Get_Char_Index(face, codepoint);
+    // 由 FreeType 负责生成颜色位图；单色字体覆盖率走同一个字形槽。
+    // index 0 是字体自己的缺字框，缓存它会把真实的应用回退也遮住。
+    if ( glyph == 0 ||
+         FT_Load_Glyph(face, glyph, FT_LOAD_COLOR | FT_LOAD_RENDER) != 0 )
+        return {};
+    // 返回自有像素缓冲，不能借用下一次栅格化会覆盖的字形槽。
+    return copyEmojiBitmap(face->glyph->bitmap);
+}
+}  // namespace MMM::Font
+#endif

@@ -456,6 +456,85 @@ MarkdownImagePixels loadUpdateImage(const std::string& url,
     return decodeUpdateImage(bytes, animatedEdge);
 }
 
+/// @brief 解码用户正文附件，拒绝超预算的图片而不启动视频回退。
+/// @param bytes 已从受限文件选择器、协作传输或展览资产取得的完整记录。
+/// @param staticEdge 静态缩略图最长边。动画尺寸还受单页纹理和播放成本约束。
+/// @return 图集像素和播放参数，失败时不向调用者交付局部帧。
+/// @details 每张图最多展开 64 MiB 源帧。动态图一律在内存内解码，
+/// 按现有 GIF 动画时基抽帧。缓存按实际图集字节计量，不按原始压缩长短估算。
+/// 与教程图片不同，协作和展览内容始终视为不可信，禁止启动逐帧视频路径。
+/// @warning 后台工作路径，不能在 Markdown 测量或绘制时调用。
+MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
+                                      unsigned                       staticEdge)
+{
+    constexpr std::size_t BYTE_LIMIT   = 8U * 1024U * 1024U;
+    constexpr std::size_t FRAME_BUDGET = 64U * 1024U * 1024U;
+    // 取 160 边长时，即使 96 张正方形帧也只需要一页纹理和约 10 MiB。
+    constexpr unsigned ANIMATED_EDGE = 160U;
+    if ( bytes.size() < 8U || bytes.size() > BYTE_LIMIT || staticEdge == 0U ||
+         staticEdge > PREVIEW_GIF_EDGE )
+        return {};
+    // 输入来源不能通过伪造扩展名启用其它图像格式。使用 stb 的格式和维度探测。
+    const auto size = static_cast<int>(bytes.size());
+    const bool gif  = std::memcmp(bytes.data(), "GIF89a", 6U) == 0 ||
+                      std::memcmp(bytes.data(), "GIF87a", 6U) == 0;
+    if ( !gif ) {
+        // 用签名限制解码族，避免用户通过重命名其它二进制文件避开格式提示。
+        constexpr unsigned char PNG[]{ 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+        const bool png = std::memcmp(bytes.data(), PNG, sizeof(PNG)) == 0;
+        const bool jpeg =
+            bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+        if ( !png && !jpeg ) return {};
+        // 静态缩放共用图集路径，已排除 GIF，因此不可能回退到临时文件。
+        return decodeUpdateImage(bytes, staticEdge);
+    }
+    int width = 0, height = 0, channels = 0;
+    // 此处宽高是逻辑画布而非首帧。整个动画的内存以同画布的源帧数量计算。
+    if ( !stbi_info_from_memory(
+             bytes.data(), size, &width, &height, &channels) ||
+         width <= 0 || height <= 0 || width > 4096 || height > 4096 )
+        return {};
+    // 上传字节上限不能代替解压上限。预扫描必须完整通过后才分配源帧。
+    const auto frames =
+        boundedGifFrameCount(bytes, width, height, FRAME_BUDGET);
+    return frames == 0U ? MarkdownImagePixels{}
+                        : decodeBoundedGif(bytes,
+                                           width,
+                                           height,
+                                           frames,
+                                           std::min(staticEdge, ANIMATED_EDGE));
+}
+
+/// @brief 按播放时间返回附件图集中一张可直接绘制的帧。
+/// @param layout 后台解码得到的布局；像素已经上传并可以释放。
+/// @param texture 同一布局对应的已登记图集纹理。
+/// @param elapsedSeconds 该纹理显示后的单调时间，不用于叠加区域的填色。
+/// @return 纹理、单帧尺寸与 UV，可直接供图片或 Markdown 渲染。
+/// @warning 每帧只做一次取模和索引计算，无纹理资源写入。
+MarkdownImage inlineMediaFrame(const MarkdownImagePixels& layout,
+                               ImTextureID texture, double elapsedSeconds)
+{
+    if ( !texture || !layout.frames ) return { .failed = true };
+    // 单帧图片可直接用完整 UV，避免在很窄的图像上从两个方向内缩到同一点。
+    const ImVec2 size{ static_cast<float>(layout.frameWidth),
+                       static_cast<float>(layout.frameHeight) };
+    if ( layout.frames == 1U || layout.duration <= 0.0 )
+        return { texture, size };
+    // 整页未分页。用循环相位求当前帧，半像素内缩避免周围帧串色。
+    const auto frame =
+        std::min(layout.frames - 1U,
+                 static_cast<unsigned>(
+                     std::fmod(std::max(0.0, elapsedSeconds), layout.duration) /
+                     layout.duration * layout.frames));
+    const float x = (frame % layout.columns) * size.x;
+    const float y = (frame / layout.columns) * size.y;
+    return { texture,
+             size,
+             { (x + 0.5F) / layout.width, (y + 0.5F) / layout.height },
+             { (x + size.x - 0.5F) / layout.width,
+               (y + size.y - 0.5F) / layout.height } };
+}
+
 /// @brief 将下载字节解码为静态或动画 RGBA 图集。
 /// @param bytes 受下载上限约束的图片文件内容。
 /// @param animatedEdge 动画帧的最长边，放大预览可高于缩略图上限。

@@ -8,6 +8,7 @@
 #include "event/ui/ClearColorUpdateEvent.h"
 #include "font/SystemFontResolver.h"
 #include "graphic/glfw/window/NativeWindow.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKContext.h"
 #include "graphic/imguivk/VKRenderPass.h"
 #include "graphic/imguivk/VKRenderer.h"
@@ -874,6 +875,7 @@ void VKContext::Appearance::rebuildFonts(vk::Device device)
 
     // 默认字体指针属于 atlas，必须在 Clear 前归零。
     io.FontDefault = nullptr;
+    resetEmojiTextAtlas();
     io.Fonts->Clear();
 
     // setupFonts 重新计算 DPI/用户倍率并注册所有业务字体 key。

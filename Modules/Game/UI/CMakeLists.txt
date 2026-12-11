@@ -507,7 +507,7 @@ mmm_add_test_executable(UI MarkdownRendererTest tests/MarkdownRendererTest.cpp
                         src/ui/imgui/markdown/MarkdownRenderer.cpp)
 target_include_directories(MarkdownRendererTest
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(MarkdownRendererTest PRIVATE 3rd_imgui)
+target_link_libraries(MarkdownRendererTest PRIVATE 3rd_imgui Graphic)
 mmm_register_test_case(NAME MarkdownRendererTest COMMAND MarkdownRendererTest)
 
 # cmake-format: off
