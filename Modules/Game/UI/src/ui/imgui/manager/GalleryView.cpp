@@ -738,7 +738,7 @@ enum class GalleryAction {
     AnnotationVisibility,
     /// @brief 切换该账号所拥有条目的匿名状态。
     Visibility,
-    /// @brief 改变主帖的公开投影，成功后重新打开选用的谱面。
+    /// @brief 改变目录中所选主帖的公开投影，成功后刷新当前目录页。
     PostVisibility,
     /// @brief 准备独占的临时展览项目。
     OpenExhibition,
@@ -1354,9 +1354,23 @@ public:
             m_annotationError = std::exchange(m_error, {});
     }
 
+    /// @brief 从目录切换本人帖子当前使用的公开谱面和发布者署名。
+    /// @param post 用户点击的目录行，编号独立于侧栏当前讨论的帖子。
+    /// @warning 仅在按钮触发时派发异步任务，不打开谱面或切换当前项目。
+    void togglePostVisibility(const Post& post)
+    {
+        // 写入前断开旧目录回包，防止仍在路上的旧署名覆盖本次操作的后续快照。
+        m_feedRefresh = {};
+        send(GalleryAction::PostVisibility,
+             { { "type", "gallery_set_anonymous" },
+               { "id", post.m_id },
+               { "target", "post" },
+               { "anonymous", !post.m_anonymous } },
+             true);
+    }
 
     /// @brief 将评论或批注的署名选择写入服务端。
-    /// @param entry 当前讨论条目编号，零表示当前主帖。
+    /// @param entry 当前讨论中要修改的条目编号。
     /// @param anonymous 用户刚选择的公开显示方式。
     /// @param annotation 是否通过批注弹窗操作批注署名。
     void setAnonymous(std::int64_t entry, bool anonymous,
@@ -1364,15 +1378,8 @@ public:
     {
         Json request = { { "type", "gallery_set_anonymous" },
                          { "id", m_postId },
-                         { "target",
-                           entry == 0   ? "post"
-                           : annotation ? "annotation"
-                                        : "comment" },
+                         { "target", annotation ? "annotation" : "comment" },
                          { "anonymous", anonymous } };
-        if ( entry == 0 ) {
-            send(GalleryAction::PostVisibility, std::move(request), true);
-            return;
-        }
         request["entryId"] = entry;
         if ( annotation ) m_annotationError.clear();
         sendEntryMutation(annotation ? GalleryAction::AnnotationVisibility
@@ -1553,10 +1560,12 @@ public:
             break;
         case GalleryAction::Visibility: requestDetail(); break;
         case GalleryAction::PostVisibility:
-            // 主帖匿名变化会切换公开谱面对象。重新下载清单和谱面，不能原地
-            // 改写当前已加载的谱面文件，或只替换窗口的 Creator 字样。
-            m_wantsOpen = m_activeExhibition != 0;
-            requestDetail();
+            // 发布者名字由更新后的目录投影统一返回。切换回公开也不从缓存推断原署名。
+            // 仍使用当前游标，不需要选择该谱面或为确认操作打开项目。
+            if ( flag(result.m_response, "updated") )
+                requestFeed(m_feedCursor);
+            else
+                m_error = "invalid_response";
             break;
         }
     }
@@ -2367,6 +2376,30 @@ public:
                     // 行号只用于当前表格的遍历；打开以服务器的帖子身份发起请求。
                     if ( FeedbackButton(label(zh, "查看谱面", "Open topic")) )
                         enterPost(post.m_id);
+                    if ( m_signedIn && post.m_own ) {
+                        // 目录按认证结果提供作者权限。匿名行即使无署名也能由发布者管理。
+                        const auto* toggle =
+                            post.m_anonymous
+                                ? label(zh,
+                                        "公开发布者###PostVisibility",
+                                        "Show publisher name###PostVisibility")
+                                : label(zh,
+                                        "匿名发布者###PostVisibility",
+                                        "Hide publisher name###PostVisibility");
+                        // 同行预留当前皮肤的按钮留白。窄窗不足时完整按钮落在查看入口下方。
+                        const auto& style = ImGui::GetStyle();
+                        const float remaining =
+                            ImGui::GetCursorScreenPos().x +
+                            ImGui::GetContentRegionAvail().x -
+                            ImGui::GetItemRectMax().x;
+                        if ( remaining >=
+                             ImGui::CalcTextSize(toggle, nullptr, true).x +
+                                 2.0F * style.FramePadding.x +
+                                 style.ItemSpacing.x )
+                            ImGui::SameLine();
+                        if ( FeedbackButton(toggle) )
+                            togglePostVisibility(post);
+                    }
                 }
                 if ( wide && ImGui::TableSetColumnIndex(2) )
                     ImGui::Text("%lld / %lld",
@@ -2606,15 +2639,6 @@ public:
                                  ? label(zh, "匿名", "Anonymous")
                                  : m_post.m_author.c_str();
         ImGui::TextDisabled("%s  ·  %s", author, m_post.m_activity.c_str());
-        // 发布者身份由列表查询返回。手工签名或文件名都不提供展览管理权限。
-        if ( m_signedIn && m_post.m_own &&
-             FeedbackButton(
-                 m_post.m_anonymous
-                     ? label(zh, "公开发布者", "Show publisher name")
-                     : label(zh, "匿名发布者", "Hide publisher name")) ) {
-            // 匿名状态的写入不修改帖名、已上传资产或其他评论的可见性。
-            setAnonymous(0, !m_post.m_anonymous);
-        }
         ImGui::EndGroup();
         // 正文从服务读取并按纯文本输出，不渲染外部图片链接或执行项目插件。
         if ( !m_post.m_body.empty() ) {
@@ -2700,22 +2724,15 @@ public:
         if ( m_activeExhibition == 0 || m_activeExhibition != m_postId ) return;
         // 侧栏只浏览讨论。画布与批注表触发的单独编辑窗口不会改变评论分页。
         const bool busy = m_job.valid();
-        ImGui::BeginDisabled(busy);
         if ( m_discussionRoot ) {
+            ImGui::BeginDisabled(busy);
             // 标题行与发布表单共用箭头绘制，保持背景和悬浮边线一致。
             if ( galleryBackButton(
                      "BackToDiscussion",
                      label(zh, "返回讨论", "Back to discussion")) )
                 leaveDiscussionThread();
-        } else if ( m_signedIn && m_post.m_own &&
-                    FeedbackButton(
-                        m_post.m_anonymous
-                            ? label(zh, "公开发布者", "Show publisher name")
-                            : label(
-                                  zh, "匿名发布者", "Hide publisher name")) ) {
-            setAnonymous(0, !m_post.m_anonymous);
+            ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
 
