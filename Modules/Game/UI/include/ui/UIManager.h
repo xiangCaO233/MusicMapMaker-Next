@@ -101,6 +101,9 @@ public:
     void openGalleryWindow();
     /// @brief 登录账号在中心停靠区打开消息标签。
     void openGalleryInbox();
+    /// @brief 在工作区中心打开好友标签，可由公开资料带入要添加的创作者。
+    void openCreatorFriends(std::string_view creatorId = {},
+                            std::string_view username  = {});
     /// @brief 提供两种工作区所用的未读角标，不触发网络轮询。
     [[nodiscard]] std::int64_t galleryUnreadCount();
     /// @brief 在最近绘制的消息入口右上角叠加未读数。

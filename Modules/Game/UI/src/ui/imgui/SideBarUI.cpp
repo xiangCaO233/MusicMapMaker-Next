@@ -458,6 +458,8 @@ void SideBarUI::update(UIManager* sourceManager)
                 } else if ( tab == SideBarTab::GalleryInbox ) {
                     // 账号消息独立于当前资源分类。
                     sourceManager->openGalleryInbox();
+                } else if ( tab == SideBarTab::CreatorFriends ) {
+                    sourceManager->openCreatorFriends();
                 } else {
                     // 点击活动页签收起内容，点击其他页签切换并展开。
                     m_activeTab = (m_activeTab == tab) ? SideBarTab::None : tab;
@@ -643,8 +645,8 @@ void SideBarUI::update(UIManager* sourceManager)
                             DrawSidebarButton(
                                 ICON_MMM_GALLERY, SideBarTab::Gallery, rect);
                         });
-        // 消息位于展览与设置之间，访客不预留该行。
-        if ( sourceManager->isCreatorSignedIn() )
+        // 登录账号在展览和设置之间显示消息及好友。访客不预留这两行。
+        if ( sourceManager->isCreatorSignedIn() ) {
             vbox.addElement("InboxButton",
                             Sizing::Grow(),
                             Sizing::Fixed(btnHeight),
@@ -653,6 +655,15 @@ void SideBarUI::update(UIManager* sourceManager)
                                                   SideBarTab::GalleryInbox,
                                                   rect);
                             });
+            vbox.addElement("FriendsButton",
+                            Sizing::Grow(),
+                            Sizing::Fixed(btnHeight),
+                            [&](Clay_BoundingBox rect, bool) {
+                                DrawSidebarButton(ICON_MMM_USERS,
+                                                  SideBarTab::CreatorFriends,
+                                                  rect);
+                            });
+        }
         // 设置依然是最后的固定入口，打开消息不会改变资源页选择。
         vbox.addElement("SettingsButton",
                         Sizing::Grow(),

@@ -46,6 +46,7 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/CreatorFriendsView.h"
 #include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
@@ -613,6 +614,9 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     // 登录后即有未读同步，不依赖用户先打开过消息或展览。
     registerView(GalleryInboxView::VIEW_NAME,
                  std::make_unique<GalleryInboxView>());
+    // 好友窗口隐藏时仍参与登录账号的在线心跳。
+    registerView(CreatorFriendsView::VIEW_NAME,
+                 std::make_unique<CreatorFriendsView>());
 
     // 保存所有订阅 ID，析构时逐项精确注销。
     auto& eventBus = Event::EventBus::instance();
@@ -1032,6 +1036,16 @@ void UIManager::openGalleryInbox()
         if ( !inbox->windowVisible() ) PlayPopupOpenFeedback();
         inbox->open();
     }
+}
+
+/// @brief 好友入口和资料上的添加按钮使用同一个账号好友标签。
+void UIManager::openCreatorFriends(std::string_view creatorId,
+                                   std::string_view username)
+{
+    if ( !isCreatorSignedIn() ) return;
+    if ( auto* view =
+             getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        view->open(creatorId, username);
 }
 
 /// @brief 角标读取 UI 快照，即使没有消息窗口也不阻塞布局。
@@ -2245,7 +2259,8 @@ void UIManager::onUpdateUI()
         // 工具插件在 UIManager 构造时注册，早于主 DockSpace。
         // ImGui 要求先提交 DockSpace 再提交可停靠窗口；因此工具窗口
         // 必须等本轮普通视图（包括主停靠区）全部绘制完成后再提交。
-        if ( name == "ToolPluginView" || name == GalleryInboxView::VIEW_NAME )
+        if ( name == "ToolPluginView" || name == GalleryInboxView::VIEW_NAME ||
+             name == CreatorFriendsView::VIEW_NAME )
             continue;
         auto it = views.m_uiviews.find(name);
         if ( it == views.m_uiviews.end() ) {
@@ -2261,6 +2276,9 @@ void UIManager::onUpdateUI()
     // 消息服务先注册用于未读同步，但要在主 DockSpace 提交后绘制标签。
     if ( auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) )
         inbox->update(this);
+    if ( auto* friendsView =
+             getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        friendsView->update(this);
 
 #ifndef MMM_MOBILE
     // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。

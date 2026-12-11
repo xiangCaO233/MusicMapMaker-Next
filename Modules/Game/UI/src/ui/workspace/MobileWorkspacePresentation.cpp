@@ -995,6 +995,13 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
                 manager.openGalleryInbox();
                 m_model.closeDrawer();
             }
+            if ( MobileActionButton("MobileCreatorFriends",
+                                    ICON_MMM_USERS,
+                                    TR_CACHE("ui.friends.title").data(),
+                                    fullSize) ) {
+                manager.openCreatorFriends();
+                m_model.closeDrawer();
+            }
         }
         // 设置和欢迎页共用一行，保留既有触摸入口位置。
         if ( MobileActionButton("MobileSettings",

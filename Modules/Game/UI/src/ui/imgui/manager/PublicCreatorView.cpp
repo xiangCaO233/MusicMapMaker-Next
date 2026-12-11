@@ -1,6 +1,7 @@
 #include "ui/imgui/manager/PublicCreatorView.h"
 
 #include "EditorAccountAvatar.h"
+#include "config/AppConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "network/EditorActivityClient.h"
 #include "network/GalleryClient.h"
@@ -167,6 +168,14 @@ void PublicCreatorView::update(UIManager* manager)
             if ( FeedbackButton(TR_CACHE("ui.creator.public_retry").data()) )
                 open(*manager, m_impl->m_creatorId, m_impl->m_displayName);
         }
+        // 只有完成公开身份读取后才能把该身份传给申请入口。
+        if ( manager->isCreatorSignedIn() && !m_impl->m_job.valid() &&
+             !m_impl->m_failed &&
+             m_impl->m_displayName !=
+                 Config::AppConfig::instance().getAccountCreatorForUi() &&
+             FeedbackButton(TR_CACHE("ui.friends.add").data()) )
+            manager->openCreatorFriends(m_impl->m_creatorId,
+                                        m_impl->m_displayName);
         ImGui::EndGroup();
     }
     // 未选中的停靠页仍然与 Begin 配对，维持其他业务窗口的 ImGui 栈。
