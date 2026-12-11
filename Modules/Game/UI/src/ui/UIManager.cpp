@@ -46,6 +46,7 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/CollaborationView.h"
 #include "ui/imgui/manager/CreatorFriendsView.h"
 #include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/imgui/manager/GalleryView.h"
@@ -820,6 +821,33 @@ void UIManager::setCollaborationRoom(
     Network::Collaboration::CollaborationRoom* room)
 {
     m_collaborationRoom = room;
+}
+
+/// @brief 缓存侧栏持有的观察指针，热路径无需查找或复制共享所有权。
+void UIManager::setCollaborationView(CollaborationView* view)
+{
+    m_collaborationView = view;
+}
+
+/// @brief 来宾只使用已登录账号原先的服务端点，当前网络设置不会重定向邀请。
+bool UIManager::joinCreatorInvite(std::string roomId, std::string projectName,
+                                  std::string inviteKey)
+{
+    if ( !m_collaborationView || !isCreatorSignedIn() ) return false;
+    const auto session = creatorGallerySession();
+    if ( !session || session->m_token.empty() ) return false;
+    const auto accepted = m_collaborationView->joinInvitedRoom(
+        *this,
+        std::move(roomId),
+        std::move(projectName),
+        std::move(inviteKey),
+        { session->m_host, session->m_port, session->m_tls });
+    if ( accepted ) {
+        if ( auto* layout = getView<FloatingManagerUI>("SideBarManager") )
+            layout->restoreSubViewState("title.collaboration_manager", true);
+        m_impl->m_workspace.m_workspacePresentation->revealResources();
+    }
+    return accepted;
 }
 
 /// @brief 获取当前协作房间。
@@ -2279,6 +2307,9 @@ void UIManager::onUpdateUI()
     if ( auto* friendsView =
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
         friendsView->update(this);
+    // 本地项目关闭期间即使切换侧栏，仍持续推进已经确认过的访客加入。
+    if ( m_collaborationView )
+        m_collaborationView->advancePendingGuestJoin(this);
 
 #ifndef MMM_MOBILE
     // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。

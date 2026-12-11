@@ -45,6 +45,7 @@ class CollaborationRoom;
 
 namespace MMM::UI
 {
+class CollaborationView;
 namespace Walkthrough
 {
 class Service;
@@ -200,6 +201,12 @@ public:
     /// @brief 绑定应用级协作房间观察指针供主画布同步视口状态。
     /// @param room 由 GameLoop 创建并由协作视图共同持有的房间对象。
     void setCollaborationRoom(Network::Collaboration::CollaborationRoom* room);
+    /// @brief 绑定由侧栏管理器独占的协作视图，用于从好友入口加入。
+    void setCollaborationView(CollaborationView* view);
+    /// @brief 用账号签发的私有凭据启动既有访客准备流程。
+    [[nodiscard]] bool joinCreatorInvite(std::string roomId,
+                                         std::string projectName,
+                                         std::string inviteKey);
 
     /// @brief 获取应用级协作房间观察指针。
     /// @return 已绑定房间；协作功能未初始化时返回 nullptr。
@@ -429,6 +436,8 @@ private:
     /// @brief 应用级协作房间观察指针，生命周期由注册视图持有的 shared_ptr
     /// 保证。
     Network::Collaboration::CollaborationRoom* m_collaborationRoom{ nullptr };
+    /// @brief 协作侧栏与 UIManager 在同一工作区生命周期内注册。
+    CollaborationView* m_collaborationView = nullptr;
 
     /// @brief UI 线程持有的访客只读音频资源包，不作为本机项目打开。
     /// @warning 共享所有权仅在接收或释放资源时变化，用于保持缓存文件生命周期。

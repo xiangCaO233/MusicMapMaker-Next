@@ -17,7 +17,8 @@
 namespace MMM::Network::Collaboration
 {
 class CollaborationRoom;
-}
+struct CollaborationServerEndpoint;
+}  // namespace MMM::Network::Collaboration
 
 namespace MMM::Graphic
 {
@@ -39,6 +40,14 @@ public:
 
     /// @brief 在待加入配置类型完整的实现单元中销毁视图状态。
     ~CollaborationView() override;
+    /// @brief 用已接受的私有邀请复用本机关闭确认与标准访客入房流程。
+    bool joinInvitedRoom(
+        UIManager& manager, std::string roomId, std::string roomName,
+        std::string                                                inviteKey,
+        const Network::Collaboration::CollaborationServerEndpoint& endpoint);
+    /// @brief 推进等待本机关闭完成的访客加入流程，侧栏隐藏时也继续检查。
+    /// @warning UI 每帧零等待，只在前置条件满足时提交一次连接。
+    void advancePendingGuestJoin(UIManager* sourceManager);
 
     /// @copydoc ISubView::onUpdate
     /// @warning UI 热路径：子视图可见时每帧执行；只绘制内存状态，禁止加入
@@ -94,12 +103,11 @@ private:
     /// @warning UI 热路径：仅在区域展开时委托常驻控制器遍历日志。
     void drawLogSection(UIManager* sourceManager) const;
     /// @brief 开始访客加入流程，必要时先请求关闭全部本机项目与谱面画布。
-    void beginGuestJoin(std::string creator, std::string roomId,
-                        std::string roomName, UIManager* sourceManager);
-    /// @brief 推进等待本机关闭完成的访客加入流程。
-    /// @warning UI 热路径低频分支：等待期间每帧只读取项目和 Session 快照；
-    /// 完成后才启动一次网络连接。
-    void advancePendingGuestJoin(UIManager* sourceManager);
+    void beginGuestJoin(
+        std::string creator, std::string roomId, std::string roomName,
+        UIManager* sourceManager, std::string inviteKey = {},
+        const Network::Collaboration::CollaborationServerEndpoint* endpoint =
+            nullptr);
     /// @brief 在后台构建指纹就绪后继续用户请求的开房流程。
     /// @warning UI 热路径低频分支：每帧只读取原子状态并移动至多一份小型配置，
     /// 同时复查当前项目与谱面快照；不读取文件或等待后台任务。

@@ -709,7 +709,6 @@ void CollaborationView::onUpdate(LayoutContext&, UIManager* sourceManager)
     // 抽屉正文按实际宽度换行，说明、错误和长身份不能撑出横向滚动区域。
     if ( touch ) ImGui::PushTextWrapPos(0);
     advancePendingHostStart();
-    advancePendingGuestJoin(sourceManager);
     // 即使聊天折叠或房间已退出，也要推进附件的释放和后台结果隔离。
     // 判定时机早于活动分支，防止上一个房间的草稿进入新会话。
     pollChatImages();
@@ -1568,9 +1567,10 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
 ///
 /// 设置项目打开阻塞必须早于首次推进状态机；即使当前无需关闭本机状态，join 失败
 /// 分支也会显式解除。视图析构则覆盖仍处于 PendingGuestJoin 的提前退出情况。
-void CollaborationView::beginGuestJoin(std::string creator, std::string roomId,
-                                       std::string roomName,
-                                       UIManager*  sourceManager)
+void CollaborationView::beginGuestJoin(
+    std::string creator, std::string roomId, std::string roomName,
+    UIManager* sourceManager, std::string inviteKey,
+    const Network::Collaboration::CollaborationServerEndpoint* endpoint)
 {
     if ( !m_room || m_pendingHostStart || m_pendingGuestJoin ||
          m_room->isActive() ) {
@@ -1588,7 +1588,8 @@ void CollaborationView::beginGuestJoin(std::string creator, std::string roomId,
     pending->config.roomId   = std::move(roomId);
     pending->config.roomName = std::move(roomName);
     // endpoint 在点击时冻结，等待期间服务器设置变化不影响本次请求。
-    pending->config.endpoint = m_room->serverEndpoint();
+    pending->config.endpoint  = endpoint ? *endpoint : m_room->serverEndpoint();
+    pending->config.inviteKey = std::move(inviteKey);
     // 协作下载使用配置根下独立缓存，不写入当前本机项目。
     pending->config.resourceCacheRoot =
         Config::AppPaths::configRootPath() / "collaboration-cache";
@@ -1601,6 +1602,25 @@ void CollaborationView::beginGuestJoin(std::string creator, std::string roomId,
         .setLocalProjectOpeningBlockedByCollaboration(true);
     // 点击帧立即推进，若指纹和本机状态已就绪可直接加入。
     advancePendingGuestJoin(sourceManager);
+}
+
+/// @brief 接受好友邀请后以原签发账号的服务端点进入访客准备流程。
+bool CollaborationView::joinInvitedRoom(
+    UIManager& manager, std::string roomId, std::string roomName,
+    std::string                                                inviteKey,
+    const Network::Collaboration::CollaborationServerEndpoint& endpoint)
+{
+    if ( !m_room || m_pendingHostStart || m_pendingGuestJoin ||
+         m_room->isActive() || inviteKey.empty() )
+        return false;
+    beginGuestJoin(
+        Config::AppConfig::instance().getEffectiveDefaultCreatorForUi(),
+        std::move(roomId),
+        std::move(roomName),
+        &manager,
+        std::move(inviteKey),
+        &endpoint);
+    return true;
 }
 
 /// @brief 非阻塞推进访客加入的指纹、项目关闭和连接阶段。

@@ -1,8 +1,15 @@
 #include "ui/imgui/manager/CreatorFriendsView.h"
 
+#include "config/AppConfig.h"
 #include "config/skin/translation/Translation.h"
+#include "graphic/imguivk/VKContext.h"
+#include "logic/EditorEngine.h"
+#include "logic/ProjectController.h"
+#include "mmm/project/Project.h"
 #include "network/EditorActivityClient.h"
 #include "network/GalleryClient.h"
+#include "network/collaboration/CollaborationBuildFingerprint.h"
+#include "network/collaboration/CollaborationRoom.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
@@ -16,7 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <future>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,6 +87,286 @@ bool ready(const std::future<Json>& job)
     return job.valid() &&
            job.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
+/// @brief 只允许使用真正的本机项目发出协作邀请。
+/// @warning 只从 UI 工作区快照读取，只读谱包和联机访客不会成为房主。
+const Project* inviteProject(UIManager& manager)
+{
+    const auto* room    = manager.getCollaborationRoom();
+    const auto* project = Logic::ProjectController::instance().currentProject();
+    return room && !room->isActive() && project &&
+                   !project->m_isTemporaryProject
+               ? project
+               : nullptr;
+}
+
+/// @brief 当前账号的邀请交接。账号退出后任务和会话路径全部清除。
+class RoomInvitations
+{
+public:
+    /// @brief 定时读取邀请并推进本机已经确认的开房或入房。
+    /// @warning 每帧只检查已完成的任务，等待期间不阻塞渲染或项目操作。
+    void poll(UIManager& manager)
+    {
+        if ( ready(m_list) ) {
+            const auto answer = m_list.get();
+            const auto rows   = answer.find("invitations");
+            if ( rows != answer.end() && rows->is_array() ) receive(*rows);
+        }
+        if ( ready(m_action) ) finish();
+        const auto now = ImGui::GetTime();
+        if ( !m_list.valid() && now >= m_refreshAt ) {
+            m_refreshAt = now + 4.0;
+            m_list = request(manager, { { "type", "creator_room_invites" } });
+        }
+        if ( now >= m_inviteUntil ) {
+            // 离线或项目切换造成的旧邀请不可无限拦住下一次用户请求。
+            m_hostId.clear();
+            m_guestId.clear();
+            m_opening = false;
+        }
+        if ( !m_action.valid() && (!m_hostId.empty() || !m_guestId.empty()) )
+            advance(manager);
+    }
+
+    /// @brief 发件时冻结当前项目根和供对方展示的标题，不发送本机路径。
+    void send(UIManager& manager, const Contact& contact)
+    {
+        const auto* project = inviteProject(manager);
+        if ( !project || m_action.valid() || !m_hostId.empty() ) return;
+        if ( !Logic::EditorEngine::instance().getActiveNonLogoSession() ) {
+            m_status = "ui.friends.invite.no_chart";
+            return;
+        }
+        m_project  = project->m_projectRoot;
+        auto title = project->m_metadata.m_title;
+        if ( title.size() > 120 ) {
+            // 确保截断后的 UTF-8 仍能用于 JSON 与协作房间名称。
+            auto end = std::size_t{ 120 };
+            while ( end > 0 &&
+                    (static_cast<unsigned char>(title[end]) & 0xc0) == 0x80 )
+                --end;
+            title.resize(end);
+        }
+        for ( auto& c : title ) {
+            if ( static_cast<unsigned char>(c) < 0x20 || c == 0x7f ) c = ' ';
+        }
+        if ( title.empty() )
+            title = TR_CACHE("ui.friends.invite.project").toString();
+        m_operation = Operation::Send;
+        m_status    = nullptr;
+        m_action    = request(manager,
+                              { { "type", "creator_invite_room" },
+                                { "creatorId", contact.m_id },
+                                { "projectName", std::move(title) } });
+    }
+
+    /// @brief 绘制邀请处理项。只有本机明确接受的邀请才会自动加入。
+    /// @warning 可见帧只绘制经过认证的邀请快照。
+    void draw(UIManager& manager)
+    {
+        if ( m_status ) ImGui::TextWrapped("%s", TR(m_status).data());
+        for ( const auto& invite : m_rows ) {
+            if ( invite.m_outgoing || invite.m_state == 2 ) continue;
+            ImGui::PushID(invite.m_id.c_str());
+            ImGui::TextWrapped(
+                "%s · %s", invite.m_sender.c_str(), invite.m_title.c_str());
+            if ( invite.m_state == 0 ) {
+                const auto* room = manager.getCollaborationRoom();
+                ImGui::BeginDisabled(!room || room->isActive() ||
+                                     m_action.valid() || !m_guestId.empty());
+                if ( FeedbackButton(
+                         TR_CACHE("ui.friends.invite.accept").data()) )
+                    respond(manager, invite.m_id, true);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if ( FeedbackButton(
+                         TR_CACHE("ui.friends.invite.decline").data()) )
+                    respond(manager, invite.m_id, false);
+            } else {
+                ImGui::TextDisabled(
+                    "%s", TR_CACHE("ui.friends.invite.preparing").data());
+            }
+            ImGui::PopID();
+        }
+    }
+
+private:
+    /// @brief 信令房号与一次性加入凭据只在对应阶段收到。
+    struct Invite {
+        std::string m_id;        ///< @brief 用于匹配正在交接的邀请编号。
+        std::string m_sender;    ///< @brief 对方当前的创作者名称。
+        std::string m_title;     ///< @brief 发件时的本机项目标题。
+        std::string m_room;      ///< @brief 房主实际建立的私有房间。
+        std::string m_key;       ///< @brief 只用于这次信令交接的凭据。
+        bool        m_outgoing;  ///< @brief 当前账号是发件方。
+        int         m_state;  ///< @brief 依次为待处理、已接受、房间就绪、拒绝。
+    };
+    /// @brief 邀请操作按明确类型分流回执，禁止并行覆盖正在确认的动作。
+    enum class Operation { Send, Respond, Publish };
+
+    /// @brief 消费已认证邀请列表，并给新到达的项目邀请发送应用内提示。
+    void receive(const Json& rows)
+    {
+        m_rows.clear();
+        std::set<std::string> seen;
+        for ( const auto& row : rows ) {
+            auto       id    = contactText(row, "inviteId");
+            const auto state = row.find("state");
+            if ( id.empty() || state == row.end() ||
+                 !state->is_number_integer() )
+                continue;
+            const bool outgoing =
+                row.contains("outgoing") && row["outgoing"] == true;
+            const int status = state->get<int>();
+            if ( !outgoing && status == 0 ) {
+                seen.insert(id);
+                if ( !m_seen.contains(id) ) {
+                    if ( auto graphic = Graphic::VKContext::get() )
+                        graphic->get().showCenterNotification(
+                            TR_CACHE("ui.friends.invite.received").toString());
+                }
+            }
+            m_rows.push_back({ std::move(id),
+                               contactText(row, "username"),
+                               contactText(row, "projectName"),
+                               contactText(row, "roomId"),
+                               contactText(row, "inviteKey"),
+                               outgoing,
+                               status });
+        }
+        m_seen = std::move(seen);
+    }
+
+    /// @brief 记录本机接受动作，账号其他设备不能被这份回执自动切换到房间。
+    void respond(UIManager& manager, const std::string& id, bool accept)
+    {
+        if ( m_action.valid() ) return;
+        if ( accept ) {
+            m_guestId     = id;
+            m_inviteUntil = ImGui::GetTime() + 180.0;
+        }
+        m_operation = Operation::Respond;
+        m_status    = nullptr;
+        m_action    = request(manager,
+                              { { "type", "creator_respond_room_invite" },
+                                { "inviteId", id },
+                                { "accept", accept } });
+    }
+
+    /// @brief 交接写入后立即刷新，不等待下一次轮询周期。
+    void finish()
+    {
+        const auto answer = m_action.get();
+        m_refreshAt       = 0.0;
+        if ( m_operation == Operation::Send ) {
+            m_hostId      = contactText(answer, "inviteId");
+            m_inviteUntil = ImGui::GetTime() + 180.0;
+            m_status      = m_hostId.empty() ? "ui.friends.invite.failed"
+                                             : "ui.friends.invite.sent";
+        } else if ( m_operation == Operation::Publish ) {
+            m_status  = answer.contains("updated") ? nullptr
+                                                   : "ui.friends.invite.failed";
+            m_opening = false;
+            m_hostId.clear();
+        } else if ( !answer.contains("updated") ) {
+            m_guestId.clear();
+            m_status = "ui.friends.invite.failed";
+        }
+    }
+
+    /// @brief 房号到达后进入既有访客准备；受邀房主身份确认后才能开始开房。
+    /// @warning 只在本机持有明确邀请时遍历有界快照。
+    void advance(UIManager& manager)
+    {
+        if ( !m_hostId.empty() ) {
+            const auto invite =
+                std::ranges::find(m_rows, m_hostId, &Invite::m_id);
+            if ( invite != m_rows.end() ) {
+                if ( invite->m_state == 1 )
+                    host(manager, *invite);
+                else if ( invite->m_state == 3 ) {
+                    m_hostId.clear();
+                    m_status = "ui.friends.invite.declined";
+                }
+            }
+        }
+        if ( m_guestId.empty() ) return;
+        const auto invite = std::ranges::find(m_rows, m_guestId, &Invite::m_id);
+        if ( invite == m_rows.end() || invite->m_state != 2 ||
+             invite->m_key.empty() || invite->m_room.empty() )
+            return;
+        const bool joining = manager.joinCreatorInvite(
+            invite->m_room, invite->m_title, invite->m_key);
+        // 加入阶段与关闭确认都已有协作侧栏状态；这里仅保留入口异常反馈。
+        m_status = joining ? nullptr : "ui.friends.invite.failed";
+        m_guestId.clear();
+    }
+
+    /// @brief 好友接受后创建双人私有房间，原始工程已切换时拒绝开房。
+    /// @warning 开房只在构建指纹准备好后派发，期间不读取磁盘。
+    void host(UIManager& manager, const Invite& invite)
+    {
+        auto* room = manager.getCollaborationRoom();
+        if ( !room ) return;
+        if ( m_opening ) {
+            if ( room->isHost() && !room->roomId().empty() ) {
+                m_operation = Operation::Publish;
+                m_action = request(manager,
+                                   { { "type", "creator_publish_invite_room" },
+                                     { "inviteId", invite.m_id },
+                                     { "roomId", room->roomId() } });
+            } else if ( !room->isActive() ) {
+                m_hostId.clear();
+                m_opening = false;
+                m_status  = "ui.friends.invite.failed";
+            }
+            return;
+        }
+        const auto* project = inviteProject(manager);
+        if ( !project || project->m_projectRoot != m_project ) {
+            m_hostId.clear();
+            m_status = "ui.friends.invite.project_changed";
+            return;
+        }
+        auto fingerprint =
+            Network::Collaboration::collaborationBuildFingerprint();
+        if ( fingerprint.empty() ) return;
+        const auto session = manager.creatorGallerySession();
+        if ( !session || session->m_token.empty() || invite.m_key.empty() ||
+             !Logic::EditorEngine::instance().getActiveNonLogoSession() ) {
+            m_hostId.clear();
+            m_status = "ui.friends.invite.failed";
+            return;
+        }
+        Network::Collaboration::CollaborationHostRoomConfig config;
+        config.creator = Config::AppConfig::instance().getAccountCreatorForUi();
+        config.participantId =
+            Config::AppConfig::instance().getCollaborationParticipantId();
+        config.roomName  = invite.m_title;
+        config.endpoint  = { session->m_host, session->m_port, session->m_tls };
+        config.inviteKey = invite.m_key;
+        config.buildFingerprint = std::move(fingerprint);
+        // 账号邀请仍经过协作协议版本校验，但允许不同平台的兼容构建加入。
+        config.requireMatchingBuildFingerprint = false;
+        m_opening = room->startHost(std::move(config));
+        if ( !m_opening ) m_hostId.clear();
+        m_status = m_opening ? "ui.friends.invite.preparing"
+                             : "ui.friends.invite.failed";
+    }
+
+    std::vector<Invite>   m_rows;     ///< @brief 当前账号的有界邀请快照。
+    std::set<std::string> m_seen;     ///< @brief 当前已提示过的待处理邀请。
+    std::filesystem::path m_project;  ///< @brief 原始项目根，只用于本机比较。
+    std::string           m_hostId;   ///< @brief 当前设备发出的邀请。
+    std::string           m_guestId;  ///< @brief 当前设备接受的邀约。
+    std::future<Json>     m_list;     ///< @brief 后台轮询槽。
+    std::future<Json>     m_action;   ///< @brief 邀请写入槽。
+    Operation m_operation   = Operation::Send;  ///< @brief 写入请求的业务类型。
+    double    m_refreshAt   = 0.0;  ///< @brief 下次允许读取邀请的时间。
+    double    m_inviteUntil = 0.0;  ///< @brief 最长保留本机交接状态的时间。
+    bool      m_opening = false;  ///< @brief 已发起私有房间连接但尚未发布房号。
+    const char* m_status = nullptr;  ///< @brief 当前邀请操作的反馈翻译键。
+};
 }  // namespace
 
 /// @brief 保存单个登录账号的好友快照、筛选和操作回执。
@@ -88,6 +377,7 @@ public:
     /// @warning 每帧检查本地时钟与 future。排序仅发生在网络回执就绪时。
     void poll(UIManager& manager)
     {
+        m_invitations.poll(manager);
         if ( ready(m_listJob) ) {
             auto       reply = m_listJob.get();
             const auto rows  = reply.find("contacts");
@@ -192,6 +482,7 @@ public:
         if ( m_listFailed )
             ImGui::TextDisabled("%s",
                                 TR_CACHE("ui.friends.list_failed").data());
+        m_invitations.draw(manager);
         ImGui::Separator();
         if ( FeedbackSelectableButton(TR_CACHE("ui.friends.requests").data(),
                                       m_showRequests) )
@@ -258,6 +549,12 @@ public:
                     "%s",
                     item.m_online ? TR_CACHE("ui.friends.online").data()
                                   : TR_CACHE("ui.friends.offline").data());
+                if ( item.m_online && inviteProject(manager) ) {
+                    ImGui::SameLine();
+                    if ( FeedbackButton(
+                             TR_CACHE("ui.friends.invite.button").data()) )
+                        m_invitations.send(manager, item);
+                }
             }
             ImGui::PopID();
         }
@@ -285,6 +582,7 @@ public:
     std::future<Json> m_lookupJob;  ///< @brief 活动的精确用户名查询。
     std::future<Json>
         m_updateJob;  ///< @brief 串行提交单个关系变更，防止重复点击。
+    RoomInvitations m_invitations;  ///< @brief 独立管理项目邀请与房间交接。
 };
 
 /// @brief 隐藏窗口注册为持久视图，登录后才开始网络同步。
