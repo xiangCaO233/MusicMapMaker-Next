@@ -253,8 +253,9 @@ private:
     /// @brief 绘制单个文件或目录的右键菜单。
     /// @param entry 当前条目快照。
     /// @param sourceManager 触发文件打开后需要切换子视图的 UI 管理器。
+    /// @param rowHovered 鼠标是否命中任一可见数据列中的当前行。
     void renderFileEntryContextMenu(const DirectoryEntryInfo& entry,
-                                    UIManager*                sourceManager);
+                                    UIManager* sourceManager, bool rowHovered);
 
     /// @brief 打开新建谱面向导。
     /// @param sourceManager 当前 UI 管理器。

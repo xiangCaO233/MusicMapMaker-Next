@@ -1881,15 +1881,15 @@ void AudioManagerView::onUpdate(LayoutContext& layoutContext,
                 const bool isProjectAudioResource =
                     rowData.m_kind == AudioTableRowKind::MainTrack ||
                     rowData.m_kind == AudioTableRowKind::ProjectSfx;
+                const bool professionalMode = Config::AppConfig::instance()
+                                                  .getEditorSettings()
+                                                  .professionalMode;
                 // 仅项目资源可拖放，且载荷格式要求 ID 能装入固定缓冲区。
                 // 简化模式仍可管理用于单主音轨绑定的资源，但不生成采样拖放载荷。
                 // 资源表和正在播放的控制器继续保留，关闭能力不删除导入的音频。
                 // 门禁取软件配置，避免列表缓存过期时仍允许拖动上一帧资源。
                 const bool canDragAudioResource =
-                    isProjectAudioResource && !readOnly &&
-                    Config::AppConfig::instance()
-                        .getEditorSettings()
-                        .professionalMode &&
+                    isProjectAudioResource && !readOnly && professionalMode &&
                     Common::canStoreAudioResourceDragId(rowData.m_id);
                 if ( canDragAudioResource && !touchInput &&
                      ImGui::BeginDragDropSource(ImGuiDragDropFlags_None) ) {
@@ -1908,11 +1908,9 @@ void AudioManagerView::onUpdate(LayoutContext& layoutContext,
                     }
                     ImGui::EndDragDropSource();
                 }
-                if ( isProjectAudioResource && !readOnly &&
-                     Config::AppConfig::instance()
-                         .getEditorSettings()
-                         .professionalMode ) {
-                    // 类型修改和移除只属于项目模型，皮肤资源不开放右键菜单。
+                if ( isProjectAudioResource && !readOnly ) {
+                    // 类型切换属于项目资源管理，普通模式也保留该入口。
+                    // 专业模式仍控制采样画笔与移除，联机只读项目不进入菜单。
                     const std::string contextMenuId =
                         fmt::format("AudioTrackContext_{}_{}_{}",
                                     rowData.m_id,
@@ -1940,7 +1938,7 @@ void AudioManagerView::onUpdate(LayoutContext& layoutContext,
                         contextMenuId.c_str(),
                         ImGuiPopupFlags_MouseButtonRight);
                     if ( contextMenuOpen ) {
-                        if ( touchInput ) {
+                        if ( professionalMode && touchInput ) {
                             // 触屏不依赖跨窗口拖放：选择画笔资源后在目标轨道放置。
                             // 只设置绘制偏好，资源合法性与写权限仍由正式命令复核。
                             if ( FeedbackMenuItem(
@@ -1978,12 +1976,16 @@ void AudioManagerView::onUpdate(LayoutContext& layoutContext,
                             TR("ui.audio_manager.type_project_sfx").data());
 
                         // 危险的移除动作与类型切换分组显示，并要求二次确认。
-                        ImGui::Separator();
-                        if ( ::MMM::UI::FeedbackMenuItem(
-                                 TR("ui.audio_manager.remove_track").data()) ) {
-                            // 只暂存稳定资源 ID，实际删除由模态框确认后执行。
-                            m_removeTrackId   = rowData.m_id;
-                            m_openRemoveModal = true;
+                        if ( professionalMode ) {
+                            ImGui::Separator();
+                            if ( ::MMM::UI::FeedbackMenuItem(
+                                     TR("ui.audio_manager.remove_track")
+                                         .data()) ) {
+                                // 只暂存稳定资源
+                                // ID，实际删除由模态框确认后执行。
+                                m_removeTrackId   = rowData.m_id;
+                                m_openRemoveModal = true;
+                            }
                         }
                         ImGui::EndPopup();
                     }
@@ -2009,10 +2011,7 @@ void AudioManagerView::onUpdate(LayoutContext& layoutContext,
                                     TR("ui.audio_manager.column_type").data(),
                                     typeText.c_str());
                     if ( isProjectAudioResource && !readOnly &&
-                         Config::AppConfig::instance()
-                             .getEditorSettings()
-                             .professionalMode &&
-                         !canDragAudioResource ) {
+                         professionalMode && !canDragAudioResource ) {
                         // 过长 ID 无法写入固定载荷时明确说明拖放不可用。
                         tooltipText += "\n";
                         tooltipText +=
