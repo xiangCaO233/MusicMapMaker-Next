@@ -646,6 +646,31 @@ void wrapped(std::string_view text)
     ImGui::PopTextWrapPos();
 }
 
+/// @brief 返回常规按钮和轻量文字按钮共用的横向布局宽度。
+/// @param text 可见文案及可选的 ImGui ID 后缀。
+/// @warning 每帧仅测量短标签，隐藏 ID 不占布局空间。
+float discussionButtonWidth(const char* text)
+{
+    return ImGui::CalcTextSize(text, nullptr, true).x +
+           ImGui::GetStyle().FramePadding.x * 2.0F;
+}
+
+/// @brief 仅在右侧能完整放下下一个控件时延续当前行。
+/// @param width 由当前字号和样式计算的控件宽度，含自身内边距。
+/// @param spacing 两项的间距。负值使用当前样式的默认间距。
+/// @details 当前位置已经回到下一行起点，上一项的右边缘仍由 ImGui 保存。
+/// 用内容区的右边界作比较，可同时适配停靠栏和滚动子窗口。
+/// @warning 紧跟在上一个控件之后调用；只读当前布局坐标。
+void discussionSameLineIfFits(float width, float spacing = -1.0F)
+{
+    const float right =
+        ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    const float gap =
+        spacing < 0.0F ? ImGui::GetStyle().ItemSpacing.x : spacing;
+    if ( ImGui::GetItemRectMax().x + gap + width <= right )
+        ImGui::SameLine(0.0F, spacing);
+}
+
 /// @brief 根据语言显示业务错误；同时保留服务端稳定短码供运维定位。
 /// @param error 本地或远端返回的结构化错误码。
 /// @param zh 当前窗口是否使用简体中文。
@@ -2182,6 +2207,14 @@ public:
         }
     }
 
+    /// @brief 为图片选择按钮提供绘制和测量共用的标签。
+    /// @param zh 当前界面语言。
+    /// @warning 每帧只返回静态文案。
+    static const char* imagePickerLabel(bool zh)
+    {
+        return label(zh, "添加图片", "Add image");
+    }
+
     /// @brief 在批注和讨论使用相同的图片选择入口及容量提示。
     /// @param count 当前稿件里已有的图片数量，已发表附件不占此草稿容量。
     /// @param annotation 对话框完成后接收文件的表单种类。
@@ -2190,7 +2223,7 @@ public:
     void drawImagePicker(std::size_t count, bool annotation, bool zh)
     {
         ImGui::BeginDisabled(m_dialogPending || count >= MAX_COMMENT_IMAGES);
-        if ( FeedbackButton(label(zh, "添加图片", "Add image")) )
+        if ( FeedbackButton(imagePickerLabel(zh)) )
             chooseEntryImage(annotation);
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("%s",
@@ -2996,6 +3029,100 @@ public:
         requestEntries(m_discussionCursor);
     }
 
+    /// @brief 本帧底部评论表单的行分配，绘制与列表高度预留共用。
+    /// @details 表单保持停在下方，楼层列表吸收宽度变化所带来的额外行高。
+    /// 仅保存临时布局，不写入草稿或窗口配置。
+    struct DiscussionComposerLayout {
+        /// @brief 当前回复或编辑状态的本地文案，包含回复目标编号。
+        std::array<char, 96> m_status{};
+        /// @brief 无回复或编辑状态时为空。
+        const char* m_cancelLabel = nullptr;
+        /// @brief 新评论和保存修改采用不同文案，按实际文案测量。
+        const char* m_submitLabel = nullptr;
+        /// @brief 匿名复选框和附件按钮可以共占第一行。
+        bool m_inlinePicker = false;
+        /// @brief 发送可延续同一行，否则独占一个满宽的按钮行。
+        bool m_inlineSubmit = false;
+        /// @brief 取消按钮与当前状态可以共占一行。
+        bool m_inlineCancel = false;
+        /// @brief 状态、附件及换行操作占用的垂直空间。
+        float m_extraHeight = 0.0F;
+    };
+
+    /// @brief 根据实际栏宽计算表单的换行方式。
+    /// @param zh 当前讨论使用的界面语言。
+    /// @details 所有操作行都计入楼层滚动容器下方的预留空间。
+    /// 底部宽度取自列表外层，因此楼层自身的滚动条不会干扰表单布局。
+    /// 尺寸由屏幕坐标下的字体和样式推导，缩放与中英文文案变化不需要固定阈值。
+    /// 表单绘制沿用这里的标签及行分配，避免新增状态行时遮住发送按钮。
+    /// @warning 每帧只测量本地短文案和有界草稿数量。
+    DiscussionComposerLayout measureDiscussionComposer(bool zh) const
+    {
+        DiscussionComposerLayout layout;
+        if ( !m_signedIn ) return layout;
+
+        const auto& style    = ImGui::GetStyle();
+        const float width    = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+        const float row      = ImGui::GetFrameHeightWithSpacing();
+        const bool  editing  = m_editEntry > 0;
+        layout.m_submitLabel = editing ? label(zh, "保存修改", "Save changes")
+                                       : label(zh, "发送", "Post reply");
+        if ( !editing ) {
+            // 复选框行除了标签还占一个方框及内部间距，不能按普通按钮测量。
+            const float anonymous =
+                ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+                ImGui::CalcTextSize(label(zh, "匿名", "Anonymous")).x;
+            const float firstRow  = anonymous + style.ItemSpacing.x +
+                                    discussionButtonWidth(imagePickerLabel(zh));
+            layout.m_inlinePicker = firstRow <= width;
+            layout.m_inlineSubmit =
+                layout.m_inlinePicker &&
+                firstRow + style.ItemSpacing.x +
+                        discussionButtonWidth(layout.m_submitLabel) <=
+                    width;
+            // 原表单已预留一行操作。放不下的附件与发送分别追加一行。
+            // 优先让匿名和附件同排。发送若换行就使用整行，便于在窄栏点击。
+            if ( !layout.m_inlinePicker ) layout.m_extraHeight += row;
+            if ( !layout.m_inlineSubmit ) layout.m_extraHeight += row;
+        }
+        // 已选择的文件各占一个移除按钮行，网络上传尚未开始也须预留。
+        layout.m_extraHeight +=
+            row * static_cast<float>(m_commentImages.size());
+
+        if ( m_replyTarget > 0 ) {
+            // 正整数楼层编号和两种短标签均远小于此栈缓冲，尾字节保留零终止。
+            fmt::format_to_n(layout.m_status.data(),
+                             layout.m_status.size() - 1,
+                             "{} #{}",
+                             label(zh, "正在回复", "Replying to"),
+                             m_replyTarget);
+            layout.m_cancelLabel = label(zh, "取消回复", "Cancel reply");
+        } else if ( editing ) {
+            const std::string_view status = label(zh, "正在编辑", "Editing");
+            std::copy(status.begin(), status.end(), layout.m_status.begin());
+            layout.m_cancelLabel = label(zh, "取消编辑", "Cancel edit");
+        }
+        if ( layout.m_cancelLabel ) {
+            // 超宽状态文本先折行，取消按钮由下一行完整承载。
+            // 同行按按钮的高度计。分行时另加状态的实际换行高度及行间距。
+            const float statusWidth =
+                ImGui::CalcTextSize(layout.m_status.data()).x;
+            layout.m_inlineCancel =
+                statusWidth + style.ItemSpacing.x +
+                    discussionButtonWidth(layout.m_cancelLabel) <=
+                width;
+            layout.m_extraHeight += row;
+            if ( !layout.m_inlineCancel ) {
+                layout.m_extraHeight +=
+                    ImGui::CalcTextSize(
+                        layout.m_status.data(), nullptr, false, width)
+                        .y +
+                    style.ItemSpacing.y;
+            }
+        }
+        return layout;
+    }
+
     /// @brief 将展览楼层限制在上方滚动区，将当前输入固定到侧栏底部。
     /// @warning 每帧只绘制已取得的楼层，提交和刷新都在后台执行。
     /// @param zh 仅切换控件文案，远端正文不会进入格式串或修改 ImGui 控件的 ID。
@@ -3023,17 +3150,17 @@ public:
             ImGui::TextDisabled("%s",
                                 label(zh, "正在发送图片…", "Sending images…"));
 
-        // 回复和编辑的额外一行也要预留。滚动楼层永远不会把输入框推出侧栏。
+        // 预留表单在当前宽度下需要的所有操作行。
         // 页脚高度取自当前字体度量，在高 DPI、窄侧栏与移动抽屉中保持同一基线。
         // 回复状态属于页脚；上方楼层仍全部由子窗口裁剪。
-        const float line = ImGui::GetTextLineHeightWithSpacing();
-        const float row  = ImGui::GetFrameHeightWithSpacing();
-        const float footer =
-            m_signedIn
-                ? 6.0F * line + row +
-                      (m_replyTarget > 0 || m_editEntry > 0 ? row : 0.0F) +
-                      row * static_cast<float>(m_commentImages.size())
-                : 3.0F * line;
+        const float line       = ImGui::GetTextLineHeightWithSpacing();
+        const float row        = ImGui::GetFrameHeightWithSpacing();
+        const auto  composer   = measureDiscussionComposer(zh);
+        const auto  priorEdit  = m_editEntry;
+        const auto  priorReply = m_replyTarget;
+        const float footer = m_signedIn
+                                 ? 6.0F * line + row + composer.m_extraHeight
+                                 : 3.0F * line;
         // 仅由用户主动发起的业务操作可能占用此槽。周期读取不改变整页透明度，
         // 也不重置子窗口的滚动、文本光标或正打开的管理菜单。
         ImGui::BeginDisabled(busy);
@@ -3046,7 +3173,12 @@ public:
         ImGui::EndDisabled();
         // 延迟到所有行绘制结束，避免导航修改当前正在迭代的分页。
         openDiscussionThread();
-        drawCommentForm(zh);
+        // 点击楼层里的回复或编辑后，先换控件文案再接受输入。
+        // 已提交的列表高度在下一帧按新的草稿状态同步。
+        drawCommentForm(zh,
+                        m_editEntry != priorEdit || m_replyTarget != priorReply
+                            ? measureDiscussionComposer(zh)
+                            : composer);
     }
 
     /// @brief 从目前看到的楼层初始化草稿和修订基线。
@@ -3181,7 +3313,8 @@ public:
     void drawEntryReference(const Entry& entry, bool zh)
     {
         ImGui::TextDisabled("%s", label(zh, "回复", "In reply to"));
-        ImGui::SameLine(0.0F, 2.0F);
+        discussionSameLineIfFits(
+            discussionButtonWidth(entry.m_parentLabel.c_str()), 2.0F);
         if ( !discussionButton(entry.m_parentLabel.c_str()) ) return;
         m_jumpEntry = entry.m_parent;
         // 如果目标已绘制过，下一个显示帧消费一次滚动请求即可，不重新抓取本页。
@@ -3193,16 +3326,32 @@ public:
     /// @brief 在正文下方显示本地时间和轻量操作，把管理权限收进右侧菜单。
     /// @param entry 当前分页提供的权威归属及匿名展示状态。
     /// @param zh 当前讨论 UI 使用的文案语言。
+    /// @details 时间可在正文列中折行，回复和管理菜单优先保持在同一条操作行。
     /// @warning 每帧只做布局和输入；定位及写入分别转交逻辑或后台任务。
     void drawEntryFooter(const Entry& entry, bool zh)
     {
-        const float right =
-            ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        ImGui::AlignTextToFramePadding();
+        const float  width    = ImGui::GetContentRegionAvail().x;
+        const float  right    = ImGui::GetCursorScreenPos().x + width;
+        const float  font     = ImGui::GetFontSize();
+        const auto*  reply    = label(zh, "回复", "Reply");
+        const float  gap      = ImGui::GetStyle().ItemSpacing.x;
+        const bool   showMenu = m_signedIn && entry.m_own;
+        const ImVec2 size{ font * 1.85F, ImGui::GetFrameHeight() };
+        // 同行时一次预留整组控件；单独测回复会把菜单孤立在下一行。
+        const float actions =
+            discussionButtonWidth(reply) + (showMenu ? gap + size.x : 0.0F);
+        const bool inlineActions =
+            m_signedIn &&
+            ImGui::CalcTextSize(entry.m_created.c_str()).x + gap + actions <=
+                width;
+        if ( inlineActions ) ImGui::AlignTextToFramePadding();
+        // 优先在日期与时分之间自然折行，保留全部时间信息。
+        ImGui::PushTextWrapPos();
         ImGui::TextDisabled("%s", entry.m_created.c_str());
+        ImGui::PopTextWrapPos();
         if ( m_signedIn ) {
-            ImGui::SameLine();
-            if ( discussionButton(label(zh, "回复", "Reply")) ) {
+            if ( inlineActions ) ImGui::SameLine();
+            if ( discussionButton(reply) ) {
                 if ( !m_discussionRoot ) {
                     // 顶层的回复操作直接打开该楼层串，并在串内聚焦输入框。
                     m_jumpThread          = entry.m_id;
@@ -3221,16 +3370,13 @@ public:
         }
 
         // 菜单仅显示当前用户可管理的条目。极窄侧栏时换行，防止与日期重叠。
-        if ( !m_signedIn || !entry.m_own ) return;
+        if ( !showMenu ) return;
         // 只移动同一页脚行的最后一个控件。过窄换到下一行而不是让日期失去可见区域。
+        // 保留操作的阅读顺序，菜单只在当前位置能容纳自身时向右对齐。
         // popup 的 ID
         // 属于楼层，网络返回新内容时同编号的菜单不会误绑定另一条评论。
-        const float font = ImGui::GetFontSize();
-        // 以当前字号和帧高确定击中区域，不要求当前皮肤字体提供额外图标。
-        const ImVec2 size{ font * 1.85F, ImGui::GetFrameHeight() };
-        const float  x = right - size.x;
-        if ( x >= ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x )
-            ImGui::SameLine();
+        const float x = right - size.x;
+        discussionSameLineIfFits(size.x);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                              std::max(0.0F, x - ImGui::GetCursorScreenPos().x));
         // 可点击面积遵循普通按钮，图标由三个圆形居中绘制，不依赖字体的标点基线。
@@ -3405,7 +3551,8 @@ public:
         const char* author = entry.m_anonymous || entry.m_author.empty()
                                  ? label(zh, "匿名", "Anonymous")
                                  : entry.m_author.c_str();
-        ImGui::TextUnformatted(author);
+        // 名字沿正文列折行，确保长昵称不撑大楼层的滚动区域。
+        wrapped(author);
         // 根已经固定在楼层串开头，只给直接回复其他回复的条目显示引用。
         if ( child && m_discussionRoot &&
              entry.m_parent != m_discussionRoot->m_id )
@@ -3445,10 +3592,9 @@ public:
             drawEntryAvatar(preview, font * 1.5F);
             ImGui::SameLine(0.0F, font * 0.65F);
             ImGui::BeginGroup();
-            ImGui::TextUnformatted(preview.m_anonymous ||
-                                           preview.m_author.empty()
-                                       ? label(zh, "匿名", "Anonymous")
-                                       : preview.m_author.c_str());
+            wrapped(preview.m_anonymous || preview.m_author.empty()
+                        ? label(zh, "匿名", "Anonymous")
+                        : preview.m_author.c_str());
             Graphic::drawEmojiText(preview.m_body);
             if ( preview.m_imageCount > 0 )
                 ImGui::TextDisabled(zh ? "%zu 张图片" : "Images: %zu",
@@ -3509,7 +3655,9 @@ public:
         if ( m_entryCursor > 0 ) {
             if ( FeedbackButton(label(zh, "返回首批", "First entries")) )
                 requestEntries();
-            if ( m_entryNext > 0 ) ImGui::SameLine();
+            if ( m_entryNext > 0 )
+                discussionSameLineIfFits(discussionButtonWidth(
+                    label(zh, "查看下一批", "More entries")));
         }
         if ( m_entryNext > 0 &&
              FeedbackButton(label(zh, "查看下一批", "More entries")) )
@@ -3520,13 +3668,14 @@ public:
     /// @details 串内没有显式选中对象时，回复默认附到可见的根评论。
     /// 清除正在回复的指示只放弃子回复引用，不把内容转为新的主评论。
     /// @param zh 是否使用简体中文评论和批注表单。
+    /// @param layout 测量阶段给出的操作行分配，与列表留出的高度对应。
     /// @details 访客可读全部公开内容，亮起的发帖入口须有创作者账号。
     /// 采用稳定控件 ID 和定长输入缓冲，支持多行短文并限制发布上限。
     /// UTF-8 剪贴板保留原始表情字符，正文仍按字节上限提交。
     /// 录入、文件选择和上传处于同一个草稿状态，上传期间固定输入。
     /// 回复目标不依赖作者公开状态，可以匿名回复同一条已发布楼层。
     /// @warning 每帧只处理内存缓冲，发布请求完整交由后台任务。
-    void drawCommentForm(bool zh)
+    void drawCommentForm(bool zh, const DiscussionComposerLayout& layout)
     {
         ImGui::Spacing();
         if ( !m_signedIn ) {
@@ -3538,21 +3687,21 @@ public:
             return;
         }
         ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
-        if ( m_replyTarget > 0 ) {
-            ImGui::TextDisabled(zh ? "正在回复 #%lld" : "Replying to #%lld",
-                                static_cast<long long>(m_replyTarget));
-            ImGui::SameLine();
-            if ( FeedbackButton(label(zh, "取消回复", "Cancel reply")) )
+        const bool editing = m_editEntry > 0;
+        if ( layout.m_cancelLabel ) {
+            // 同行时调整文字基线以对齐按钮。独占行直接按文本高度排版。
+            if ( layout.m_inlineCancel ) ImGui::AlignTextToFramePadding();
+            ImGui::PushTextWrapPos();
+            ImGui::TextDisabled("%s", layout.m_status.data());
+            ImGui::PopTextWrapPos();
+            if ( layout.m_inlineCancel ) ImGui::SameLine();
+            if ( FeedbackButton(layout.m_cancelLabel) ) {
+                // 放弃回复引用时保留草稿；放弃编辑时丢弃旧条目的临时副本。
                 m_replyTarget = 0;
-        }
-        // 取消编辑单独复位草稿。匿名与回复输入在普通发表模式下按原规则继续工作。
-        if ( m_editEntry > 0 ) {
-            ImGui::TextDisabled("%s", label(zh, "正在编辑", "Editing"));
-            ImGui::SameLine();
-            // 仅撤掉尚未确认的本地输入。已经同步的原条目继续留在共享列表。
-            if ( FeedbackButton(label(zh, "取消编辑", "Cancel edit")) ) {
-                m_editEntry = 0;
-                m_message.fill(0);
+                if ( editing ) {
+                    m_editEntry = 0;
+                    m_message.fill(0);
+                }
             }
         }
         ImGui::SeparatorText(m_discussionRoot
@@ -3573,22 +3722,23 @@ public:
         drawImageDrafts(m_commentImages, zh);
         // 勾选值只作用于这一条待提交内容，既有条目使用各自独立的切换入口。
         // 编辑默认保留旧可见性，避免只想改正文时无意公开匿名身份。
-        if ( m_editEntry == 0 ) {
+        if ( !editing ) {
             FeedbackCheckbox(label(zh, "匿名", "Anonymous"), &m_anonymous);
-            ImGui::SameLine();
+            if ( layout.m_inlinePicker ) ImGui::SameLine();
             drawImagePicker(m_commentImages.size(), false, zh);
-            ImGui::SameLine();
+            if ( layout.m_inlineSubmit ) ImGui::SameLine();
         }
         // 已发表的图片会随正文编辑保留，因此图片评论不要求正文非空。
         // 正文是内容是否非空的一个条件，附件则只从受限列表或已确认条目取得。
         // 编辑只读已发表的附件标记，不能把另一份尚未发送的草稿附在旧条目上。
         const bool hasImages =
-            m_editEntry > 0 ? m_editHasImages : !m_commentImages.empty();
+            editing ? m_editHasImages : !m_commentImages.empty();
         ImGui::BeginDisabled(!m_message.front() && !hasImages);
-        if ( FeedbackButton(m_editEntry > 0
-                                ? label(zh, "保存修改", "Save changes")
-                                : label(zh, "发送", "Post reply")) )
-            submitMessage();
+        // 独占一行时铺满侧栏，使窄屏下的发送区仍容易点击。
+        const ImVec2 submitSize{ !editing && !layout.m_inlineSubmit ? -1.0F
+                                                                    : 0.0F,
+                                 0.0F };
+        if ( FeedbackButton(layout.m_submitLabel, submitSize) ) submitMessage();
         ImGui::EndDisabled();
         ImGui::EndDisabled();
     }
