@@ -976,11 +976,12 @@ void FileManagerView::renderActiveProjectView(LayoutContext& layoutContext,
 
                         // 表头或列区域的右键菜单在表格结束前绘制。
                         renderFileSortContextMenu();
+                        // 滚动表格的子窗口接收空白区的鼠标输入。
+                        // EndTable 会恢复父窗口，悬停检查必须在此前执行。
+                        renderFileBackgroundContextMenu(sourceManager);
                         ImGui::EndTable();
                     }
                 }
-                // 空白区域右键菜单在表格窗口中但不绑定具体条目。
-                renderFileBackgroundContextMenu(sourceManager);
             });
     }
 
@@ -1143,8 +1144,8 @@ bool FileManagerView::drawFileTableRow(const DirectoryEntryInfo& entry,
         ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1,
                                ImGui::GetColorU32(ImGuiCol_HeaderHovered));
     }
-    // 条目右键菜单与第一列 item 绑定，并允许行 hover 显示完整路径。
-    renderFileEntryContextMenu(entry, sourceManager);
+    // 整行命中同时用于右键菜单和路径提示，元数据列仍属于当前条目。
+    renderFileEntryContextMenu(entry, sourceManager, rowHovered);
     if ( rowHovered && workspaceAllowsHoverFeedback() ) {
         // 手指停留不代表鼠标悬浮，移动端不弹出私有副本的完整路径。
         Utils::renderTooltip(entry.fullPath.c_str());
@@ -1546,9 +1547,10 @@ void FileManagerView::renderFileBackgroundContextMenu(UIManager* sourceManager)
         if ( press == TouchReadPress::Result::Hold )
             FeedbackOpenPopup("FileTreeBackgroundContextMenu");
     }
-    // 右键只在没有条目 item 命中的窗口区域打开。
+    // 条目和表头先处理同一帧的右键，背景不能覆盖已经打开的菜单。
     constexpr ImGuiPopupFlags popupFlags =
-        ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems;
+        ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems |
+        ImGuiPopupFlags_NoOpenOverExistingPopup;
     if ( !ImGui::BeginPopupContextWindow("FileTreeBackgroundContextMenu",
                                          popupFlags) ) {
         return;
@@ -1587,12 +1589,13 @@ void FileManagerView::renderFileBackgroundContextMenu(UIManager* sourceManager)
 /// @brief 绘制单个文件或目录条目的操作菜单。
 /// @param entry 当前快照中的目标条目。
 /// @param sourceManager 用于激活条目或打开向导。
+/// @param rowHovered 鼠标是否命中任一可见数据列中的当前行。
 ///
 /// popup ID
 /// 包含完整路径，避免同名文件冲突。文件的新建和粘贴目标是其父目录，目录
 /// 则以自身为目标；重命名、剪切、复制和删除均只记录请求，确认操作在独立弹窗执行。
 void FileManagerView::renderFileEntryContextMenu(
-    const DirectoryEntryInfo& entry, UIManager* sourceManager)
+    const DirectoryEntryInfo& entry, UIManager* sourceManager, bool rowHovered)
 {
     // 完整路径构造稳定且唯一的上下文菜单 ID。
     const std::string popupId = "FileEntryContext_" + entry.fullPath;
@@ -1619,8 +1622,13 @@ void FileManagerView::renderFileEntryContextMenu(
         // 切回经典方案后，上一触屏代际的残留 Up 不得重新激活资源。
         m_resourcePress.cancel();
     }
-    if ( !ImGui::BeginPopupContextItem(popupId.c_str(),
-                                       ImGuiPopupFlags_MouseButtonRight) ) {
+    // 鼠标用表格的整行几何，触控仍由名称控件和原始手势分类器识别。
+    // 命中的窗口必须是表格子窗口，重叠的面板不能触发文件操作。
+    if ( rowHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) ) {
+        FeedbackOpenPopup(popupId.c_str());
+    }
+    if ( !ImGui::BeginPopup(popupId.c_str()) ) {
         return;
     }
 
