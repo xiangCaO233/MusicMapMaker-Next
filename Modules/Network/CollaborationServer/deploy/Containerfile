@@ -1,9 +1,9 @@
 # 运行镜像与 debsrv 的构建系统同为 Debian 13，避免借用开发机较新的 glibc。
 FROM docker.io/library/debian:trixie-slim
 
-# 只安装运行依赖；证书包用于验证 SMTP 中继。
+# SQLite 和 curl 已静态链接；OpenSSL 动态库和证书包用于验证 SMTP 中继。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libcurl4t64 libsqlite3-0 libstdc++6 \
+    ca-certificates libssl3t64 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # 构建上下文应只有从 debsrv 构建树复制的服务端程序。

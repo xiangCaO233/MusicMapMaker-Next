@@ -16,34 +16,20 @@ add_executable(MusicMapMaker-Server src/main.cpp)
 # 部署入口只依赖本子模块，不链接游戏客户端模块。
 target_link_libraries(MusicMapMaker-Server PRIVATE NetworkCollaborationServer)
 
-# SQLite 是 debsrv 容器的系统依赖，普通客户端构建不引入该依赖。 仅把开关提供给部署构建，桌面和移动端交付不为账户拉取系统库。 已安装的
-# SQLite 也不会隐式改变服务器能力，避免不同构建机行为漂移。
-option(MMM_SERVER_ACCOUNTS "Build SQLite accounts and activity service" OFF)
+# 仅 Linux 部署构建启用账户功能，业务目标复用依赖层已经建立的 SQLite 和 curl。 未开启时不访问
+# SQLite，信令协议和默认监听行为继续由同一目标提供。
 if(MMM_SERVER_ACCOUNTS)
-  # debsrv 的系统库属于 Linux 构建环境，交叉构建不应误链接宿主库。
+  # 账号功能当前只交付 Linux，避免其他系统选中不存在的服务端依赖包。
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "MMM_SERVER_ACCOUNTS requires the Linux server target")
-  endif()
-  # 仅服务端账户目标需要数据库和 SMTP；现有协作测试继续用无数据库的信令库。
-  find_package(SQLite3 REQUIRED)
-  # 客户端预编译 curl 只启用 Web 协议，邮件投递使用 debsrv 的系统 libcurl。
-  # 服务端与客户端在不同进程链接，系统和预编译实现不会出现在同一个链接图。
-  find_package(CURL REQUIRED)
-
-  # 系统依赖由 debsrv 构建环境提供，不进入客户端预编译依赖目录。 保留对项目最低 CMake 版本的目标命名兼容。 两个名称都应导入同一系统
-  # SQLite，只取当前模块提供的名称。
-  if(TARGET SQLite3::SQLite3)
-    set(MMM_SQLITE_TARGET SQLite3::SQLite3)
-  else()
-    set(MMM_SQLITE_TARGET SQLite::SQLite3)
   endif()
   # 套件还需要单独嵌入信令库；保持账户编译产物与信令测试的边界。 邮件和 SQLite 都是不传播到 Room 客户端的实现细节。
   add_library(
     NetworkServerAccounts STATIC src/AccountEndpoint.cpp src/ActivityStore.cpp
                                  src/RegistrationMailer.cpp)
   target_link_libraries(
-    NetworkServerAccounts PRIVATE ${MMM_SQLITE_TARGET} CURL::libcurl
-                                  3rd_mbedtls 3rd_nlohmann_json Log)
+    NetworkServerAccounts PRIVATE 3rd_sqlite 3rd_curl 3rd_mbedtls
+                                  3rd_nlohmann_json Log)
   # 账户配置存在时，未编入功能的服务器拒绝启动，避免悄悄忽略启用请求。
   target_compile_definitions(MusicMapMaker-Server PRIVATE MMM_SERVER_ACCOUNTS)
   # 入口只在编入账户组件后调用其工厂，旧配置仍走纯信令模式。

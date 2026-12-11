@@ -87,3 +87,6 @@
 [submodule "3rdpty/sources/zstd"]
 	path = 3rdpty/sources/zstd
 	url = https://github.com/facebook/zstd.git
+[submodule "3rdpty/sources/sqlite"]
+	path = 3rdpty/sources/sqlite
+	url = https://github.com/sqlite/sqlite.git

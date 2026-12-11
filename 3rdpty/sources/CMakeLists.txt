@@ -30,6 +30,10 @@ include("nlohmann_json")
 # * 网络依赖包装自行限定可选功能，避免依赖宿主缓存。
 include("mbedtls")
 include("curl")
+# Linux 依赖发布单独构建 SQLite，业务端只有开启账号服务才链接。
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include("sqlite")
+endif()
 # * 联机传输在 TLS 库配置完成后再建立依赖关系。
 include("libdatachannel")
 
