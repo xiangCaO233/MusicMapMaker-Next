@@ -33,16 +33,6 @@ private:
     bool m_visible = false;
 };
 
-/// @brief 熟练度标签及其配色，资料页仅借用当前帧的视图。
-struct CreatorProficiencyView {
-    /// @brief 指向稳定翻译字符串池的显示名，尚无统计时为空。
-    const char* m_title = nullptr;
-    /// @brief 按 ImGui 绘制列表格式打包的徽标底色。
-    std::uint32_t m_fill = 0;
-    /// @brief 描边颜色，与底色独立，确保深色主题也能分辨最高级。
-    std::uint32_t m_border = 0;
-};
-
 /// @brief 供账号设置绘制的已确认资料，生命周期仅覆盖当前绘制。
 struct EditorAccountProfileView {
     /// @brief 为空时显示未登录表单。
@@ -54,9 +44,9 @@ struct EditorAccountProfileView {
     /// @brief 周报确认的累计创作时间，空指针表示尚未取得有效数据。
     /// @details 借用调用方本帧的零结尾文本，不持有报告或发起额外请求。
     const char* m_totalCreationTime = nullptr;
-    /// @brief 由同一累计时长选出的本地化等级与配色。
-    /// @details 资料页只负责布局，等级门槛由统计视图统一定义。
-    CreatorProficiencyView m_creationProficiency;
+    /// @brief 同一份报告的累计秒数，仅在显示文本非空时有效。
+    /// @details 徽标按原始秒数选级，不从已经格式化的时长文本反推。
+    std::int64_t m_totalCreationSeconds = 0;
 };
 
 /// @brief 账号页表单只产生用户动作，网络与会话状态由调用者处理。

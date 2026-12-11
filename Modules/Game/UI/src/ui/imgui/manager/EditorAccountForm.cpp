@@ -2,6 +2,7 @@
 
 #include "EditorAccountAvatar.h"
 #include "EditorActivityCalendar.h"
+#include "EditorCreationProficiency.h"
 #include "config/AppConfig.h"
 #include "config/CreatorAvatarPlacement.h"
 #include "config/skin/translation/Translation.h"
@@ -91,58 +92,6 @@ float buttonWidth(const char* label)
 {
     return ImGui::CalcTextSize(label).x +
            ImGui::GetStyle().FramePadding.x * 2.0F;
-}
-
-/// @brief 在累计时长旁展示非交互的熟练度徽标。
-/// @param timeText 已确认的累计时长，供当前帧输出。
-/// @param proficiency 由同一份时长选出的等级配色与翻译。
-/// @pre 调用方已有累计时长和非空等级名称。
-/// @details 徽标使用当前主题的圆角与字体。等级颜色由时长唯一决定。
-/// @warning 每帧只测量两段短文本并提交绘制指令，无点击区域或文件访问。
-void drawCreationSummary(const char*                   timeText,
-                         const CreatorProficiencyView& proficiency)
-{
-    const auto* label = TR_CACHE("ui.creator.activity.total").data();
-    const auto& style = ImGui::GetStyle();
-    const float width = std::max(1.0F, ImGui::GetContentRegionAvail().x);
-    // 胶囊的边距跟随活动字体。极窄时缩小横向留白，把空间留给等级文字。
-    const float insetX = std::min(ImGui::GetFontSize() * 0.5F, width * 0.2F);
-    const float insetY = style.FramePadding.y;
-    // 测量和绘制共用换行宽度，长译文在窄栏也能获得足够的行高。
-    const float wrapWidth = std::max(1.0F, width - 2.0F * insetX);
-    const auto  labelSize =
-        ImGui::CalcTextSize(proficiency.m_title, nullptr, false, wrapWidth);
-    const ImVec2 size{ std::min(width, labelSize.x + 2.0F * insetX),
-                       labelSize.y + 2.0F * insetY };
-    // 先测量整组，窄停靠栏可让完整徽标另起一行，时长仍可按原宽度换行。
-    const float timeWidth   = ImGui::CalcTextSize(label).x +
-                              ImGui::CalcTextSize("  ").x +
-                              ImGui::CalcTextSize(timeText).x;
-    const bool  inlineBadge = timeWidth + style.ItemSpacing.x + size.x <= width;
-    // 同一行时将两段文字基线对齐，徽标换行后沿用普通资料行的基线。
-    if ( inlineBadge ) ImGui::AlignTextToFramePadding();
-    ImGui::TextWrapped("%s  %s", label, timeText);
-    if ( inlineBadge ) ImGui::SameLine();
-
-    // Dummy 仅预留绘制区域，徽标不会被误解为点击按钮或获得键盘焦点。
-    const auto   min = ImGui::GetCursorScreenPos();
-    const ImVec2 max{ min.x + size.x, min.y + size.y };
-    const float  rounding = std::min(style.FrameRounding, size.y * 0.5F);
-    auto*        draw     = ImGui::GetWindowDrawList();
-    // 当前窗口的绘制列表继承设置区裁剪。滚动时徽标与其他资料项一起裁剪。
-    draw->AddRectFilled(
-        min, max, ImGui::GetColorU32(proficiency.m_fill), rounding);
-    draw->AddRect(min, max, ImGui::GetColorU32(proficiency.m_border), rounding);
-    // 配色包含固定深色底板，统一用浅色字，在亮色与暗色皮肤上都保留对比度。
-    draw->AddText(ImGui::GetFont(),
-                  ImGui::GetFontSize(),
-                  { min.x + insetX, min.y + insetY },
-                  ImGui::GetColorU32(IM_COL32(255, 255, 255, 255)),
-                  proficiency.m_title,
-                  nullptr,
-                  wrapWidth);
-    // 保留完整徽标高度，让后续邮箱行跟随实际布局位置。
-    ImGui::Dummy(size);
 }
 
 /// @brief 在头像说明下方绘制账号互斥位置选项。
@@ -334,11 +283,10 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
                            profile.m_name.data() + profile.m_name.size());
     // 累计时间和熟练度紧随创作者名，窄栏中沿用资料正文的换行宽度。
     // 首次加载期间，调用者可以区分未知时长和已确认的零秒。
-    if ( profile.m_totalCreationTime &&
-         profile.m_creationProficiency.m_title ) {
+    if ( profile.m_totalCreationTime ) {
         ImGui::Spacing();
-        drawCreationSummary(profile.m_totalCreationTime,
-                            profile.m_creationProficiency);
+        drawCreationProficiency(profile.m_totalCreationTime,
+                                profile.m_totalCreationSeconds);
     }
     // 资料回包前还没有已确认的邮箱，等待回包再显示和开放发码。
     if ( !profile.m_email.empty() ) {
