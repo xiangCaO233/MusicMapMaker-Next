@@ -728,25 +728,27 @@ bool testSelectedAnnotationShortcutRoundTrip()
     return true;
 }
 
-/// @brief 验证批注详情显示开关可持久化且旧配置默认关闭。
-/// @return 开关往返无损且缺失字段保持关闭时返回 true。
-/// @note 使用 true 作为当前值，确保默认关闭字段会被实际写入。
-/// @details restored 代表用户主动开启后的当前配置恢复路径。
-/// legacy 代表字段加入前的空对象，继续保持紧凑显示。
+/// @brief 验证批注详情默认开启，用户显式关闭后仍能持久化。
+/// @return 显式关闭往返无损且缺失字段按默认开启时返回 true。
+/// @details restored 代表有明确定制值后的当前配置恢复路径。
+/// legacy 代表字段加入前的空对象，应显示有连线的详细信息。
 /// 两种输入共同覆盖该布尔开关的完整兼容边界。
 bool testAnnotationDetailVisibilityRoundTrip()
 {
-    // 显式开启代表用户希望批注详情持续显示。
+    // 显式关闭代表用户选择隐藏详情，不能被升级后的默认行为覆盖。
     MMM::Config::EditorSettings source;
-    source.showAnnotationDetails = true;
+    source.showAnnotationDetails = false;
 
     const nlohmann::json encoded  = source;
     const auto           restored = encoded.get<MMM::Config::EditorSettings>();
-    // 空旧配置仍应关闭详情，保持界面原有紧凑状态。
+    // 缺少配置字段时采用同一个默认值，和新建配置的表现一致。
     const auto legacy =
         nlohmann::json::object().get<MMM::Config::EditorSettings>();
     // 往返与缺失默认分别覆盖该二值字段的两种期望状态。
-    if ( !restored.showAnnotationDetails || legacy.showAnnotationDetails ) {
+    // 独立检查值初始化，避免反序列化结果正确但首次启动使用不同的值。
+    // 测试不读取用户磁盘配置，因此本机是否用过旧版本不影响结果。
+    if ( restored.showAnnotationDetails || !legacy.showAnnotationDetails ||
+         !MMM::Config::EditorSettings{}.showAnnotationDetails ) {
         XERROR("Annotation detail visibility did not preserve compatibility");
         // 不检查窗口实际内容，保持测试职责在配置层。
         return false;

@@ -687,8 +687,10 @@ struct EditorSettings {
     /// @brief 是否显示预览窗口。
     bool showPreviewWindow{ true };
 
-    /// @brief 是否在主画布中绘制带连线的批注详情卡片。
-    bool showAnnotationDetails{ false };
+    /// @brief 新配置及缺少该字段的旧配置均显示批注连线详情。
+    static constexpr bool DEFAULT_SHOW_ANNOTATION_DETAILS = true;
+    /// @brief 主画布是否绘制带连线的批注详情卡片，用户可在查看菜单切换。
+    bool showAnnotationDetails{ DEFAULT_SHOW_ANNOTATION_DETAILS };
 
     /// @brief 批注使用 Shift+Enter 提交；默认 Enter 提交，另一组合用于换行。
     bool annotationSubmitWithShiftEnter{ false };

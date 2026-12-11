@@ -1438,8 +1438,11 @@ void from_json(const nlohmann::json& json, EditorSettings& settings)
             : readConfigValue(json, "timelineProfessionalMode", false);
     settings.showPreviewWindow =
         readConfigValue(json, "showPreviewWindow", true);
+    // 旧配置缺少此项时沿用设置类型的缺省行为，仍尊重显式保存的关闭状态。
     settings.showAnnotationDetails =
-        readConfigValue(json, "showAnnotationDetails", false);
+        readConfigValue(json,
+                        "showAnnotationDetails",
+                        EditorSettings::DEFAULT_SHOW_ANNOTATION_DETAILS);
     // 旧配置缺少偏好时直接采用 Enter 提交，不沿用原先只能点击按钮的行为。
     settings.annotationSubmitWithShiftEnter =
         readConfigValue(json, "annotationSubmitWithShiftEnter", false);
