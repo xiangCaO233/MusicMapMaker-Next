@@ -43,6 +43,10 @@ public:
     /// @return 已发布为真，明确不存在为假，读取异常为空。空结果不得触发清理。
     [[nodiscard]] std::optional<bool> hasAsset(std::string_view id) const;
 
+    /// @brief 检查对象当前可向访客公开；原谱仍由 hasAsset 保护免于回收。
+    /// @return 未公开或不存在为假，数据库异常为空。
+    [[nodiscard]] std::optional<bool> hasPublicAsset(std::string_view id) const;
+
 private:
     /// @brief 在实现文件通过 SQLite 释放连接，避免公开头包含 SQLite C API。
     struct Close {

@@ -86,8 +86,10 @@ struct AssetKind {
 /// @brief 分类上限在配置后也保持有效，封面无需占用主音轨级别的体积。
 /// @details 键前缀属于持久化对象名称，后续调整容量时应保留这组映射。
 /// 表中增加种类时，新前缀不能和现有种类相同。
-constexpr std::array<AssetKind, 4> KINDS{ {
+constexpr std::array<AssetKind, 5> KINDS{ {
     { "chart", 't', 64 * MIB },
+    // 用独立的对象键区分匿名副本和原谱，即使同一帖子切换展示状态也不重用摘要。
+    { "anonymous_chart", 'n', 64 * MIB },
     { "audio", 'a', 256 * MIB },
     { "cover", 'c', 8 * MIB },
     { "resource", 'r', 64 * MIB },

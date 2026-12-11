@@ -177,7 +177,8 @@ private:
         if ( action == "gallery_asset_chunk" ) {
             // 传输层后端只识别对象键，访问控制由已发布元数据约束。
             // 区分确定未发布与数据库异常；两者都不能进入后端的公开下载。
-            const auto published = m_metadata.hasAsset(field(input, "assetId"));
+            const auto published =
+                m_metadata.hasPublicAsset(field(input, "assetId"));
             if ( !published ) return { { "error", "storage_error" } };
             if ( !*published ) return { { "error", "not_found" } };
             return m_assets.handle(input, user, now);

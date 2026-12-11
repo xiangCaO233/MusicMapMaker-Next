@@ -178,9 +178,12 @@ def run(executable, probe, directory, backend_port):
     """覆盖资源上传、匿名开关、讨论线程、批注过滤和重启后的公开读取。"""
     chart_path = directory / "示例谱面.mmm"
     audio_path = directory / "audio.ogg"
+    public_chart_path = directory / "exhibition.mmm"
     # 多字节文件名通过本地路径、协议 JSON 和下载清单的三处转换。
     # 循环字节包含零和不可作为 UTF-8 的字节，可发现文本化传输的破坏。
-    chart_path.write_bytes(bytes(range(256)) * 209)
+    chart_path.write_bytes(b"Private Creator" + bytes(range(256)) * 209)
+    # 为 SHA 与内容测试选用不同原谱和匿名字节，避免两个版本意外共享摘要也能通过。
+    public_chart_path.write_bytes(b"Anonymous export" + bytes(range(256)) * 191)
     # 两个真实对象都跨越分片边界，防止只验证单次收发。
     audio_path.write_bytes(bytes(range(256)) * 401)
     with service(executable, directory, backend_port) as port:
@@ -192,6 +195,8 @@ def run(executable, probe, directory, backend_port):
         assert rpc(port, "gallery_add_comment", id=1, body="guest")["error"] == "unauthorized"
         chart = native_file(probe, port, "upload", chart_path, "chart", alice)["asset"]
         audio = native_file(probe, port, "upload", audio_path, "audio", alice)["asset"]
+        projection = native_file(probe, port, "upload", public_chart_path,
+                                 "anonymous_chart", alice)["asset"]
         # 独立计算原文件哈希，不能用客户端和服务端转发的同一个错误值相互验证。
         for resource, source in ((chart, chart_path), (audio, audio_path)):
             assert resource["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
@@ -200,7 +205,7 @@ def run(executable, probe, directory, backend_port):
         # 知道对象编号仍不能绕过未发表草稿的可见性约束。
         assert rpc(port, "gallery_asset_chunk", assetId=chart["id"], offset=0)["error"] == "not_found"
         # 将谱面和音频作为单一发布清单；另一账户不应能冒用已上传的附件。
-        post = dict(title="合奏 · 展览", body="已匿名", anonymous=True, assets=[chart, audio])
+        post = dict(title="合奏 · 展览", body="已匿名", anonymous=True, assets=[chart, audio, projection])
         assert rpc(port, "gallery_publish", bob, **post)["error"] == "asset_not_ready"
         # 失败不得销毁真正作者完整的上传，Alice 仍使用同一份清单发布。
         post_id = rpc(port, "gallery_publish", alice, **post)["id"]
@@ -212,14 +217,38 @@ def run(executable, probe, directory, backend_port):
         assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
         # 展览列表与详情通过同一稳定 ID 关联，资源文件名只属于清单。
         assert rpc(port, "gallery_list")["posts"][0]["id"] == post_id
-        # 验证附件名称未被后端对象键替换，也未因多字节文件名而丢失。
-        assert chart["name"] in [asset["name"] for asset in public["assets"]]
-        # 帖子详情和免登录校验接口都使用发布时的摘要，不能泄露存储供应方或账户信息。
+        # 匿名态只返回匿名稿。就算知道原谱对象键，也不能查询到摘要或读取分片。
         details = {asset["id"]: asset for asset in public["assets"]}
-        for resource in (chart, audio):
+        assert chart["id"] not in details
+        assert details[projection["id"]]["kind"] == "chart"
+        assert details[projection["id"]]["anonymousProjection"]
+        # 发表者自己也读取同一份公开投影，带本人凭据不能绕过资产路由。
+        # 再用另一个创作者阻止仅依赖“已登录”的错误实现。
+        for token in (None, alice, bob):
+            assert rpc(port, "gallery_asset_info", token,
+                       assetId=chart["id"])["error"] == "not_found"
+            assert rpc(port, "gallery_asset_chunk", token, assetId=chart["id"],
+                       offset=0)["error"] == "not_found"
+        # 摘要从公开稿自身计算，且该类型必须使用密文缓存。
+        for resource in (projection, audio):
             manifest = rpc(port, "gallery_asset_info", assetId=resource["id"])["asset"]
-            assert manifest == {key: resource[key] for key in ("id", "size", "sha256")}
+            assert all(manifest[key] == resource[key] for key in ("id", "size", "sha256"))
+            assert manifest["encryptedCache"] == (resource is projection)
             assert details[resource["id"]]["sha256"] == manifest["sha256"]
+        saved_public_chart = directory / "saved-anonymous.mmm"
+        assert native_file(probe, port, "download", saved_public_chart, projection["id"])["downloaded"]
+        assert saved_public_chart.read_bytes() == public_chart_path.read_bytes()
+        # 新进程必须命中持久缓存，回读校验后才交付已脱敏的谱面。
+        assert native_file(probe, port, "download", saved_public_chart, projection["id"])["cached"]
+        # 本机对象使用摘要命名。命中验证的是解密内容，文件中的字节不能等于公开谱面。
+        # 二次下载依赖同一安装密钥，不应将派生稿复制到普通明文缓存中。
+        # 只断言可识别文本不在磁盘对象内，避免测试依赖具体的密文编码版本。
+        cipher = (directory / "client-config/mmm/gallery-cache/objects-v1" /
+                  projection["sha256"]).read_bytes()
+        assert b"Anonymous export" not in cipher and b"Private Creator" not in cipher
+        # 原始谱面没有借用匿名副本的下载结果写入缓存。
+        assert not (directory / "client-config/mmm/gallery-cache/objects-v1" /
+                    chart["sha256"]).exists()
         if backend_port:
             # 同一个对象服务同时收到不同类型的完整内容。
             assert chart_path.read_bytes() in ObjectBackend.objects.values()
@@ -246,6 +275,21 @@ def run(executable, probe, directory, backend_port):
         assert len(mine) == 1 and mine[0]["id"] == note and mine[0]["timeMs"] == 1234.5
         # 访客默认列表包含所有人的记录，过滤不会修改共享存储。
         assert len(rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"]) == 2
+        # 模拟两个已看到同一修订的客户端。另一项写入后，旧基线不能覆盖现有记录。
+        # 版本与楼层内容一起推进，端点只认事务提交后的修订。
+        # 第一次编辑只修改正文，用于验证遗漏时间仍保留精确毫秒的兼容性。
+        base = rpc(port, "gallery_entry_revision", id=post_id)["revision"]
+        revised = rpc(port, "gallery_edit_entry", bob, id=post_id, kind="annotation",
+                      entryId=note, body="细听切分", baseRevision=base)
+        assert revised["revision"] == base + 1
+        denied = rpc(port, "gallery_edit_entry", bob, id=post_id, kind="annotation",
+                     entryId=note, body="过时内容", baseRevision=base)
+        assert denied["error"] == "revision_conflict" and denied["revision"] == base + 1
+        # 重新拉列表而不是只看错误码，确认旧请求没有先修改条目再报告冲突。
+        updated = rpc(port, "gallery_entries", id=post_id, kind="annotation")
+        assert updated["revision"] == base + 1
+        assert updated["entries"][0]["body"] == "细听切分"
+        assert updated["entries"][0]["timeMs"] == 1234.5
         # 评论和批注只能由自己的作者进行匿名切换。
         denied = rpc(port, "gallery_set_anonymous", alice, id=post_id, target="annotation",
                      entryId=note, anonymous=False)
@@ -262,6 +306,10 @@ def run(executable, probe, directory, backend_port):
         assert rpc(port, "gallery_get", id=post_id)["post"]["author"] == "GalleryAlice"
         assert rpc(port, "gallery_entries", id=post_id, kind="comment")["entries"][0]["author"] == "GalleryAlice"
         assert rpc(port, "gallery_entries", id=post_id, kind="annotation")["entries"][0]["author"] == "GalleryBob"
+        # 恢复公开后 URI 指向原谱对象，匿名稿不再参与公共资产读取。
+        # 匿名对象留在存储，但切换后即使持有旧 ID 也得不到摘要。
+        assert rpc(port, "gallery_asset_info", assetId=projection["id"])["error"] == "not_found"
+        assert rpc(port, "gallery_asset_info", assetId=chart["id"])["asset"]["sha256"] == chart["sha256"]
         # 展览没有改变原有账户入口和现存会话。
         assert rpc(port, "profile", alice, route="mmm-account")["username"] == "GalleryAlice"
 
