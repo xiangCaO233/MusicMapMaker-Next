@@ -35,7 +35,9 @@ enum class SideBarTab {
     /// @brief 独立展览馆入口，与当前内容侧栏状态无关。
     Gallery,
     /// @brief 当前展览会话的临时讨论页。
-    GalleryDiscussion
+    GalleryDiscussion,
+    /// @brief 仅在登录后出现的展览消息标签入口。
+    GalleryInbox
 };
 
 /// @brief 将页签映射为 FloatingManagerUI 使用的稳定翻译键 ID。
@@ -73,6 +75,7 @@ static std::string TabToTooltip(SideBarTab tab)
     case SideBarTab::Collaboration:
         return TR("ui.sidebar.collaboration").toString();
     case SideBarTab::Gallery: return TR("ui.gallery.sidebar").toString();
+    case SideBarTab::GalleryInbox: return TR("ui.inbox.title").toString();
     case SideBarTab::GalleryDiscussion:
         return TR(GALLERY_DISCUSSION_SUB_VIEW_ID).toString();
     case SideBarTab::Settings: return TR("ui.sidebar.settings").toString();
@@ -105,6 +108,7 @@ static std::string TabToShortLabel(SideBarTab tab)
         label = TR("ui.sidebar.collaboration.short").data();
         break;
     case SideBarTab::Gallery: label = TR("ui.gallery.short").data(); break;
+    case SideBarTab::GalleryInbox: label = TR("ui.inbox.short").data(); break;
     case SideBarTab::GalleryDiscussion:
         label = TR("ui.gallery.discussion.short").data();
         break;

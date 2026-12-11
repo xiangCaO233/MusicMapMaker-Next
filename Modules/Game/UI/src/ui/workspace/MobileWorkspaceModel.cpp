@@ -180,6 +180,16 @@ void MobileWorkspaceModel::closeDrawer()
     m_swallowRelease = true;
 }
 
+/// @brief 消息定位所用的程序化展开，与用户轻点把手采用相同动画状态。
+void MobileWorkspaceModel::revealResources()
+{
+    // 当前触摸仍属于启动导航的控件，下一帧不会让它接管资源栏或画布。
+    m_gesture        = Gesture::None;
+    m_swallowRelease = true;
+    m_drawer         = MobileDrawer::Left;
+    m_targetOpen     = true;
+}
+
 /// @brief 系统返回事件遵循抽屉、确认窗口、退出确认的层级规则。
 /// @details 抽屉优先收起，已有确认优先取消，其余情况请求退出确认。
 /// 这里只记录意图，不终止线程或修改打开的项目。

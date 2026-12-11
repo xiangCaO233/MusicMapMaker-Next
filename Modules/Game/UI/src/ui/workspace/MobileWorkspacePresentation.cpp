@@ -94,6 +94,8 @@ public:
     bool updatesView(std::string_view name) const override;
     /// @brief 业务绘制完成后叠加把手、遮罩、抽屉和专用退出确认。
     void endFrame(UIManager& manager) override;
+    /// @brief 消息打开讨论后使该抽屉真正可见，无需用户再轻点资源标签。
+    void revealResources() override { m_model.revealResources(); }
     /// @brief 集中调整公共窗口入口，不在每个业务窗口插入平台宏。
     bool beginWindow(std::string_view id, const std::string& title, bool* open,
                      ImGuiWindowFlags flags) override;
@@ -980,6 +982,19 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
             // 不直接切换项目，旧项目保存确认仍由统一窗口流程处理。
             manager.openGalleryWindow();
             m_model.closeDrawer();
+        }
+        if ( manager.isCreatorSignedIn() ) {
+            // 消息按钮保留整行触摸尺寸；角标采用同一绘制入口，不改变布局。
+            const bool open =
+                MobileActionButton("MobileGalleryInbox",
+                                   ICON_MMM_INBOX,
+                                   TR_CACHE("ui.inbox.title").data(),
+                                   fullSize);
+            manager.drawGalleryUnreadBadge();
+            if ( open ) {
+                manager.openGalleryInbox();
+                m_model.closeDrawer();
+            }
         }
         // 设置和欢迎页共用一行，保留既有触摸入口位置。
         if ( MobileActionButton("MobileSettings",

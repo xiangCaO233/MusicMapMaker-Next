@@ -61,6 +61,7 @@ class ITextureLoader;
 class IParallelUiPreparable;
 class IMarkdownImages;
 class AnnotationImageCache;
+class GalleryView;
 struct ImagePixels;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
@@ -98,6 +99,23 @@ public:
         std::string_view author) const;
     /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
     void openGalleryWindow();
+    /// @brief 登录账号在中心停靠区打开消息标签。
+    void openGalleryInbox();
+    /// @brief 提供两种工作区所用的未读角标，不触发网络轮询。
+    [[nodiscard]] std::int64_t galleryUnreadCount();
+    /// @brief 在最近绘制的消息入口右上角叠加未读数。
+    /// @warning 只写绘制列表，不新增命中区，也不影响按钮布局。
+    void drawGalleryUnreadBadge();
+    /// @brief 从已确认的消息地址打开具体评论。
+    void openGalleryComment(std::int64_t post, std::int64_t root,
+                            std::int64_t entry);
+    /// @brief 在目标展览实际加载后切到讨论，移动端同时打开资源抽屉。
+    void revealGalleryDiscussion();
+    /// @brief 公共辅助列表复用创作者的头像与姓名按钮。
+    /// @warning 只绘制公开投影；没有图像时由资源线程按可见区域加载。
+    void drawPublicCreatorIdentity(const std::string& creatorId,
+                                   const std::string& digest,
+                                   const char* author, float side);
     /// @brief 打开中心停靠的公开创作者详情标签。
     /// @warning 由明确点击调用，网络读取始终由文件线程执行。
     void openPublicCreator(std::string_view creatorId,
@@ -340,6 +358,8 @@ private:
     [[nodiscard]] IUIView* findView(const std::string& name) const;
     /// @brief 隔离工作区快照、跨线程队列与事件订阅，只在管理器构造时分配。
     struct Impl;
+    /// @brief 多个公开入口共用展览纹理和讨论状态。
+    GalleryView& galleryView();
     /// @brief 在所有视图销毁后释放；析构函数先解除事件订阅。
     std::unique_ptr<Impl> m_impl;
     /// @brief 学习状态和事件订阅先于视图构造、后于视图销毁。

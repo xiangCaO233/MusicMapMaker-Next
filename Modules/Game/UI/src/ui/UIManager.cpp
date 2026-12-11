@@ -46,6 +46,7 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
 #include "ui/imgui/manager/PublicCreatorView.h"
@@ -609,6 +610,9 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     registerView("ToolPluginView", std::make_unique<ToolPluginView>());
     // 批注内容与任意已打开谱面关联，缓存随 UI 一起创建并在 GPU 停止后回收。
     registerView("AnnotationImages", std::make_unique<AnnotationImageCache>());
+    // 登录后即有未读同步，不依赖用户先打开过消息或展览。
+    registerView(GalleryInboxView::VIEW_NAME,
+                 std::make_unique<GalleryInboxView>());
 
     // 保存所有订阅 ID，析构时逐项精确注销。
     auto& eventBus = Event::EventBus::instance();
@@ -1002,15 +1006,102 @@ void UIManager::openSettingsWindow(MMM::Event::SettingsTab tab)
 /// @details 与设置页共用画布区域，不改变谱面和侧栏的当前页签。
 void UIManager::openGalleryWindow()
 {
-    // 已打开的展览保留当前帖子与滚动状态，重复入口不会创建第二份后台任务。
+    auto& gallery = galleryView();
+    if ( !gallery.windowVisible() ) PlayPopupOpenFeedback();
+    gallery.open();
+}
+
+/// @brief 公开头像、展览入口和消息跳转借用同一组纹理和导航缓存。
+GalleryView& UIManager::galleryView()
+{
     auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
     if ( !gallery ) {
         auto view = std::make_unique<GalleryView>();
         gallery   = view.get();
         registerView(GALLERY_VIEW_NAME, std::move(view));
-        PlayPopupOpenFeedback();
     }
-    gallery->open();
+    return *gallery;
+}
+
+/// @brief 消息入口只在真实的账号登录状态下存在。
+void UIManager::openGalleryInbox()
+{
+    if ( !isCreatorSignedIn() ) return;
+    if ( auto* inbox =
+             getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) ) {
+        if ( !inbox->windowVisible() ) PlayPopupOpenFeedback();
+        inbox->open();
+    }
+}
+
+/// @brief 角标读取 UI 快照，即使没有消息窗口也不阻塞布局。
+/// @warning 每帧侧栏调用，只查找稳定视图并取一个整数。
+std::int64_t UIManager::galleryUnreadCount()
+{
+    if ( !isCreatorSignedIn() ) return 0;
+    const auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME);
+    return inbox ? inbox->unread() : 0;
+}
+
+/// @brief 桌面侧栏和移动抽屉共享未读角标。
+/// @warning 每帧只读取一个小整数并绘制固定面积，不等待消息请求。
+void UIManager::drawGalleryUnreadBadge()
+{
+    const auto unread = galleryUnreadCount();
+    if ( unread == 0 ) return;
+    // 角标在按钮内部，超过两位的计数显示为 99+。
+    char label[4]{};
+    if ( unread > 99 ) {
+        label[0] = label[1] = '9';
+        label[2]            = '+';
+    } else {
+        const int tens = static_cast<int>(unread / 10);
+        label[0]       = static_cast<char>('0' + (tens ? tens : unread));
+        if ( tens ) label[1] = static_cast<char>('0' + unread % 10);
+    }
+    const auto   edge    = ImGui::GetItemRectMax();
+    const auto   text    = ImGui::CalcTextSize(label);
+    const float  padding = text.y * 0.16F;
+    const float  top     = ImGui::GetItemRectMin().y + padding;
+    const ImVec2 minimum{ edge.x - text.x - 3 * padding, top };
+    const ImVec2 maximum{ edge.x - padding, top + text.y + 2 * padding };
+    auto*        draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(minimum,
+                        maximum,
+                        IM_COL32(204, 66, 109, 255),
+                        (maximum.y - minimum.y) * 0.5F);
+    draw->AddText(
+        { minimum.x + padding, top + padding }, IM_COL32_WHITE, label);
+}
+
+/// @brief 将已经确认的消息地址交给展览状态机。
+void UIManager::openGalleryComment(std::int64_t post, std::int64_t root,
+                                   std::int64_t entry)
+{
+    galleryView().openComment(post, root, entry);
+}
+
+/// @brief 只有目标展览的工程确认加载后才露出讨论内容。
+void UIManager::revealGalleryDiscussion()
+{
+    if ( auto* sidebar = getView<SideBarUI>("SideBarUI") ) {
+        // 先消费刚进入展览的可用性边沿，再切回可能已被手动关闭的讨论页。
+        sidebar->syncGalleryDiscussion(*this);
+        sidebar->setActiveTab(SideBarTab::GalleryDiscussion);
+    }
+    if ( auto* layout = getView<FloatingManagerUI>("SideBarManager") )
+        layout->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID, true);
+    m_impl->m_workspace.m_workspacePresentation->revealResources();
+}
+
+/// @brief 公共列表统一采用点击头像或姓名打开详情的动作。
+/// @warning 首次创建头像宿主后，可见帧只提交控件和可见资源请求。
+void UIManager::drawPublicCreatorIdentity(const std::string& creatorId,
+                                          const std::string& digest,
+                                          const char* author, float side)
+{
+    galleryView().drawPublicCreatorIdentity(
+        *this, creatorId, digest, author, side);
 }
 
 /// @brief 将多处公共署名的导航集中到同一个独立标签。
@@ -2154,7 +2245,8 @@ void UIManager::onUpdateUI()
         // 工具插件在 UIManager 构造时注册，早于主 DockSpace。
         // ImGui 要求先提交 DockSpace 再提交可停靠窗口；因此工具窗口
         // 必须等本轮普通视图（包括主停靠区）全部绘制完成后再提交。
-        if ( name == "ToolPluginView" ) continue;
+        if ( name == "ToolPluginView" || name == GalleryInboxView::VIEW_NAME )
+            continue;
         auto it = views.m_uiviews.find(name);
         if ( it == views.m_uiviews.end() ) {
             // 先前视图更新可能注销后续名称，查找失败时跳过。
@@ -2165,6 +2257,10 @@ void UIManager::onUpdateUI()
         if ( m_impl->m_workspace.m_workspacePresentation->updatesView(name) )
             it->second->update(this);
     }
+
+    // 消息服务先注册用于未读同步，但要在主 DockSpace 提交后绘制标签。
+    if ( auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) )
+        inbox->update(this);
 
 #ifndef MMM_MOBILE
     // 控制器提交作业后统一在主视口绘制；浮动控制器是否可见不影响任务进度。

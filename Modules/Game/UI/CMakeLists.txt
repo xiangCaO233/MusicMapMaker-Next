@@ -145,6 +145,8 @@ add_library(
   src/ui/imgui/manager/EditorActivityCalendar.cpp
   # 公开创作者页复用头像纹理阶段，独立于已认证账号表单。
   src/ui/imgui/manager/PublicCreatorView.cpp
+  # 消息角标和提醒的生命周期不依赖展览馆窗口是否打开。
+  src/ui/imgui/manager/GalleryInboxView.cpp
   # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
   # 封面、头像和评论附件共用有界位图解码。
   src/ui/imgui/manager/GalleryImages.cpp

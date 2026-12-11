@@ -40,8 +40,13 @@ constexpr const char* ICON_MMM_PLUS       = "\xef\x81\xa7";  ///< \uf067 plus
 constexpr const char* ICON_MMM_BUG        = "\xef\x86\x88";  ///< \uf188 bug
 constexpr const char* ICON_MMM_FILE_ADD =
     "\xef\x8c\x99";  ///< \uf319 file-circle-plus
-constexpr const char* ICON_MMM_LINK  = "\xef\x83\x81";  ///< \uf0c1 link
-constexpr const char* ICON_MMM_USERS = "\xef\x83\x80";  ///< \uf0c0 users
+constexpr const char* ICON_MMM_LINK      = "\xef\x83\x81";  ///< \uf0c1 link
+constexpr const char* ICON_MMM_USERS     = "\xef\x83\x80";  ///< \uf0c0 users
+constexpr const char* ICON_MMM_THUMBS_UP = "\xef\x85\xa4";  ///< 点赞，U+F164。
+constexpr const char* ICON_MMM_THUMBS_DOWN =
+    "\xef\x85\xa5";  ///< 点踩，U+F165。
+constexpr const char* ICON_MMM_INBOX =
+    "\xef\x80\x9c";  ///< 消息收件箱，U+F01C。
 /// @}
 
 /// @name 播放控制图标
