@@ -7,6 +7,7 @@
 #include "EditorAccountAvatar.h"
 #include "EditorAccountForm.h"
 #include "EditorAccountSessionStore.h"
+#include "EditorCloudSettingsSync.h"
 
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
@@ -660,6 +661,7 @@ public:
     /// @details 立即停止采集并清除报告视图，已累计的时段仍归原账号。
     void clearSession()
     {
+        m_cloudSettings.reset();
         // 登录身份只覆盖运行时默认署名，离线设置值始终由 AppConfig 保存。
         if ( !m_profileName.empty() )
             Config::AppConfig::instance().setAccountCreator({});
@@ -970,6 +972,8 @@ public:
                                   std::future_status::ready ) {
             accept(m_job.get(), now);
         }
+        // 先处理登入登出回执，旧会话的同步结果不得在清理之后应用。
+        if ( !m_token.empty() && !m_logoutRequested ) m_cloudSettings.poll();
         if ( m_todaySeconds && now >= m_dayCheckAt ) {
             // 用本地午夜区间判断日期，墙钟只低频采样，午夜前后的有效时长不混用。
             // 清除缓存只触发一次提前刷新，失败后沿用已有退避，不逐帧请求。
@@ -1438,6 +1442,8 @@ public:
     std::string m_avatarPath;
     /// @brief 管理单张预览的解码和 GPU 资源，不参与收集写谱活动。
     EditorAccountAvatar m_avatar;
+    /// @brief 独立持有云设置同步的确认和任务，不占用统计与账号操作的槽位。
+    EditorCloudSettingsSync m_cloudSettings;
     /// @brief 邮件挑战随机 ID，验证完成后清除。
     std::string m_challenge;
     /// @brief 找回成功后在登录页提示用户使用新密码，下一次登录或换页时清除。
@@ -1563,6 +1569,10 @@ void EditorActivityPanel::drawAccountSettings()
         return;
     }
     m_impl->drawAccount(zh);
+    // 仅在已登录的资料正文提供入口。注册和编辑身份表单仍各自保留完整空间。
+    if ( isSignedIn() && !m_impl->m_logoutRequested &&
+         m_impl->m_form.page() == EditorAccountForm::Page::Login )
+        m_impl->m_cloudSettings.draw(m_impl->m_server, m_impl->m_token);
 }
 
 /// @brief 取当前账户头像像素，供带作者署名的 PNG 使用。

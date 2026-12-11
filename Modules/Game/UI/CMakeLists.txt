@@ -158,6 +158,7 @@ add_library(
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
+  src/ui/imgui/manager/EditorCloudSettingsSync.cpp
   # 本地持久化出站箱与账号表单分开，网络会话结束后仍保留待传区间。
   src/ui/imgui/manager/EditorActivityOutbox.cpp
   # 主窗口固定区域、停靠布局和浮动管理器。
