@@ -38,6 +38,17 @@ const Json& field(const Json& object, std::string_view name)
     return found == object.end() ? missing : *found;
 }
 
+/// @brief 比较包络中的 JSON 字符串与请求头中的原始文本。
+/// @param value 来自已解析包络的字段。
+/// @param expected 请求头借用的文本。
+/// @return 字段为字符串且内容完全一致时为真。
+bool matchesHeader(const Json& value, std::string_view expected)
+{
+    // 直接借用已解析的字符串，避免 JSON 的隐式比较重载和额外分配。
+    const auto* text = value.get_ptr<const Json::string_t*>();
+    return text && std::string_view{ *text } == expected;
+}
+
 /// @brief 生成带原请求 ID 的 JSON-RPC 错误，可携带标准诊断数据。
 /// @param id 来自请求的有效原型，无法关联时传入 null。
 /// @param data 仅在有可供客户端处理的补充数据时传入。
@@ -126,10 +137,10 @@ Json dispatch(std::string_view message, const ToolRegistry& tools,
     // 先返回不支持的版本，再按该版本要求检查剩余字段。
     // 2026-07-28 的传输路由头镜像请求包络，校验发生在调用工具之前。
     // 比较的是本次 HTTP 请求的完整值，不接受靠前一次连接协商补齐。
-    if ( headers &&
-         (version != headers->m_version || method != headers->m_method ||
-          (method == "tools/call" &&
-           field(params, "name") != headers->m_name)) )
+    if ( headers && (!matchesHeader(version, headers->m_version) ||
+                     !matchesHeader(method, headers->m_method) ||
+                     (method == "tools/call" &&
+                      !matchesHeader(field(params, "name"), headers->m_name))) )
         return error(id, -32020, "MCP routing header mismatch");
     if ( version != PROTOCOL_VERSION )
         return error(id,
