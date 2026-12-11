@@ -1,15 +1,10 @@
 #include "ui/imgui/menu/items/MainMenuViewMenu.h"
-#include "config/AppConfig.h"
-#include "config/EditorSettings.h"
 #include "config/skin/translation/Translation.h"
-#include "ui/UIManager.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuViewActions.h"
 #include "ui/imgui/menu/items/MainMenuSeparatorItem.h"
 #include "ui/imgui/menu/items/MainMenuToggleItem.h"
 #include "ui/imgui/menu/items/MainMenuToolbarVisibilityItem.h"
-#include "ui/utils/UIWidgetUtils.h"
-#include <imgui.h>
 #include <memory>
 #include <utility>
 
@@ -85,36 +80,12 @@ void MainMenuViewMenu::update(MainMenuContext& context)
 /// @brief 遍历视图菜单项。
 /// @param context 单帧主菜单上下文。
 /// @warning UI 热路径：仅在视图菜单展开时执行。
-/// @note 固定视图按注册顺序绘制，创作统计末尾追加。
-/// 禁用的创作统计仍可悬浮查看登录要求，键盘和鼠标均不可激活。
+/// @note 只绘制已注册的视图开关，菜单顺序与构造时一致。
 void MainMenuViewMenu::render(MainMenuContext& context)
 {
     // 各菜单项自行决定启用状态与当前勾选值。
     for ( auto& item : m_items ) {
         if ( item ) item->render(context);
-    }
-    // 统计使用共享的创作者会话，打开菜单无需检查网络或读取配置文件。
-    if ( context.sourceManager ) {
-        const bool chinese =
-            Config::AppConfig::instance().getEditorSettings().language ==
-            "zh_cn";
-        // 有效离线会话仍可查看已载入的报告，菜单不依赖服务器应答。
-        // 关闭本机记录只暂停累计，已登录者仍可在这里查看已有统计。
-        const bool signedIn = context.sourceManager->isCreatorSignedIn();
-        if ( FeedbackMenuItem(chinese ? "创作统计" : "Creation statistics",
-                              nullptr,
-                              false,
-                              signedIn) ) {
-            context.sourceManager->openEditorActivity();
-        }
-        // 悬浮查询需紧跟菜单项，读取此项的布局范围而非视图菜单整体。
-        // 未登录说明不需要引发页面跳转，用户可以先继续编辑。
-        if ( !signedIn &&
-             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) )
-            ImGui::SetTooltip("%s",
-                              chinese ? "请先登录创作者账号以使用创作统计。"
-                                      : "Sign in to a creator account to "
-                                        "view creation statistics.");
     }
 }
 

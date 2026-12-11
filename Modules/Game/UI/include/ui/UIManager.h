@@ -72,14 +72,12 @@ public:
     /// @brief 请求在下一帧打开欢迎页并返回主题目录，不改变启动偏好。
     void openWelcome();
     /// @brief 查询当前工作区是否有已登录的创作者会话。
-    /// @warning 菜单每帧调用，只读已有会话状态，不分配或发起请求。
+    /// @warning 状态栏每帧调用，只读已有会话状态，不分配或发起请求。
     [[nodiscard]] bool isCreatorSignedIn() const;
-    /// @brief 登录后在当前工作区打开独立的写谱统计视图。
-    void openEditorActivity();
     /// @brief 本地今天的服务端确认创作秒数，未取得报告时为空。
     /// @warning 状态栏每帧调用，只读 UI 线程发布的数值。
     [[nodiscard]] std::optional<int> todayCreationSeconds() const;
-    /// @brief 在已有设置区域绘制账号页，并复用写谱统计的会话。
+    /// @brief 在已有设置区域绘制账号页及登录后的创作统计。
     /// @warning 设置页每帧调用；账号状态只在第一次进入时建立。
     void drawEditorAccountSettings();
     /// @brief 在已登录账号的工作区栏位内绘制头像。

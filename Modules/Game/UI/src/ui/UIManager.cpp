@@ -2107,17 +2107,11 @@ void UIManager::onUpdateUI()
     syncNativeWindowDragAreas();
 }
 
-/// @brief 统计菜单只依赖共享会话，不读取账号设置表单。
-/// @warning 菜单热路径只读取本线程状态，不初始化会话或发起请求。
+/// @brief 为状态栏提供共享的创作者会话状态。
+/// @warning 每帧只读取本线程状态，不初始化会话或发起请求。
 bool UIManager::isCreatorSignedIn() const
 {
     return m_impl->m_editorActivity && m_impl->m_editorActivity->isSignedIn();
-}
-
-/// @brief 使用共享账号状态请求打开统计，窗口关闭不影响登录。
-void UIManager::openEditorActivity()
-{
-    if ( m_impl->m_editorActivity ) m_impl->m_editorActivity->open();
 }
 
 /// @brief 向状态栏提供当前账号本地当天的已确认创作时长。
@@ -2128,7 +2122,7 @@ std::optional<int> UIManager::todayCreationSeconds() const
                                     : std::nullopt;
 }
 
-/// @brief 只在绘制账号页时初始化单一会话；设置预览不打开统计窗口。
+/// @brief 在创作者设置正文内显示账号区域与登录后的统计。
 /// @warning 每帧绘制不等待网络，第一次访问会创建短期表单状态。
 void UIManager::drawEditorAccountSettings()
 {
