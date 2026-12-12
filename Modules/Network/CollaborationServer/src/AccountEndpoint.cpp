@@ -282,6 +282,11 @@ nlohmann::json error(std::string_view code)
 /// @param hash 完整头像的 SHA-256 摘要，跨帧续传时用来检测头像变化。
 /// @param avatar 完整且已持久化的 Base64 图片，不带 data URI 前缀。
 /// @return 借用视图立即复制到 JSON，发送队列不引用 SQLite 存储。
+/// @param avatar 来自同一份账号读数的完整 Base64 字符串。
+/// @param offset 在编码文本中的偏移，不能用 PNG 解码后的长度推进。
+/// @param hash 整段编码文本的摘要，供下一页检测头像替换。
+/// @return 分片、完整长度和摘要。即使首段没有图片，也保持可识别的结构。
+/// @note 公开资料和私人资料仅共享这些图像字段，其他字段由各自入口补充。
 nlohmann::json avatarPage(std::string_view avatar, std::size_t offset,
                           std::string_view hash)
 {
@@ -294,6 +299,9 @@ nlohmann::json avatarPage(std::string_view avatar, std::size_t offset,
 /// @brief 组装可公开给会话所有者的个人资料字段，不返回密码或权限内部信息。
 /// @param profile 从认证账户主键读取的个人资料。
 /// @return 独立 JSON 值，存储层对象销毁后仍可交给网络队列。
+/// @details 该结果面向资料所有者，包含绑定邮箱与头像布局。
+/// 公开入口必须独立组装字段，不能先创建这份结果再逐个删除敏感项。
+/// 否则以后增加的账号属性会自动进入公开响应。
 nlohmann::json profileResponse(const AccountProfile& profile)
 {
     const auto hash = digest(profile.m_avatarBase64);
@@ -312,6 +320,9 @@ nlohmann::json profileResponse(const AccountProfile& profile)
 }
 
 /// @brief 校验公开创作者标识，统一好友及公开资料路由使用的键格式。
+/// @param id 作品署名、关系列表或已验证聊天身份提供的公开地址。
+/// @return 符合生成器的固定长度与字符集合才可继续查库。
+/// @note 格式通过不代表账号存在，更不赋予查看其私人属性的权限。
 bool validCreatorId(std::string_view id)
 {
     return id.size() == 32 &&
@@ -319,8 +330,14 @@ bool validCreatorId(std::string_view id)
 }
 
 /// @brief 编码关系角色；在线状态只随已确认的好友关系返回。
+/// @param contact 当前登录者视角下的目标身份，由存储层计算关系方向。
+/// @return 供好友列表和精确查询复用的字段，不携带可用于登录的凭证。
+/// @details 点击头像时仅传递公开标识和可见名称。关系状态应保留在
+/// 登录者的视图中，不能写入所有访问者共享的公开资料。
 nlohmann::json contactResponse(const CreatorContact& contact)
 {
+    // 主动请求与被动收到申请都还不是好友。
+    // 客户端需要依据方向决定显示等待还是提供同意入口。
     std::string_view state = "none";
     switch ( contact.m_state ) {
     case CreatorContactState::None: break;
@@ -353,10 +370,17 @@ nlohmann::json sessionResponse(std::string_view token,
 /// @brief 构建验证后的周汇总。若并列，展示周内第一个达到最大值的有效日。
 /// @param week 由数据库按时间边界聚合出的七日活跃数据与里程碑。
 /// @return 传输对象不带版本，由工作线程组织最终应答时统一补上。
+/// @param week 账号私有的七日统计，平台分项允许同一秒出现在多个平台。
+/// @return 周内分布、历史总量和里程碑。该对象不用于访客的主页。
+/// @note 周报总秒数只累加七个日期格，历史列直接由持久化里程碑提供。
 nlohmann::json weekResponse(const ActivityWeek& week)
 {
+    // 相同最大值保留首次出现的位置。没有活动时用负索引表示未选中，
+    // 避免把从未编辑的第一天显示为最活跃日。
     const auto max = std::ranges::max_element(week.m_days);
     const auto sum = std::accumulate(week.m_days.begin(), week.m_days.end(), 0);
+    // 平台名来自协议顺序，不受当前服务器系统和地区设置影响。
+    // 无法用这些分项相加得到跨平台累计值。
     nlohmann::json platforms = nlohmann::json::object();
     // 平台统计保留并发活动；周总量采用已经跨平台去重的逐日秒数。
     // 即使某平台没有活动也输出零，客户端可按固定平台顺序完整展示。
@@ -461,6 +485,9 @@ private:
     /// @param stop 由析构请求的停止标记，可中断空闲队列等待。
     /// @details 同一工作线程串行处理所有账户请求，使 SQLite
     /// 事务不会交叉使用连接。
+    /// @details 账号消息和公开资料共用工作线程，网络层只负责交接完整帧。
+    /// 主页首段可能需要扫描年度数据，数据库查询必须在队列锁之外执行。
+    /// @param stop 由端点释放流程发出，阻塞等待新帧时也可结束。
     void run(std::stop_token stop)
     {
         while ( !stop.stop_requested() ) {
@@ -479,9 +506,13 @@ private:
             // 用原帧承载应答，保留路由回原连接所需的编号和代次。
             // 投递计划只在一次请求中有效，不与后续入队帧共享短码。
             std::optional<RecoveryDelivery> recovery;
-            auto                            result = request(frame, recovery);
-            result["version"]                      = VERSION;
-            frame.m_body                           = result.dump();
+            // 出队后再组装应答。公开资料可能比普通心跳大，
+            // 序列化期间不能阻止其他连接提交轻量控制消息。
+            auto result = request(frame, recovery);
+            // 版本在统一出口添加，包含无效公开标识等错误分支。
+            // 复用输入帧的连接信息，避免重新按账号名查找目标连接。
+            result["version"] = VERSION;
+            frame.m_body      = result.dump();
             {
                 std::scoped_lock lock(m_mutex);
                 // 回复完成序列化后再交给信令线程，不持锁投递邮件。
@@ -752,6 +783,10 @@ private:
     /// @param input 账号业务帧；续读要求明确的偏移和之前页的摘要。
     /// @param user 已认证会话解析出的实际账户，不能从消息提供其它账户。
     /// @param continuation 为真时只返回图片数据，账户名与邮箱已在第一页提供。
+    /// @param user 会话认证得到的账号主键，不能切换为正文指定的其他作者。
+    /// @return 资料首段供设置页使用，续段只负责补全同一张头像。
+    /// @details 私人入口调用 profileResponse，公开入口只使用 avatarPage。
+    /// 两条路径的续传参数一致，但首段字段和身份来源不同。
     nlohmann::json profile(const nlohmann::json& input, std::int64_t user,
                            bool continuation = false)
     {
@@ -765,6 +800,8 @@ private:
         if ( offset < 0 || supplied.size() != 64 )
             return error("invalid_avatar");
         // 先检查摘要。其他设备中途更换或删除头像时，拒绝旧快照的后续页。
+        // 摘要只覆盖图像，不包含不断变化的时长。
+        // 读取后续图片分片时，正常的创作活动不会导致图像校验失败。
         const auto hash = digest(value->m_avatarBase64);
         if ( hash.empty() ) return error("service_unavailable");
         if ( supplied != hash ) return error("avatar_changed");
@@ -778,14 +815,28 @@ private:
     /// @brief 读取公开资料和头像首段，或按同一个公开标识续读头像。
     /// @details 访客不携带个人会话；输出只投影公开类型中的字段。
     /// @param input 首段只需要 creatorId，续段还需偏移和原图摘要。
-    /// @return 可公开的姓名、标识与头像第一页，后续只返回原图分片。
+    /// @param now 服务端取得的时间，不能由请求体指定。
+    /// @return 首段包含公开身份。仅主页主动请求统计，后续只返回头像分片。
     /// @note ID 是地址而非验证凭据，公开资料分派不借用设备登录状态。
-    nlohmann::json publicCreator(const nlohmann::json& input)
+    /// @details 客户端可凭实名展览、好友或协作中的公开标识打开资料。
+    /// 输入中的显示名可能已过期，查询只使用不可变标识。
+    /// 服务端返回当前名称供主页展示，不改动发布时的作品署名。
+    /// @par 兼容性
+    /// 没有 includeActivity 的首段沿用完整的原字段集合。
+    /// 旧版只在首段接收身份并继续取得头像，不需要解析图表。
+    /// 新客户端收到缺少年度数据的成功应答时仍能展示身份。
+    /// @par 数据边界
+    /// 公开请求不接受访问者的自选统计区间。首日是公历日序，
+    /// 日期数组提供按固定时区分组后的秒数，不携带个人事件或平台。
+    /// @warning 年度聚合仅限显式主页请求，禁止在头像续传里调用。
+    nlohmann::json publicCreator(const nlohmann::json& input, std::int64_t now)
     {
         const auto id = field(input, "creatorId");
         // 随机标识以固定长度的十六进制文本传输。拒绝用户名、邮箱和内部编号。
         if ( !validCreatorId(id) ) return error("not_found");
         // 查询只选择公开类型所需的列。私有活动名与邮箱不进入此作用域。
+        // 不存在的标识在读取活动表之前返回，也不区分来自哪一种发布入口。
+        // 对匿名楼层不提供由显示名反查标识的途径。
         const auto value = m_store.publicCreator(id);
         if ( !value ) return error("not_found");
 
@@ -811,10 +862,32 @@ private:
         auto result         = avatarPage(value->m_avatarBase64, 0, hash);
         result["creatorId"] = id;
         result["username"]  = value->m_username;
+        // 好友列表与展览里的头像共用此路由，不能为每个缩略图查询年度记录。
+        // 使用显式布尔开关保留旧响应形状。续段早已返回，不重算或重传统计。
+        // 日序长度固定为 365。每项至多五位十进制数字，
+        // 即使每天都有活动，也能与头像首片共同放入资料帧预算。
+        // 统计使用独立的字段，不改变后续头像偏移的计算方式。
+        const auto include = input.find("includeActivity");
+        if ( include != input.end() && *include == true ) {
+            // 账号端点不接受访客指定日界或账户编号。只投影审核过的汇总字段，
+            // 不能把登录后的 profile 或 activity_week 应答整体拼入访客响应。
+            // 没有活动的账户会得到完整的零值数组。
+            // 查询失败则保留可用的身份字段，客户端通过缺少统计区分这两种情况。
+            // 累计来自历史里程碑，不能用本次查询的 365 项求和代替。
+            if ( const auto activity = m_store.publicActivity(id, now) ) {
+                result["firstDay"]        = activity->m_firstDay;
+                result["days"]            = activity->m_days;
+                result["lifetimeSeconds"] = activity->m_lifetimeSeconds;
+            }
+        }
         return result;
     }
 
     /// @brief 按完整用户名精确查找，使用认证后的视角读取关系。
+    /// @param input 当前名称的精确查询，和以公开标识访问主页的语义不同。
+    /// @param user 发起查找的已认证账号，用来判断当前关系。
+    /// @param now 与列表相同的在线判断基准。
+    /// @return 关系摘要不附带日历，避免在搜索和上下线刷新时重复请求统计。
     nlohmann::json findContact(const nlohmann::json& input, std::int64_t user,
                                std::int64_t now)
     {
@@ -826,6 +899,10 @@ private:
     }
 
     /// @brief 返回有界的关系快照，首页同时更新当前设备的在线状态。
+    /// @param user 联系人列表拥有者，关系的收发方向相对于该账户。
+    /// @param session 已校验的设备会话摘要，用来更新本机在线时间。
+    /// @param now 当前服务器时刻，多台设备都按同一时间尺度判断在线。
+    /// @note 列表响应只传递轻量身份，主页使用其中的 creatorId 按需查询。
     nlohmann::json contacts(const nlohmann::json& input, std::int64_t user,
                             std::string_view session, std::int64_t now)
     {
@@ -1174,6 +1251,10 @@ private:
     /// @param now 服务端 UTC 秒，禁止客户端把未来时段提前入账。
     /// @param batch 是否使用允许跨长期离线补传的批量协议。
     /// @return 整批持久化成功才确认，断线后重复投递同样的区间安全。
+    /// @param user 记录所属的会话账号，不能用访问主页时取得的标识替代。
+    /// @param now 区间合法性的服务端基准，补传使用原来的创作时间。
+    /// @param batch 选择单段或批量输入结构，不影响入库后的合并规则。
+    /// @return 写入确认不携带重新计算的统计，读取端独立获取完整快照。
     nlohmann::json record(const nlohmann::json& input, std::int64_t user,
                           std::int64_t now, bool batch)
     {
@@ -1210,6 +1291,10 @@ private:
     /// @param user 已认证账户，活动日历不能用于读取其他用户的记录。
     /// @param now 服务端时间，为过远的未来日界点设置上限。
     /// @details 由客户端提供日界点，使数据库不依赖服务器所在时区。
+    /// @param input 七天的顺序由请求中八个合法日界确定。
+    /// @param user 只允许认证用户查看自己的分平台信息。
+    /// @param now 服务器使用该时刻限定可接受的统计窗口。
+    /// @return 成功时返回整份周报，不作为公开累计字段的中间格式。
     nlohmann::json summarize(const nlohmann::json& input, std::int64_t user,
                              std::int64_t now)
     {
@@ -1251,6 +1336,12 @@ private:
     /// @param now 服务端时钟，用于限制可查询的范围。
     /// @details 传长度而非 366 个长时间戳，夏令时精度与周报一致，
     /// 消息仍能使用现有 4 KiB 控制帧限制。
+    /// @param input 查看设备的午夜和从首日起的真实日长。
+    /// @param user 本人账号的内部主键，从登录状态取得。
+    /// @param now 用于限制日历范围，客户端不能借此接口任意选择历史区间。
+    /// @return 私人日历由请求本身确定首日，成功时只需返回每日秒数。
+    /// @details 允许所有者按当地时区观察自己的数据。访客没有这种权限，
+    /// 公开主页使用存储层确定的 UTC+8 日期，不复用这里的自选边界。
     nlohmann::json calendar(const nlohmann::json& input, std::int64_t user,
                             std::int64_t now)
     {
@@ -1262,6 +1353,8 @@ private:
              start < now - 367 * 86400 || start > now )
             return error("invalid_calendar");
         std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1> boundaries{};
+        // 先校验窗口起点和天数，每次只累加受限的日长。
+        // 首尾之间始终覆盖连续的自然日，不接受缺天的稀疏日期序列。
         boundaries.front() = start;
         for ( std::size_t index = 0; index < lengths->size(); ++index ) {
             // 与现有周报一样允许夏令时产生的长短日，拒绝倒序或超长区间。
@@ -1283,6 +1376,11 @@ private:
     /// @param frame 携带信令层限制过的正文及 WebSocket 连接代次。
     /// @param recovery 可选重置邮件，供线程在公布应答后投递。
     /// @return 所有路径均返回可序列化的业务对象，非法帧也会收到稳定错误。
+    /// @details 先识别协议和请求大小，再区分公开与需要认证的操作。
+    /// 公开主页位于登录之前，必须自行约束每个可选字段的可见性。
+    /// 私人日历和工作区偏好只能在成功解析设备会话后访问。
+    /// @note 这两类请求不能按是否存在某个正文键来推断授权。
+    /// 例如携带 creatorId 的私人活动请求仍需要原有会话验证。
     nlohmann::json request(const AccountFrame&              frame,
                            std::optional<RecoveryDelivery>& recovery)
     {
@@ -1304,7 +1402,7 @@ private:
              action != "set_avatar" && action != "creator_settings_put" )
             return error("request_too_large");
         // 公开资料仍经过版本和请求大小校验，但可在登录前查看。
-        if ( action == "public_creator" ) return publicCreator(input);
+        if ( action == "public_creator" ) return publicCreator(input, now);
         if ( action == "creator_chat_authors" ) return chatAuthors(input, now);
         if ( action == "login" && input.contains("password") )
             return login(input, now);

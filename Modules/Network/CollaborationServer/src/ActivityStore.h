@@ -74,6 +74,17 @@ struct PublicCreatorProfile {
     std::string m_avatarBase64;  ///< @brief 当前公开头像，空值代表占位图。
 };
 
+/// @brief 公开主页的只读聚合，与包含平台和时间点的私人周报隔离。
+/// @details 日期从服务端确定的固定午夜开始，访客不能选择秒级查询边界。
+struct PublicCreatorActivity {
+    /// @brief 首个公历日期距 1970 年元旦的天数，不是 UTC 时间戳。
+    std::int64_t m_firstDay = 0;
+    /// @brief 按自然日从早到晚排列的跨平台去重秒数。
+    std::array<int, ACTIVITY_CALENDAR_DAYS> m_days{};
+    /// @brief 历史累计包括窗口开始之前的创作时间。
+    std::int64_t m_lifetimeSeconds = 0;
+};
+
 /// @brief 从当前账号的视角解释好友记录。
 enum class CreatorContactState {
     None,      ///< @brief 尚未建立关系。
@@ -167,6 +178,11 @@ public:
     /// @brief 按稳定公开标识读取资料；改名不会改变该标识。
     [[nodiscard]] std::optional<PublicCreatorProfile> publicCreator(
         std::string_view creatorId) const;
+    /// @brief 只按公开标识查询主页统计，不接受内部主键或用户提供的时间范围。
+    /// @param now 由账号端点统一读取的服务器 UTC 秒。
+    /// @return 用户不存在或数据查询失败时为空，没有活动的账号返回合法全零统计。
+    [[nodiscard]] std::optional<PublicCreatorActivity> publicActivity(
+        std::string_view creatorId, std::int64_t now) const;
     /// @brief 核对已公开的署名与内部账户编号后返回公开标识。
     /// @param user 来自已校验为实名的展览记录。
     /// @param username 发布时冻结的用户名，允许归属已确认的曾用名。

@@ -324,6 +324,24 @@ bool EditorActivityCalendar::accept(const nlohmann::json& reply)
     return true;
 }
 
+/// @brief 公开图使用服务端的自然日索引，不套用本机时区或私人日历的日期。
+/// @details 仅在主页应答到达时调用。服务端固定日长，不发生夏令时偏移。
+bool EditorActivityCalendar::acceptPublic(const nlohmann::json& reply)
+{
+    const auto first = reply.find("firstDay");
+    // 有界公历范围避免日期标签在异常数据下溢出，末日也须有合法年份。
+    using namespace std::chrono;
+    constexpr auto LAST_START =
+        sys_days{ year{ 9999 } / December / 31 } - days{ DAY_COUNT - 1 };
+    if ( first == reply.end() || !first->is_number_unsigned() ||
+         *first > LAST_START.time_since_epoch().count() )
+        return false;
+    m_requestedStart = sys_days{ days{ first->get<int>() } };
+    m_requestedLengths.fill(86400);
+    // 保留原有的整页长度及每格时长校验，不接受只传来一部分的图表。
+    return accept(reply) && m_state == State::Available;
+}
+
 /// @brief 首次加载显示状态，已确认快照使用当前设置页皮肤着色。
 /// @param chinese 确定日期标签和时长单位的显示方式。
 /// @details 配色取当前主题而非缓存时的主题，切换皮肤不用重查日历。
