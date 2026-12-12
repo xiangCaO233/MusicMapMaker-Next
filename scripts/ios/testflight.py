@@ -91,7 +91,10 @@ def device_metadata(binary):
     major, minor, patch = (parts + [0, 0])[:3]
     require(major >= 26 and int(sdk.split(".")[0]) >= 26, "需要 Xcode 26 和 iOS 26 SDK 或更新版本")
     sdk_build = read("xcrun", "--sdk", "iphoneos", "--show-sdk-build-version")
+    # 真机包只有 arm64 切片。App Store Connect 从应用的 Info.plist 读取硬件要求，
+    # 归档清单的 Architectures 不能替代该声明。仅在平台与架构校验通过后写入。
     return dict(CFBundleSupportedPlatforms=["iPhoneOS"], CFBundleInfoDictionaryVersion="6.0",
+                UIRequiredDeviceCapabilities=["arm64"],
                 DTPlatformName="iphoneos", DTPlatformVersion=sdk, DTPlatformBuild=sdk_build,
                 DTSDKName="iphoneos" + sdk, DTSDKBuild=sdk_build, DTCompiler="com.apple.compilers.llvm.clang.1_0",
                 DTXcode=f"{major:02d}{minor}{patch}", DTXcodeBuild=version[1].split()[-1],
