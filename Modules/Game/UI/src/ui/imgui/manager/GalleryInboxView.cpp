@@ -2,6 +2,7 @@
 
 #include "config/skin/SkinConfig.h"
 #include "config/skin/translation/Translation.h"
+#include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKContext.h"
 #include "network/GalleryClient.h"
@@ -12,6 +13,11 @@
 #include "ui/utils/UIThemeUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
 
+#ifdef MMM_MOBILE
+#    include <SDL3/SDL_video.h>
+#else
+#    include <GLFW/glfw3.h>
+#endif
 #include <ice/thread/ThreadPool.hpp>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -19,11 +25,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -230,79 +240,190 @@ bool drawCategory(const char* id, const char* label, const char* icon,
     return clicked && !selected;
 }
 
+/// @brief 确认主窗口正在接收输入，避免中央提示在后台过期。
+/// @warning 仅有待展示消息时在 UI 线程查询，后台计时器不访问窗口。
+bool canShowReminder(UIManager& manager)
+{
+    // AppFocusLost 只描述当前帧的焦点事件，不能代表之后的整个失焦区间。
+    auto* native = manager.getNativeWindow();
+    if ( !native || !native->getWindowHandle() ) return false;
+#ifdef MMM_MOBILE
+    return (SDL_GetWindowFlags(native->getWindowHandle()) &
+            SDL_WINDOW_INPUT_FOCUS) != 0;
+#else
+    return glfwGetWindowAttrib(native->getWindowHandle(), GLFW_FOCUSED) ==
+           GLFW_TRUE;
+#endif
+}
+
+/// @brief 单次登录独占的提醒回执。旧任务只持有旧回执，不得访问视图。
+/// @details 未读数量是可覆盖的快照，送达信号则要一直保留到前台消费。
+/// 所有字段受同一把锁保护，临界区不包含网络、任务入队或界面操作。
+struct Delivery {
+    /// @brief 仅用于交换标量和计时器状态，界面每帧只尝试加锁。
+    std::mutex m_mutex;
+    /// @brief 请求完成、显式已读和退出登录都能中断后台等待。
+    std::condition_variable_any m_wake;
+    /// @brief 一次只允许一个认领请求排队或执行，避免慢连接上堆积任务。
+    bool m_busy = false;
+    /// @brief 已读确认使下次计数提前，多次确认合并为一次刷新。
+    bool m_refresh = false;
+    /// @brief 最近一次成功查询的全分类未读数。
+    std::int64_t m_unread = 0;
+    /// @brief 合并后台期间新送达的消息，恢复焦点只提醒一次。
+    bool m_pending = false;
+};
+
+/// @brief 按实际经过的时间调度提醒，不依赖标签可见性、帧率或渲染时钟。
+/// @details 文件线程仅负责一轮网络交换，空闲期将线程归还给其它资源任务。
+/// 计时器在请求结束和下次到期两个阶段分别等待，前者禁止并发，
+/// 后者允许已读确认提前唤醒。两个阶段都允许注销立即打断。
+/// @param stop 当前视图在注销或析构时发出的停止信号。
+/// @param pool 应用在清空视图之后才关闭的文件线程池。
+/// @param session 登录时冻结的服务入口与凭据。
+/// @param state 只在此次登录期间交付的回执。
+/// @warning 仅专用计时线程等待。每次低频请求复制一份回执所有权，
+/// 让正在联网的任务可安全晚于账号注销完成，不必让 UI 等待网络超时。
+void scheduleReminders(std::stop_token stop, ice::ThreadPool& pool,
+                       const Network::GallerySession&   session,
+                       const std::shared_ptr<Delivery>& state)
+{
+    std::unique_lock lock(state->m_mutex);
+    while ( !stop.stop_requested() ) {
+        // 首次登录立即查询。先清除已处理的刷新标志，保留请求途中发生的已读。
+        state->m_refresh = false;
+        state->m_busy    = true;
+        lock.unlock();
+        // 任务可以先于计时线程重新加锁就完成，因此不能只依赖通知顺序。
+        // 以锁内的忙碌标记作为完成条件，不借用可能随计时器退出的局部句柄。
+        (void)pool.enqueue([state, session, stop] {
+            // 线程池繁忙时，尚未开始的旧任务不再消耗服务端的一次性送达标记。
+            if ( stop.stop_requested() ) return;
+            const auto response = Network::requestGallery(
+                session, { { "type", "gallery_claim_notifications" } });
+            // 在锁外解析协议字段。未读跨多次查询保持非零是正常情况，
+            // 只有服务端确认首次交付时才需要一条新的中央提示。
+            const auto unread    = number(response, "unread");
+            const bool delivered = number(response, "delivered") > 0;
+            {
+                std::lock_guard guard(state->m_mutex);
+                // 查询失败保留上次结果。其它设备读完或撤赞后清除过期提示。
+                if ( response.contains("unread") ) {
+                    state->m_unread = unread;
+                    // 渲染暂停期间下一次响应的 delivered 可能已经归零。
+                    // 保留前次交付，避免首次恢复渲染时只看到未读角标。
+                    state->m_pending =
+                        unread > 0 && (state->m_pending || delivered);
+                }
+                state->m_busy = false;
+            }
+            state->m_wake.notify_one();
+        });
+        lock.lock();
+        // 等待可以由停止令牌直接打断，注销不必等请求返回。
+        if ( !state->m_wake.wait(lock, stop, [&] { return !state->m_busy; }) )
+            break;
+        // 从响应完成开始限频，长时间挂起后不会连续补发遗漏的轮次。
+        state->m_wake.wait_for(lock, stop, std::chrono::seconds(4), [&] {
+            return state->m_refresh;
+        });
+    }
+}
+
 }  // namespace
 
-/// @brief 消息页有独立轮询，与展览上传、回复和编辑任务互不等待。
-/// @details 列表刷新和单条已读分别保存完成句柄。后台任务只持有值，
-/// 分类切换、标签关闭和注销都无需等待服务器完成。
-/// 列表属于某个页面，提醒和未读总数属于整个账号，两者的过期条件不同。
+/// @brief 列表、单条已读和全局提醒分别推进，慢列表不阻塞提醒交付。
+/// @details 分类切换和翻页只影响列表，注销同时作废三个通道的旧回执。
 class GalleryInboxView::Impl
 {
 public:
-    /// @brief 一次刷新可以同时确认提醒数量并取得页面。
-    /// @details 请求派发后仍可切换分类。回执原样带回派发时的条件，
-    /// 使 UI 能够在处理全局角标后单独判断列表是否仍然有效。
+    /// @brief 以派发时的分类和游标识别过期响应。
     struct Refresh {
-        /// @brief 已送达及未读计数。
-        Json m_badge;
-        /// @brief 只有窗口打开时才请求列表。
+        /// @brief 只有窗口可见时才请求列表。
         Json m_page;
         /// @brief 响应对应的分类。
         bool m_replies;
-        /// @brief 响应对应的游标，过期时只消费角标。
+        /// @brief 响应对应的游标。
         std::int64_t m_cursor;
     };
 
+    /// @brief 登录后只启动一个计时器，标签开关不影响其生命周期。
+    /// @warning 仅登录边沿分配共享回执。后台请求可能跨越注销，不能借用视图。
+    void start(UIManager& manager)
+    {
+        auto  session = manager.creatorGallerySession();
+        auto* pool    = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !pool || !session || session->m_token.empty() ) return;
+        // 每次登录换一份回执，即使同一账号重新登录也不复用旧请求。
+        // 计时器的凭据不能随设置中的服务器地址变化被转发到其它端点。
+        m_delivery = std::make_shared<Delivery>();
+        m_timer    = std::jthread([pool,
+                                   session = std::move(*session),
+                                   state   = m_delivery](std::stop_token stop) {
+            scheduleReminders(stop, *pool, session, state);
+        });
+    }
+
+    /// @brief 在当前帧取走已送达提醒，只有中央通知可以显示时才消费它。
+    /// @param manager 提供当前主窗口，恢复焦点后才开始计算提示的存活时间。
+    /// @details 渲染暂停期间由任务回执暂存送达信号，恢复更新后转交给界面。
+    /// 两者均以未读总数归零为撤销条件，避免跨设备已读后再弹过期提醒。
+    /// @warning 每帧只借用回执，锁忙时留给下一帧，绘制时不持锁。
+    void pollReminder(UIManager& manager)
+    {
+        if ( !m_delivery ) return;
+        {
+            std::unique_lock lock(m_delivery->m_mutex, std::try_to_lock);
+            if ( !lock ) return;
+            m_unread = m_delivery->m_unread;
+            // 窗口失焦时仍更新角标。服务器不会再次发出这次送达信号。
+            if ( !m_unread )
+                m_showReminder = false;
+            else if ( std::exchange(m_delivery->m_pending, false) )
+                m_showReminder = true;
+        }
+        if ( !m_showReminder || !canShowReminder(manager) ) return;
+        // 图形上下文暂时不可用时，下一帧仍有机会展示，无需重发请求。
+        if ( auto graphic = Graphic::VKContext::get() ) {
+            graphic->get().showCenterNotification(
+                TR_CACHE("ui.inbox.new_message").toString());
+            m_showReminder = false;
+            // 仅更新最新页，浏览历史时不改变当前游标。
+            if ( !m_cursor ) m_refreshAt = 0.0;
+        }
+    }
+
     /// @brief 冻结筛选和账号，派发有界的服务器查询。
     /// @param manager 提供当前登录会话，不跨线程持有管理器。
-    /// @param page 标签需要显示正文时才附带分页查询。
-    /// @pre 上一轮刷新已被消费，避免覆盖尚未交付的提醒。
-    /// @warning 窗口隐藏时只同步角标与提醒，每个周期至多发起一个后台任务。
-    void refresh(UIManager& manager, bool page)
+    /// @pre 上一轮列表请求已被消费。
+    void refresh(UIManager& manager)
     {
         const auto session = manager.creatorGallerySession();
         auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
         // 应用正在退出或会话已经失效时，不创建无法交付的请求。
         if ( !pool || !session || session->m_token.empty() ) return;
         // 标签可能在任务开始前关闭，后台线程不能借用视图或读取实时筛选值。
-        // 同一份会话快照保证计数和列表请求发给同一个账号端点。
         m_request = pool->enqueue(
-            [session = *session, page, reply = m_replies, cursor = m_cursor] {
-                Refresh result{ {}, {}, reply, cursor };
-                // 认领操作由服务端去重，关闭标签也需要接收首次送达提示。
-                result.m_badge = Network::requestGallery(
-                    session, { { "type", "gallery_claim_notifications" } });
-                // 不请求正文时保留空值，不能伪造空数组覆盖已有页面。
-                if ( page ) {
-                    auto request = Json{ { "type", "gallery_notifications" },
-                                         { "kind", reply ? "reply" : "like" } };
-                    // 首页约定省略游标，续页才传上一页返回的消息边界。
-                    if ( cursor ) request["cursor"] = cursor;
-                    result.m_page =
-                        Network::requestGallery(session, std::move(request));
-                }
-                return result;
+            [session = *session, reply = m_replies, cursor = m_cursor] {
+                auto request = Json{ { "type", "gallery_notifications" },
+                                     { "kind", reply ? "reply" : "like" } };
+                // 首页约定省略游标，续页才传上一页返回的消息边界。
+                if ( cursor ) request["cursor"] = cursor;
+                return Refresh{ Network::requestGallery(session,
+                                                        std::move(request)),
+                                reply,
+                                cursor };
             });
     }
 
-    /// @brief 只在收到成功回执时更新角标。提示交付由服务端持久去重。
-    /// @warning 每帧零等待检查。即使窗口关闭也会处理已经确认的提醒数。
+    /// @brief 只在收到成功回执时更新列表，已读后主动校准全局计数。
+    /// @warning 每帧零等待检查，隐藏页面仍消费已经完成的任务。
     void poll()
     {
         // 先确认句柄有效，再检查就绪状态。get 消费后不能重复轮询旧句柄。
         if ( m_request.valid() && m_request.wait_for(std::chrono::seconds(0)) ==
                                       std::future_status::ready ) {
             auto result = m_request.get();
-            // 失败回执没有未读字段，保留上次确认的数量直到服务恢复。
-            // 未读总数跨分类，不能归到当前高亮的导航行。
-            if ( result.m_badge.contains("unread") )
-                m_unread = number(result.m_badge, "unread");
-            // 未读可跨多个轮询周期保持不变，只对本次新交付的消息弹出提示。
-            if ( number(result.m_badge, "delivered") > 0 ) {
-                if ( auto graphic = Graphic::VKContext::get() )
-                    graphic->get().showCenterNotification(
-                        TR_CACHE("ui.inbox.new_message").toString());
-            }
             // 两个分类的首页游标都是零，仅比较游标会把旧分类覆盖到新标题下。
             // 同一分类翻页也会使上一页的成功和错误回执一同失效。
             const bool samePage =
@@ -322,6 +443,15 @@ public:
             // 已读请求与全局刷新可能交错，不能在本地对旧总数简单减一。
             // 无论确认是否成功，都重新以服务端状态为准。
             (void)m_read.get();
+            if ( m_delivery ) {
+                {
+                    std::lock_guard guard(m_delivery->m_mutex);
+                    m_delivery->m_refresh = true;
+                }
+                // 请求在途时只置位，等其完成后再校准，避免较旧的响应覆盖新计数。
+                // 计时器已进入间隔等待时，这次通知直接结束间隔。
+                m_delivery->m_wake.notify_one();
+            }
             m_refreshAt = 0.0;
         }
     }
@@ -353,9 +483,13 @@ public:
     }
 
     /// @brief 账号切换后丢弃旧权限下的结果、提醒状态与列表。
+    /// @warning 仅注销时停止并回收计时线程，其可中断等待不依赖网络完成。
     void clear()
     {
-        m_ticket = false;
+        // 先停止派发，再释放界面一侧的回执。网络任务未完成也无法写入新会话。
+        m_timer = {};
+        m_delivery.reset();
+        m_showReminder = false;
         // 丢弃观察句柄后，旧账号的任务即使随后完成也无法发布到新账号。
         // 这不会撤销已经提交到服务器的已读确认。
         m_request = {};
@@ -367,10 +501,16 @@ public:
         m_error     = false;
     }
 
-    /// @brief 下一次提交的最早应用时间，后台页面与前台使用相同有界频率。
+    /// @brief 下一次查询可见列表的最早应用时间。
     double m_refreshAt = 0.0;
-    /// @brief 当前有效的会话边沿。
-    bool m_ticket = false;
+    /// @brief 仅登录时创建，后台请求和 UI 共享该次登录的回执。
+    /// @warning 每帧不复制所有权，注销时允许未完成请求独立释放回执。
+    std::shared_ptr<Delivery> m_delivery;
+    /// @brief 失焦后由 UI 暂存的提示，直到恢复焦点或未读清零。
+    bool m_showReminder = false;
+    /// @brief 视图析构时先停止计时，再释放当前账号的回执。
+    /// @warning 只在注销和退出阶段回收，计时线程不直接执行网络请求。
+    std::jthread m_timer;
     /// @brief true 表示回复我的，false 表示收到的赞。
     bool m_replies = true;
     /// @brief 翻页冻结的起始消息 ID，零从最新记录开始。
@@ -402,6 +542,7 @@ GalleryInboxView::GalleryInboxView()
 }
 
 /// @brief 普通线程池任务并不以窗口对象为所有者。
+/// @warning 应用清空视图时回收计时线程，须早于文件线程池销毁。
 GalleryInboxView::~GalleryInboxView() = default;
 
 /// @brief 请求将消息标签定位到与设置相同的中心停靠区域。
@@ -430,22 +571,15 @@ void GalleryInboxView::update(UIManager* manager)
     const bool signedIn = manager->isCreatorSignedIn();
     if ( !signedIn ) {
         // 只在退出登录的边沿释放快照，之后的未登录帧无需重复清理。
-        if ( m_impl->m_ticket ) m_impl->clear();
+        if ( m_impl->m_delivery ) m_impl->clear();
         m_isOpen = false;
         return;
     }
-    m_impl->m_ticket = true;
-    // 先消费已完成的请求，已读确认可让本帧立即安排新一轮查询。
+    // 提醒属于账号。标签从未打开、被关闭或被其它停靠页遮挡时仍处理回执。
+    // 列表的可见性判断必须放在这两类回执的处理之后。
+    if ( !m_impl->m_delivery ) m_impl->start(*manager);
+    m_impl->pollReminder(*manager);
     m_impl->poll();
-    const auto now = ImGui::GetTime();
-    if ( !m_impl->m_request.valid() && now >= m_impl->m_refreshAt ) {
-        // 提醒即使在列表关闭时也可到达。不在暂时失去焦点的帧消费线上提醒。
-        if ( !ImGui::GetIO().AppFocusLost ) {
-            // 使用应用时钟限频，失焦期间不推进期限，恢复后最多补一次请求。
-            m_impl->m_refreshAt = now + 8.0;
-            m_impl->refresh(*manager, m_isOpen);
-        }
-    }
     if ( !m_isOpen ) return;
     if ( m_impl->m_focus ) {
         // 首次布局可能尚无中心节点。只有找到有效目标后才能清除停靠请求。
@@ -462,6 +596,12 @@ void GalleryInboxView::update(UIManager* manager)
         ImGui::Begin(TR_CACHE("ui.inbox.window").data(), &m_isOpen);
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     if ( visible && m_isOpen ) {
+        // 打开标签只加载正文，不改变账号提醒的同步节奏。
+        const auto now = ImGui::GetTime();
+        if ( !m_impl->m_request.valid() && now >= m_impl->m_refreshAt ) {
+            m_impl->m_refreshAt = now + 8.0;
+            m_impl->refresh(*manager);
+        }
         // 与设置分类使用同一套菜单字体；缺少菜单字体时沿用窗口字体。
         auto* menu = Config::SkinManager::instance().getFont("menu");
         if ( menu ) ImGui::PushFont(menu, menu->LegacySize);
@@ -553,7 +693,7 @@ void GalleryInboxView::update(UIManager* manager)
                                     showingReplies
                                         ? TR_CACHE("ui.inbox.replied").data()
                                         : TR_CACHE("ui.inbox.liked").data());
-                // 与展览讨论共用表情图集及换行逻辑，保留正文中的组合表情。
+                // 与展览讨论共用表情图集及换行逻辑，避免普通字体把表情替换为问号。
                 // 点赞消息的正文就是目标摘要，只有回复需要另列引用。
                 Graphic::drawEmojiText(item.m_body);
                 if ( showingReplies && !item.m_target.empty() ) {
