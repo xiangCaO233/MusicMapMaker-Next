@@ -19,7 +19,6 @@
 #include <imgui.h>
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -208,47 +207,44 @@ void PublicCreatorView::update(UIManager* manager)
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     if ( visible && m_isOpen ) {
         {
-            // 身份区与下方统计使用相同的外边距，头像在窄栏单独占行。
+            // 身份区与下方统计使用相同的外边距，宽窄布局都围绕卡片中线排列。
             const CreatorSettingsCard card("PublicIdentity");
             if ( card.visible() ) {
-                const auto width = ImGui::GetContentRegionAvail().x;
-                // 头像上限跟随普通字号，姓名的局部放大不影响头像尺寸。
-                // 宽度退化时限制在卡片可见区，避免引入外层横向滚动。
-                const auto side =
-                    std::min(width, ImGui::GetFrameHeight() * 4.0F);
-                // 图片与占位共用头像大小，加载完成时不会把右边的重试位置推开。
-                // 窄栏为关系按钮保留一整行，不在头像后面逐个字折行。
-                m_impl->m_avatar.draw(side);
-                if ( width >= side + 10.0F * ImGui::GetFontSize() )
-                    ImGui::SameLine();
-                ImGui::BeginGroup();
+                // 与设置页共用头像和内边距，避免宽屏上名称与头像挤在左上角。
+                // 每一项从卡片行首重新测量，不继承上方名称或头像的水平偏移。
+                CreatorSettingsCard::drawCenteredAvatar(m_impl->m_avatar);
                 // 沿用当前字体的字形覆盖范围，避免昵称中的非拉丁文字被替换。
                 // 只放大名称，重试和关注操作仍使用界面标准的点击尺寸。
                 ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5F);
-                ImGui::TextWrapped("%s", m_impl->m_displayName.c_str());
+                // 按放大后的实际字号测量，保证宽字符与混排名称使用同一条中线。
+                CreatorSettingsCard::drawCenteredText(
+                    m_impl->m_displayName.c_str());
                 ImGui::PopFont();
                 ImGui::Spacing();
                 // 仅展示已确认的累计时长，资料与日历的范围不能混作同一统计。
-                // 将标签和值放在一个文本块，侧边停靠时由剩余行宽决定换行。
+                // 时长能完整放下时与标题并排，侧边停靠放不下时单独居中。
                 // 不用固定列宽，避免很长的累计小时数被挤到卡片以外。
                 // 零秒是有效值，只有缺少公开数据时才隐藏整行。
                 if ( !m_impl->m_lifetime.empty() ) {
                     const bool zh = Config::AppConfig::instance()
                                         .getEditorSettings()
                                         .language == "zh_cn";
-                    ImGui::TextWrapped(
-                        "%s  %s",
+                    CreatorSettingsCard::drawCenteredText(
                         zh ? "累计创作时间" : "All-time creation",
                         m_impl->m_lifetime.c_str());
                 }
-                if ( m_impl->m_job.valid() )
-                    ImGui::TextDisabled(
-                        "%s", TR_CACHE("ui.creator.public_loading").data());
+                if ( m_impl->m_job.valid() ) {
+                    // 加载文本沿用皮肤的次要文字颜色，响应到达后原位切换为资料。
+                    ImGui::BeginDisabled();
+                    CreatorSettingsCard::drawCenteredText(
+                        TR_CACHE("ui.creator.public_loading").data());
+                    ImGui::EndDisabled();
+                }
                 // 缺少账号资料与仍在等待是两种独立状态，只有前者可触发重试。
                 if ( m_impl->m_failed ) {
-                    ImGui::TextWrapped(
-                        "%s", TR_CACHE("ui.creator.public_error").data());
-                    if ( FeedbackButton(
+                    CreatorSettingsCard::drawCenteredText(
+                        TR_CACHE("ui.creator.public_error").data());
+                    if ( CreatorSettingsCard::centeredButton(
                              TR_CACHE("ui.creator.public_retry").data()) )
                         open(*manager,
                              m_impl->m_creatorId,
@@ -267,7 +263,6 @@ void PublicCreatorView::update(UIManager* manager)
                         following->drawFollowAction(*manager,
                                                     m_impl->m_creatorId);
                 }
-                ImGui::EndGroup();
             }
         }
         // 身份校验完成前不显示统计，避免加载时闪出暂不可用字样。

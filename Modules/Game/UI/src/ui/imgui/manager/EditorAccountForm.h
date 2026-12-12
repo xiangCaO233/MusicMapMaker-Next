@@ -26,6 +26,17 @@ public:
     /// @brief 返回 ImGui 当前帧是否允许继续绘制卡片正文。
     [[nodiscard]] bool visible() const { return m_visible; }
 
+    /// @brief 在设置页和公开资料中使用相同的居中头像和下方留白。
+    /// @warning 每帧只借用已准备好的头像，不能在此加载图片。
+    static void drawCenteredAvatar(EditorAccountAvatar& avatar);
+    /// @brief 在卡片当前行居中绘制文字，可选的数值在放不下时另起一行。
+    /// @warning 每帧按当前字体测量，文字仅借用到绘制结束。
+    static void drawCenteredText(const char* label,
+                                 const char* value = nullptr);
+    /// @brief 按当前皮肤和译文绘制居中的反馈按钮，返回本帧是否点击。
+    /// @warning 可见帧仅测量当前按钮，不跨帧保存控件宽度。
+    [[nodiscard]] static bool centeredButton(const char* label);
+
 private:
     /// @brief 已经创建子窗口时，即使正文被裁剪也需要结束。
     bool m_begun = false;

@@ -194,6 +194,65 @@ std::optional<bool> drawAvatarShape()
 }
 }  // namespace
 
+/// @brief 头像尺寸跟随行高，极窄的停靠栏以卡片可用宽度为上限。
+/// @warning 每帧只设置本行位置，占位图和已加载图片使用同一边长。
+void CreatorSettingsCard::drawCenteredAvatar(EditorAccountAvatar& avatar)
+{
+    // 两个入口共享这组尺寸，切换页面时不依赖姓名长度或操作数量。
+    // 先确定实际边长再移动游标，否则窄栏的剩余宽度会被减去左侧留白。
+    // 头像遮罩由原有组件决定，卡片仅管理方形占位和组件之间的间距。
+    const auto side = std::min(ImGui::GetContentRegionAvail().x,
+                               ImGui::GetFrameHeightWithSpacing() * 3.0F);
+    centerItem(side);
+    avatar.draw(side);
+    ImGui::Spacing();
+}
+
+/// @brief 将一行资料或提示放在当前卡片的水平中线上。
+/// @param label 原始名称或译文，不将用户名中的格式字符解释为占位符。
+/// @param value 可选的时长等短值，不能被分隔在标签末尾和下一行之间。
+/// @warning 可见帧使用调用方当前字号，禁止缓存换肤或缩放前的测量结果。
+void CreatorSettingsCard::drawCenteredText(const char* label, const char* value)
+{
+    const float width = ImGui::GetContentRegionAvail().x;
+    if ( value ) {
+        // 整行能放下时按一个整体居中，间距跟随当前皮肤。
+        // SameLine 默认使用 ItemSpacing，测量也加上相同距离。
+        // 分开提交两段文本，避免每帧为时间行拼接临时字符串。
+        const float row = ImGui::CalcTextSize(label).x +
+                          ImGui::GetStyle().ItemSpacing.x +
+                          ImGui::CalcTextSize(value).x;
+        if ( row <= width ) {
+            centerItem(row);
+            ImGui::TextUnformatted(label);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(value);
+            return;
+        }
+    }
+    // 使用换行后的块宽，与设置页头像说明保持一致。长名称不会把
+    // 下面的时长或操作一起挤向右边，按钮仍以完整的卡片宽度定位。
+    centerItem(ImGui::CalcTextSize(label, nullptr, false, width).x);
+    ImGui::TextWrapped("%s", label);
+    if ( value ) {
+        // 窄栏优先保留完整时长，即使小时数超过两位也能独立占行。
+        centerItem(ImGui::CalcTextSize(value).x);
+        ImGui::TextWrapped("%s", value);
+    }
+}
+
+/// @brief 用与账号设置相同的自然宽度居中绘制资料页操作。
+/// @warning 每帧只为当前译文计算点击范围，状态改变后立即重新对齐。
+bool CreatorSettingsCard::centeredButton(const char* label)
+{
+    // 宽度也传给反馈按钮，保证悬停与点击范围不会延伸到卡片右侧。
+    // 用自然宽度定位，短文案无需沿用上一步较长操作的左右留白。
+    const float width =
+        std::min(buttonWidth(label), ImGui::GetContentRegionAvail().x);
+    centerItem(width);
+    return FeedbackButton(label, { width, 0.0F });
+}
+
 /// @brief 绘制服务器已确认的账号资料和头像操作。
 /// @details 此区域不保存认证凭据；在资料请求期间允许使用已知创作者名称绘制。
 /// 媒体控件和账户操作分组，不在单个头像资源上附加会话动作。
@@ -209,15 +268,8 @@ EditorAccountForm::Action EditorAccountForm::drawProfile(
     EditorAccountAvatar& avatar, const EditorActivityCalendar& calendar)
 {
     drawHeading(TR_CACHE("ui.creator.account").data());
-    // 头像、操作与约束分别居中，资料字段的长度不会改变头像的位置。
-    // 占位图和实际图像使用同一边长，收到头像后不会移动周围的资料。
     const auto width = ImGui::GetContentRegionAvail().x;
-    // 边长跟随字体行高，但不能比窄栏中实际剩余的空间更宽。
-    const auto side =
-        std::min(width, ImGui::GetFrameHeightWithSpacing() * 3.0F);
-    centerItem(side);
-    avatar.draw(side);
-    ImGui::Spacing();
+    CreatorSettingsCard::drawCenteredAvatar(avatar);
 
     // 网络在途时只禁用可能提交新请求的操作，日历和详情入口仍可查看。
     ImGui::BeginDisabled(busy);
