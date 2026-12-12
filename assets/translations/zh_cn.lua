@@ -524,6 +524,7 @@ return {
 	["ui.friends.search"] = "搜索关注或输入完整用户名",
 	["ui.friends.follow"] = "关注",
 	["ui.friends.unfollow"] = "取消关注",
+	["ui.friends.unfollow_short"] = "取关",
 	["ui.friends.mutual"] = "互相关注",
 	["ui.friends.lookup"] = "查找创作者",
 	["ui.friends.searching"] = "正在查找…",

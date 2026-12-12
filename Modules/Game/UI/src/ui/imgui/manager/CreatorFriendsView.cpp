@@ -765,7 +765,7 @@ public:
                 changed = true;
             } else {
                 // 保留最近一次确认的关系，以便重试时仍发送原来要求的方向。
-                m_failedId = m_sentTo;
+                followFailed();
             }
             m_sentTo.clear();
             // 提前轮询会丢弃尚未返回的旧快照，也能校准服务已写入但回执丢失的情况。
@@ -791,7 +791,22 @@ public:
             { { "type", "creator_find" }, { "username", m_filter.data() } });
     }
 
-    /// @brief 搜索和详情共用一个写入槽。发送绝对目标，重试不会反转状态。
+    /// @brief 将写入派发失败和服务端拒绝统一交给同一处反馈。
+    /// @pre 目标编号与意图仍保留在本次写入槽中。
+    /// @warning 只在写入失败时触发一次，绘制列表时不能逐行重复提示。
+    void followFailed()
+    {
+        // 主页和搜索结果按公开编号匹配错误，以免另一位创作者看到旧提示。
+        m_failedId = m_sentTo;
+        // 发起关注时已有原位反馈。列表取关的目标可能已滚出可视区，
+        // 通过工作区提示本次失败，仍保留原行供重试。
+        if ( m_desired ) return;
+        if ( auto graphic = Graphic::VKContext::get() )
+            graphic->get().showCenterNotification(
+                TR("ui.friends.update_failed").toString());
+    }
+
+    /// @brief 列表、搜索和详情共用一个写入槽。发送绝对目标，重试不会反转状态。
     /// @warning 只由点击触发，任务只持有请求副本，不持有视图或列表行。
     /// @param manager 提交时读取登录凭据，后续页面切换不改变该请求的主体。
     /// @param creatorId 仅在当前调用中借用。资料页退出后其字符串可能已释放。
@@ -811,7 +826,10 @@ public:
                                 { "creatorId", m_sentTo },
                                 { "following", desired } });
         // 工作池关闭时没有后续回执，直接恢复可点击状态并给出本次错误。
-        if ( !m_updateJob.valid() ) m_failedId = m_sentTo;
+        if ( !m_updateJob.valid() ) {
+            followFailed();
+            m_sentTo.clear();
+        }
     }
 
     /// @brief 合并本地筛选与显式的完整用户名查找。
@@ -989,121 +1007,170 @@ public:
         ImGui::PopID();
     }
 
-    /// @brief 资料列下方始终显示在线状态，互关标记不受工程是否打开影响。
-    /// @warning 使用当前主题的文字与链接色，每帧不缓存颜色，换肤立即生效。
-    void drawPresence(const Contact& item) const
-    {
-        // 文本明确区分在线与离线，低对比度主题下不需要仅凭色差判断。
-        // 用局部颜色副本降低离线文字的透明度，不能改写后续行使用的主题。
-        const auto* presence = item.m_online
-                                   ? TR_CACHE("ui.friends.online").data()
-                                   : TR_CACHE("ui.friends.offline").data();
-        const auto  tint  = item.m_online ? ImGuiCol_TextLink : ImGuiCol_Text;
-        auto        color = ImGui::GetStyleColorVec4(tint);
-        if ( !item.m_online ) color.w *= 0.65F;
-        ImGui::TextColored(color, "%s", presence);
-        // 互关表达的是双向关系，离线只影响邀请能力，不移除这枚标记。
-        if ( item.m_state != "mutual" ) return;
-        // 按当前翻译实测可用宽度，窄栏放到下一行，不能覆盖右侧邀请按钮。
-        const auto* mutual = TR_CACHE("ui.friends.mutual").data();
-        if ( ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x +
-                 ImGui::CalcTextSize(mutual).x <=
-             ImGui::GetContentRegionAvail().x )
-            ImGui::SameLine();
-        ImGui::TextWrapped("%s", mutual);
-    }
-
-    /// @brief 将每个联系人拆为可伸缩的资料列和固定的操作列。
-    /// @param manager 提供公开资料和关注操作入口。
-    /// @warning 可见帧只扫描一次已有快照，排序和计数都留给列表回执。
-    /// @details 不同宽度只改变每行容纳的联系人数量，记录始终按行依次排列。
-    /// 表格由相邻两列表示一名联系人，资料列负责消化剩余宽度，
-    /// 操作列不参与姓名长度分配，避免重复刷新时按钮位置跳动。
+    /// @brief 每行左侧显示可点击的创作者，右侧并排显示在线状态、互关和操作。
+    /// @param manager 提供公开资料和工程邀请入口。
+    /// @warning 可见帧只扫描一次当前快照，译文宽度按本帧字体统一测量。
+    /// @details 资料列伸缩，先为右边的状态预留空间，长姓名由原资料控件裁剪。
+    /// 不创建额外的点击层，以免覆盖头像、完整姓名提示或邀请按钮。
     void drawContacts(UIManager& manager)
     {
         const float em    = ImGui::GetFontSize();
         const float width = ImGui::GetContentRegionAvail().x;
-        // 表格行高与头像共用一套像素尺寸。取整避免相邻行边缘出现半像素偏差。
-        const float side  = std::floor(em * 1.9F);
-        const auto& style = ImGui::GetStyle();
-        // 邀请操作仅在本机有可发起协作的工程时占用一列。
-        // 紧凑面板使用带悬浮说明的纸飞机，保留姓名和互关状态的可读宽度。
-        const bool  project = inviteProject(manager) != nullptr;
-        const auto* caption = TR_CACHE("ui.friends.invite.button").data();
-        const float full    = ImGui::CalcTextSize(caption).x + em;
-        const bool  compact = width < em * 14 + full;
-        const float actions = project ? (compact ? side : full) : 0.0F;
-        // 超宽屏最多三组。以每组可用的姓名宽度为准，跨过断点时整组换列。
-        const float group   = std::max(em * 19.0F, em * 14.0F + actions);
-        const int   columns = std::clamp(static_cast<int>(width / group), 1, 3);
-        // 紧凑宽度按比例收窄单元格留白，不从固定操作尺寸扣除。
+        // 头像和邀请按钮共用行高。垂直内边距也用于状态文字的基线对齐。
+        const float side    = std::floor(em * 1.9F);
         const float padding = std::min(em * 0.6F, width * 0.025F);
-        bool        any     = false;
-        // 只根据通过当前筛选的条目推进列号，隐藏项不能留下空单元格。
+        const float gap = std::min(ImGui::GetStyle().ItemSpacing.x, padding);
+
+        // 取两种在线状态的较大宽度，心跳更新不会挤动左侧姓名的裁剪边界。
+        const auto* online   = TR_CACHE("ui.friends.online").data();
+        const auto* offline  = TR_CACHE("ui.friends.offline").data();
+        const auto* mutual   = TR_CACHE("ui.friends.mutual").data();
+        const auto* caption  = TR_CACHE("ui.friends.invite.button").data();
+        const auto* unfollow = TR_CACHE("ui.friends.unfollow_short").data();
+        const float presenceWidth = std::max(ImGui::CalcTextSize(online).x,
+                                             ImGui::CalcTextSize(offline).x);
+        const float mutualWidth   = ImGui::CalcTextSize(mutual).x;
+        const float inviteWidth   = ImGui::CalcTextSize(caption).x + em;
+        const float unfollowText  = ImGui::CalcTextSize(unfollow).x;
+        const float unfollowWidth = unfollowText + em;
+        const bool  project       = inviteProject(manager) != nullptr;
+        // 为头像、姓名和两列间距留出空间，余下部分按译文实际宽度分配。
+        // 使用互关且在线这一最长情况，避免列表滚动和在线人数变化时列宽跳动。
+        // 没有打开可邀请的工程时完全收回邀请列预算，留给姓名和状态。
+        // 可见姓名至少预留短名称的空间。更长的名称可通过署名悬停查看。
+        const float budget = width - 2 * padding - side - em * 2.5F;
+        // 状态之间只需要一个间距，最后一项和按钮间的间距计入按钮自身。
+        // 从最宽的邀请操作开始收缩，优先保留两个状态的可读文字。
+        const float badges = presenceWidth + gap + mutualWidth;
+        const bool  compact =
+            project &&
+            badges + gap + inviteWidth + gap + unfollowWidth > budget;
+        const float action =
+            project ? (compact ? side : inviteWidth) + gap : 0.0F;
+        // 按钮收成图标后仍有独立的方形点击范围，不能靠缩小热区来换取空间。
+        // 只有在短标签也无法放下时才隐藏取关文字，并保留完整的悬停说明。
+        // 先移除额外留白。两字短标签通常仍能完整显示在方形按钮中。
+        // 长译文再切换为图标，避免把半个单词当作完整的操作提示。
+        const bool  tight = badges + action + gap + unfollowWidth > budget;
+        const bool  shortUnfollow = tight && unfollowText > side - 2.0F;
+        const float removeSlot    = gap + (tight ? side : unfollowWidth);
+        // 每一步都使用上一步缩减后的实际宽度，优先保留明确的在线与离线文字。
+        // 极窄时双向箭头仅代表互关，离线用户仍然可以同时拥有两种标记。
+        const bool  shortMutual = badges + action + removeSlot > budget;
+        const auto* mutualLabel = shortMutual ? ICON_MMM_EXCHANGE : mutual;
+        const float mutualSlot  = gap + ImGui::CalcTextSize(mutualLabel).x;
+        const bool  shortPresence =
+            presenceWidth + mutualSlot + action + removeSlot > budget;
+        const float statusWidth =
+            shortPresence ? std::max(ImGui::CalcTextSize(ICON_MMM_CHECK).x,
+                                     ImGui::CalcTextSize(ICON_MMM_CLOCK).x)
+                          : presenceWidth;
+        // 同一列表使用相同的列边界，各行只在右侧列内按实际内容靠右。
+        // 未互关或离线时不绘制空邀请按钮，状态紧靠最右边的取关操作。
+        // 所有宽度都包含对应控件前的间距，状态前没有额外的隐式间隔。
+        const float right = statusWidth + mutualSlot + action + removeSlot;
+        bool        any   = false;
         for ( const auto& item : m_contacts ) {
+            // 本地筛选不改动完整的关注快照，清空搜索后可以直接恢复原列表。
+            // 过滤在分配行号前完成，避免未命中的记录留下空行或分隔线。
             if ( item.m_name.find(m_filter.data()) == std::string::npos )
                 continue;
             if ( !any ) {
                 // 有命中记录才创建表格，空态保留完整的居中区域。
-                // 单元格间距负责隔开相邻联系人，按钮内部的边距只负责垂直居中。
                 ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
                                     ImVec2{ padding, em * 0.5F });
-                // 覆盖主题的大水平内边距，确保正方形内仍能显示完整图标。
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                                     ImVec2{ em * 0.25F, (side - em) * 0.5F });
-                // 表格 ID 随列数改变，禁止沿用原先列数时的宽度分配。
-                ImGui::PushID(project ? -columns : columns);
-                // 水平分隔沿用主题线色，禁止持久化临时列宽，避免重新停靠后比例失效。
-                any = ImGui::BeginTable("##Contacts",
-                                        columns * (project ? 2 : 1),
+                // 列宽随停靠和字体变化重新计算，不恢复历史手动列宽。
+                any = ImGui::BeginTable("##FollowingRows",
+                                        2,
                                         ImGuiTableFlags_BordersInnerH |
                                             ImGuiTableFlags_NoSavedSettings);
-                // 表格不可见时没有对应的结束调用，仍需释放外层 ID
-                // 和两项局部样式。
                 if ( !any ) {
-                    ImGui::PopID();
+                    // 表格被裁剪时没有结束调用，局部样式仍需配对恢复。
                     ImGui::PopStyleVar(2);
                     return;
                 }
-                // 每组资料的伸缩权重一致，末行即使不满也能和前一行对齐。
-                for ( int i = 0; i < columns; ++i ) {
-                    ImGui::TableSetupColumn(
-                        "##Identity", ImGuiTableColumnFlags_WidthStretch, 1.0F);
-                    if ( project )
-                        ImGui::TableSetupColumn(
-                            "##Action",
-                            ImGuiTableColumnFlags_WidthFixed,
-                            actions);
-                }
+                // 姓名热区服从可伸缩列的裁剪边界，悬浮时仍可查看完整名称。
+                // 操作列始终保留，点击取关不应因姓名长度变化而误开主页。
+                ImGui::TableSetupColumn("##Identity",
+                                        ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn(
+                    "##Status", ImGuiTableColumnFlags_WidthFixed, right);
             }
-            // 按稳定编号隔离各条资料和按钮，关注变化引起的重排不改变点击目标。
+            // 按公开编号隔离同名控件。跳过被裁剪的资料列仍要推进状态列。
             ImGui::PushID(item.m_id.c_str());
-            if ( ImGui::TableNextColumn() ) {
+            if ( ImGui::TableNextColumn() )
                 manager.drawPublicCreatorIdentity(
                     item.m_id, {}, item.m_name.c_str(), side);
-                // 状态留在资料单元格内随姓名一起换行，下一列独立保留邀请热区。
-                drawPresence(item);
-            }
-            // 单向关注只展示在线情况。先推进表格列，保证无按钮的条目不会错位。
-            // 显示资格来自最近一次快照，点击时仍由账户服务重新验证，
-            // 避免对方刚取消关注时用旧按钮发出有效邀请。
-            if ( project && ImGui::TableNextColumn() && item.m_online &&
-                 item.m_state == "mutual" ) {
-                if ( FeedbackButton(
-                         compact ? ICON_MMM_PAPER_PLANE : caption,
-                         { ImGui::GetContentRegionAvail().x, side }) )
-                    m_invitations.send(manager, item);
-                if ( compact && ImGui::IsItemHovered() )
-                    ImGui::SetTooltip("%s", caption);
+            if ( ImGui::TableNextColumn() ) {
+                const bool paired = item.m_state == "mutual";
+                // 离线只撤下邀请，仍然展示双方已互关。写入时服务端再次验证权限。
+                const bool  invite   = paired && item.m_online && project;
+                const auto* presence = item.m_online ? online : offline;
+                const auto* label =
+                    shortPresence
+                        ? (item.m_online ? ICON_MMM_CHECK : ICON_MMM_CLOCK)
+                        : presence;
+                const float used = ImGui::CalcTextSize(label).x +
+                                   (paired ? mutualSlot : 0.0F) +
+                                   (invite ? action : 0.0F) + removeSlot;
+                // 以单元格右边缘为锚点，防止从姓名控件的末尾起算造成错位。
+                ImGui::SetCursorPosX(
+                    ImGui::GetCursorPosX() +
+                    std::max(0.0F, ImGui::GetContentRegionAvail().x - used));
+                // 文字与反馈按钮共享基线，不用手动改写纵向游标。
+                // 即使当前行只有一个状态，也以头像的中心作为垂直对齐点。
+                ImGui::AlignTextToFramePadding();
+                // 在线与离线同时区分文字和颜色，降低离线透明度时不改动全局主题。
+                auto color = ImGui::GetStyleColorVec4(
+                    item.m_online ? ImGuiCol_TextLink : ImGuiCol_Text);
+                if ( !item.m_online ) color.w *= 0.65F;
+                ImGui::TextColored(color, "%s", label);
+                // 图标提示必须紧跟各自的文字项，不能在提交按钮后再绑定。
+                // 否则在窄栏里悬停操作区会误报前一个状态。
+                if ( shortPresence ) ImGui::SetItemTooltip("%s", presence);
+                if ( paired ) {
+                    ImGui::SameLine(0.0F, gap);
+                    ImGui::TextUnformatted(mutualLabel);
+                    if ( shortMutual ) ImGui::SetItemTooltip("%s", mutual);
+                }
+                // 取关已经在途时不再为同一人开启邀请，其他行的邀请不受影响。
+                // 当前行即使等待回执也要保持尺寸，不能让相邻操作移动到指针下。
+                if ( invite ) {
+                    ImGui::BeginDisabled(m_updateJob.valid() &&
+                                         m_sentTo == item.m_id);
+                    // 和预算使用同一份间距，纸飞机保留方形点击范围与完整提示。
+                    ImGui::SameLine(0.0F, gap);
+                    if ( FeedbackButton(
+                             compact ? ICON_MMM_PAPER_PLANE : caption,
+                             { action - gap, side }) )
+                        m_invitations.send(manager, item);
+                    if ( compact ) ImGui::SetItemTooltip("%s", caption);
+                    ImGui::EndDisabled();
+                }
+                // 取关和资料页复用同一个写入槽，只禁止重复写入。
+                // 行本身和滚动仍然可用。这里只冻结目标编号，不能在遍历时删除元素。
+                // 确认后统一更新行、在线人数和已打开的资料页按钮。
+                // 始终按公开编号派发，筛选和排序只改变显示位置，不能改变操作对象。
+                ImGui::SameLine(0.0F, gap);
+                ImGui::BeginDisabled(m_updateJob.valid());
+                if ( FeedbackButton(shortUnfollow ? ICON_MMM_CLOSE : unfollow,
+                                    { removeSlot - gap, side }) )
+                    setFollowing(manager, item.m_id, false);
+                // 悬停时显示目标全名，长署名被裁剪时也能在点击前核对身份。
+                // 用户名作为普通文本参数，避免名称中的百分号被解析为格式符。
+                ImGui::SetItemTooltip("%s · %s",
+                                      TR_CACHE("ui.friends.unfollow").data(),
+                                      item.m_name.c_str());
+                ImGui::EndDisabled();
             }
             ImGui::PopID();
         }
-        // 表格结束后恢复上层按钮间距，避免本页临时样式泄漏到其他停靠标签。
         if ( any ) {
-            ImGui::EndTable();
-            ImGui::PopID();
-            ImGui::PopStyleVar(2);
             // 有表格就代表至少有一条筛选命中，不再绘制空态占位。
+            ImGui::EndTable();
+            ImGui::PopStyleVar(2);
             return;
         }
         // 查询未完成、服务错误和真正空列表互斥，避免展示相互矛盾的提示。

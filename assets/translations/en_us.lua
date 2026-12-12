@@ -525,6 +525,7 @@ return {
 	["ui.friends.search"] = "Filter following or enter an exact username",
 	["ui.friends.follow"] = "Follow",
 	["ui.friends.unfollow"] = "Unfollow",
+	["ui.friends.unfollow_short"] = "Unfollow",
 	["ui.friends.mutual"] = "Mutual",
 	["ui.friends.lookup"] = "Find creator",
 	["ui.friends.searching"] = "Searching…",
