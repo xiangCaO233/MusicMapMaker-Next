@@ -5,6 +5,7 @@
 #include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKContext.h"
+#include "network/EditorActivityClient.h"
 #include "network/GalleryClient.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/Icons.h"
@@ -258,9 +259,10 @@ bool canShowReminder(UIManager& manager)
 
 /// @brief 单次登录独占的提醒回执。旧任务只持有旧回执，不得访问视图。
 /// @details 未读数量是可覆盖的快照，送达信号则要一直保留到前台消费。
-/// 所有字段受同一把锁保护，临界区不包含网络、任务入队或界面操作。
+/// 联系人回执只在锁内交换句柄，网络、任务入队、旧快照析构均在锁外。
+/// 两类请求各自限流。联系人分页慢时仍能正常领取消息，反之亦然。
 struct Delivery {
-    /// @brief 仅用于交换标量和计时器状态，界面每帧只尝试加锁。
+    /// @brief 界面热路径只尝试加锁，锁忙时留到下一帧交付。
     std::mutex m_mutex;
     /// @brief 请求完成、显式已读和退出登录都能中断后台等待。
     std::condition_variable_any m_wake;
@@ -268,6 +270,16 @@ struct Delivery {
     bool m_busy = false;
     /// @brief 已读确认使下次计数提前，多次确认合并为一次刷新。
     bool m_refresh = false;
+    /// @brief 联系人请求在途时屏蔽同类派发，直到完整分页到达。
+    bool m_contactsBusy = false;
+    /// @brief 打开好友页或完成关系操作时提前查询，不改变消息到期时间。
+    bool m_refreshContacts = false;
+    /// @brief 采用单调时钟，初始值让第一次登录立即同步两个入口。
+    std::chrono::steady_clock::time_point m_nextMessage{};
+    /// @brief 联系人读取同时承担已有的在线心跳。
+    std::chrono::steady_clock::time_point m_nextContacts{};
+    /// @brief 只保留最近一轮回执，空值表示当前没有待消费结果。
+    Json m_contacts;
     /// @brief 最近一次成功查询的全分类未读数。
     std::int64_t m_unread = 0;
     /// @brief 合并后台期间新送达的消息，恢复焦点只提醒一次。
@@ -276,8 +288,8 @@ struct Delivery {
 
 /// @brief 按实际经过的时间调度提醒，不依赖标签可见性、帧率或渲染时钟。
 /// @details 文件线程仅负责一轮网络交换，空闲期将线程归还给其它资源任务。
-/// 计时器在请求结束和下次到期两个阶段分别等待，前者禁止并发，
-/// 后者允许已读确认提前唤醒。两个阶段都允许注销立即打断。
+/// 以两路可派发时间的较早者为唤醒点，响应结束或用户操作可提前唤醒。
+/// 锁内预订任务，锁外派发。即使渲染暂停，也持续更新本设备的在线状态。
 /// @param stop 当前视图在注销或析构时发出的停止信号。
 /// @param pool 应用在清空视图之后才关闭的文件线程池。
 /// @param session 登录时冻结的服务入口与凭据。
@@ -290,12 +302,79 @@ void scheduleReminders(std::stop_token stop, ice::ThreadPool& pool,
 {
     std::unique_lock lock(state->m_mutex);
     while ( !stop.stop_requested() ) {
-        // 首次登录立即查询。先清除已处理的刷新标志，保留请求途中发生的已读。
+        using Clock = std::chrono::steady_clock;
+        // 繁忙的通道没有到期时间，完成后由工作线程重新设定。
+        // 显式刷新优先于正常间隔，但不能越过本通道已经在途的查询。
+        // 两种特殊时间点只用于先后比较，不加减时长，避免越界。
+        // 刷新先于普通截止点，在途请求则无条件推迟到完成通知。
+        const auto deadline =
+            [](bool busy, bool refresh, Clock::time_point next) {
+                if ( busy ) return Clock::time_point::max();
+                return refresh ? Clock::time_point::min() : next;
+            };
+        const auto messages =
+            deadline(state->m_busy, state->m_refresh, state->m_nextMessage);
+        const auto contacts = deadline(state->m_contactsBusy,
+                                       state->m_refreshContacts,
+                                       state->m_nextContacts);
+        const auto next     = std::min(messages, contacts);
+        if ( next > Clock::now() ) {
+            // 即使计时线程尚未进入等待，谓词也能识别提前完成的任务。
+            // 注销直接打断等待，无需排空线程池或等到下一次心跳。
+            // 每次唤醒重新评估两个通道，避免只监听较早的截止点，
+            // 导致另一通道在用户刚完成应答后仍等待原来的轮询间隔。
+            const auto changed = [&] {
+                return deadline(state->m_busy,
+                                state->m_refresh,
+                                state->m_nextMessage) != messages ||
+                       deadline(state->m_contactsBusy,
+                                state->m_refreshContacts,
+                                state->m_nextContacts) != contacts;
+            };
+            // 两路都在途时没有可用的超时点。不要把最大时间传给系统等待，
+            // 不同平台的时钟转换可能使极远的截止时间被解释为立即超时。
+            if ( next == Clock::time_point::max() )
+                state->m_wake.wait(lock, stop, changed);
+            else
+                state->m_wake.wait_until(lock, stop, next, changed);
+            continue;
+        }
+        // 相同截止点先提交联系人，再回到循环提交消息，不串行等待网络。
+        if ( contacts == next ) {
+            state->m_contactsBusy = true;
+            // 在释放互斥量前占用槽位，允许新到的刷新请求留待下一轮。
+            state->m_refreshContacts = false;
+            lock.unlock();
+            (void)pool.enqueue([state, session, stop] {
+                if ( stop.stop_requested() ) return;
+                // 复用已有账号客户端的分页合并与身份校验，避免只数第一页。
+                auto reply = Network::requestEditorActivity(
+                    session.m_host,
+                    session.m_port,
+                    session.m_tls,
+                    { { "type", "creator_contacts" },
+                      { "token", session.m_token } });
+                {
+                    std::lock_guard guard(state->m_mutex);
+                    // 旧列表随局部回执在锁外销毁，渲染暂停期间不积压多个版本。
+                    // 应答完成时若旧查询仍未返回，那份结果不能再恢复已处理的申请。
+                    // 保留刷新位，计时线程将立即用同一登录凭据重新查询。
+                    if ( !state->m_refreshContacts )
+                        state->m_contacts.swap(reply);
+                    // 失败也必须归还槽位。断网时按正常间隔重试，避免持续空转。
+                    state->m_contactsBusy = false;
+                    state->m_nextContacts =
+                        Clock::now() + std::chrono::seconds(8);
+                }
+                state->m_wake.notify_one();
+            });
+            lock.lock();
+            continue;
+        }
+        // 只清除这一轮消费的刷新意图。等待响应时收到的已读仍会触发校准。
         state->m_refresh = false;
         state->m_busy    = true;
         lock.unlock();
-        // 任务可以先于计时线程重新加锁就完成，因此不能只依赖通知顺序。
-        // 以锁内的忙碌标记作为完成条件，不借用可能随计时器退出的局部句柄。
         (void)pool.enqueue([state, session, stop] {
             // 线程池繁忙时，尚未开始的旧任务不再消耗服务端的一次性送达标记。
             if ( stop.stop_requested() ) return;
@@ -316,17 +395,12 @@ void scheduleReminders(std::stop_token stop, ice::ThreadPool& pool,
                         unread > 0 && (state->m_pending || delivered);
                 }
                 state->m_busy = false;
+                // 从回执计时，慢连接不补发等待期间错过的提醒轮次。
+                state->m_nextMessage = Clock::now() + std::chrono::seconds(4);
             }
             state->m_wake.notify_one();
         });
         lock.lock();
-        // 等待可以由停止令牌直接打断，注销不必等请求返回。
-        if ( !state->m_wake.wait(lock, stop, [&] { return !state->m_busy; }) )
-            break;
-        // 从响应完成开始限频，长时间挂起后不会连续补发遗漏的轮次。
-        state->m_wake.wait_for(lock, stop, std::chrono::seconds(4), [&] {
-            return state->m_refresh;
-        });
     }
 }
 
@@ -551,6 +625,33 @@ void GalleryInboxView::open()
     // 入口可能从其他停靠页触发，聚焦操作推迟到消息窗口自己的 Begin 前。
     m_isOpen = m_impl->m_focus = true;
     m_impl->m_refreshAt        = 0.0;
+}
+
+/// @brief 好友标签与全局角标共用该回执，不再各自请求关系表。
+/// @warning 每帧借用本次登录的信箱。不要在临界区遍历、解析或释放联系人。
+bool GalleryInboxView::takeContacts(bool& refresh, Json& reply)
+{
+    // 只有 UI 线程会开始或终止一次登录，借用范围内不会换成另一个信箱。
+    // 后台只操作信箱字段，不持有好友视图和联系人容器的引用。
+    auto* state = m_impl->m_delivery.get();
+    if ( !state ) return false;
+    std::unique_lock lock(state->m_mutex, std::try_to_lock);
+    if ( !lock ) return false;
+    // 取得锁后才清除本地意图。锁忙时，用户的应答不会丢失。
+    if ( std::exchange(refresh, false) ) {
+        // 已确认的写操作使未消费快照过期，下一次更新以新请求为准。
+        // 过期结果交给调用方的临时对象释放，不在临界区销毁分页数组。
+        state->m_refreshContacts = true;
+        state->m_contacts.swap(reply);
+        lock.unlock();
+        state->m_wake.notify_one();
+        return false;
+    }
+    // 查询途中若又发生写入，必须等计时器消费刷新信号再展示新关系。
+    // 空数组表示已无关系，与尚未得到新响应的空槽必须区分。
+    if ( state->m_contacts.is_null() || state->m_refreshContacts ) return false;
+    state->m_contacts.swap(reply);
+    return true;
 }
 
 /// @brief 侧栏只取最后一次成功请求的轻量计数。

@@ -983,6 +983,8 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
             manager.openGalleryWindow();
             m_model.closeDrawer();
         }
+        // 匿名浏览展览不需要账号，但个人消息与关系只能从有效登录进入。
+        // 两项共用登录判断，注销后不再提交带有旧计数的按钮。
         if ( manager.isCreatorSignedIn() ) {
             // 消息按钮保留整行触摸尺寸；角标采用同一绘制入口，不改变布局。
             const bool open =
@@ -990,15 +992,25 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
                                    ICON_MMM_INBOX,
                                    TR_CACHE("ui.inbox.title").data(),
                                    fullSize);
+            // 角标跟随整行按钮的右边界，不按设备方向或屏幕绝对坐标定位。
+            // 触摸数字仍由原按钮处理，不再叠加小尺寸热区。
             manager.drawGalleryUnreadBadge();
             if ( open ) {
                 manager.openGalleryInbox();
                 m_model.closeDrawer();
             }
-            if ( MobileActionButton("MobileCreatorFriends",
-                                    ICON_MMM_USERS,
-                                    TR_CACHE("ui.friends.title").data(),
-                                    fullSize) ) {
+            // 申请数来自与桌面相同的后台关系表，抽屉展开不单独发起查询。
+            // 同步响应晚于关闭时，下次打开仍可读取更新后的快照。
+            const bool openFriends =
+                MobileActionButton("MobileCreatorFriends",
+                                   ICON_MMM_USERS,
+                                   TR_CACHE("ui.friends.title").data(),
+                                   fullSize);
+            // 绘制气泡后才执行导航，抽屉切换可能改变当前控件的坐标系。
+            // 在入口右上角预留的空间内显示数字，不因申请增加而改变触摸布局。
+            manager.drawFriendRequestBadge();
+            if ( openFriends ) {
+                // 只有确认或拒绝后的联系人回执才改变待办，关闭抽屉不作已读。
                 manager.openCreatorFriends();
                 m_model.closeDrawer();
             }

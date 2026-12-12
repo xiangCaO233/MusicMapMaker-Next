@@ -71,6 +71,7 @@
 #include "ui/workspace/IWorkspacePresentation.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <concurrentqueue.h>
 #include <ice/thread/ThreadPool.hpp>
 #include <latch>
@@ -613,9 +614,13 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     // 批注内容与任意已打开谱面关联，缓存随 UI 一起创建并在 GPU 停止后回收。
     registerView("AnnotationImages", std::make_unique<AnnotationImageCache>());
     // 登录后即有未读同步，不依赖用户先打开过消息或展览。
+    // 视图注册仅建立交付入口，不提前捕获尚未恢复的登录凭据。
+    // 计时器按真实登录边沿启动，前台恢复时无需为每个标签单独补轮询。
     registerView(GalleryInboxView::VIEW_NAME,
                  std::make_unique<GalleryInboxView>());
     // 好友窗口隐藏时仍参与登录账号的在线心跳。
+    // 好友页消费消息中心交付的关系快照，因此二者必须在同一工作区注册。
+    // 移动抽屉和桌面侧栏都只引用这份快照，切换工作区不重置申请。
     registerView(CreatorFriendsView::VIEW_NAME,
                  std::make_unique<CreatorFriendsView>());
 
@@ -1061,18 +1066,23 @@ void UIManager::openGalleryInbox()
     if ( !isCreatorSignedIn() ) return;
     if ( auto* inbox =
              getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) ) {
+        // 重复激活只聚焦原标签。收件提示另有独立送达判定，不随打开操作播放。
         if ( !inbox->windowVisible() ) PlayPopupOpenFeedback();
         inbox->open();
     }
 }
 
 /// @brief 好友入口和资料上的添加按钮使用同一个账号好友标签。
+/// @param creatorId 从资料页导航时用于验证查询目标，普通入口留空。
+/// @param username 用于精确查找，不作为操作目标的稳定标识。
+/// @note 打开标签只请求一次提前校准，不能直接清空待处理数量。
 void UIManager::openCreatorFriends(std::string_view creatorId,
                                    std::string_view username)
 {
     if ( !isCreatorSignedIn() ) return;
     if ( auto* view =
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        // 已登录才会暴露关系入口。视图不存在时不启动独立的补偿查询。
         view->open(creatorId, username);
 }
 
@@ -1081,17 +1091,24 @@ void UIManager::openCreatorFriends(std::string_view creatorId,
 std::int64_t UIManager::galleryUnreadCount()
 {
     if ( !isCreatorSignedIn() ) return 0;
+    // 窗口隐藏不表示用户已查看消息，计数与标签是否可见无关。
     const auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME);
     return inbox ? inbox->unread() : 0;
 }
 
-/// @brief 桌面侧栏和移动抽屉共享未读角标。
-/// @warning 每帧只读取一个小整数并绘制固定面积，不等待消息请求。
-void UIManager::drawGalleryUnreadBadge()
+namespace
 {
-    const auto unread = galleryUnreadCount();
-    if ( unread == 0 ) return;
-    // 角标在按钮内部，超过两位的计数显示为 99+。
+/// @brief 将无需交互的数量气泡绘制在前一个入口控件的右上角。
+/// @param unread 使用入口对应的账号快照。零值保留原按钮的全部空间。
+/// @pre 按钮已提交，期间未插入其它控件或切换窗口。
+/// @warning 桌面与移动导航每帧调用，不分配字符串，不增加命中区域。
+void drawAccountBadge(std::int64_t unread)
+{
+    // 计数来自不同的网络协议，非正值一律不绘制。
+    if ( unread <= 0 ) return;
+    // 角标贴在按钮右上角，超过两位的计数显示为 99+。
+    // 导航只需要紧凑的数量提示。完整申请数仍由好友页显示。
+    // 预留结尾的零字符，绘制列表和文本测量使用完全相同的长度。
     char label[4]{};
     if ( unread > 99 ) {
         label[0] = label[1] = '9';
@@ -1101,19 +1118,70 @@ void UIManager::drawGalleryUnreadBadge()
         label[0]       = static_cast<char>('0' + (tens ? tens : unread));
         if ( tens ) label[1] = static_cast<char>('0' + unread % 10);
     }
-    const auto   edge    = ImGui::GetItemRectMax();
-    const auto   text    = ImGui::CalcTextSize(label);
-    const float  padding = text.y * 0.16F;
-    const float  top     = ImGui::GetItemRectMin().y + padding;
-    const ImVec2 minimum{ edge.x - text.x - 3 * padding, top };
-    const ImVec2 maximum{ edge.x - padding, top + text.y + 2 * padding };
+    // 使用按钮的实际屏幕边界，不能以窗口宽度推算。
+    // 桌面侧栏可切换为纯图标，移动抽屉则使用整行入口。
+    const auto edge = ImGui::GetItemRectMax();
+    // 入口本身还要容纳图标与名称。以缩小后的实际数字宽度定位，
+    // 避免单个申请也覆盖图标主体。字体栈只覆盖气泡，不影响后续提示。
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.72F);
+    const auto text = ImGui::CalcTextSize(label);
+    // 按数字的字高缩放，避免高 DPI 时描边挤占文字空间。
+    const float padding = text.y * 0.16F;
+    // 侧栏是近方形按钮，利用行间留白让三字符角标避开居中的图标。
+    // 移动端宽按钮的右侧已有空白，不需要向相邻行借空间。
+    const auto  origin  = ImGui::GetItemRectMin();
+    const bool  compact = edge.x - origin.x <= (edge.y - origin.y) * 1.25F;
+    const float top     = origin.y - (compact ? text.y * 0.43F : 0.0F);
+    // 单个数字也保留圆形轮廓，两位以上才沿水平方向延长。
+    const float  width = std::max(text.x, text.y) + 2 * padding;
+    const ImVec2 minimum{ edge.x - width, top };
+    const ImVec2 maximum{ edge.x, top + text.y + 2 * padding };
     auto*        draw = ImGui::GetWindowDrawList();
+    // 使用主题的强调色。根据亮度选择当前主题较有反差的前景，
+    // 避免浅色主题下出现白字叠在浅色背景上的情况。
+    const auto& accent = ImGui::GetStyleColorVec4(ImGuiCol_TextLink);
+    // 只比较同一套皮肤中的相对明暗，不覆盖皮肤提供的透明度。
+    const auto brightness = [](const ImVec4& c) {
+        return 0.299F * c.x + 0.587F * c.y + 0.114F * c.z;
+    };
+    const float base     = brightness(accent);
+    const auto  contrast = [&](ImGuiCol color) {
+        return std::abs(brightness(ImGui::GetStyleColorVec4(color)) - base);
+    };
+    // 文字色与窗口色一般分居明暗两端。反差相同优先保留文字色。
+    const auto ink = contrast(ImGuiCol_Text) >= contrast(ImGuiCol_WindowBg)
+                         ? ImGuiCol_Text
+                         : ImGuiCol_WindowBg;
+    // 直接追加到所在窗口，自动服从停靠区的裁剪与绘制顺序。
     draw->AddRectFilled(minimum,
                         maximum,
-                        IM_COL32(204, 66, 109, 255),
+                        ImGui::GetColorU32(accent),
                         (maximum.y - minimum.y) * 0.5F);
-    draw->AddText(
-        { minimum.x + padding, top + padding }, IM_COL32_WHITE, label);
+    draw->AddText({ minimum.x + (width - text.x) * 0.5F, top + padding },
+                  ImGui::GetColorU32(ink),
+                  label);
+    ImGui::PopFont();
+}
+}  // namespace
+
+/// @brief 桌面侧栏和移动抽屉共享消息未读角标。
+/// @warning 只取 UI 缓存。查询消息和确认已读由消息中心负责。
+void UIManager::drawGalleryUnreadBadge()
+{
+    // 好友的应答和评论的已读请求分别生效，入口不合并两个计数。
+    drawAccountBadge(galleryUnreadCount());
+}
+
+/// @brief 好友入口单独显示待处理请求，不与消息的送达或已读状态混用。
+/// @warning 每帧只借用同步过的视图，不触发标签注册、联系人请求或排序。
+void UIManager::drawFriendRequestBadge()
+{
+    // 注销时导航可以先于后台回执清理执行，因此此处也检查登录状态。
+    if ( !isCreatorSignedIn() ) return;
+    // 关系快照由好友页维护，避免侧栏自行解释协议状态或统计当前过滤结果。
+    const auto* friends =
+        getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME);
+    if ( friends ) drawAccountBadge(friends->pendingRequests());
 }
 
 /// @brief 将已经确认的消息地址交给展览状态机。
@@ -1211,6 +1279,8 @@ const IMarkdownImages* UIManager::galleryAnnotationImages()
 std::optional<Network::GallerySession> UIManager::creatorGallerySession() const
 {
     if ( m_impl->m_editorActivity ) {
+        // 消息与联系人可共用该服务快照，后台任务不再跨线程读取设置。
+        // 登录有效时优先使用发放凭据时的地址、端口与传输协议。
         if ( auto session = m_impl->m_editorActivity->gallerySession() )
             return session;
     }
@@ -1218,6 +1288,7 @@ std::optional<Network::GallerySession> UIManager::creatorGallerySession() const
         Config::AppConfig::instance().getEditorSettings().collaborationServer;
     if ( server.address.empty() || server.signalingPort == 0 )
         return std::nullopt;
+    // 匿名回退只供允许访客的操作，个人提醒在启动时还会检查令牌非空。
     return Network::GallerySession{
         server.address, server.signalingPort, server.useTls, {}
     };
@@ -1970,6 +2041,8 @@ void UIManager::unregisterView(const std::string& name)
 void UIManager::clearAllViews()
 {
     // 退出阶段 Vulkan 仍有效，帐号头像和视图纹理按同一生命周期释放。
+    // 之后即使仍有联系人请求返回，也只能写入旧登录的回执。
+    // 不能让网络任务借用正在释放的账号面板。
     m_impl->m_editorActivity.reset();
     /// @brief 当前仍注册在 UIManager 内的视图条目。
     for ( auto& entry : m_impl->m_views.m_uiviews ) {
@@ -2287,6 +2360,8 @@ void UIManager::onUpdateUI()
         // 工具插件在 UIManager 构造时注册，早于主 DockSpace。
         // ImGui 要求先提交 DockSpace 再提交可停靠窗口；因此工具窗口
         // 必须等本轮普通视图（包括主停靠区）全部绘制完成后再提交。
+        // 两个账号标签在普通布局后有固定的交付顺序。这里跳过它们，
+        // 防止同一帧重复消费回执，或在默认停靠节点就绪前创建窗口。
         if ( name == "ToolPluginView" || name == GalleryInboxView::VIEW_NAME ||
              name == CreatorFriendsView::VIEW_NAME )
             continue;
@@ -2303,12 +2378,17 @@ void UIManager::onUpdateUI()
 
     // 消息服务先注册用于未读同步，但要在主 DockSpace 提交后绘制标签。
     if ( auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) )
+        // 先处理登录边沿，让好友页在首次登录帧即可取得交付入口。
         inbox->update(this);
     if ( auto* friendsView =
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        // 好友关系和房间握手不依赖标签可见性，在移动抽屉收起后也要推进。
+        // 不能沿用普通视图的可见性过滤，否则关掉标签会冻结申请计数。
         friendsView->update(this);
     // 本地项目关闭期间即使切换侧栏，仍持续推进已经确认过的访客加入。
     if ( m_collaborationView ) {
+        // 邀请应答可能在上面的好友更新中触发交接。
+        // 由协作视图继续处理工程切换，避免在社交视图里重复加入。
         m_collaborationView->advancePendingGuestJoin(this);
         m_collaborationView->updateChatAuthors(*this);
     }
@@ -2378,6 +2458,7 @@ void UIManager::onUpdateUI()
 /// @warning 每帧只读取本线程状态，不初始化会话或发起请求。
 bool UIManager::isCreatorSignedIn() const
 {
+    // 账号面板销毁后直接视为访客，不能使用缓存的用户名推断权限。
     return m_impl->m_editorActivity && m_impl->m_editorActivity->isSignedIn();
 }
 
