@@ -265,6 +265,16 @@ CREATE TABLE gallery_comment_image (
 /// 已读和应用内提醒已交付分别保存。关闭应用后仍可查阅已读记录，
 /// 也不会因为反复启动而重新显示同一提醒。
 /// 建表时无需为过去的互动生成消息。既有楼层与附件无需在迁移中重新写入。
+/// @par 回复与点赞的来源
+/// 回复触发器只引用新楼层和直接父层。插入楼层时图片表尚未写入，
+/// 在这里复制附件会漏掉刚提交的图片，且不能反映后续的正文修改。
+/// 即便回复串按主楼聚合，消息仍归直接父层作者，不额外通知主楼作者。
+/// 点赞没有新楼层，来源和目标相同，唯一键中的操作者用于区分不同的赞。
+/// 同一楼层的回复和点赞可以同时存在，取消点赞只删除对应种类的记录。
+/// @par 分页与清理
+/// 删除被引用的楼层时，任一外键都能级联移除失去上下文的通知。
+/// 自增编号不会被撤销后的新赞复用，旧客户端持有的已读回执仍指向原消息。
+/// 收件箱按类别翻页，后台提醒则跨类别计数，两个部分索引只覆盖待处理的行。
 constexpr char INTERACTION_SCHEMA[] = R"sql(
 CREATE TABLE gallery_reaction (
     entry_id INTEGER NOT NULL REFERENCES gallery_entry(id) ON DELETE CASCADE,
@@ -391,12 +401,14 @@ public:
         return m_stmt ? sqlite3_step(m_stmt.get()) : SQLITE_ERROR;
     }
 
-    /// @brief 复用单次插入语句处理同一事务的多份资源。
-    /// @pre 本次 step 已成功返回 SQLITE_DONE。
+    /// @brief 结束当前绑定，以便同一页内的下一个楼层复用语句。
+    /// @pre 语句已成功初始化，调用方已取走需要的所有列。
+    /// @details 附件列表要读到 SQLITE_DONE，单行聚合取到结果后即可归位。
+    /// 归位会使原行的文本视图失效，不能把这些视图直接存到消息快照中。
     /// @return 游标已归位且旧参数清除时为真。
     [[nodiscard]] bool reset()
     {
-        // 此方法只在成功插入后调用，因此当前句柄已由 bind() 验证。
+        // reset 仍可能报告上一轮执行错误，调用端不能继续拼接下一条结果。
         // 清除绑定会释放 SQLite 先前复制的文本，下一份资源只能使用新参数。
         return sqlite3_reset(m_stmt.get()) == SQLITE_OK &&
                sqlite3_clear_bindings(m_stmt.get()) == SQLITE_OK;
@@ -743,6 +755,9 @@ constexpr auto PUBLIC_ASSET_SQL =
 /// 评论图片使用独立的对象键前缀，不会与帖子清单的同名资源冲突。
 /// 两种引用按同一占位符查找，调用者不能分别指定匿名版本和评论的资源名。
 /// 缓存摘要查询和分片授权使用这份投影，避免匿名谱面旧键经图片入口绕过权限检查。
+/// 通知仅提供定位图片的键。读取图片时仍须匹配当前公开的引用，
+/// 撤回点赞后不再有通知，但仍存在的评论和它的附件可以继续访问。
+/// 反过来，若帖子已删除，旧消息缓存中的图片键也不能单独充当下载授权。
 const std::string PUBLIC_ASSET_LOOKUP_SQL =
     std::string(
         "SELECT a.size,a.sha256,a.kind FROM gallery_asset a "
@@ -902,6 +917,8 @@ Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
 /// @return 已发布资源的 ID、字节长度与 SHA-256，其余情况返回错误。
 /// @details
 /// 仅访问已发布资源表，不会暴露暂存文件，也不会为缓存查询读取对象内容。
+/// @note 公开清单由下载时的引用决定。消息摘要和原始讨论页可能已过期，
+/// 客户端不能凭通知中的大小假定资源仍存在或沿用旧的缓存策略。
 Json readAssetInfo(sqlite3* db, std::string_view id)
 {
     if ( !validAssetId(id) ) return error("not_found");
@@ -911,6 +928,8 @@ Json readAssetInfo(sqlite3* db, std::string_view id)
     const auto status = asset.step();
     if ( status != SQLITE_ROW )
         return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+    // 匿名评论附图与匿名谱面原件的公开规则不同。缓存策略由实际资产类型决定，
+    // 避免仅因发送者隐藏了名称，就把普通 JPEG 当作匿名谱面处理。
     // 该清单不包含存储位置与上传者身份，可以在访客下载流程中直接使用。
     return { { "asset",
                { { "id", id },
@@ -965,16 +984,26 @@ Json entryRow(const Statement& row, Actor viewer, bool comment)
     return entry;
 }
 
+/// @brief 消息与讨论共用同一个发表顺序，不能按对象键或上传完成时间排序。
+/// @details entry_id 在全库中唯一。索引 (entry_id,position)
+/// 同时限定楼层与遍历次序。
+/// 绑定参数只来自已授权的楼层查询，不允许直接传入客户端给出的图片键。
+/// 每行只读取公开引用所需的字段，不会返回临时目录、上传账号或本机文件名。
+constexpr char ENTRY_IMAGES_SQL[] =
+    "SELECT id,size,sha256 FROM gallery_comment_image "
+    "WHERE entry_id=? ORDER BY position";
+
 /// @brief 为当前快照的条目读取有界图片清单，预览只返回数量。
-/// @param select 当前页共用的图片查询，按条目编号点查并按上传顺序排序。
+/// @param select 当前页共用的图片查询，按条目编号点查并按发表顺序排序。
 /// @param entryId 归属于当前帖、即将进入公开投影的条目编号。
 /// @param entry 待扩展的公开条目，不包含真实作者凭据或本地名称。
 /// @param preview 预览不发布完整引用，避免展开之前加载隐藏的回复图像。
+/// @param field 正文和引用各有独立的清单，计数模式不会写入这个字段。
 /// @return 是否已清理查询状态并完整读取；失败时由调用方拒绝整页。
 /// @details 当前游标所在的楼层查询仍活动，附件列表与正文来自同一读快照。
 /// 图片均按声明顺序返回，因此摘要相同的不同对象也不改变作者选择的排序。
 bool projectEntryImages(Statement& select, std::int64_t entryId, Json& entry,
-                        bool preview = false)
+                        bool preview = false, const char* field = "images")
 {
     if ( !select.bind(entryId) ) return false;
     auto        images = Json::array();
@@ -986,7 +1015,8 @@ bool projectEntryImages(Statement& select, std::int64_t entryId, Json& entry,
         if ( result != SQLITE_ROW || ++count > MAX_COMMENT_IMAGES )
             return false;
         if ( !preview )
-            // PNG/JPEG 判断在上传完成前执行。公开响应无须重新访问对象后端。
+            // 图片内容在上传阶段已经校验。此处按公开类型投影，不直接传递表中
+            // 区分楼层与批注的 kind，否则客户端无法识别 comment_image。
             images.push_back({ { "id", select.text(0) },
                                { "size", select.number(1) },
                                { "sha256", select.text(2) },
@@ -997,14 +1027,21 @@ bool projectEntryImages(Statement& select, std::int64_t entryId, Json& entry,
         if ( preview )
             entry["imageCount"] = count;
         else
-            entry["images"] = std::move(images);
+            entry[field] = std::move(images);
     }
+    // 下一次绑定可能是本条回复的父楼层，也可能是下一条消息。
+    // 无图片时同样要归位，不能让空结果截断后面的图片列表。
     return select.reset();
 }
 
 /// @brief 将聚合数量与当前会话自己的反应写入评论投影。
 /// @details 查询限定到评论主键前缀，访客的空身份不会命中任何已保存反应。
 /// 点踩只发布聚合数量；账户之间不能用这里的响应反查对方的选择。
+/// @param query 按查看者与楼层绑定的聚合语句，调用后可供下一条复用。
+/// @param entry 将附加两种计数与本人反应的公开楼层。
+/// @param entryId 服务端已限定在当前帖内的楼层，不能使用通知编号代替。
+/// @param viewer 查看者的公开键，独立于本条评论作者的匿名选项。
+/// @return 读取和归位均成功时为真，否则整页或本次写入应放弃。
 bool projectReaction(Statement& query, Json& entry, std::int64_t entryId,
                      std::string_view viewer)
 {
@@ -1028,6 +1065,12 @@ FROM gallery_reaction WHERE entry_id=?
 /// @details 0 撤销，1 点赞，-1
 /// 点踩。显式目标动作可安全重发，不在服务端翻转状态。
 /// 关注方消息与反应在同一事务里新增或撤回。能够定位评论不代表能跨帖写入。
+/// @param db 写入连接，事务包含定位楼层、改变反应和同步收件箱。
+/// @param request 携带楼层编号及期望的最终值，不接收用户指定的收件人。
+/// @param post 由请求入口解析的帖子范围。
+/// @param actor 当前会话对应的创作者，公开键用于定位已有反应。
+/// @param now 本次状态变化的服务端时间，同时用作新通知时间。
+/// @return 提交成功后返回个人状态和总数，失败时不发布中间结果。
 Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
                  Actor actor, std::int64_t now)
 {
@@ -1067,6 +1110,8 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
                         : write.bind(entry, actor.m_creatorId, desired, now)) ||
          write.step() != SQLITE_DONE )
         return error("storage_error");
+    // 必须紧跟写入读取影响行数，后面的通知和修订更新会覆盖这个连接状态。
+    // 重试相同动作应返回最新计数，同时保留通知的原编号及其阅读进度。
     const bool changed = sqlite3_changes(db) != 0;
     if ( changed ) {
         // 点赞产生一条未读记录。取消或改成点踩删除对应项，包括已读历史，
@@ -1080,6 +1125,8 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
                      "VALUES('like',?,?,?,?,?,?)"
                    : "DELETE FROM gallery_notification WHERE kind='like' "
                      "AND source_entry=? AND actor_creator=?");
+        // 通知的两列楼层引用都指向被赞评论，点赞人的身份另存为公开键。
+        // 读取时才能用点赞人的头像配合收件人自己的评论内容和图片。
         if ( !(notify ? notification.bind(recipient,
                                           author,
                                           entry,
@@ -1107,6 +1154,11 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
 
 /// @brief 只有评论作者能展开赞的来源。访客及其他账户只能查看数量。
 /// @details 以随机账户键为字节游标，不受改名影响。结果不包含点踩用户。
+/// @param db 展览库连接，提供评论作者和反应关系，不保存当前昵称。
+/// @param request 指定被赞楼层以及上页末尾的公开键。
+/// @param post 当前展览编号，必须与评论归属匹配。
+/// @param actor 用于确认原作者的登录身份，匿名评论也有内部归属。
+/// @return 一页可解析为公开资料的创作者键，或不披露作者身份的错误。
 Json listLikers(sqlite3* db, const Json& request, std::int64_t post,
                 Actor actor)
 {
@@ -1125,6 +1177,8 @@ Json listLikers(sqlite3* db, const Json& request, std::int64_t post,
     const auto status = owner.step();
     if ( status != SQLITE_ROW && status != SQLITE_DONE )
         return error("storage_error");
+    // 不能从查看公开图片的权限推导出查看点赞名单的权限。
+    // 非作者和未知楼层使用相同错误，不提供猜测匿名作者的额外结果。
     if ( status == SQLITE_DONE || !actor.owns(owner.number(0), owner.text(1)) )
         return error("not_found");
 
@@ -1153,27 +1207,45 @@ Json listLikers(sqlite3* db, const Json& request, std::int64_t post,
 /// @details ID 按接收顺序单调分配，取消点赞删除记录不会让分页重复。
 /// 通知单独携带主楼和目标评论编号，客户端不必遍历之前的评论页。
 /// 回复者是否实名由来源条目当前状态决定，匿名的信息不使用旧的身份快照。
+/// @param db 收件人和楼层共用的展览连接，不在遍历中请求账号服务。
+/// @param request 选择单个类别和可选的排他上界，不接受目标用户或附件键。
+/// @param actor 已认证的收件人，历史署名允许改名后继续阅读原有消息。
+/// @return 按新到旧排列的通知与下一页游标。查询失败不发布部分清单。
+/// @par 附件与身份
+/// images 与 body 同源，targetImages 与 targetBody 同源，两个字段分别可选。
+/// 旧版已保存的通知可通过楼层引用补齐图片，无需回填或重置未读状态。
+/// @par 查询上限
+/// 每页最多十六条。每条最多读取两组、每组四个图片引用，
+/// 只返回附件元数据，图像字节不占用消息列表的响应空间。
 Json listNotifications(sqlite3* db, const Json& request, Actor actor)
 {
     const auto kind = textField(request, "kind");
     if ( kind != "reply" && kind != "like" ) return error("invalid_kind");
     const auto cursor = optionalId(request, "cursor");
     if ( !cursor ) return error("invalid_cursor");
+    // 回复的发送者由端点根据来源楼层的公开性解析，不能用原评论作者填充。
+    // 只有点赞没有独立的发送楼层，才直接取反应人的账号公开键。
+    // 目标楼层必须与来源同帖，防止异常关联把另一篇展览的图片附在该消息中。
     constexpr auto SQL = R"sql(
 SELECT n.id,n.kind,n.created_at,n.seen,s.post_id,s.id,coalesce(s.thread_root_id,s.id),
        p.title,substr(s.body,1,240),substr(t.body,1,240),
-       CASE WHEN n.kind='like' THEN n.actor_creator ELSE '' END
+       CASE WHEN n.kind='like' THEN n.actor_creator ELSE '' END,t.id
 FROM gallery_notification n
 JOIN gallery_entry s ON s.id=n.source_entry
-JOIN gallery_entry t ON t.id=n.recipient_entry
+JOIN gallery_entry t ON t.id=n.recipient_entry AND t.post_id=s.post_id
 JOIN gallery_post p ON p.id=s.post_id
 WHERE n.recipient_id=? AND n.recipient_author IN (SELECT value FROM json_each(?))
   AND n.kind=? AND n.id<?
 ORDER BY n.id DESC LIMIT 17
 )sql";
     Statement      query(db, SQL);
-    const auto     before =
+    // 整页复用同一条索引查询。不要把两个附件集合直接 JOIN 到分页语句，
+    // 否则回复和原文各有四张图片时，一条通知就能占满十六行。
+    Statement  images(db, ENTRY_IMAGES_SQL);
+    const auto before =
         *cursor ? *cursor : std::numeric_limits<std::int64_t>::max();
+    // 游标只限定编号范围，每一页都重新核对收件资格。
+    // 采用严格小于上页末项的条件，即使该项已撤销也不会跳过后一条。
     if ( !query.bind(actor.m_id, actor.nameSet(), kind, before) )
         return error("storage_error");
     Json rows = Json::array();
@@ -1187,6 +1259,8 @@ ORDER BY n.id DESC LIMIT 17
             next = rows.back()["id"];
             break;
         }
+        // 先复制当前行，保持外层 SELECT 活动，直到两组附件读取完成。
+        // 列 11 只用于关联原图，不将收件人的内部标识加入公开响应。
         rows.push_back({ { "id", query.number(0) },
                          { "kind", query.text(1) },
                          { "createdAt", query.number(2) },
@@ -1198,6 +1272,17 @@ ORDER BY n.id DESC LIMIT 17
                          { "body", query.text(8) },
                          { "targetBody", query.text(9) },
                          { "creatorId", query.text(10) } });
+        // 对回复，来源是回复者的新楼层，目标是收件人被直接回复的楼层。
+        // 主楼只用于导航。拿它代替目标会把嵌套回复的图片张冠李戴。
+        auto& message = rows.back();
+        if ( !projectEntryImages(images, query.number(5), message) )
+            return error("storage_error");
+        // 点赞指向同一条评论，客户端只需一份 images。无图时沿用旧协议。
+        // 即使摘要文字为空也要查询附件，纯图片评论仍是有效消息。
+        if ( kind == "reply" &&
+             !projectEntryImages(
+                 images, query.number(11), message, false, "targetImages") )
+            return error("storage_error");
     }
     return { { "notifications", std::move(rows) },
              { "nextCursor", std::move(next) } };
@@ -1206,6 +1291,9 @@ ORDER BY n.id DESC LIMIT 17
 /// @brief 返回未读总数，并持久确认此前未展示的应用内提醒。
 /// @details 确认和计数在同一事务，两个设备同时上线时只会一个取到交付数量。
 /// 列表阅读状态不因交付提醒而改变，重新进入列表仍可找到未读项。
+/// @param db 交付标记与总数必须使用同一连接。
+/// @param actor 通过认证的当前接收者，不在轮询中展开其他用户的资料。
+/// @return 本次首次交付量和当前未读量，两者均跨消息类别统计。
 Json claimNotifications(sqlite3* db, Actor actor)
 {
     Transaction txn(db);
@@ -1218,6 +1306,8 @@ Json claimNotifications(sqlite3* db, Actor actor)
         "(SELECT value FROM json_each(?)) AND seen=0 AND delivered=0");
     if ( !update.bind(actor.m_id, names) || update.step() != SQLITE_DONE )
         return error("storage_error");
+    // 提醒只关心新交付数量。后台轮询不应复用消息页的楼层和附件查询，
+    // 否则未展开收件箱的用户也会反复读取同一批图片元数据。
     const auto delivered = sqlite3_changes(db);
     Statement  count(
         db,
@@ -1232,10 +1322,17 @@ Json claimNotifications(sqlite3* db, Actor actor)
 
 /// @brief 确认一条消息已读，只接受会话确实有权访问的接收记录。
 /// @details 可安全重试。若赞已撤回，不重新创建记录或返回其它账户的消息状态。
+/// @param db 持有目标通知的展览库。
+/// @param request
+/// 只按通知主键确认，图片键与评论编号都不能区分针对同一楼层的多个赞。
+/// @param actor 从登录会话解析的收件人，用于约束本次更新。
+/// @return seen 表示仍能确认目标通知，不能用于判断其他账户是否已读。
 Json readNotification(sqlite3* db, const Json& request, Actor actor)
 {
     const auto id = numberField(request, "notificationId").value_or(0);
     if ( id == 0 ) return error("invalid_id");
+    // 用户可能先点开列表，再等到下一轮后台提醒。两种状态须一并写入，
+    // 避免已主动阅读的消息随后又收到一次弹窗。图片下载本身不走这个入口。
     Statement update(db,
                      "UPDATE gallery_notification SET seen=1,delivered=1 "
                      "WHERE id=? AND recipient_id=? AND recipient_author IN "
@@ -1293,9 +1390,7 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
         return error(postStatus == SQLITE_DONE ? "not_found" : "storage_error");
 
     // 每页只准备一次语句。评论和批注使用相同的全局条目编号与附件查询。
-    Statement images(db,
-                     "SELECT id,size,sha256 FROM gallery_comment_image "
-                     "WHERE entry_id=? ORDER BY position");
+    Statement images(db, ENTRY_IMAGES_SQL);
     // 批注没有互动字段。只对讨论准备查询，并与正文共用当前读事务。
     std::optional<Statement> reactions;
     if ( comment ) reactions.emplace(db, REACTION_COUNTS);
@@ -1576,6 +1671,8 @@ Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
          insert.step() != SQLITE_DONE )
         return error("storage_error");
     // 计数、活动时间与楼层一并提交，避免列表出现无法查看的回复。
+    // 回复触发器也会插入通知。触发器返回后 SQLite 恢复外层插入编号，
+    // 必须在写入第一行图片之前取出该编号，防止绑定到图片表自身的行号。
     const auto entryId =
         static_cast<std::int64_t>(sqlite3_last_insert_rowid(db));
     if ( images != request.end() && !images->empty() ) {
@@ -1599,6 +1696,8 @@ Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
                 return error("storage_error");
         }
     }
+    // 触发器已建立收件人与楼层的引用，但其他连接尚不可见。
+    // 在最后一张图绑定成功后才提交，避免纯图片回复短暂呈现为空消息。
     if ( !transaction.commit() ) return error("storage_error");
     Json result{ { "id", entryId }, { "revision", *revision + 1 } };
     // 新发布的主楼返回自身编号，客户端可以立即定位；子项返回已验证的主楼。
@@ -1851,10 +1950,14 @@ bool GalleryStore::open(const std::filesystem::path& database)
 /// @note 此处不读取文件，实际草稿归属、类型、字节数和 SHA-256 由端点复核。
 /// 对象的实际内容来自服务端已经完成的上传，合法清单仍无法直接取得公开读取权限。
 /// 文件名可以由旧版上传器附带，但对存储与投影没有任何影响。
+/// @param images 按用户选择顺序排列的草稿描述，空数组是否适用取决于正文。
+/// @return 所有引用满足格式与容量限制时为真，不代表已经发表或允许下载。
 bool GalleryStore::validCommentImages(const nlohmann::json& images)
 {
     if ( !images.is_array() || images.size() > MAX_COMMENT_IMAGES )
         return false;
+    // 按对象键而非摘要判重。两个不同的上传可以具有相同内容，
+    // 发布后的图片次序仍须与作者预览时一致，不能依赖哈希去重重排。
     std::array<std::string_view, MAX_COMMENT_IMAGES> previous{};
     std::size_t                                      count = 0;
     for ( const auto& image : images ) {
