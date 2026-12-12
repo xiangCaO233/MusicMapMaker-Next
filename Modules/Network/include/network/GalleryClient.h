@@ -51,6 +51,25 @@ using GalleryAssetProgress =
 [[nodiscard]] nlohmann::json requestGallery(const GallerySession& session,
                                             nlohmann::json        request);
 
+/// @brief 一条评论的最终选择和对应回执。发送前两个计数均为负。
+struct GalleryReaction {
+    /// @brief 点击时的展览，切换项目后仍发往原帖。
+    std::int64_t m_post;
+    /// @brief 同一批中每条评论至多出现一次。
+    std::int64_t m_entry;
+    /// @brief 赞为 1，踩为 -1，撤销为 0，均为绝对值而非增量。
+    std::int64_t m_value;
+    /// @brief 服务端确认的赞数，负数表示本项未获有效回执。
+    std::int64_t m_likes = -1;
+    /// @brief 与赞数来自同一事务的踩数。
+    std::int64_t m_dislikes = -1;
+};
+
+/// @brief 在同一条连接上逐项同步已合并的选择，保留每项独立的结果。
+/// @warning 仅用于后台任务，整批共享一次连接的截止时间。
+[[nodiscard]] std::vector<GalleryReaction> setGalleryReactions(
+    const GallerySession& session, std::vector<GalleryReaction> batch);
+
 /// @brief 读取公开展览发布者、讨论或批注当前显示的 PNG 头像。
 /// @param postId 帖子身份，根据服务端公开投影获取。
 /// @param entryId 非匿名条目身份，传零读取发布者。每片都重新检查可见性。

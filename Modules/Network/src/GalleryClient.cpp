@@ -128,6 +128,53 @@ nlohmann::json requestGallery(const GallerySession& session,
         });
 }
 
+/// @brief 复用展览握手和既有单票协议，无需服务端支持新的批量命令。
+/// @details 批次只由调用线程持有。连接中断不重放写请求，已确认项仍然有效。
+/// @param session 发起此批操作时冻结的凭据，逐帧由传输层附加。
+/// @param batch 按帖子和楼层去重的最终选择，输入计数使用默认的未确认值。
+/// @return 原序回填计数，保留每项的发送值以便与界面中更新的选择比较。
+/// @warning 仅在文件线程执行，连续操作不得在界面线程等待逐条确认。
+std::vector<GalleryReaction> setGalleryReactions(
+    const GallerySession& session, std::vector<GalleryReaction> batch)
+{
+    // 每条评论独立提交，不能用最后一个响应代表整批成功或失败。
+    // 连接入口无效时不会进入回调，所有计数保留未确认标记。
+    static_cast<void>(Internal::withGallerySocket(
+        session,
+        std::chrono::seconds(20),
+        [&](const Internal::GalleryExchange& exchange) {
+            for ( auto& item : batch ) {
+                const auto reply =
+                    exchange({ { "type", "gallery_set_reaction" },
+                               { "id", item.m_post },
+                               { "entryId", item.m_entry },
+                               { "reaction", item.m_value } });
+                // exchange 只为完整的协议应答保留版本号，本地传输错误没有版本。
+                // 此时无法保证后续应答与请求一一对应，必须结束整条连接的事务。
+                if ( !reply.contains("version") ) break;
+                // 部分楼层可能已删除，单项业务错误不能丢掉其余楼层的操作。
+                // 检查回显身份与有符号选择，避免把缺失的字段当作一次撤销。
+                const auto value    = reply.find("reaction");
+                const auto likes    = number(reply, "likes");
+                const auto dislikes = number(reply, "dislikes");
+                // 线上计数为非负整数，界面要做有符号加减，窄化前先排除越界值。
+                // 未确认项不以零代替，避免断线时让已有的赞踩数短暂归零。
+                if ( reply.contains("error") ||
+                     number(reply, "entryId") !=
+                         static_cast<std::uint64_t>(item.m_entry) ||
+                     value == reply.end() || !value->is_number_integer() ||
+                     *value != item.m_value || !likes || !dislikes ||
+                     *likes > INT64_MAX || *dislikes > INT64_MAX )
+                    continue;
+                // 两个计数同时生效，切换方向时不能只覆盖新选中的一侧。
+                item.m_likes    = static_cast<std::int64_t>(*likes);
+                item.m_dislikes = static_cast<std::int64_t>(*dislikes);
+            }
+            return nlohmann::json{};
+        }));
+    return batch;
+}
+
 /// @brief 从所有分片重建一个仍公开的头像，并验证该版本的内容摘要。
 /// @details 获取第一片也带列表快照的摘要，头像更新时等待下一页提供新摘要。
 /// 服务端重新检查每一次读取，隐藏后的条目不能用旧摘要继续下载。
