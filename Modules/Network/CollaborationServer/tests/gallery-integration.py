@@ -173,7 +173,12 @@ def native_file(probe, port, action, path, kind_or_id, token=""):
                              input=token, capture_output=True, text=True, env=env,
                              timeout=25, check=False)
     # 探针自身通过失败退出表示任意分片传输、长度校验或磁盘提交失败。
-    assert outcome.returncode == 0, (action, outcome.returncode, outcome.stdout[:400])
+    # 主动取消必须是业务结果。崩溃、测试超时和普通协议错误均不满足断言。
+    if action.startswith("cancel-"):
+        assert outcome.returncode == 1, (action, outcome.returncode, outcome.stdout[:400])
+        assert json.loads(outcome.stdout) == {"error": "cancelled"}
+    else:
+        assert outcome.returncode == 0, (action, outcome.returncode, outcome.stdout[:400])
     return json.loads(outcome.stdout)
 
 
@@ -521,6 +526,9 @@ def run(executable, probe, directory, backend_port):
         # 鉴权必须先于判断目标是否存在，否则错误顺序会遗漏入口身份约束。
         assert rpc(port, "gallery_add_comment", id=1, body="guest")["error"] == "unauthorized"
         chart = native_file(probe, port, "upload", chart_path, "chart", alice)["asset"]
+        # 音频跨多个分片。中止一次上传后重新选择原文件应当能发布，
+        # 也不能让上次取消的草稿占用下一次上传的偏移。
+        native_file(probe, port, "cancel-upload", audio_path, "audio", alice)
         audio = native_file(probe, port, "upload", audio_path, "audio", alice)["asset"]
         projection = native_file(probe, port, "upload", public_chart_path,
                                  "anonymous_chart", alice)["asset"]
@@ -720,6 +728,20 @@ def run(executable, probe, directory, backend_port):
                    cursor=restored["nextCursor"])
         assert tail["root"]["replyCount"] == 10 and tail["entries"][-1]["parentId"] == nested
         assert tail["entries"][-1]["threadRootId"] == comment
+        # 首次读取音频时尚无缓存。先放入已有文件，检查暂存写入的回滚边界。
+        # 取消后同一个目标仍可重新下载，且只能在完整校验后替换。
+        cancelled = directory / f"saved-{audio_path.name}"
+        cancelled.write_bytes(b"existing")
+        # 比对目录项，校验取消时临时文件也被回收。
+        # 在调用探针之前记录基线，已有临时数据库和服务文件不应算作残留。
+        # 前面的匿名谱面已初始化客户端配置目录，不会干扰本次差集。
+        before = set(directory.iterdir())
+        native_file(probe, port, "cancel-download", cancelled, audio["id"])
+        assert cancelled.read_bytes() == b"existing"
+        assert set(directory.iterdir()) == before
+        # 用户选择的路径和可复用的缓存对象是两次独立的提交。
+        # 仅断言目标没被覆盖，无法发现将中断前缀缓存给后续访问的错误。
+        assert not (directory / "client-config/mmm/gallery-cache/objects-v1" / audio["sha256"]).exists()
         for asset, source in ((chart, chart_path), (audio, audio_path)):
             # 未登录的 C++ 探针将多片内容直接写盘，并和原始二进制对比。
             save_as = directory / f"saved-{source.name}"

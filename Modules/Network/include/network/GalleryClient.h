@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -93,18 +94,21 @@ struct GalleryReaction {
 
 /// @brief 分块上传本地文件，以完整服务端确认返回 {asset:{id,name,kind,size}}。
 /// @param kind chart、audio、cover 或 resource，对应服务端配置的存储后端。
+/// @param stop 有取消来源的交互传输在连接成功后由用户决定何时终止。
 /// @param progress 可选进度通知，只有确认每块写入边界后才累加。
 /// @warning 文件和连接由后台任务独占，失败时由服务器回收未发布数据。
 [[nodiscard]] nlohmann::json uploadGalleryAsset(
     const GallerySession& session, const std::filesystem::path& path,
-    std::string_view kind, const GalleryAssetProgress& progress = {});
+    std::string_view kind, const GalleryAssetProgress& progress = {},
+    std::stop_token stop = {});
 
 /// @brief 将已发布的资源下载至用户选择的目的地。
+/// @param stop 有取消来源的交互传输在连接成功后由用户决定何时终止。
 /// @param progress 可选进度通知，缓存命中与网络读取可区分。
 /// @return 成功返回 {downloaded:true}；失败不替换已有文件。
 /// @warning 后台 I/O；只消耗固定大小的分块和同卷暂存文件。
 [[nodiscard]] nlohmann::json downloadGalleryAsset(
     const GallerySession& session, std::string_view assetId,
     const std::filesystem::path& destination,
-    const GalleryAssetProgress&  progress = {});
+    const GalleryAssetProgress& progress = {}, std::stop_token stop = {});
 }  // namespace MMM::Network

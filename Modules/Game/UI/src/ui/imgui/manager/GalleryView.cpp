@@ -56,6 +56,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -645,7 +646,7 @@ JobResult downloadExhibition(const GallerySession&     session,
         // 同步传输按资产顺序进行，失败时立即交由目录持有者撤销整份准备结果。
         progress.beginFile(asset->m_name, asset->m_size);
         auto reply = Network::downloadGalleryAsset(
-            session, asset->m_id, target, observe);
+            session, asset->m_id, target, observe, progress.stopToken());
         if ( !flag(reply, "downloaded") ) return { std::move(reply) };
         // 只有校验和正式写入都成功后，才把当前文件计为完成。
         progress.finishFile();
@@ -657,7 +658,8 @@ JobResult downloadExhibition(const GallerySession&     session,
     // 在移交目录前探测文档；损坏的展览不能触发原工作区切换。
     // 传输完成仍需解析入口文件；此步骤与同目录的资源读写状态无关。
     // 将状态切到解析，以免完整字节数让用户误以为画布已完成切换。
-    progress.finishBatch(GalleryTransferStage::VerifyingChart);
+    if ( !progress.finishBatch(GalleryTransferStage::VerifyingChart) )
+        return { { { "error", "cancelled" } } };
     const auto map = MMM::BeatMap::loadFromFile(chart);
     if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
         return { { { "error", "preview_unavailable" } } };
@@ -1018,7 +1020,7 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
         auto name = Config::pathToUtf8Generic(file.m_name);
         progress.beginFile(name, file.m_size);
         auto response = Network::uploadGalleryAsset(
-            session, file.m_source, file.m_kind, observe);
+            session, file.m_source, file.m_kind, observe, progress.stopToken());
         const auto asset = response.find("asset");
         if ( asset == response.end() || !asset->is_object() )
             return { response.contains("error")
@@ -1031,7 +1033,8 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
     }
     // HTTP 或活动会话切换不影响本次上传；所有文件与最终请求使用同一会话快照。
     // 服务端只有接受整份清单后才让帖子进入目录；全部资源已确认仍不是发布成功。
-    progress.finishBatch(GalleryTransferStage::Publishing);
+    if ( !progress.finishBatch(GalleryTransferStage::Publishing) )
+        return { { { "error", "cancelled" } } };
     return { Network::requestGallery(session,
                                      { { "type", "gallery_publish" },
                                        { "title", draft.m_title.data() },
@@ -1109,6 +1112,10 @@ public:
         if ( m_job.valid() ) return;
         auto progress = std::make_shared<GalleryTransferProgress>(phase);
         enqueue(action, [progress, operation = std::move(operation)]() mutable {
+            // 任务在文件池排队期间窗口可能已经关闭，此时无需再生成匿名副本
+            // 或创建下载临时目录。已经开始的任务由各文件共享的令牌中止。
+            if ( progress->stopToken().stop_requested() )
+                return JobResult{ { { "error", "cancelled" } } };
             return operation(*progress);
         });
         // 池未启动时保留 enqueue 的错误反馈，不显示永远不会推进的任务。
@@ -1535,8 +1542,12 @@ public:
         // 只有零等待检查已经得到 ready 才调用 get，关闭页不反向等待工作线程。
         auto result = m_job.get();
         // 结束本轮文件进度。下载成功的后续画布状态由现有项目生命周期接管。
+        // 取消也可能发生在文件就绪之后、界面取得结果之前。丢弃这一轮结果，
+        // 避免误开项目、清空草稿或把用户的操作显示为连接失败。
+        const bool cancelled = m_transferProgress &&
+                               m_transferProgress->stopToken().stop_requested();
         m_transferProgress.reset();
-        if ( m_refreshIdentity ) {
+        if ( m_refreshIdentity || cancelled ) {
             // 账号切换期间不可用旧响应更新界面。已提交的操作仍由原服务器处理。
             m_refreshIdentity = false;
             return;
@@ -1777,7 +1788,8 @@ public:
         m_reactions.clear();
         m_reactionJob    = {};
         m_reactionFailed = false;
-        // 后台可能早已确认写入。只放弃旧数据结果，不阻断文件或写操作。
+        // 旧身份的分片传输不再有可操作的界面，主动结束等待。
+        if ( m_transferProgress ) m_transferProgress->cancel();
         // 通用登录边沿不能撤销后台事务；返回值仍与被派发时的同一账号绑定。
         // 清除当前列表避免过渡帧错误地展示旧帐号所属的按钮。
         m_refreshIdentity = m_job.valid();
@@ -2695,6 +2707,21 @@ public:
         if ( m_transferProgress ) {
             // read 只尝试取得进度槽，当前帧无需等待分片报告者。
             m_transferProgress->read(m_transferView);
+            // 取消入口固定在正文滚动区外，保持可用直到发表请求不可撤回。
+            // 即使确认恰好到达，实际阶段仍由进度槽在取消时复核。
+            if ( m_transferView.m_stage != GalleryTransferStage::Publishing ) {
+                if ( !feed ) ImGui::SameLine();
+                if ( m_transferView.m_cancelling ) {
+                    ImGui::TextDisabled("%s",
+                                        label(zh, "正在取消…", "Cancelling…"));
+                } else if ( FeedbackButton(
+                                m_action == GalleryAction::Publish
+                                    ? label(zh, "取消上传", "Cancel upload")
+                                    : label(
+                                          zh, "取消加载", "Cancel loading")) ) {
+                    m_transferProgress->cancel();
+                }
+            }
             drawGalleryTransferProgress(m_transferView, zh);
         } else if ( m_waitingExhibition ) {
             drawGalleryOpenProgress(m_manager->getProjectOpenProgress(), zh);
@@ -4509,7 +4536,11 @@ GalleryView::GalleryView()
 
 /// @brief 再没有视图引用时释放本地快照，后台任务通过线程池继续收尾。
 /// @note UIManager 会在注销纹理加载器时等待在途 GPU 使用结束。
-GalleryView::~GalleryView() = default;
+GalleryView::~GalleryView()
+{
+    // 应用退出也必须唤醒没有传输时限的任务，避免文件线程池无法回收。
+    if ( m_impl->m_transferProgress ) m_impl->m_transferProgress->cancel();
+}
 
 /// @brief 点击入口时再次激活当前展览标签，保留未提交的表单。
 /// @details 请求与设置页一样的中心停靠位置，而不是覆盖当前编辑项目。
@@ -4647,6 +4678,9 @@ void GalleryView::update(UIManager* sourceManager)
     // 停靠标签没有项目写入依赖，打开它不会改变已编辑的谱面、播放位置或草稿。
     const bool visible = ImGui::Begin(m_impl->m_caption.c_str(), &m_isOpen);
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
+    // 切到其他标签允许继续传输，明确关闭窗口才放弃本批。
+    if ( !m_isOpen && m_impl->m_transferProgress )
+        m_impl->m_transferProgress->cancel();
     // 点击列表子窗口仍属于展览馆。停靠到后台、关闭窗口或应用失焦后暂停轮询。
     bool focused = visible && m_isOpen &&
                    ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
