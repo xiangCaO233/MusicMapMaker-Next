@@ -455,6 +455,11 @@ void SideBarUI::update(UIManager* sourceManager)
                 } else if ( tab == SideBarTab::Gallery ) {
                     // 展览像设置一样定位到画布区域，侧栏内容不随之切换。
                     sourceManager->openGalleryWindow();
+                } else if ( tab == SideBarTab::GalleryInbox ) {
+                    // 账号消息独立于当前资源分类。
+                    sourceManager->openGalleryInbox();
+                } else if ( tab == SideBarTab::CreatorFriends ) {
+                    sourceManager->openCreatorFriends();
                 } else {
                     // 点击活动页签收起内容，点击其他页签切换并展开。
                     m_activeTab = (m_activeTab == tab) ? SideBarTab::None : tab;
@@ -549,6 +554,8 @@ void SideBarUI::update(UIManager* sourceManager)
                 // 菜单字体缺失时保留图标，不以错误字体挤压标签区。
             }
 
+            if ( tab == SideBarTab::GalleryInbox )
+                sourceManager->drawGalleryUnreadBadge();
             // 完整名称提示固定从按钮右侧展开，补足短标签信息。
             Utils::renderTooltip(TabToTooltip(tab).c_str(),
                                  Utils::TooltipDir::Right);
@@ -637,9 +644,28 @@ void SideBarUI::update(UIManager* sourceManager)
                         [&](Clay_BoundingBox rect, bool) {
                             DrawSidebarButton(
                                 ICON_MMM_GALLERY, SideBarTab::Gallery, rect);
-                        })
-            // 展览占一行。设置依然是侧栏最末的固定入口，方便按原位置操作。
-            .addElement("SettingsButton",
+                        });
+        // 登录账号在展览和设置之间显示消息及好友。访客不预留这两行。
+        if ( sourceManager->isCreatorSignedIn() ) {
+            vbox.addElement("InboxButton",
+                            Sizing::Grow(),
+                            Sizing::Fixed(btnHeight),
+                            [&](Clay_BoundingBox rect, bool) {
+                                DrawSidebarButton(ICON_MMM_INBOX,
+                                                  SideBarTab::GalleryInbox,
+                                                  rect);
+                            });
+            vbox.addElement("FriendsButton",
+                            Sizing::Grow(),
+                            Sizing::Fixed(btnHeight),
+                            [&](Clay_BoundingBox rect, bool) {
+                                DrawSidebarButton(ICON_MMM_USERS,
+                                                  SideBarTab::CreatorFriends,
+                                                  rect);
+                            });
+        }
+        // 设置依然是最后的固定入口，打开消息不会改变资源页选择。
+        vbox.addElement("SettingsButton",
                         Sizing::Grow(),
                         Sizing::Fixed(btnHeight),
                         [&](Clay_BoundingBox rect, bool isHovered) {

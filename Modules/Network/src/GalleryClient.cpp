@@ -5,6 +5,7 @@
 
 #include "config/StagedFile.h"
 #include "config/Utf8Path.h"
+#include "network/EditorActivityClient.h"
 
 #include <mbedtls/base64.h>
 #include <nlohmann/json.hpp>
@@ -36,6 +37,31 @@ constexpr std::uint64_t MAX_TRANSFER_BYTES = 256U * 1024U * 1024U;
 /// @brief 一整个资源的截止时间 ‒ 进展不能无限延长事务。
 /// @details 多次交换共用截止时间；超时后不自行重试发表，避免重复内容。
 constexpr auto TRANSFER_TIMEOUT = std::chrono::minutes(12);
+
+/// @brief 公开头像的字节和编码预算，两个来源都以同样的边界解码。
+constexpr std::size_t MAX_AVATAR_PNG    = 120U * 1024U;
+constexpr std::size_t MAX_AVATAR_BASE64 = (MAX_AVATAR_PNG + 2U) / 3U * 4U;
+
+/// @brief 摘要来自可见投影。整个编码和摘要一致后才解码部分图像。
+/// @return 有效 PNG 载荷的原始字节，校验失败不保留任何前缀。
+std::vector<unsigned char> verifiedAvatar(std::string_view encoded,
+                                          std::string_view digest)
+{
+    if ( encoded.empty() || encoded.size() > MAX_AVATAR_BASE64 ) return {};
+    const auto* input = reinterpret_cast<const unsigned char*>(encoded.data());
+    Internal::GalleryAssetDigest hash;
+    // 网络返回的摘要也不能替代本地校验，确保缓存键对应实际接收的内容。
+    if ( !hash.update(input, encoded.size()) || !hash.matches(digest) )
+        return {};
+    std::vector<unsigned char> png(MAX_AVATAR_PNG);
+    std::size_t                decoded = 0;
+    if ( mbedtls_base64_decode(
+             png.data(), png.size(), &decoded, input, encoded.size()) != 0 )
+        return {};
+    // 下游按有效范围读 PNG 头和像素，不把固定缓冲的填充当成文件末尾。
+    png.resize(decoded);
+    return png;
+}
 
 /// @brief 借用已解析的字符串，以空串表示字段缺失或类型不符。
 /// @param value 已由传输层完成版本校验的对象。
@@ -110,14 +136,12 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
                                                   std::string_view      digest)
 {
     // 摘要兼作请求版本和显示键，格式错误时不建立网络连接。
-    // 帖子和楼层必须同时有效；楼层号不能替代服务端的公开性校验。
-    if ( postId <= 0 || entryId <= 0 || !Internal::validGalleryDigest(digest) )
+    // 零保留给帖子发布者。实际目标的实名公开状态由服务器对每片确认。
+    if ( postId <= 0 || entryId < 0 || !Internal::validGalleryDigest(digest) )
         return {};
     // 接收上限与账号 PNG 的上传约定一致，缓冲不随服务端声明任意增长。
     // 续页按 Base64 字节定位，与二进制 PNG 的长度和像素数量均无关。
-    constexpr std::size_t MAX_PNG    = 120U * 1024U;
-    constexpr auto        MAX_BASE64 = (MAX_PNG + 2U) / 3U * 4U;
-    constexpr std::size_t SLICE      = 8U * 1024U;
+    constexpr std::size_t SLICE = 8U * 1024U;
     std::string           encoded;
     const auto            complete = Internal::withGallerySocket(
         session,
@@ -125,10 +149,13 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
         [&](const Internal::GalleryExchange& exchange) -> nlohmann::json {
             // 整张图只建立一次连接，但服务器仍对每一片独立检查公开状态。
             // 后续响应若由换图或匿名切换拒绝，之前收到的部分不会成为有效头像。
+            // 帖子头像沿用楼层的分片长度和摘要校验，只切换目标协议类型。
             std::size_t total = 0;
             do {
                 const auto response =
-                    exchange({ { "type", "gallery_entry_avatar" },
+                    exchange({ { "type",
+                                 entryId == 0 ? "gallery_post_avatar"
+                                              : "gallery_entry_avatar" },
                                { "id", postId },
                                { "entryId", entryId },
                                { "offset", encoded.size() },
@@ -136,7 +163,7 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
                 const auto length = number(response, "avatarLength");
                 const auto piece  = field(response, "avatarBase64");
                 // 仅在确认整图上限后分配缓冲。摘要变化或重新声明长度时废弃全图。
-                if ( !length || *length == 0 || *length > MAX_BASE64 ||
+                if ( !length || *length == 0 || *length > MAX_AVATAR_BASE64 ||
                      *length % 4U != 0 ||
                      field(response, "avatarDigest") != digest )
                     return false;
@@ -156,22 +183,26 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
     // 握手、网络和协议失败都保留空结果，调用方继续绘制等尺寸占位。
     if ( complete != true ) return {};
 
-    // 在解码前校验服务端承诺的整个 Base64 文本。同一摘要不能把两张图混接。
-    const auto* input = reinterpret_cast<const unsigned char*>(encoded.data());
-    Internal::GalleryAssetDigest hash;
-    if ( !hash.update(input, encoded.size()) || !hash.matches(digest) )
+    return verifiedAvatar(encoded, digest);
+}
+
+/// @brief 针对独立公开身份读取头像，复用账户传输的分片实现。
+/// @warning 后台请求，任何响应都不能将调用者导向另一头像版本。
+std::vector<unsigned char> readPublicCreatorAvatar(
+    const GallerySession& session, std::string_view creatorId,
+    std::string_view digest)
+{
+    if ( creatorId.empty() || !Internal::validGalleryDigest(digest) ) return {};
+    // 不复制设备登录令牌。这类署名本来就是用户选择展示的公开头像。
+    const auto reply = requestEditorActivity(
+        session.m_host,
+        session.m_port,
+        session.m_tls,
+        { { "type", "public_creator" }, { "creatorId", creatorId } });
+    if ( field(reply, "creatorId") != creatorId ||
+         field(reply, "avatarDigest") != digest )
         return {};
-    // 固定容量是二进制数据的上限，不需为编码字符串的结尾保留 NUL。
-    // 输出仅交给后台图像解码，界面线程不会看到未解码的网络字符串。
-    std::vector<unsigned char> png(MAX_PNG);
-    std::size_t                decoded = 0;
-    if ( mbedtls_base64_decode(
-             png.data(), png.size(), &decoded, input, encoded.size()) != 0 )
-        return {};
-    // 保留有效字节边界，后续图片解析不能把填充空间当成输入的一部分。
-    // 调用方以这一范围检查 PNG 头部和像素数，无需再次解析 Base64。
-    png.resize(decoded);
-    return png;
+    return verifiedAvatar(field(reply, "avatarBase64"), digest);
 }
 
 /// @brief 顺序读取和上传文件，确认后交付可写入展览的资源元数据。

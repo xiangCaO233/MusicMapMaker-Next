@@ -327,7 +327,7 @@ Json sendAvatar(AccountConnection& socket, const Json& request,
 /// 服务端的摘要用作版本标识。长度、摘要、块上限和剩余容量必须同时匹配，
 /// 否则不交付可能缺失或混合不同版本的头像。
 /// @param socket 与资料查询或上传最后确认共用的连接。
-/// @param request 应用侧的原始请求，后续分块复用其凭据。
+/// @param request 应用侧的原始请求，后续分块复用会话或公开标识。
 /// @param reply
 /// 带首块头像的已收取应答。后续数据追加到原对象，保留账号资料字段。
 /// @return 含完整 avatarBase64 的资料对象，或原样传播服务端错误。
@@ -346,20 +346,26 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
          !digest || digest->size() != 64 )
         return { { "error", "invalid_response" } };
 
-    const auto  total     = length->get<std::size_t>();
-    auto&       assembled = avatar->get_ref<std::string&>();
-    const auto* token     = textField(request, "token");
+    const auto total     = length->get<std::size_t>();
+    auto&      assembled = avatar->get_ref<std::string&>();
+    // 公开资料的图像按稳定账户标识读取，不附带本机其他账户的会话。
+    const auto* type          = textField(request, "type");
+    const bool  publicProfile = type && *type == "public_creator";
+    const auto* identity =
+        textField(request, publicProfile ? "creatorId" : "token");
     // 初始资料也遵守块边界。预先限制长度后再给字符串预留空间。
-    if ( !token || assembled.size() != std::min(AVATAR_CHUNK_BYTES, total) )
+    if ( !identity || assembled.size() != std::min(AVATAR_CHUNK_BYTES, total) )
         return { { "error", "invalid_response" } };
     // 只延长 JSON 内的字符串，不替换整个资料对象，也不使摘要指针失效。
     assembled.reserve(total);
     while ( assembled.size() < total ) {
-        const auto response = socket.exchange({ { "type", "get_avatar" },
-                                                { "token", *token },
-                                                { "offset", assembled.size() },
-                                                { "avatarDigest", *digest } },
-                                              MAX_PROFILE_MESSAGE_BYTES);
+        // 每次续段沿用原身份，不能根据首帧显示名改查另一账户。
+        const auto response = socket.exchange(
+            { { "type", publicProfile ? "public_creator" : "get_avatar" },
+              { publicProfile ? "creatorId" : "token", *identity },
+              { "offset", assembled.size() },
+              { "avatarDigest", *digest } },
+            MAX_PROFILE_MESSAGE_BYTES);
         if ( response.contains("error") ) return response;
         const auto* next       = textField(response, "avatarBase64");
         const auto* nextDigest = textField(response, "avatarDigest");
@@ -376,6 +382,31 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
     }
     return reply;
 }
+/// @brief 取得完整好友快照，同一连接内逐页读取，响应全部校验成功才替换界面。
+/// @warning 仅在后台调用，所有页面共用连接的单调时钟截止点。
+nlohmann::json readContacts(AccountConnection& connection,
+                            nlohmann::json     request)
+{
+    auto        contacts = nlohmann::json::array();
+    std::string after;
+    for ( ;; ) {
+        // 首帧刷新会话心跳，续帧只借稳定公开标识推进列表。
+        auto page = connection.exchange(request, MAX_PROFILE_MESSAGE_BYTES);
+        if ( page.contains("error") ) return page;
+        const auto rows = page.find("contacts");
+        if ( rows == page.end() || !rows->is_array() )
+            return { { "error", "invalid_response" } };
+        for ( auto& row : *rows ) contacts.push_back(std::move(row));
+        if ( !page.contains("next") )
+            return { { "contacts", std::move(contacts) } };
+        const auto* next = textField(page, "next");
+        // 游标必须单调。远端重复页或错误类型都不应造成无限循环。
+        if ( !next || next->size() != 32 || *next <= after )
+            return { { "error", "invalid_response" } };
+        after            = *next;
+        request["after"] = after;
+    }
+}
 }  // namespace
 
 /// @details 普通请求仅执行一次交换；头像操作可在同一连接上进行多次交换。
@@ -387,9 +418,10 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     // 非对象或缺少操作类型的输入在本机拒绝，不进入网络连接。
     const auto* type = textField(request, "type");
     if ( !type ) return { { "error", "invalid_request" } };
-    const bool  upload  = *type == "set_avatar";
-    const bool  profile = upload || *type == "profile";
-    const auto* avatar  = upload ? textField(request, "avatarBase64") : nullptr;
+    const bool upload = *type == "set_avatar";
+    const bool profile =
+        upload || *type == "profile" || *type == "public_creator";
+    const auto* avatar = upload ? textField(request, "avatarBase64") : nullptr;
     // 空字符串是明确的清除请求，只有缺少字段或类型错误才在本机拒绝。
     if ( upload && !avatar ) return { { "error", "invalid_request" } };
     if ( avatar && avatar->size() > MAX_AVATAR_BYTES )
@@ -402,6 +434,13 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     const auto deadline =
         Clock::now() + std::chrono::seconds(profile ? 45 : 20);
     AccountConnection connection(std::move(endpoint), deadline);
+    if ( *type == "creator_contacts" )
+        return readContacts(connection, std::move(request));
+    // 设置同步与头像共用 TLS 控制帧大小，普通账号操作维持原有边界。
+    if ( *type == "creator_settings_put" || *type == "creator_settings_get" ||
+         *type == "creator_room_invites" )
+        return connection.exchange(std::move(request),
+                                   MAX_PROFILE_MESSAGE_BYTES);
     if ( !profile )
         return connection.exchange(std::move(request),
                                    MAX_STANDARD_MESSAGE_BYTES);

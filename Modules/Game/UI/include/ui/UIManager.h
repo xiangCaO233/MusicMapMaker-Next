@@ -45,6 +45,7 @@ class CollaborationRoom;
 
 namespace MMM::UI
 {
+class CollaborationView;
 namespace Walkthrough
 {
 class Service;
@@ -61,6 +62,7 @@ class ITextureLoader;
 class IParallelUiPreparable;
 class IMarkdownImages;
 class AnnotationImageCache;
+class GalleryView;
 struct ImagePixels;
 
 class UIManager : public MMM::Graphic::IGraphicUserHook
@@ -98,11 +100,39 @@ public:
         std::string_view author) const;
     /// @brief 打开展览馆并将它定位到编辑器画布的停靠组。
     void openGalleryWindow();
+    /// @brief 登录账号在中心停靠区打开消息标签。
+    void openGalleryInbox();
+    /// @brief 在工作区中心打开好友标签，可由公开资料带入要添加的创作者。
+    void openCreatorFriends(std::string_view creatorId = {},
+                            std::string_view username  = {});
+    /// @brief 提供两种工作区所用的未读角标，不触发网络轮询。
+    [[nodiscard]] std::int64_t galleryUnreadCount();
+    /// @brief 在最近绘制的消息入口右上角叠加未读数。
+    /// @warning 只写绘制列表，不新增命中区，也不影响按钮布局。
+    void drawGalleryUnreadBadge();
+    /// @brief 从已确认的消息地址打开具体评论。
+    void openGalleryComment(std::int64_t post, std::int64_t root,
+                            std::int64_t entry);
+    /// @brief 在目标展览实际加载后切到讨论，移动端同时打开资源抽屉。
+    void revealGalleryDiscussion();
+    /// @brief 公共辅助列表复用创作者的头像与姓名按钮。
+    /// @warning 只绘制公开投影；没有图像时由资源线程按可见区域加载。
+    void drawPublicCreatorIdentity(const std::string& creatorId,
+                                   const std::string& digest,
+                                   const char* author, float side);
+    /// @brief 打开中心停靠的公开创作者详情标签。
+    /// @warning 由明确点击调用，网络读取始终由文件线程执行。
+    void openPublicCreator(std::string_view creatorId,
+                           std::string_view displayName);
     /// @brief 活动项目为展览会话时，展示专用侧栏页。
     /// @warning 每帧只读活动展览的会话标识。
     [[nodiscard]] bool isGalleryDiscussionAvailable() const;
     /// @brief 在已打开的侧栏区域绘制展览讨论。
     void drawGalleryDiscussion();
+    /// @brief 批注表复用展览的公开署名组件及头像缓存。
+    /// @warning 可见行路径，只查当前展览的快照；数据未就绪时返回假。
+    bool drawGalleryAnnotationCreator(std::int64_t post, std::int64_t entry,
+                                      float side);
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();
@@ -171,6 +201,12 @@ public:
     /// @brief 绑定应用级协作房间观察指针供主画布同步视口状态。
     /// @param room 由 GameLoop 创建并由协作视图共同持有的房间对象。
     void setCollaborationRoom(Network::Collaboration::CollaborationRoom* room);
+    /// @brief 绑定由侧栏管理器独占的协作视图，用于从好友入口加入。
+    void setCollaborationView(CollaborationView* view);
+    /// @brief 用账号签发的私有凭据启动既有访客准备流程。
+    [[nodiscard]] bool joinCreatorInvite(std::string roomId,
+                                         std::string projectName,
+                                         std::string inviteKey);
 
     /// @brief 获取应用级协作房间观察指针。
     /// @return 已绑定房间；协作功能未初始化时返回 nullptr。
@@ -332,6 +368,8 @@ private:
     [[nodiscard]] IUIView* findView(const std::string& name) const;
     /// @brief 隔离工作区快照、跨线程队列与事件订阅，只在管理器构造时分配。
     struct Impl;
+    /// @brief 多个公开入口共用展览纹理和讨论状态。
+    GalleryView& galleryView();
     /// @brief 在所有视图销毁后释放；析构函数先解除事件订阅。
     std::unique_ptr<Impl> m_impl;
     /// @brief 学习状态和事件订阅先于视图构造、后于视图销毁。
@@ -398,6 +436,8 @@ private:
     /// @brief 应用级协作房间观察指针，生命周期由注册视图持有的 shared_ptr
     /// 保证。
     Network::Collaboration::CollaborationRoom* m_collaborationRoom{ nullptr };
+    /// @brief 协作侧栏与 UIManager 在同一工作区生命周期内注册。
+    CollaborationView* m_collaborationView = nullptr;
 
     /// @brief UI 线程持有的访客只读音频资源包，不作为本机项目打开。
     /// @warning 共享所有权仅在接收或释放资源时变化，用于保持缓存文件生命周期。

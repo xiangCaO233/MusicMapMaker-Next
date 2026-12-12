@@ -38,6 +38,8 @@ public:
     void requestBack();
     /// @brief 显式关闭当前抽屉，保持业务选择并消费关闭动作的释放。
     void closeDrawer();
+    /// @brief 从已确认的业务导航展开资源抽屉，原始触点不能泄漏给画布。
+    void revealResources();
     /// @brief 取消确认只返回编辑，确认后由组合根提交正常退出事件。
     void finishExitConfirmation(bool accepted);
     /// @brief 消费一次确认后的退出请求，不直接终止进程。

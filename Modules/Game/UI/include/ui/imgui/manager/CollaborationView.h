@@ -17,7 +17,8 @@
 namespace MMM::Network::Collaboration
 {
 class CollaborationRoom;
-}
+struct CollaborationServerEndpoint;
+}  // namespace MMM::Network::Collaboration
 
 namespace MMM::Graphic
 {
@@ -26,6 +27,7 @@ class VKTexture;
 
 namespace MMM::UI
 {
+class CollaborationChatAuthors;
 /// @brief 左侧栏中的协作房间创建、加入和成员管理视图。
 class CollaborationView final : public ISubView
 {
@@ -39,6 +41,17 @@ public:
 
     /// @brief 在待加入配置类型完整的实现单元中销毁视图状态。
     ~CollaborationView() override;
+    /// @brief 用已接受的私有邀请复用本机关闭确认与标准访客入房流程。
+    bool joinInvitedRoom(
+        UIManager& manager, std::string roomId, std::string roomName,
+        std::string                                                inviteKey,
+        const Network::Collaboration::CollaborationServerEndpoint& endpoint);
+    /// @brief 推进等待本机关闭完成的访客加入流程，侧栏隐藏时也继续检查。
+    /// @warning UI 每帧零等待，只在前置条件满足时提交一次连接。
+    void advancePendingGuestJoin(UIManager* sourceManager);
+    /// @brief 侧栏隐藏时也更新已收到的聊天作者资料。
+    /// @warning 每帧仅推进已有缓存，不阻塞窗口。
+    void updateChatAuthors(UIManager& sourceManager);
 
     /// @copydoc ISubView::onUpdate
     /// @warning UI 热路径：子视图可见时每帧执行；只绘制内存状态，禁止加入
@@ -72,7 +85,7 @@ private:
     /// @brief 绘制当前联机会话的有界聊天记录与输入框。
     /// @warning UI 热路径：仅遍历房间层最多保留的 200 条内存消息；发送操作
     /// 只投递一条小型可靠消息，不执行文件系统访问或网络等待。
-    void drawChatSection();
+    void drawChatSection(UIManager& sourceManager);
     /// @brief 以系统或内置选择器选择聊天附件。
     void openChatImagePicker();
     /// @brief 在聊天侧栏关闭前推进跨帧的内置文件对话框。
@@ -94,12 +107,11 @@ private:
     /// @warning UI 热路径：仅在区域展开时委托常驻控制器遍历日志。
     void drawLogSection(UIManager* sourceManager) const;
     /// @brief 开始访客加入流程，必要时先请求关闭全部本机项目与谱面画布。
-    void beginGuestJoin(std::string creator, std::string roomId,
-                        std::string roomName, UIManager* sourceManager);
-    /// @brief 推进等待本机关闭完成的访客加入流程。
-    /// @warning UI 热路径低频分支：等待期间每帧只读取项目和 Session 快照；
-    /// 完成后才启动一次网络连接。
-    void advancePendingGuestJoin(UIManager* sourceManager);
+    void beginGuestJoin(
+        std::string creator, std::string roomId, std::string roomName,
+        UIManager* sourceManager, std::string inviteKey = {},
+        const Network::Collaboration::CollaborationServerEndpoint* endpoint =
+            nullptr);
     /// @brief 在后台构建指纹就绪后继续用户请求的开房流程。
     /// @warning UI 热路径低频分支：每帧只读取原子状态并移动至多一份小型配置，
     /// 同时复查当前项目与谱面快照；不读取文件或等待后台任务。
@@ -171,6 +183,8 @@ private:
     std::array<char, CHAT_INPUT_BUFFER_BYTES> m_chatInput{};
     /// @brief 房间私有的附件选择、后台解码与 GPU 缓存。
     std::unique_ptr<ChatImages> m_chatImages;
+    /// @brief 聊天公开作者资料独立于附件纹理和消息协议。
+    std::unique_ptr<CollaborationChatAuthors> m_chatAuthors;
     /// @brief 上一次完成绘制的聊天记录序号，用于新消息自动滚动。
     std::uint64_t m_lastRenderedChatSequence{ 0 };
     /// @brief 上一次发送聊天消息是否被协议或传输拒绝。

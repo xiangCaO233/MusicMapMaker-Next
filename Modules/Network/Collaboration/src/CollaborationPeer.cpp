@@ -508,8 +508,8 @@ SubmitOperationResult CollaborationPeer::commitHostCorrection(
 /// @param image 已由界面预检的附件，无图片时为空。
 /// @return 接受、无效或传输失败结果。
 /// @warning 仅在用户提交时编码有界负载，不读取本地图片文件。
-SubmitChatMessageResult CollaborationPeer::submitChatMessage(std::string text,
-                                                             ByteBuffer  image)
+SubmitChatMessageResult CollaborationPeer::submitChatMessage(
+    std::string text, ByteBuffer image, std::uint64_t* publishedSequence)
 {
     // 无效 Peer 不触发协议编码，保持聊天序号不变。
     if ( !m_valid ) return SubmitChatMessageResult::InvalidPeer;
@@ -535,6 +535,7 @@ SubmitChatMessageResult CollaborationPeer::submitChatMessage(std::string text,
         return SubmitChatMessageResult::TransportUnavailable;
     }
     // 接受后递增，保证同一 Peer 的聊天序号单调。
+    if ( publishedSequence ) *publishedSequence = m_nextChatSequence;
     ++m_nextChatSequence;
     return SubmitChatMessageResult::Accepted;
 }

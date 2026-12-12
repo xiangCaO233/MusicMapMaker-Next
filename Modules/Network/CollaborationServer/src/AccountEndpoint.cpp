@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,13 @@ constexpr std::size_t MAX_FRAMES = 64;
 constexpr std::string_view HEX = "0123456789abcdef";
 /// @brief 普通账户消息仍按旧限制处理，大帧仅用于头像上传。
 constexpr std::size_t MAX_ACCOUNT_CONTROL_BYTES = 4096;
+/// @brief 留出 TLS 单记录内协议字段、会话令牌和应答元数据所需的空间。
+constexpr std::size_t MAX_CLOUD_SETTINGS_BYTES = 11 * 1024;
+/// @brief 聊天只公布短时的作者证明，不上传聊天正文，也不永久建立房间索引。
+constexpr std::int64_t CHAT_AUTHOR_TTL_SECONDS = 3600;
+/// @brief 限制单次证明的消息数和全服短时证明缓存，防止累积影响账户服务。
+constexpr std::size_t MAX_CHAT_AUTHOR_BATCH = 12;
+constexpr std::size_t MAX_CHAT_AUTHORS      = 32768;
 /// @brief 单张 PNG 解码后的最大字节数，约束基础设施和 SQLite 占用。
 constexpr std::size_t MAX_AVATAR_PNG_BYTES = 120U * 1024U;
 /// @brief 头像宽高的共同上限，以像素计。
@@ -52,6 +60,8 @@ constexpr std::size_t AVATAR_CHUNK_BYTES = 8U * 1024U;
 constexpr std::size_t MAX_AVATAR_UPLOADS = 32;
 /// @brief 上传分片之间允许的空闲秒数；超时会释放缓存且不会修改 SQLite。
 constexpr std::int64_t AVATAR_UPLOAD_IDLE_SECONDS = 60;
+/// @brief 在多次客户端轮询缺失后才判定在线状态结束，容许短时断网。
+constexpr std::int64_t CREATOR_PRESENCE_SECONDS = 35;
 
 /// @brief 从已解析对象借用定长字段，错误类型返回空字符串。
 /// @param object 已由外层校验为对象的 JSON。
@@ -299,6 +309,29 @@ nlohmann::json profileResponse(const AccountProfile& profile)
     result["avatarPlacement"] = profile.m_avatarDisplay.m_placement;
     result["avatarCircular"]  = profile.m_avatarDisplay.m_circular;
     return result;
+}
+
+/// @brief 校验公开创作者标识，统一好友及公开资料路由使用的键格式。
+bool validCreatorId(std::string_view id)
+{
+    return id.size() == 32 &&
+           id.find_first_not_of(HEX) == std::string_view::npos;
+}
+
+/// @brief 编码关系角色；在线状态只随已确认的好友关系返回。
+nlohmann::json contactResponse(const CreatorContact& contact)
+{
+    std::string_view state = "none";
+    switch ( contact.m_state ) {
+    case CreatorContactState::None: break;
+    case CreatorContactState::Incoming: state = "incoming"; break;
+    case CreatorContactState::Outgoing: state = "outgoing"; break;
+    case CreatorContactState::Accepted: state = "accepted"; break;
+    }
+    return { { "creatorId", contact.m_creatorId },
+             { "username", contact.m_username },
+             { "state", state },
+             { "online", contact.m_online } };
 }
 
 /// @brief 新设备会话响应。用户名与资料使用同一个持久化规范值。
@@ -742,6 +775,296 @@ private:
             value->m_avatarBase64, static_cast<std::size_t>(offset), hash);
     }
 
+    /// @brief 读取公开资料和头像首段，或按同一个公开标识续读头像。
+    /// @details 访客不携带个人会话；输出只投影公开类型中的字段。
+    /// @param input 首段只需要 creatorId，续段还需偏移和原图摘要。
+    /// @return 可公开的姓名、标识与头像第一页，后续只返回原图分片。
+    /// @note ID 是地址而非验证凭据，公开资料分派不借用设备登录状态。
+    nlohmann::json publicCreator(const nlohmann::json& input)
+    {
+        const auto id = field(input, "creatorId");
+        // 随机标识以固定长度的十六进制文本传输。拒绝用户名、邮箱和内部编号。
+        if ( !validCreatorId(id) ) return error("not_found");
+        // 查询只选择公开类型所需的列。私有活动名与邮箱不进入此作用域。
+        const auto value = m_store.publicCreator(id);
+        if ( !value ) return error("not_found");
+
+        // 续段重查同一账户；头像变化时不让客户端拼接不同版本的图片。
+        const auto hash = digest(value->m_avatarBase64);
+        if ( hash.empty() ) return error("service_unavailable");
+        // 首段与续段显式区分，避免畸形续页退化成另一种响应。
+        if ( input.contains("offset") ) {
+            const auto offset   = nonnegative(input["offset"]);
+            const auto supplied = field(input, "avatarDigest");
+            if ( offset <= 0 || supplied.size() != 64 )
+                return error("invalid_avatar");
+            // 摘要相同后才解释索引，避免旧客户端拿到新图的局部数据。
+            if ( supplied != hash ) return error("avatar_changed");
+            if ( static_cast<std::uint64_t>(offset) >=
+                 value->m_avatarBase64.size() )
+                return error("invalid_avatar");
+            return avatarPage(
+                value->m_avatarBase64, static_cast<std::size_t>(offset), hash);
+        }
+
+        // 用户名只出现在首段，头像不可用时仍能显示公开身份。
+        auto result         = avatarPage(value->m_avatarBase64, 0, hash);
+        result["creatorId"] = id;
+        result["username"]  = value->m_username;
+        return result;
+    }
+
+    /// @brief 按完整用户名精确查找，使用认证后的视角读取关系。
+    nlohmann::json findContact(const nlohmann::json& input, std::int64_t user,
+                               std::int64_t now)
+    {
+        const auto username = field(input, "username");
+        if ( !validUsername(username) ) return error("invalid_username");
+        const auto contact = m_store.findContact(
+            user, username, now, now - CREATOR_PRESENCE_SECONDS);
+        return contact ? contactResponse(*contact) : error(contact.error());
+    }
+
+    /// @brief 返回有界的关系快照，首页同时更新当前设备的在线状态。
+    nlohmann::json contacts(const nlohmann::json& input, std::int64_t user,
+                            std::string_view session, std::int64_t now)
+    {
+        const auto after = field(input, "after");
+        if ( input.contains("after") && !validCreatorId(after) )
+            return error("invalid_cursor");
+        const auto contacts = m_store.contacts(
+            user, session, now, now - CREATOR_PRESENCE_SECONDS, after);
+        if ( !contacts ) return error(contacts.error());
+        auto rows = nlohmann::json::array();
+        // 续页以最后传输的行作为游标；额外读取的那行由下一页正常返回。
+        std::string_view next;
+        for ( const auto& contact : *contacts ) {
+            if ( rows.size() ==
+                 static_cast<std::size_t>(CREATOR_CONTACT_PAGE_SIZE) )
+                return { { "contacts", std::move(rows) }, { "next", next } };
+            rows.push_back(contactResponse(contact));
+            next = contact.m_creatorId;
+        }
+        return { { "contacts", std::move(rows) } };
+    }
+
+    /// @brief 发送或处理好友申请。收件人和状态的写入约束由事务保证。
+    nlohmann::json updateFriend(const nlohmann::json& input, std::int64_t user,
+                                bool response)
+    {
+        const auto id = field(input, "creatorId");
+        if ( !validCreatorId(id) ) return error("not_found");
+        const auto accept = input.find("accept");
+        if ( response && (accept == input.end() || !accept->is_boolean()) )
+            return error("invalid_response");
+        const auto result =
+            response ? m_store.respondFriend(user, id, accept->get<bool>())
+                     : m_store.requestFriend(user, id);
+        return result.empty() ? nlohmann::json{ { "updated", true } }
+                              : error(result);
+    }
+
+    /// @brief 拼接固定宽度内容摘要和原始署名。仅同名账号可为匹配的消息授权。
+    static std::string chatAuthorKey(std::string_view fingerprint,
+                                     std::string_view username)
+    {
+        return std::string(fingerprint).append(username);
+    }
+
+    /// @brief 用经过认证的本人身份登记已经发出的聊天内容摘要。
+    nlohmann::json attestChatAuthor(const nlohmann::json& input,
+                                    std::int64_t user, std::int64_t now)
+    {
+        const auto requested = input.find("fingerprints");
+        if ( requested == input.end() || !requested->is_array() ||
+             requested->empty() || requested->size() > MAX_CHAT_AUTHOR_BATCH )
+            return error("invalid_request");
+        for ( const auto& value : *requested ) {
+            if ( !value.is_string() ) return error("invalid_request");
+            const auto& hash = value.get_ref<const std::string&>();
+            if ( hash.size() != 64 ||
+                 hash.find_first_not_of(HEX) != std::string::npos )
+                return error("invalid_request");
+        }
+        const auto username = m_store.accountName(user);
+        const auto id       = m_store.publishedCreatorId(user, username);
+        if ( id.empty() ) return error("not_found");
+        // 一次批量写入先清出过期记录，公共读取路径只做索引点查。
+        if ( now >= m_purgeChatAuthorsAt ) {
+            std::erase_if(m_chatAuthors, [now](const auto& row) {
+                return row.second.m_expires <= now;
+            });
+            m_purgeChatAuthorsAt = now + 60;
+        }
+        if ( m_chatAuthors.size() + requested->size() > MAX_CHAT_AUTHORS )
+            return error("rate_limited");
+        for ( const auto& value : *requested ) {
+            // 不接受请求指定的发布者。一个假账号只能为自己的署名建立关联。
+            m_chatAuthors.insert_or_assign(
+                chatAuthorKey(value.get_ref<const std::string&>(), username),
+                ChatAuthor{ id, now + CHAT_AUTHOR_TTL_SECONDS });
+        }
+        return { { "updated", true } };
+    }
+
+    /// @brief 将已知房间消息的摘要和署名换成经过验证的公开账号字段。
+    nlohmann::json chatAuthors(const nlohmann::json& input, std::int64_t now)
+    {
+        const auto requests = input.find("messages");
+        if ( requests == input.end() || !requests->is_array() ||
+             requests->size() > MAX_CHAT_AUTHOR_BATCH )
+            return error("invalid_request");
+        auto authors = nlohmann::json::array();
+        for ( const auto& message : *requests ) {
+            const auto fingerprint = field(message, "fingerprint");
+            const auto name        = field(message, "username");
+            if ( fingerprint.size() != 64 ||
+                 fingerprint.find_first_not_of(HEX) != std::string_view::npos ||
+                 !validUsername(name) ) {
+                authors.push_back(nullptr);
+                continue;
+            }
+            const auto entry =
+                m_chatAuthors.find(chatAuthorKey(fingerprint, name));
+            if ( entry == m_chatAuthors.end() ||
+                 entry->second.m_expires <= now ) {
+                authors.push_back(nullptr);
+                continue;
+            }
+            const auto creator = m_store.publicCreator(entry->second.m_id);
+            // 改名后回显目前的名字。原始署名仅用于确保这条消息的凭证完整。
+            authors.push_back(
+                creator ? nlohmann::json{ { "creatorId", entry->second.m_id },
+                                          { "username", creator->m_username },
+                                          { "avatarDigest",
+                                            digest(creator->m_avatarBase64) } }
+                        : nlohmann::json(nullptr));
+        }
+        return { { "authors", std::move(authors) } };
+    }
+
+    /// @brief 仅向在线好友发出当前工程的邀请，生成独立邀请标识及房间凭据。
+    nlohmann::json inviteCreator(const nlohmann::json& input, std::int64_t user,
+                                 std::int64_t now)
+    {
+        const auto peer    = field(input, "creatorId");
+        const auto project = field(input, "projectName");
+        if ( !validCreatorId(peer) || project.empty() || project.size() > 192 ||
+             std::ranges::any_of(project, [](unsigned char byte) {
+                 return byte < 0x20 || byte == 0x7f;
+             }) )
+            return error("invalid_invite");
+        const auto id  = randomBytes<16>();
+        const auto key = randomBytes<32>();
+        if ( !id || !key ) return error("service_unavailable");
+        const auto invite = hex(*id);
+        const auto result =
+            m_store.createRoomInvite(user,
+                                     peer,
+                                     invite,
+                                     hex(*key),
+                                     project,
+                                     now,
+                                     now - CREATOR_PRESENCE_SECONDS);
+        return result.empty() ? nlohmann::json{ { "inviteId", invite } }
+                              : error(result);
+    }
+
+    /// @brief
+    /// 返回当前账号可见的受邀事件。由数据库按当事人角色筛除提前公布的凭据。
+    nlohmann::json roomInvites(std::int64_t user, std::int64_t now)
+    {
+        const auto invitations = m_store.roomInvites(user, now);
+        if ( !invitations ) return error(invitations.error());
+        auto rows = nlohmann::json::array();
+        for ( const auto& invite : *invitations ) {
+            rows.push_back({ { "inviteId", invite.m_id },
+                             { "creatorId", invite.m_peerId },
+                             { "username", invite.m_peerName },
+                             { "projectName", invite.m_projectName },
+                             { "outgoing", invite.m_outgoing },
+                             { "state", invite.m_state } });
+            if ( !invite.m_roomId.empty() )
+                rows.back()["roomId"] = invite.m_roomId;
+            if ( !invite.m_key.empty() )
+                rows.back()["inviteKey"] = invite.m_key;
+        }
+        return { { "invitations", std::move(rows) } };
+    }
+
+    /// @brief 受邀方处理邀请，或由原发件方公布已经创建的房间编号。
+    nlohmann::json updateRoomInvite(const nlohmann::json& input,
+                                    std::int64_t user, std::int64_t now,
+                                    bool publish)
+    {
+        const auto id = field(input, "inviteId");
+        if ( !validCreatorId(id) ) return error("not_found");
+        std::string_view result;
+        if ( publish ) {
+            const auto room = field(input, "roomId");
+            if ( room.size() != 10 ||
+                 room.find_first_not_of(
+                     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+                     std::string_view::npos )
+                return error("invalid_room");
+            // 房间服务与账户服务各自校验自己的凭据。加入请求指定的编号仍需匹配私有房间。
+            result = m_store.publishInviteRoom(user, id, room, now);
+        } else {
+            const auto accept = input.find("accept");
+            if ( accept == input.end() || !accept->is_boolean() )
+                return error("invalid_response");
+            result =
+                m_store.respondRoomInvite(user, id, accept->get<bool>(), now);
+        }
+        return result.empty() ? nlohmann::json{ { "updated", true } }
+                              : error(result);
+    }
+
+    /// @brief 读取私有设置或用于二次确认的版本和时间。
+    nlohmann::json cloudSettings(const nlohmann::json& input, std::int64_t user,
+                                 bool download)
+    {
+        const auto snapshot = m_store.cloudSettings(user, download);
+        if ( !snapshot ) return error(snapshot.error());
+        auto result = nlohmann::json{ { "revision", snapshot->m_revision },
+                                      { "updatedAt", snapshot->m_updatedAt } };
+        if ( !download ) return result;
+        if ( snapshot->m_revision == 0 ) return error("settings_missing");
+
+        // 两次确认间如有其他设备修改，重新比较时间，避免应用用户未确认的版本。
+        const auto expected = input.find("revision");
+        if ( expected == input.end() ||
+             nonnegative(*expected) != snapshot->m_revision )
+            return error("settings_changed");
+        auto settings =
+            nlohmann::json::parse(snapshot->m_content, nullptr, false);
+        if ( !settings.is_object() ) return error("storage_error");
+        result["settings"] = std::move(settings);
+        return result;
+    }
+
+    /// @brief 检查上传内容大小和并发版本，返回已经提交到数据库的时间。
+    nlohmann::json saveCloudSettings(const nlohmann::json& input,
+                                     std::int64_t user, std::int64_t now)
+    {
+        const auto revision = input.find("revision");
+        const auto settings = input.find("settings");
+        if ( revision == input.end() || nonnegative(*revision) < 0 ||
+             settings == input.end() || !settings->is_object() ||
+             settings->empty() )
+            return error("invalid_settings");
+        // 数据使用 JSON
+        // 对象传输，存储为独立文本，避免服务按自身版本解释客户端偏好。
+        const auto content = settings->dump();
+        if ( content.size() > MAX_CLOUD_SETTINGS_BYTES )
+            return error("request_too_large");
+        const auto snapshot = m_store.saveCloudSettings(
+            user, nonnegative(*revision), content, now);
+        if ( !snapshot ) return error(snapshot.error());
+        return { { "revision", snapshot->m_revision },
+                 { "updatedAt", snapshot->m_updatedAt } };
+    }
+
     /// @brief 校验并替换完整头像；省略图片字段不能代替显式空串。
     /// @param avatar 已收齐的原始 Base64 文本，可来自单帧或多帧。
     /// @return 保持读取与写入成功后的资料协议一致，带头像第一页。
@@ -976,10 +1299,13 @@ private:
                 .count();
         // 注册、登录和邮件挑战兑换不要求已有会话；密码重置不会产生新会话。
         const auto action = field(input, "type");
-        // 物理帧上限扩大只为上传头像，认证和统计仍沿用小消息限制。
+        // 大消息只用于头像和显式设置上传，认证和统计仍沿用小消息限制。
         if ( frame.m_body.size() > MAX_ACCOUNT_CONTROL_BYTES &&
-             action != "set_avatar" )
+             action != "set_avatar" && action != "creator_settings_put" )
             return error("request_too_large");
+        // 公开资料仍经过版本和请求大小校验，但可在登录前查看。
+        if ( action == "public_creator" ) return publicCreator(input);
+        if ( action == "creator_chat_authors" ) return chatAuthors(input, now);
         if ( action == "login" && input.contains("password") )
             return login(input, now);
         if ( action == "register" )
@@ -1012,6 +1338,28 @@ private:
         if ( action == "change_password" )
             return changePassword(input, *user, now);
         if ( action == "change_username" ) return changeUsername(input, *user);
+        if ( action == "creator_attest_chat" )
+            return attestChatAuthor(input, *user, now);
+        if ( action == "creator_find" ) return findContact(input, *user, now);
+        if ( action == "creator_contacts" )
+            return contacts(input, *user, tokenDigest, now);
+        if ( action == "creator_request_friend" )
+            return updateFriend(input, *user, false);
+        if ( action == "creator_respond_friend" )
+            return updateFriend(input, *user, true);
+        if ( action == "creator_invite_room" )
+            return inviteCreator(input, *user, now);
+        if ( action == "creator_room_invites" ) return roomInvites(*user, now);
+        if ( action == "creator_respond_room_invite" ||
+             action == "creator_publish_invite_room" )
+            return updateRoomInvite(
+                input, *user, now, action == "creator_publish_invite_room");
+        if ( action == "creator_settings_meta" ||
+             action == "creator_settings_get" )
+            return cloudSettings(
+                input, *user, action == "creator_settings_get");
+        if ( action == "creator_settings_put" )
+            return saveCloudSettings(input, *user, now);
         // 头像入口与普通资料共享账户认证，客户端不能选择其它用户的头像键。
         if ( action == "set_avatar" )
             return setAvatar(input, frame, *user, tokenDigest, now);
@@ -1047,6 +1395,15 @@ private:
     };
     /// @brief 至多保留 MAX_AVATAR_UPLOADS 个有大小上限的临时上传。
     std::deque<AvatarUpload> m_avatarUploads;
+    /// @brief 只保存有界的摘要证明，不保存房间编号、聊天正文或设备凭据。
+    struct ChatAuthor {
+        std::string  m_id;       ///< @brief 认证账户的稳定公开标识。
+        std::int64_t m_expires;  ///< @brief 过期秒数由服务端控制。
+    };
+    /// @brief 签发和读取都在账户线程内完成，无需追加跨线程锁。
+    std::unordered_map<std::string, ChatAuthor> m_chatAuthors;
+    /// @brief 每分钟最多遍历一次缓存来移除过期证明。
+    std::int64_t m_purgeChatAuthorsAt = 0;
     /// @brief 账户工作线程私有的密码尝试记录，最多保留两道额度窗口所需的行。
     struct PasswordAttempt {
         /// @brief 按查重规则规范化的名字，覆盖大小写变体。

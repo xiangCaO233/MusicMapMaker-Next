@@ -46,8 +46,12 @@
 #include "ui/imgui/audio/AudioSpectrumView.h"
 #include "ui/imgui/audio/AudioTrackControllerUI.h"
 #include "ui/imgui/audio/AudioWaveformView.h"
+#include "ui/imgui/manager/CollaborationView.h"
+#include "ui/imgui/manager/CreatorFriendsView.h"
+#include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/imgui/manager/GalleryView.h"
 #include "ui/imgui/manager/ProjectAudioToolView.h"
+#include "ui/imgui/manager/PublicCreatorView.h"
 #include "ui/imgui/manager/SettingsView.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
@@ -608,6 +612,12 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     registerView("ToolPluginView", std::make_unique<ToolPluginView>());
     // 批注内容与任意已打开谱面关联，缓存随 UI 一起创建并在 GPU 停止后回收。
     registerView("AnnotationImages", std::make_unique<AnnotationImageCache>());
+    // 登录后即有未读同步，不依赖用户先打开过消息或展览。
+    registerView(GalleryInboxView::VIEW_NAME,
+                 std::make_unique<GalleryInboxView>());
+    // 好友窗口隐藏时仍参与登录账号的在线心跳。
+    registerView(CreatorFriendsView::VIEW_NAME,
+                 std::make_unique<CreatorFriendsView>());
 
     // 保存所有订阅 ID，析构时逐项精确注销。
     auto& eventBus = Event::EventBus::instance();
@@ -813,6 +823,33 @@ void UIManager::setCollaborationRoom(
     m_collaborationRoom = room;
 }
 
+/// @brief 缓存侧栏持有的观察指针，热路径无需查找或复制共享所有权。
+void UIManager::setCollaborationView(CollaborationView* view)
+{
+    m_collaborationView = view;
+}
+
+/// @brief 来宾只使用已登录账号原先的服务端点，当前网络设置不会重定向邀请。
+bool UIManager::joinCreatorInvite(std::string roomId, std::string projectName,
+                                  std::string inviteKey)
+{
+    if ( !m_collaborationView || !isCreatorSignedIn() ) return false;
+    const auto session = creatorGallerySession();
+    if ( !session || session->m_token.empty() ) return false;
+    const auto accepted = m_collaborationView->joinInvitedRoom(
+        *this,
+        std::move(roomId),
+        std::move(projectName),
+        std::move(inviteKey),
+        { session->m_host, session->m_port, session->m_tls });
+    if ( accepted ) {
+        if ( auto* layout = getView<FloatingManagerUI>("SideBarManager") )
+            layout->restoreSubViewState("title.collaboration_manager", true);
+        m_impl->m_workspace.m_workspacePresentation->revealResources();
+    }
+    return accepted;
+}
+
 /// @brief 获取当前协作房间。
 /// @return 非拥有房间指针；未连接时为空。
 Network::Collaboration::CollaborationRoom*
@@ -1001,15 +1038,130 @@ void UIManager::openSettingsWindow(MMM::Event::SettingsTab tab)
 /// @details 与设置页共用画布区域，不改变谱面和侧栏的当前页签。
 void UIManager::openGalleryWindow()
 {
-    // 已打开的展览保留当前帖子与滚动状态，重复入口不会创建第二份后台任务。
+    auto& gallery = galleryView();
+    if ( !gallery.windowVisible() ) PlayPopupOpenFeedback();
+    gallery.open();
+}
+
+/// @brief 公开头像、展览入口和消息跳转借用同一组纹理和导航缓存。
+GalleryView& UIManager::galleryView()
+{
     auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
     if ( !gallery ) {
         auto view = std::make_unique<GalleryView>();
         gallery   = view.get();
         registerView(GALLERY_VIEW_NAME, std::move(view));
-        PlayPopupOpenFeedback();
     }
-    gallery->open();
+    return *gallery;
+}
+
+/// @brief 消息入口只在真实的账号登录状态下存在。
+void UIManager::openGalleryInbox()
+{
+    if ( !isCreatorSignedIn() ) return;
+    if ( auto* inbox =
+             getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) ) {
+        if ( !inbox->windowVisible() ) PlayPopupOpenFeedback();
+        inbox->open();
+    }
+}
+
+/// @brief 好友入口和资料上的添加按钮使用同一个账号好友标签。
+void UIManager::openCreatorFriends(std::string_view creatorId,
+                                   std::string_view username)
+{
+    if ( !isCreatorSignedIn() ) return;
+    if ( auto* view =
+             getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        view->open(creatorId, username);
+}
+
+/// @brief 角标读取 UI 快照，即使没有消息窗口也不阻塞布局。
+/// @warning 每帧侧栏调用，只查找稳定视图并取一个整数。
+std::int64_t UIManager::galleryUnreadCount()
+{
+    if ( !isCreatorSignedIn() ) return 0;
+    const auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME);
+    return inbox ? inbox->unread() : 0;
+}
+
+/// @brief 桌面侧栏和移动抽屉共享未读角标。
+/// @warning 每帧只读取一个小整数并绘制固定面积，不等待消息请求。
+void UIManager::drawGalleryUnreadBadge()
+{
+    const auto unread = galleryUnreadCount();
+    if ( unread == 0 ) return;
+    // 角标在按钮内部，超过两位的计数显示为 99+。
+    char label[4]{};
+    if ( unread > 99 ) {
+        label[0] = label[1] = '9';
+        label[2]            = '+';
+    } else {
+        const int tens = static_cast<int>(unread / 10);
+        label[0]       = static_cast<char>('0' + (tens ? tens : unread));
+        if ( tens ) label[1] = static_cast<char>('0' + unread % 10);
+    }
+    const auto   edge    = ImGui::GetItemRectMax();
+    const auto   text    = ImGui::CalcTextSize(label);
+    const float  padding = text.y * 0.16F;
+    const float  top     = ImGui::GetItemRectMin().y + padding;
+    const ImVec2 minimum{ edge.x - text.x - 3 * padding, top };
+    const ImVec2 maximum{ edge.x - padding, top + text.y + 2 * padding };
+    auto*        draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(minimum,
+                        maximum,
+                        IM_COL32(204, 66, 109, 255),
+                        (maximum.y - minimum.y) * 0.5F);
+    draw->AddText(
+        { minimum.x + padding, top + padding }, IM_COL32_WHITE, label);
+}
+
+/// @brief 将已经确认的消息地址交给展览状态机。
+void UIManager::openGalleryComment(std::int64_t post, std::int64_t root,
+                                   std::int64_t entry)
+{
+    galleryView().openComment(post, root, entry);
+}
+
+/// @brief 只有目标展览的工程确认加载后才露出讨论内容。
+void UIManager::revealGalleryDiscussion()
+{
+    if ( auto* sidebar = getView<SideBarUI>("SideBarUI") ) {
+        // 先消费刚进入展览的可用性边沿，再切回可能已被手动关闭的讨论页。
+        sidebar->syncGalleryDiscussion(*this);
+        sidebar->setActiveTab(SideBarTab::GalleryDiscussion);
+    }
+    if ( auto* layout = getView<FloatingManagerUI>("SideBarManager") )
+        layout->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID, true);
+    m_impl->m_workspace.m_workspacePresentation->revealResources();
+}
+
+/// @brief 公共列表统一采用点击头像或姓名打开详情的动作。
+/// @warning 首次创建头像宿主后，可见帧只提交控件和可见资源请求。
+void UIManager::drawPublicCreatorIdentity(const std::string& creatorId,
+                                          const std::string& digest,
+                                          const char* author, float side)
+{
+    galleryView().drawPublicCreatorIdentity(
+        *this, creatorId, digest, author, side);
+}
+
+/// @brief 将多处公共署名的导航集中到同一个独立标签。
+/// @param creatorId 已核验公开身份，匿名或旧服务器可能不提供。
+/// @param displayName 公开源上的作者署名，供读取详情时显示。
+void UIManager::openPublicCreator(std::string_view creatorId,
+                                  std::string_view displayName)
+{
+    if ( creatorId.empty() ) return;
+    auto* view = getView<PublicCreatorView>(PublicCreatorView::VIEW_NAME);
+    if ( !view ) {
+        // 注册表在当前 update 调用结束后再访问新视图，避免重入来源列表。
+        auto created = std::make_unique<PublicCreatorView>();
+        view         = created.get();
+        registerView(PublicCreatorView::VIEW_NAME, std::move(created));
+    }
+    // 继续留在当前工程，详情点击不触发临时项目关闭逻辑。
+    view->open(*this, creatorId, displayName);
 }
 
 /// @brief 以实际加载的只读项目为准，项目切换确认期间不显示新展览讨论。
@@ -1036,6 +1188,15 @@ void UIManager::drawGalleryDiscussion()
 {
     if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
         gallery->drawDiscussion();
+}
+
+/// @brief 批注表不会直接读取账号资料或单独持有网络任务。
+/// @warning UI 热路径，只查现有视图，不创建或打开浏览器。
+bool UIManager::drawGalleryAnnotationCreator(std::int64_t post,
+                                             std::int64_t entry, float side)
+{
+    auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
+    return gallery && gallery->drawAnnotationCreator(post, entry, side);
 }
 
 /// @brief 让画布和批注表复用当前展览的已授权附件纹理。
@@ -2126,7 +2287,9 @@ void UIManager::onUpdateUI()
         // 工具插件在 UIManager 构造时注册，早于主 DockSpace。
         // ImGui 要求先提交 DockSpace 再提交可停靠窗口；因此工具窗口
         // 必须等本轮普通视图（包括主停靠区）全部绘制完成后再提交。
-        if ( name == "ToolPluginView" ) continue;
+        if ( name == "ToolPluginView" || name == GalleryInboxView::VIEW_NAME ||
+             name == CreatorFriendsView::VIEW_NAME )
+            continue;
         auto it = views.m_uiviews.find(name);
         if ( it == views.m_uiviews.end() ) {
             // 先前视图更新可能注销后续名称，查找失败时跳过。
@@ -2136,6 +2299,18 @@ void UIManager::onUpdateUI()
         // 视图内部提交 ImGui 控件及必要画笔数据。
         if ( m_impl->m_workspace.m_workspacePresentation->updatesView(name) )
             it->second->update(this);
+    }
+
+    // 消息服务先注册用于未读同步，但要在主 DockSpace 提交后绘制标签。
+    if ( auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) )
+        inbox->update(this);
+    if ( auto* friendsView =
+             getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
+        friendsView->update(this);
+    // 本地项目关闭期间即使切换侧栏，仍持续推进已经确认过的访客加入。
+    if ( m_collaborationView ) {
+        m_collaborationView->advancePendingGuestJoin(this);
+        m_collaborationView->updateChatAuthors(*this);
     }
 
 #ifndef MMM_MOBILE

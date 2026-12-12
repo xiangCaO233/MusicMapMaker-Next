@@ -83,6 +83,10 @@ struct CollaborationChatEntry {
     std::string text;
     /// @brief 随当前房间聊天历史一起释放的压缩图片字节。
     ByteBuffer image;
+    /// @brief 发送者消息序号，房主转发后仍可与发送端确认相同摘要。
+    std::uint64_t senderSequence = 0;
+    /// @brief 发送者的本次连接代次，隔离重连后重新使用的消息编号。
+    OperationSessionId senderSession;
 };
 
 /// @brief 房主按稳定身份保留的成员编辑历史摘要。
@@ -114,6 +118,8 @@ struct CollaborationHostRoomConfig {
     /// @brief
     /// 可选的预计算构建指纹；为空时只读取已经就绪的全局缓存，不等待后台任务。
     std::string buildFingerprint;
+    /// @brief 非空时建立不进入公开目录的双人房间。
+    std::string inviteKey;
 };
 
 /// @brief 访客加入房间所需的产品层参数。
@@ -133,6 +139,8 @@ struct CollaborationJoinRoomConfig {
     /// @brief
     /// 可选的预计算构建指纹；为空时只读取已经就绪的全局缓存，不等待后台任务。
     std::string buildFingerprint;
+    /// @brief 非空时随信令发送此次邀请的加入凭据，不传给其他 Peer。
+    std::string inviteKey;
 };
 
 /// @brief 等待房主决定的访客加入请求。
@@ -304,9 +312,11 @@ public:
     /// @brief 向当前房间发送一条聊天消息。
     /// @param text 单行 UTF-8 正文，附带图片时可以为空。
     /// @param image 有界 PNG、JPEG 或 GIF 编码字节。
+    /// @param publishedSequence 可选；发送成功时返回实际发送格式的序号。
     /// @return 房间未连接或消息不合法时返回对应失败原因。
     [[nodiscard]] SubmitChatMessageResult sendChatMessage(
-        std::string text, ByteBuffer image = {});
+        std::string text, ByteBuffer image = {},
+        std::uint64_t* publishedSequence = nullptr);
 
     /// @brief 更新等待节流发布的本地主画布视口状态。
     /// @param viewport 当前主画布的时间范围和横向偏移比例。
@@ -512,6 +522,8 @@ private:
     std::string m_buildFingerprint;
     /// @brief 房主是否要求访客构建指纹与自己完全一致。
     bool m_requireMatchingBuildFingerprint{ true };
+    /// @brief 只有通过专用受邀开房流程创建的房间会自动批准已验证的请求。
+    bool m_invitedRoom = false;
     /// @brief 最近错误。
     std::string m_lastError;
     /// @brief 访客取得 PeerId 前暂存的传输所有权。

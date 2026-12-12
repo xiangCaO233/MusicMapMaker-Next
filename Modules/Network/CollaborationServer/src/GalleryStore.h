@@ -21,7 +21,7 @@ namespace MMM::Network::CollaborationServer
 class GalleryStore
 {
 public:
-    /// @brief 公开楼层背后的账号查询条件，只供服务内部读取允许公开的头像。
+    /// @brief 公开署名背后的帐号查询条件，只供服务内部匹配公开资料。
     /// @details 名称与编号必须同时匹配，避免管理员删号后复用编号造成头像串用。
     struct PublicEntryAuthor {
         std::int64_t m_id;        ///< @brief 发表时记录的内部账号编号。
@@ -54,11 +54,12 @@ public:
     [[nodiscard]] nlohmann::json handle(const nlohmann::json&        request,
                                         std::int64_t                 user,
                                         std::span<const std::string> names,
-                                        std::int64_t                 now);
+                                        std::int64_t                 now,
+                                        std::string_view creatorId = {});
 
     /// @brief 只对当前实名显示的楼层解析其署名，匿名楼层没有头像入口。
     /// @param post 目标帖子编号。
-    /// @param entry 归属该帖的评论或批注编号。
+    /// @param entry 归属该帖的评论或批注编号，零表示查询展览发布者。
     /// @return 内部头像查询条件；隐藏和不存在统一返回 not_found。
     [[nodiscard]] std::expected<PublicEntryAuthor, std::string_view>
     publicEntryAuthor(std::int64_t post, std::int64_t entry) const;

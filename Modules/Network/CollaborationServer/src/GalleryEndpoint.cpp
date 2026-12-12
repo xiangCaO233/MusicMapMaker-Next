@@ -183,59 +183,132 @@ private:
         return avatar;
     }
 
-    /// @brief 为楼层、根评论和预览附上头像快照键，图片按需分片获取。
-    /// @param response 存储层产生的公开投影；不会接受客户端指定的作者字段。
-    /// @param post 与当前分页绑定的帖子编号。
+    /// @brief 为实名发表者附上可公开身份和头像版本；图像正文仍独立分页。
+    /// @param response 存储层产生的公开投影，可以是展览列表、详情或讨论条目。
+    /// @param post 讨论和批注分页所属展览。展览列表的每行读取自身编号。
     /// @details
-    /// 从根列表点入讨论串，根评论仍走同一头像查询；每条根最多两条预览。
-    /// 每个实名身份最多读取一次完整图像，且不同请求的快照互不复用。
-    /// 不能公开内部账号编号，也不能附带能将匿名楼层关联到实名身份的键。
-    void addEntryAvatarDigests(nlohmann::json& response,
-                               std::int64_t    post) const
+    /// 预览与根楼层共用本次请求缓存，不重复读取同一个已核验署名的头像。
+    /// @note 这里只追加字段，旧客户端仍可用原署名和头像分片协议。
+    /// 内部编号从不进入响应。匿名或账号已删除的署名没有公开身份入口。
+    void addCreatorFields(nlohmann::json& response, std::int64_t post) const
     {
-        const auto entries = response.find("entries");
-        if ( entries == response.end() ) return;
-        std::map<std::pair<std::int64_t, std::string>, std::string> digests;
-        const auto append = [&](nlohmann::json& entry) {
+        // 顺序保存公开标识和头像摘要，无头像时仍然保留已核验的创作者标识。
+        using CreatorFields = std::pair<std::string, std::string>;
+        std::map<std::pair<std::int64_t, std::string>, CreatorFields> creators;
+        const auto append = [&](nlohmann::json& item,
+                                std::int64_t    ownerPost,
+                                std::int64_t    entryId) {
             // 作者本人看匿名楼层也走同一分支，不通过附带字段绕过匿名。
-            if ( entry["anonymous"].get<bool>() ) return;
-            const auto author = m_metadata.publicEntryAuthor(
-                post, entry["id"].get<std::int64_t>());
+            if ( item["anonymous"].get<bool>() ) return;
+            const auto author =
+                m_metadata.publicEntryAuthor(ownerPost, entryId);
             if ( !author ) return;
             // 名称也参与去重，编号复用后的新作者不能借同页缓存绑定到旧楼层。
             // 缓存不跨请求。账号端可在下次读取前换头像，或删除原有账号。
-            const auto [it, inserted] = digests.try_emplace(
+            const auto [it, inserted] = creators.try_emplace(
                 std::pair{ author->m_id, author->m_username });
+            // 缓存中的空身份表示归属已经失效。
+            // 同页的预览无需为同一个失效署名再次读取账号库。
+            auto& [creatorId, avatarDigest] = it->second;
             if ( inserted ) {
-                const auto avatar = publishedAvatar(*author);
-                if ( avatar && !avatar->empty() )
-                    it->second = sha256Hex(*avatar);
+                creatorId = m_accounts.publishedCreatorId(author->m_id,
+                                                          author->m_username);
+                if ( !creatorId.empty() ) {
+                    const auto avatar = publishedAvatar(*author);
+                    if ( avatar && !avatar->empty() )
+                        avatarDigest = sha256Hex(*avatar);
+                }
             }
-            if ( !it->second.empty() ) entry["avatarDigest"] = it->second;
+            if ( !creatorId.empty() ) item["creatorId"] = creatorId;
+            if ( !avatarDigest.empty() ) item["avatarDigest"] = avatarDigest;
         };
+        // 列表和详情都使用发布者的实际身份，不用谱面文件内的谱师文本反查账户。
+        if ( auto posts = response.find("posts"); posts != response.end() )
+            for ( auto& item : *posts )
+                append(item, item["id"].get<std::int64_t>(), 0);
+        if ( auto item = response.find("post"); item != response.end() )
+            append(*item, (*item)["id"].get<std::int64_t>(), 0);
+        // 目录没有讨论页字段，详情正文也不当成楼层浏览。
+        const auto entries = response.find("entries");
+        if ( entries == response.end() ) return;
+
         // 回复页将根作为单独对象返回；根列表则为每一根返回有界的缩略投影。
         // 两种模式共用同一份本次请求缓存，避免重复哈希同一个头像。
+        const auto appendEntry = [&](nlohmann::json& entry) {
+            append(entry, post, entry["id"].get<std::int64_t>());
+        };
         if ( const auto root = response.find("root"); root != response.end() )
-            append(*root);
+            appendEntry(*root);
         for ( auto& entry : *entries ) {
-            append(entry);
+            appendEntry(entry);
             if ( const auto previews = entry.find("previews");
                  previews != entry.end() )
-                for ( auto& preview : *previews ) append(preview);
+                for ( auto& preview : *previews ) appendEntry(preview);
+        }
+    }
+
+    /// @brief 展开可公开互动身份的当前规范名与头像摘要。
+    /// @details 账号删除后不展示新账号替代旧身份。回复若切换为匿名，须在这次
+    /// 请求重新检查来源条目的可见性，避免从旧消息恢复被隐藏的公开键。
+    void projectInteractionCreators(nlohmann::json& response) const
+    {
+        const auto creatorFields = [this](std::string_view id) {
+            nlohmann::json fields  = nlohmann::json::object();
+            const auto     creator = m_accounts.publicCreator(id);
+            if ( creator ) {
+                fields["creatorId"] = id;
+                fields["author"]    = creator->m_username;
+                if ( !creator->m_avatarBase64.empty() &&
+                     creator->m_avatarBase64.size() <=
+                         GALLERY_AVATAR_MAX_BYTES )
+                    fields["avatarDigest"] = sha256Hex(creator->m_avatarBase64);
+            }
+            return fields;
+        };
+        if ( const auto ids = response.find("creatorIds");
+             ids != response.end() ) {
+            // 原始索引键只用于分页，响应列表改用账号库仍允许公开的资料。
+            nlohmann::json items = nlohmann::json::array();
+            for ( const auto& id : *ids ) {
+                auto fields = creatorFields(id.get_ref<const std::string&>());
+                if ( !fields.empty() ) items.push_back(std::move(fields));
+            }
+            response.erase(ids);
+            response["likers"] = std::move(items);
+        }
+        if ( const auto items = response.find("notifications");
+             items != response.end() ) {
+            for ( auto& item : *items ) {
+                // 点赞者是主动公开的互动方。匿名回复只保留回复正文和导航位置。
+                auto creatorId = item["creatorId"].get<std::string>();
+                item.erase("creatorId");
+                if ( item["kind"] == "reply" ) {
+                    const auto author = m_metadata.publicEntryAuthor(
+                        item["postId"].get<std::int64_t>(),
+                        item["entryId"].get<std::int64_t>());
+                    if ( author )
+                        creatorId = m_accounts.publishedCreatorId(
+                            author->m_id, author->m_username);
+                }
+                if ( !creatorId.empty() ) item.update(creatorFields(creatorId));
+            }
         }
     }
 
     /// @brief 查询指定公开楼层作者的头像分片。
     /// @param input 展览请求，楼层编号和所属帖共同限定查询范围。
+    /// @param postAvatar 为真时，仅访问展览发布者。匿名帖仍不可查询。
     /// @return 只返回图片分片、总长与完整快照摘要，不携带账号资料。
     /// @note 分片续传时仍验证匿名标记。图像若已更换，旧摘要不能读取后续字节。
-    nlohmann::json fetchEntryAvatar(const nlohmann::json& input) const
+    nlohmann::json fetchEntryAvatar(const nlohmann::json& input,
+                                    bool                  postAvatar) const
     {
         const auto post     = nonnegativeField(input, "id");
-        const auto entry    = nonnegativeField(input, "entryId");
+        const auto entry    = postAvatar ? std::optional<std::int64_t>{ 0 }
+                                         : nonnegativeField(input, "entryId");
         const auto offset   = nonnegativeField(input, "offset");
         const auto expected = field(input, "avatarDigest");
-        if ( !post || *post == 0 || !entry || *entry == 0 )
+        if ( !post || *post == 0 || !entry || (!postAvatar && *entry == 0) )
             return { { "error", "invalid_id" } };
         // 首段允许客户先探测当前摘要。续页必须说明调用者持有的是哪一代图像。
         if ( !offset || ((*offset != 0 || input.contains("avatarDigest")) &&
@@ -298,7 +371,9 @@ private:
             if ( !owner ) return { { "error", owner.error() } };
             user = *owner;
         }
-        if ( action == "gallery_entry_avatar" ) return fetchEntryAvatar(input);
+        if ( action == "gallery_entry_avatar" ||
+             action == "gallery_post_avatar" )
+            return fetchEntryAvatar(input, action == "gallery_post_avatar");
         // 高频修订轮询已在上面验证令牌，只读取修订号，无需查询作者名称。
         // 访客与已登录用户收到同一修订结果，这里不构造无用的历史名称列表。
         if ( action == "gallery_entry_revision" )
@@ -366,12 +441,25 @@ private:
         }
         // 读取及匿名切换都由存储层结合账户 ID 与已核验的历史名称确定归属。
         // 访客没有所有者标记，已匿名条目的公开作者字段始终为空。
-        auto response =
-            m_metadata.handle(input, user, m_accounts.accountNames(user), now);
+        const auto names = m_accounts.accountNames(user);
+        // 互动身份由认证会话解析。请求里的身份字段无权代替反应者或消息接收者。
+        const auto creatorId =
+            !names.empty() && (action == "gallery_set_reaction" ||
+                               action == "gallery_entries")
+                ? m_accounts.publishedCreatorId(user, names.front())
+                : std::string{};
+        auto response = m_metadata.handle(input, user, names, now, creatorId);
         // 延续现有分页和修订协议，空列表或错误应答不需要访问账户资料。
         // 能生成 entries 时，存储层已经验证帖编号及请求字段类型。
-        if ( action == "gallery_entries" && response.contains("entries") )
-            addEntryAvatarDigests(response, input["id"].get<std::int64_t>());
+        // 只为公开署名的读取追加字段。计数、修订号和写入回执不需要重新查找头像。
+        // 客户端需要展示头像时再通过独立请求读取图像正文。
+        if ( action == "gallery_list" || action == "gallery_get" )
+            addCreatorFields(response, 0);
+        else if ( action == "gallery_entries" && response.contains("entries") )
+            addCreatorFields(response, input["id"].get<std::int64_t>());
+        else if ( action == "gallery_likers" ||
+                  action == "gallery_notifications" )
+            projectInteractionCreators(response);
         return response;
     }
 

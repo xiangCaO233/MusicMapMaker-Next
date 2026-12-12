@@ -178,6 +178,83 @@ CREATE INDEX account_username_history_owner ON account_username_history(account_
 PRAGMA user_version=7;
 )sql";
 
+/// @brief 为旧账户和新账户提供同一类可公开的稳定标识。
+/// @details 随机标识与内部编号分开，人为删除账号后重用编号不会复用公开链接。
+/// 迁移一次回填旧账户，触发器随后覆盖注册及导入入口创建的空键。
+/// 历史行、会话及同步数据继续使用各自的原主键。
+constexpr auto MIGRATE_PUBLIC_CREATOR_IDS = R"sql(
+ALTER TABLE account ADD COLUMN creator_id TEXT NOT NULL DEFAULT '';
+UPDATE account SET creator_id=lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX account_creator_id ON account(creator_id);
+CREATE TRIGGER account_assign_creator_id AFTER INSERT ON account
+WHEN NEW.creator_id=''
+BEGIN
+    UPDATE account SET creator_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+END;
+PRAGMA user_version=8;
+)sql";
+
+/// @brief 用一条无向记录保存一段关系，同时保留申请方向。
+/// @details 在线状态绑定设备会话，任一设备退出或凭据被撤销时无需更改好友关系。
+constexpr auto MIGRATE_CREATOR_CONTACTS = R"sql(
+CREATE TABLE creator_friend (
+    low_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    high_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    requester INTEGER NOT NULL CHECK(requester IN (low_id, high_id)),
+    accepted INTEGER NOT NULL DEFAULT 0 CHECK(accepted IN (0, 1)),
+    PRIMARY KEY(low_id, high_id),
+    CHECK(low_id < high_id)
+) WITHOUT ROWID;
+CREATE INDEX creator_friend_reverse ON creator_friend(high_id, low_id);
+CREATE TABLE creator_presence (
+    session_digest TEXT PRIMARY KEY NOT NULL REFERENCES session(digest) ON DELETE CASCADE,
+    last_seen INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX session_by_account ON session(account_id);
+PRAGMA user_version=9;
+)sql";
+
+/// @brief 设置属于稳定账号，删除账户时一并撤下该私有文档。
+/// @details 修订号单独保存。即使同一秒发生两次同步，旧确认也不能覆盖新版。
+constexpr auto MIGRATE_CLOUD_CREATOR_SETTINGS = R"sql(
+CREATE TABLE creator_cloud_settings (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    updated_at INTEGER NOT NULL,
+    content TEXT NOT NULL
+);
+PRAGMA user_version=10;
+)sql";
+
+/// @brief 邀请交接以账号而不是可改名的显示身份组成，过期后停止公布凭据。
+/// @details 发件人只有接受后才能开房，收件人要等原发件人公布房号才能加入。
+constexpr auto MIGRATE_CREATOR_ROOM_INVITES = R"sql(
+CREATE TABLE creator_room_invite (
+    id TEXT PRIMARY KEY,
+    sender INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    recipient INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    project_name TEXT NOT NULL,
+    join_key TEXT NOT NULL,
+    room_id TEXT NOT NULL DEFAULT '',
+    state INTEGER NOT NULL DEFAULT 0 CHECK(state BETWEEN 0 AND 3),
+    expires INTEGER NOT NULL,
+    CHECK(sender<>recipient)
+) WITHOUT ROWID;
+CREATE INDEX creator_invite_sender ON creator_room_invite(sender,expires);
+CREATE INDEX creator_invite_recipient ON creator_room_invite(recipient,expires);
+CREATE INDEX creator_invite_expires ON creator_room_invite(expires);
+PRAGMA user_version=11;
+)sql";
+
+/// @brief 已发布署名的归属校验，同时供头像和公开链接读取。
+/// @details 旧名须仍属于同一个已验证邮箱；只复用内部编号不会关联到新账号。
+constexpr char PUBLISHED_CREATOR_MATCH[] = R"sql(
+FROM account a WHERE id=? AND
+(a.username=? COLLATE BINARY OR EXISTS
+(SELECT 1 FROM account_username_history h WHERE h.account_id=a.id
+ AND h.owner_email=a.email AND h.username=? COLLATE BINARY))
+)sql";
+
 /// @brief PBKDF2-SHA256 记录的版本和派生轮数。旧版本匹配时不可改变含义。
 constexpr std::string_view PASSWORD_PREFIX = "pbkdf2-sha256:600000:";
 /// @brief 密码记录约定的 PBKDF2 轮数。
@@ -490,7 +567,15 @@ bool migrateSchema(sqlite3* db, int version)
     if ( version <= 4 && !execute(db, MIGRATE_AVATAR_DISPLAY) ) return false;
     // v6 可能已有曾用名，复制后客户端才可继续用原归属同步未提交的统计。
     if ( version <= 5 && !execute(db, MIGRATE_USERNAME_HISTORY) ) return false;
-    if ( !execute(db, MIGRATE_CASE_SENSITIVE_USERNAMES) ) return false;
+    if ( version <= 6 && !execute(db, MIGRATE_CASE_SENSITIVE_USERNAMES) )
+        return false;
+    // 当前公开身份在原账户行上就地补齐，不需要再次重建曾用名和账户表。
+    if ( version <= 7 && !execute(db, MIGRATE_PUBLIC_CREATOR_IDS) )
+        return false;
+    if ( version <= 8 && !execute(db, MIGRATE_CREATOR_CONTACTS) ) return false;
+    if ( version <= 9 && !execute(db, MIGRATE_CLOUD_CREATOR_SETTINGS) )
+        return false;
+    if ( !execute(db, MIGRATE_CREATOR_ROOM_INVITES) ) return false;
     {
         // 有结果行意味着重建后存在失去所属账号的记录，提交前完整回滚。
         // 同时复核没有参与重建的设备会话和活动表仍引用到原账号编号。
@@ -548,8 +633,8 @@ bool ActivityStore::open(const char* path)
         if ( !schema.bind() || schema.step() != SQLITE_ROW ) return false;
         version = static_cast<int>(schema.number(0));
     }
-    if ( version == 7 ) return true;
-    if ( version < 0 || version > 7 ) return false;
+    if ( version == 11 ) return true;
+    if ( version < 0 || version > 11 ) return false;
     // DROP 旧账号表期间保留所有被引用的编号，避免 SQLite 执行级联删除。
     // 外键开关须在事务外设置，迁移返回后事务已经提交或回滚。
     // 只有迁移完成且恢复正常外键约束后，服务才对外接受账户操作。
@@ -1079,6 +1164,338 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
                            std::move(stableName) };
 }
 
+/// @brief 只读取公开资料，避免把私有字段带入访客应答的构造范围。
+/// @param creatorId 服务端分配的公开标识，不是可登录的用户名或凭据。
+/// @return 不存在时为空。头像为空时仍会返回对应账户的规范名。
+std::optional<PublicCreatorProfile> ActivityStore::publicCreator(
+    std::string_view creatorId) const
+{
+    // 专用索引以随机标识点查，无需通过可变用户名扫描账户。
+    Statement row(
+        m_db.get(),
+        "SELECT username,avatar_base64 FROM account WHERE creator_id=?");
+    if ( !row.bind(creatorId) || row.step() != SQLITE_ROW ) return std::nullopt;
+    // SQLite 字段借用当前语句，跨工作线程发送前转成交付方自己的文本。
+    return PublicCreatorProfile{ std::string(row.string(0)),
+                                 std::string(row.string(1)) };
+}
+
+/// @brief 使用发布快照核验公开链接，避免把历史作品误归到新账户。
+/// @warning 只在冷路径读取；调用者须先校验发布内容当前为实名。
+std::string ActivityStore::publishedCreatorId(std::int64_t     user,
+                                              std::string_view username) const
+{
+    const auto query =
+        std::string("SELECT creator_id ") + PUBLISHED_CREATOR_MATCH;
+    Statement row(m_db.get(), query.c_str());
+    // 只读标识不依赖头像是否设置。无图用户仍然可以从署名打开公开资料。
+    if ( !row.bind(user, username, username) || row.step() != SQLITE_ROW )
+        return {};
+    return std::string(row.string(0));
+}
+
+/// @brief 按统一列顺序解释 SQL 查询的联系人状态，只为已接受关系输出在线位。
+/// @param row 已推进至联系人行的查询，申请者列为空时按零处理。
+/// @param user 当前账户，用于区分申请方向。
+static CreatorContact readContact(const Statement& row, std::int64_t user)
+{
+    const auto          requester = row.number(2);
+    CreatorContactState state     = CreatorContactState::None;
+    if ( row.number(3) != 0 ) {
+        state = CreatorContactState::Accepted;
+    } else if ( requester != 0 ) {
+        state = requester == user ? CreatorContactState::Outgoing
+                                  : CreatorContactState::Incoming;
+    }
+    return { std::string(row.string(0)),
+             std::string(row.string(1)),
+             state,
+             state == CreatorContactState::Accepted && row.number(4) != 0 };
+}
+
+/// @brief 精确搜索当前用户名，并且仅在好友关系已成立时查询在线状态。
+std::expected<CreatorContact, std::string_view> ActivityStore::findContact(
+    std::int64_t user, std::string_view username, std::int64_t now,
+    std::int64_t onlineSince) const
+{
+    // 通过用户名索引定位候选账号，再以排序后的主键配对关系；历史名称不参与搜索。
+    Statement row(m_db.get(), R"sql(
+        SELECT a.creator_id, a.username, f.requester, f.accepted,
+            CASE WHEN f.accepted=1 THEN EXISTS(
+                SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
+                WHERE s.account_id=a.id AND s.expires>?1 AND p.last_seen>=?2)
+            ELSE 0 END
+        FROM account a LEFT JOIN creator_friend f
+            ON f.low_id=min(?3,a.id) AND f.high_id=max(?3,a.id)
+        WHERE a.username=?4 COLLATE BINARY AND a.id<>?3
+    )sql");
+    if ( !row.bind(now, onlineSince, user, username) )
+        return std::unexpected("storage_error");
+    const auto status = row.step();
+    if ( status == SQLITE_DONE ) return std::unexpected("not_found");
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    return readContact(row, user);
+}
+
+/// @brief 刷新当前设备的在线状态，并取得按不变公开标识分页的关系列表。
+/// @details 待处理申请与好友共享同一份快照，客户端按状态分组。
+std::expected<std::vector<CreatorContact>, std::string_view>
+ActivityStore::contacts(std::int64_t user, std::string_view sessionDigest,
+                        std::int64_t now, std::int64_t onlineSince,
+                        std::string_view after)
+{
+    auto* db = m_db.get();
+    // 心跳只能落到仍有效的认证会话。短时间重复刷新不额外写 WAL。
+    if ( after.empty() && !write(db,
+                                 R"sql(
+        INSERT INTO creator_presence(session_digest,last_seen)
+        SELECT digest,?2 FROM session WHERE digest=?1 AND account_id=?3 AND expires>?2
+        ON CONFLICT(session_digest) DO UPDATE SET last_seen=excluded.last_seen
+        WHERE creator_presence.last_seen < excluded.last_seen-5
+    )sql",
+                                 sessionDigest,
+                                 now,
+                                 user) )
+        return std::unexpected("storage_error");
+
+    // 分别走配对主键和反向索引，任意一端都可取得同一段关系。
+    Statement rows(db, R"sql(
+        WITH related(peer,requester,accepted) AS (
+            SELECT high_id,requester,accepted FROM creator_friend WHERE low_id=?1
+            UNION ALL
+            SELECT low_id,requester,accepted FROM creator_friend WHERE high_id=?1)
+        SELECT a.creator_id,a.username,f.requester,f.accepted,
+            CASE WHEN f.accepted=1 THEN EXISTS(
+                SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
+                WHERE s.account_id=a.id AND s.expires>?2 AND p.last_seen>=?3)
+            ELSE 0 END
+        FROM related f JOIN account a ON a.id=f.peer
+        WHERE a.creator_id>coalesce(?4,'')
+        ORDER BY a.creator_id LIMIT ?5
+    )sql");
+    // 多读一行仅用于决定是否公布续页游标，改名不会让已读记录跳页。
+    if ( !rows.bind(
+             user, now, onlineSince, after, CREATOR_CONTACT_PAGE_SIZE + 1) )
+        return std::unexpected("storage_error");
+    std::vector<CreatorContact> result;
+    int                         status;
+    while ( (status = rows.step()) == SQLITE_ROW )
+        result.push_back(readContact(rows, user));
+    if ( status != SQLITE_DONE ) return std::unexpected("storage_error");
+    return result;
+}
+
+/// @brief 向稳定公开 ID 发送申请，同时保留已到达的反向申请。
+std::string_view ActivityStore::requestFriend(std::int64_t     user,
+                                              std::string_view creatorId)
+{
+    auto* db = m_db.get();
+    // 查询与插入同属一次事务，账号消失时不能把请求错误报告成已成功发送。
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    std::int64_t peer;
+    {
+        Statement row(db,
+                      "SELECT id FROM account WHERE creator_id=? AND id<>?");
+        if ( !row.bind(creatorId, user) ) return "storage_error";
+        const auto status = row.step();
+        if ( status == SQLITE_DONE ) return "not_found";
+        if ( status != SQLITE_ROW ) return "storage_error";
+        peer = row.number(0);
+    }
+    // 冲突时保留原状态，双向同时申请不会越过显式接受。
+    if ( !write(db,
+                "INSERT INTO creator_friend(low_id,high_id,requester) "
+                "VALUES(?,?,?) ON CONFLICT(low_id,high_id) DO NOTHING",
+                std::min(user, peer),
+                std::max(user, peer),
+                user) ||
+         !txn.commit() )
+        return "storage_error";
+    return {};
+}
+
+/// @brief 处理指定创作者发给当前账户的申请，任何其他关系都无法写入。
+std::string_view ActivityStore::respondFriend(std::int64_t     user,
+                                              std::string_view creatorId,
+                                              bool             accept)
+{
+    // 写语句中核验发件人、收件人和待处理状态，过期的界面无法覆盖新状态。
+    const auto* sql = accept ? R"sql(
+        UPDATE creator_friend SET accepted=1
+        WHERE accepted=0 AND requester=(SELECT id FROM account WHERE creator_id=?1)
+            AND ((low_id=?2 AND high_id=requester) OR (high_id=?2 AND low_id=requester))
+    )sql"
+                             : R"sql(
+        DELETE FROM creator_friend
+        WHERE accepted=0 AND requester=(SELECT id FROM account WHERE creator_id=?1)
+            AND ((low_id=?2 AND high_id=requester) OR (high_id=?2 AND low_id=requester))
+    )sql";
+    auto*       db  = m_db.get();
+    if ( !write(db, sql, creatorId, user) ) return "storage_error";
+    return sqlite3_changes(db) == 1 ? "" : "not_found";
+}
+
+/// @brief 通过认证账户的主键读取设置。版本和正文来自同一次快照。
+/// @param includeContent 为假时不读取正文，便于在确认操作前比较时间。
+std::expected<CloudCreatorSettings, std::string_view>
+ActivityStore::cloudSettings(std::int64_t user, bool includeContent) const
+{
+    Statement row(m_db.get(),
+                  includeContent ? "SELECT revision,updated_at,content FROM "
+                                   "creator_cloud_settings WHERE account_id=?"
+                                 : "SELECT revision,updated_at,'' FROM "
+                                   "creator_cloud_settings WHERE account_id=?");
+    if ( !row.bind(user) ) return std::unexpected("storage_error");
+    const auto status = row.step();
+    // 空文档和读取出错必须分开，只有前者可以作为首次上传的预期版本。
+    if ( status == SQLITE_DONE ) return CloudCreatorSettings{};
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    return CloudCreatorSettings{ row.number(0),
+                                 row.number(1),
+                                 std::string(row.string(2)) };
+}
+
+/// @brief 使用乐观版本检查更新一份设置，SQL 成功与否决定客户端是否显示已同步。
+/// @param expectedRevision 最后一次发给客户端确认的版本。零只允许初次创建。
+/// @param settings 协议层校验过的有界 JSON 对象。
+std::expected<CloudCreatorSettings, std::string_view>
+ActivityStore::saveCloudSettings(std::int64_t     user,
+                                 std::int64_t     expectedRevision,
+                                 std::string_view settings, std::int64_t now)
+{
+    // 检查及更新在同一条 SQLite 语句内，避免两台设备都通过相同版本的检查。
+    Statement row(m_db.get(), R"sql(
+        INSERT INTO creator_cloud_settings(account_id,revision,updated_at,content)
+        SELECT ?1,1,?2,?3 WHERE ?4=0 OR EXISTS(
+            SELECT 1 FROM creator_cloud_settings WHERE account_id=?1 AND revision=?4)
+        ON CONFLICT(account_id) DO UPDATE SET
+            revision=revision+1,updated_at=excluded.updated_at,content=excluded.content
+        WHERE revision=?4
+        RETURNING revision,updated_at
+    )sql");
+    if ( !row.bind(user, now, settings, expectedRevision) )
+        return std::unexpected("storage_error");
+    const auto status = row.step();
+    if ( status == SQLITE_DONE ) return std::unexpected("settings_changed");
+    if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+    const CloudCreatorSettings result{ row.number(0), row.number(1), {} };
+    // RETURNING 第一行只代表语句已执行，提前离开还没确认最终提交是否成功。
+    if ( row.step() != SQLITE_DONE ) return std::unexpected("storage_error");
+    return result;
+}
+
+/// @brief 检查好友及有效在线会话，并短期保存一次受邀开房的授权交接。
+std::string_view ActivityStore::createRoomInvite(
+    std::int64_t user, std::string_view peer, std::string_view id,
+    std::string_view key, std::string_view projectName, std::int64_t now,
+    std::int64_t onlineSince)
+{
+    auto*       db = m_db.get();
+    Transaction txn(db);
+    if ( !txn ) return "storage_error";
+    // 新建操作同时清理过期凭据，读取路径无需执行写事务。
+    if ( !write(db, "DELETE FROM creator_room_invite WHERE expires<=?", now) )
+        return "storage_error";
+    // 资格检查、同账号发件限制和插入处在同一事务，防止并发窗口内重复邀请。
+    if ( !write(db,
+                R"sql(
+        INSERT INTO creator_room_invite(id,sender,recipient,project_name,join_key,expires)
+        SELECT ?1,?2,a.id,?4,?5,?6+180 FROM account a JOIN creator_friend f
+            ON f.low_id=min(?2,a.id) AND f.high_id=max(?2,a.id) AND f.accepted=1
+        WHERE a.creator_id=?3 AND EXISTS(
+            SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
+            WHERE s.account_id=a.id AND s.expires>?6 AND p.last_seen>=?7
+        ) AND NOT EXISTS(
+            SELECT 1 FROM creator_room_invite WHERE sender=?2 AND state<2
+        ) AND (SELECT count(*) FROM creator_room_invite WHERE recipient=a.id AND state<3)<16
+    )sql",
+                id,
+                user,
+                peer,
+                projectName,
+                key,
+                now,
+                onlineSince) )
+        return "storage_error";
+    if ( sqlite3_changes(db) != 1 ) return "friend_unavailable";
+    return txn.commit() ? "" : "storage_error";
+}
+
+/// @brief 只向当事账号返回邀请及其当前阶段所需字段。
+std::expected<std::vector<CreatorRoomInvitation>, std::string_view>
+ActivityStore::roomInvites(std::int64_t user, std::int64_t now) const
+{
+    // 收件方在房间就绪前拿不到凭据，旁观者无法通过公共资料接口枚举邀请。
+    Statement rows(m_db.get(), R"sql(
+        WITH own AS (
+            SELECT *,1 outgoing,recipient peer FROM creator_room_invite
+                WHERE sender=?1 AND expires>?2
+            UNION ALL
+            SELECT *,0 outgoing,sender peer FROM creator_room_invite
+                WHERE recipient=?1 AND expires>?2 AND state<3
+        )
+        SELECT i.id,a.creator_id,a.username,i.project_name,i.room_id,
+            CASE WHEN (i.outgoing AND i.state=1) OR (NOT i.outgoing AND i.state=2)
+                 THEN i.join_key ELSE '' END,
+            i.outgoing,i.state
+        FROM own i JOIN account a ON a.id=i.peer
+        ORDER BY i.expires DESC LIMIT 20
+    )sql");
+    if ( !rows.bind(user, now) ) return std::unexpected("storage_error");
+    std::vector<CreatorRoomInvitation> result;
+    int                                status;
+    while ( (status = rows.step()) == SQLITE_ROW ) {
+        result.push_back({ std::string(rows.string(0)),
+                           std::string(rows.string(1)),
+                           std::string(rows.string(2)),
+                           std::string(rows.string(3)),
+                           std::string(rows.string(4)),
+                           std::string(rows.string(5)),
+                           rows.number(6) != 0,
+                           static_cast<int>(rows.number(7)) });
+    }
+    if ( status != SQLITE_DONE ) return std::unexpected("storage_error");
+    return result;
+}
+
+/// @brief 身份与过期条件直接随写入语句校验，发送者不能替对方接受。
+std::string_view ActivityStore::respondRoomInvite(std::int64_t     user,
+                                                  std::string_view id,
+                                                  bool accept, std::int64_t now)
+{
+    auto* db = m_db.get();
+    if ( !write(db,
+                "UPDATE creator_room_invite SET state=? "
+                "WHERE id=? AND recipient=? AND state=0 AND expires>?",
+                accept ? 1 : 3,
+                id,
+                user,
+                now) )
+        return "storage_error";
+    return sqlite3_changes(db) == 1 ? "" : "not_found";
+}
+
+/// @brief 将已接受的邀请与房主确认的房间编号绑定。
+std::string_view ActivityStore::publishInviteRoom(std::int64_t     user,
+                                                  std::string_view id,
+                                                  std::string_view room,
+                                                  std::int64_t     now)
+{
+    auto* db = m_db.get();
+    // 同一请求重试可以确认相同的房号，但不能把来宾重定向到另一间房。
+    if ( !write(db,
+                "UPDATE creator_room_invite SET state=2,room_id=?1 "
+                "WHERE id=?2 AND sender=?3 AND expires>?4 "
+                "AND (state=1 OR (state=2 AND room_id=?1))",
+                room,
+                id,
+                user,
+                now) )
+        return "storage_error";
+    return sqlite3_changes(db) == 1 ? "" : "not_found";
+}
+
 /// @brief 通过已校验公开状态的展览用户查询头像正文。
 /// @param user 展览记录中的账户主键。
 /// @param username 该实名记录发表时冻结的规范名称。
@@ -1089,12 +1506,9 @@ std::optional<std::string> ActivityStore::avatarForPublishedAuthor(
     std::int64_t user, std::string_view username) const
 {
     // 逐字节核对发布时的署名；旧名命中后仍返回当前头像，历史表不存图像。
-    Statement row(m_db.get(),
-                  "SELECT avatar_base64 FROM account a WHERE id=? AND "
-                  "(a.username=? COLLATE BINARY OR EXISTS "
-                  "(SELECT 1 FROM account_username_history h WHERE "
-                  "h.account_id=a.id AND h.owner_email=a.email AND "
-                  "h.username=? COLLATE BINARY))");
+    const auto query =
+        std::string("SELECT avatar_base64 ") + PUBLISHED_CREATOR_MATCH;
+    Statement row(m_db.get(), query.c_str());
     if ( !row.bind(user, username, username) || row.step() != SQLITE_ROW )
         return std::nullopt;
     return std::string(row.string(0));

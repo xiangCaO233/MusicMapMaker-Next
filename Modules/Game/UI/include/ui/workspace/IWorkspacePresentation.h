@@ -32,6 +32,8 @@ public:
     /// @brief 在业务视图之后提交抽屉及其输入遮罩。
     /// @warning 每帧执行；仅允许固定规模状态更新与 UI 绘制。
     virtual void endFrame(UIManager& manager) {}
+    /// @brief 已激活资源分类后，移动端展开展示其内容的抽屉。
+    virtual void revealResources() {}
     /// @brief 统一窗口入口，允许平台替换停靠、关闭和输入规则。
     virtual bool beginWindow(std::string_view id, const std::string& title,
                              bool* open, ImGuiWindowFlags flags);

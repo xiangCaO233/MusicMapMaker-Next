@@ -143,6 +143,11 @@ add_library(
   src/ui/imgui/manager/EditorAccountAvatar.cpp
   src/ui/imgui/manager/EditorAccountForm.cpp
   src/ui/imgui/manager/EditorActivityCalendar.cpp
+  # 公开创作者页复用头像纹理阶段，独立于已认证账号表单。
+  src/ui/imgui/manager/PublicCreatorView.cpp
+  # 消息角标和提醒的生命周期不依赖展览馆窗口是否打开。
+  src/ui/imgui/manager/GalleryInboxView.cpp
+  src/ui/imgui/manager/CreatorFriendsView.cpp
   # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
   # 封面、头像和评论附件共用有界位图解码。
   src/ui/imgui/manager/GalleryImages.cpp
@@ -153,6 +158,7 @@ add_library(
   # 设备令牌使用专用存储，与通用设置和谱面数据隔离。
   src/ui/imgui/manager/EditorAccountSessionStore.cpp
   src/ui/imgui/manager/EditorActivityPanel.cpp
+  src/ui/imgui/manager/EditorCloudSettingsSync.cpp
   # 本地持久化出站箱与账号表单分开，网络会话结束后仍保留待传区间。
   src/ui/imgui/manager/EditorActivityOutbox.cpp
   # 主窗口固定区域、停靠布局和浮动管理器。
@@ -273,6 +279,7 @@ add_library(
   src/ui/imgui/manager/CollaborationRoomCoverImage.cpp
   # 聊天附件的文件读取、图集准备与 GPU 缓存各有独立的使用阶段。
   src/ui/imgui/manager/CollaborationChatMedia.cpp
+  src/ui/imgui/manager/CollaborationChatAuthors.cpp
   src/ui/imgui/manager/CollaborationView.cpp
   src/ui/imgui/manager/NewBeatmapWizard.cpp
   # 向导的资源改名只在确认后执行事务，与普通逐帧表单绘制分开维护。

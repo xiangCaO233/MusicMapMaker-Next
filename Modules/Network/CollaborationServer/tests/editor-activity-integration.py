@@ -209,7 +209,8 @@ class Service:
     def exchange(self, socket, operation, **fields):
         """在连接上只有一次在途请求，完成后可安全发送下一分片。"""
         # 避免并发请求造成响应配对不确定，每个分片都等服务端确认后继续。
-        socket.send(json.dumps({"version": 1, "type": operation, **fields}))
+        # 与 C++ 客户端一样发送原始 UTF-8，帧大小按传输字节检验。
+        socket.send(json.dumps({"version": 1, "type": operation, **fields}, ensure_ascii=False))
         reply = json.loads(socket.recv(timeout=16))
         # 业务错误同样必须给出账户协议版本，不能误读成旧协作协议的错误应答。
         assert reply.get("version") == 1, reply
@@ -366,6 +367,7 @@ def run(service):
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61")
         # 将只包含旧版业务数据的库还原为 v1 布局。重启须在原文件上执行增量迁移。
         # 保留现场账户、会话和活动，降级只撤去当前变更新增的列及索引。
+        remove_creator_interaction_schema(preparation)
         preparation.executescript("""
             ALTER TABLE account DROP COLUMN password_hash;
             ALTER TABLE account DROP COLUMN avatar_base64;
@@ -580,6 +582,7 @@ def run_password_recovery(service):
     database = service.root / "accounts.sqlite3"
     with sqlite3.connect(database) as preparation:
         preparation.execute("UPDATE mail_attempt SET sent_at=sent_at-61 WHERE email=?", (address,))
+        remove_creator_interaction_schema(preparation)
         preparation.executescript("""
             ALTER TABLE account DROP COLUMN avatar_placement;
             ALTER TABLE account DROP COLUMN avatar_circular;
@@ -593,7 +596,7 @@ def run_password_recovery(service):
     assert service.request("profile", token=one_token)["username"] == name
     assert service.request("profile", token=two_token)["username"] == name
     with sqlite3.connect(database) as check:
-        assert check.execute("PRAGMA user_version").fetchone() == (7,)
+        assert check.execute("PRAGMA user_version").fetchone() == (11,)
 
     # 两类邮箱公开回复形状一致；未知邮箱不会收到邮件或产生可兑换记录。
     missing = "not-registered@example.test"
@@ -816,6 +819,15 @@ def run_sliding_session_and_avatar_display(service):
     assert service.request("profile", token=second)["error"] == "unauthorized"
 
 
+def remove_creator_interaction_schema(database):
+    """真实撤去好友和云设置表，使历史升级用例覆盖建表而非仅调整版本号。"""
+    database.execute("DROP TABLE creator_room_invite")
+    database.execute("DROP TABLE creator_cloud_settings")
+    database.execute("DROP TABLE creator_friend")
+    database.execute("DROP TABLE creator_presence")
+    database.execute("DROP INDEX session_by_account")
+
+
 def restore_v6_username_schema(database):
     """将两张用户名表恢复为 v6 的查重规则，保留真实会话和活动记录。
 
@@ -826,6 +838,12 @@ def restore_v6_username_schema(database):
     # 返回后由调用方提交，确保服务启动时读到的版本与表结构一致。
     database.execute("PRAGMA foreign_keys=OFF")
     database.execute("BEGIN")
+    # 恢复的 v6 库尚无好友及在线状态，下一次启动必须重新建表。
+    remove_creator_interaction_schema(database)
+    # v6 没有公开 ID。移除索引和写入触发器后，才能恢复原列集。
+    database.execute("DROP TRIGGER account_assign_creator_id")
+    database.execute("DROP INDEX account_creator_id")
+    database.execute("ALTER TABLE account DROP COLUMN creator_id")
     for table in ("account", "account_username_history"):
         # 复用列和约束定义，只逆转用户名规则，邮箱的唯一性仍使用 NOCASE。
         schema = database.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
@@ -886,9 +904,10 @@ def run_username_change(service):
         # 校验真实主键、表行和关联约束，账号历史仍指向同一个账户。
         # 独立的展览库也保存账号编号，仅比对显示名无法覆盖这一关联。
         # 在发出资料请求之前检查，避免客户端续期改变现场后再判断迁移结果。
-        assert database.execute("PRAGMA user_version").fetchone() == (7,)
+        assert database.execute("PRAGMA user_version").fetchone() == (11,)
         assert not database.execute("PRAGMA foreign_key_check").fetchall()
-        assert database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone() == account
+        upgraded = database.execute("SELECT * FROM account WHERE id=?", (account[0],)).fetchone()
+        assert upgraded[:-1] == account and len(upgraded[-1]) == 32
         assert database.execute("SELECT * FROM account_username_history WHERE account_id=?",
                                 (account[0],)).fetchall() == history
         assert database.execute(session_query, (account[0],)).fetchall() == sessions
@@ -941,6 +960,137 @@ def run_username_change(service):
         assert updated["username"] == name and updated["activityName"] == current
 
 
+def run_creator_contacts(service):
+    """验证申请方向、对称好友记录和独立设备的在线状态。"""
+    applicant = service.request("login", username="谱师乙", password="4321")["token"]
+    peer = service.request("login", username="Recovery_Writer", password="1111")["token"]
+    other_device = service.request("login", username="Recovery_Writer", password="1111")["token"]
+    assert service.request("creator_contacts")["error"] == "unauthorized"
+
+    # 搜索复用当前用户名的比较规则。陌生人即使有近期心跳也不返回在线信息。
+    assert service.request("creator_contacts", token=peer)["contacts"] == []
+    target = service.request("creator_find", token=applicant, username="Recovery_Writer")
+    sender = service.request("creator_find", token=peer, username="谱师乙")
+    assert target["state"] == sender["state"] == "none"
+    assert not target["online"]
+    assert service.request("creator_find", token=applicant,
+                           username="recovery_writer")["error"] == "not_found"
+
+    # 发起人无法批准自己的申请，双方同时点击添加仍保留首个申请的方向。
+    peer_id, applicant_id = target["creatorId"], sender["creatorId"]
+    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
+    assert service.request("creator_request_friend", token=peer, creatorId=applicant_id)["updated"]
+    assert service.request("creator_respond_friend", token=applicant,
+                           creatorId=peer_id, accept=True)["error"] == "not_found"
+    incoming = service.request("creator_contacts", token=peer)["contacts"]
+    assert len(incoming) == 1 and incoming[0]["state"] == "incoming"
+    assert not incoming[0]["online"]
+    assert service.request("creator_contacts", token=applicant)["contacts"][0]["state"] == "outgoing"
+
+    # 拒绝后双方均无这条关系；重新发送并明确批准后双方都有好友记录。
+    assert service.request("creator_respond_friend", token=peer,
+                           creatorId=applicant_id, accept=False)["updated"]
+    assert service.request("creator_contacts", token=applicant)["contacts"] == []
+    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
+    assert service.request("creator_respond_friend", token=peer,
+                           creatorId=applicant_id, accept=True)["updated"]
+    for token, expected in ((peer, applicant_id), (applicant, peer_id)):
+        contacts = service.request("creator_contacts", token=token)["contacts"]
+        assert len(contacts) == 1 and contacts[0]["state"] == "accepted"
+        assert contacts[0]["creatorId"] == expected and contacts[0]["online"]
+    assert service.request("creator_contacts", token=applicant, after=peer_id)["contacts"] == []
+
+    # 协作凭据只在明确接受及实际开房后分阶段交接，从未公开给陌生人。
+    invite = service.request("creator_invite_room", token=applicant,
+                             creatorId=peer_id, projectName="Test project")["inviteId"]
+    sender_row = service.request("creator_room_invites", token=applicant)["invitations"][0]
+    incoming_row = service.request("creator_room_invites", token=peer)["invitations"][0]
+    assert sender_row["outgoing"] and not incoming_row["outgoing"]
+    assert "inviteKey" not in sender_row and "inviteKey" not in incoming_row
+    assert service.request("creator_respond_room_invite", token=applicant,
+                           inviteId=invite, accept=True)["error"] == "not_found"
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123456")["error"] == "not_found"
+    assert service.request("creator_respond_room_invite", token=peer,
+                           inviteId=invite, accept=True)["updated"]
+    assert service.request("creator_publish_invite_room", token=peer,
+                           inviteId=invite, roomId="ROOM123456")["error"] == "not_found"
+    accepted = service.request("creator_room_invites", token=applicant)["invitations"][0]
+    assert len(accepted["inviteKey"]) == 64 and "roomId" not in accepted
+    assert "inviteKey" not in service.request("creator_room_invites",
+                                              token=peer)["invitations"][0]
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123456")["updated"]
+    ready = service.request("creator_room_invites", token=peer)["invitations"][0]
+    assert ready["roomId"] == "ROOM123456" and ready["inviteKey"] == accepted["inviteKey"]
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=invite, roomId="ROOM123457")["error"] == "not_found"
+
+    # 消息正文从未交给账号服务。其它账号使用相同摘要也不能替原署名授权。
+    fingerprint = "1" * 64
+    candidate = {"fingerprint": fingerprint, "username": "谱师乙"}
+    assert service.request("creator_attest_chat", fingerprints=[fingerprint])["error"] == "unauthorized"
+    assert service.request("creator_attest_chat", token=peer, creatorId=applicant_id,
+                           fingerprints=[fingerprint])["updated"]
+    assert service.request("creator_chat_authors", messages=[candidate])["authors"] == [None]
+    assert service.request("creator_attest_chat", token=applicant,
+                           fingerprints=[fingerprint])["updated"]
+    authors = service.request("creator_chat_authors", messages=[
+        candidate, {**candidate, "fingerprint": "2" * 64}
+    ])["authors"]
+    assert set(authors[0]) == {"creatorId", "username", "avatarDigest"}
+    assert authors[0]["creatorId"] == applicant_id and authors[1] is None
+
+    # 一个设备退出后仍能看到另一设备在线；最后一份会话撤销后立即生效。
+    assert service.request("creator_contacts", token=other_device)["contacts"][0]["online"]
+    assert service.request("logout", token=peer)["revoked"]
+    assert service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+    assert service.request("logout", token=other_device)["revoked"]
+    assert not service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+    assert service.request("creator_invite_room", token=applicant,
+                           creatorId=peer_id, projectName="Test project")["error"] == "friend_unavailable"
+
+
+def run_cloud_creator_settings(service):
+    """模拟两台设备从一个旧版本确认，验证过期操作与未授权读取。"""
+    owner = service.request("login", username="谱师乙", password="4321")["token"]
+    device = service.request("login", username="谱师乙", password="4321")["token"]
+    other = service.request("login", username="Recovery_Writer", password="1111")["token"]
+    assert service.request("creator_settings_meta")["error"] == "unauthorized"
+    first = service.request("creator_settings_meta", token=owner)
+    assert first == {"version": 1, "revision": 0, "updatedAt": 0}
+    assert service.request("creator_settings_get", token=owner,
+                           revision=0)["error"] == "settings_missing"
+
+    # 内容超过普通账户帧大小，覆盖写入与回读的独立大小限制。
+    settings = {"reverseScroll": False, "palette": "測" * 3000}
+    create = service.request("creator_settings_put", token=owner,
+                             revision=0, settings=settings)
+    assert create["revision"] == 1 and create["updatedAt"] > 0
+    assert service.request("creator_settings_meta", token=device) == create
+    assert service.request("creator_settings_get", token=device,
+                           revision=1)["settings"] == settings
+    assert service.request("creator_settings_get", token=other,
+                           revision=1)["error"] == "settings_missing"
+
+    # 第二台设备提交后，第一台设备先前确认过的上传和下载都必须重新确认。
+    next_settings = {"reverseScroll": True}
+    latest = service.request("creator_settings_put", token=device,
+                             revision=1, settings=next_settings)
+    assert latest["revision"] == 2 and latest["updatedAt"] >= create["updatedAt"]
+    assert service.request("creator_settings_put", token=owner, revision=1,
+                           settings=settings)["error"] == "settings_changed"
+    assert service.request("creator_settings_get", token=owner,
+                           revision=1)["error"] == "settings_changed"
+    assert service.request("creator_settings_put", token=owner, revision=2,
+                           settings="invalid")["error"] == "invalid_settings"
+    # 重启后从真实数据库恢复，而不是从服务进程内存继续返回最近写入。
+    service.stop()
+    service.start("同步设置恢复")
+    assert service.request("creator_settings_get", token=owner,
+                           revision=2)["settings"] == next_settings
+
+
 def main():
     """用临时证书和零端口运行，不依赖外部 SMTP 或创建真实用户。"""
     executable = str(Path(sys.argv[1]).resolve())
@@ -973,6 +1123,8 @@ def main():
                 run_offline_creation(service)
                 run_sliding_session_and_avatar_display(service)
                 run_username_change(service)
+                run_creator_contacts(service)
+                run_cloud_creator_settings(service)
             finally:
                 # 无论哪个断言失败都关闭两套服务，避免影响下一次用例。
                 service.stop()

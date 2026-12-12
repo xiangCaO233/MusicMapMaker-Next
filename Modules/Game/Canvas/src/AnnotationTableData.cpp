@@ -97,7 +97,14 @@ const std::vector<AnnotationTableRow>& AnnotationTableData::rows() const
 /// @warning 每帧可调用，只查询已有 UI 缓存，不重新查找项目、账号或会话。
 bool AnnotationTableData::gallery() const
 {
-    return m_snapshot && m_snapshot->galleryPostId > 0;
+    return galleryPostId() > 0;
+}
+
+/// @brief 将表格的公开署名查询绑定到与该表相同的谱面快照。
+/// @warning 每帧只读不可变快照，禁止重新查询会话线程。
+std::int64_t AnnotationTableData::galleryPostId() const
+{
+    return m_snapshot ? m_snapshot->galleryPostId : 0;
 }
 
 /// @brief 更新筛选并使依赖行索引的触屏文本缓存同步失效。

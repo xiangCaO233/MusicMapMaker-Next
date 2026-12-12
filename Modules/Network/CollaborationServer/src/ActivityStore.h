@@ -17,6 +17,8 @@ namespace MMM::Network::CollaborationServer
 {
 /// @brief 连续未使用会话的有效期限，账号请求会滚动延长此期限。
 inline constexpr std::int64_t SESSION_IDLE_SECONDS = 30 * 86400;
+/// @brief 限制单页好友数，使公开名称全部转义时也能装进单个 TLS 记录。
+inline constexpr std::int64_t CREATOR_CONTACT_PAGE_SIZE = 32;
 
 /// @brief 已认证账户的头像展示偏好，默认隐藏工作区头像并采用矩形。
 struct AvatarDisplay {
@@ -63,6 +65,48 @@ struct AccountProfile {
     AvatarDisplay m_avatarDisplay;
     /// @brief 账号首次使用的名称，用于恢复本机未同步的创作时间。
     std::string m_activityName;
+};
+
+/// @brief 可由访客读取的创作者资料，仅包含公开身份及头像。
+/// @details 类型不携带登录邮箱、工作区头像位置或创作活动明细。
+struct PublicCreatorProfile {
+    std::string m_username;      ///< @brief 当前规范用户名，保留原始大小写。
+    std::string m_avatarBase64;  ///< @brief 当前公开头像，空值代表占位图。
+};
+
+/// @brief 从当前账号的视角解释好友记录。
+enum class CreatorContactState {
+    None,      ///< @brief 尚未建立关系。
+    Incoming,  ///< @brief 正在等待当前账号处理的申请。
+    Outgoing,  ///< @brief 正在等待对方处理的申请。
+    Accepted,  ///< @brief 双方已建立好友关系。
+};
+
+/// @brief 好友列表和精确用户名查找共享的公开身份及关系快照。
+struct CreatorContact {
+    std::string         m_creatorId;  ///< @brief 改名后保持不变的公开标识。
+    std::string         m_username;   ///< @brief 当前规范用户名。
+    CreatorContactState m_state;      ///< @brief 从请求方角度计算的关系。
+    bool                m_online;     ///< @brief 仅向已确认的好友提供。
+};
+
+/// @brief 私有设置快照，版本号用于确认时的并发保护，时间用于界面比对。
+struct CloudCreatorSettings {
+    std::int64_t m_revision  = 0;  ///< @brief 零表示尚未创建云端副本。
+    std::int64_t m_updatedAt = 0;  ///< @brief 服务器实际写入时的 UTC 秒。
+    std::string  m_content;        ///< @brief 独立设置文档，仅认证本人能读取。
+};
+
+/// @brief 已认证账户可见的写谱邀请，凭据仅在该侧能够推进流程时出现。
+struct CreatorRoomInvitation {
+    std::string m_id;           ///< @brief 不可预测的邀请编号。
+    std::string m_peerId;       ///< @brief 对方创作者的稳定公开身份。
+    std::string m_peerName;     ///< @brief 对方创作者的当前名字。
+    std::string m_projectName;  ///< @brief 邀请发出时的项目显示标题。
+    std::string m_roomId;       ///< @brief 房主已建立私有房间时发布。
+    std::string m_key;          ///< @brief 当前侧可以使用的临时加入凭据。
+    bool        m_outgoing;     ///< @brief 请求者是当前会话的账户。
+    int m_state;  ///< @brief 待决定、已接受、房间就绪、已拒绝依次为零至三。
 };
 
 /// @brief 邮件挑战签发时冻结的账户操作，验证只能执行同一用途。
@@ -120,6 +164,58 @@ public:
     /// @brief 读取会话所属账户的个人资料，调用者须已完成认证。
     [[nodiscard]] std::optional<AccountProfile> profile(
         std::int64_t user) const;
+    /// @brief 按稳定公开标识读取资料；改名不会改变该标识。
+    [[nodiscard]] std::optional<PublicCreatorProfile> publicCreator(
+        std::string_view creatorId) const;
+    /// @brief 核对已公开的署名与内部账户编号后返回公开标识。
+    /// @param user 来自已校验为实名的展览记录。
+    /// @param username 发布时冻结的用户名，允许归属已确认的曾用名。
+    [[nodiscard]] std::string publishedCreatorId(
+        std::int64_t user, std::string_view username) const;
+    /// @brief 精确查找一名其他创作者，沿用登录的区分大小写规则。
+    [[nodiscard]] std::expected<CreatorContact, std::string_view> findContact(
+        std::int64_t user, std::string_view username, std::int64_t now,
+        std::int64_t onlineSince) const;
+    /// @brief 延长设备的在线状态并读取当前账号的申请及好友。
+    /// @param onlineSince 早于此时间的设备心跳视为过期。
+    [[nodiscard]] std::expected<std::vector<CreatorContact>, std::string_view>
+    contacts(std::int64_t user, std::string_view sessionDigest,
+             std::int64_t now, std::int64_t onlineSince,
+             std::string_view after);
+    /// @brief 为当前账号申请好友，重复申请保留原来的方向和状态。
+    [[nodiscard]] std::string_view requestFriend(std::int64_t     user,
+                                                 std::string_view creatorId);
+    /// @brief 仅允许待处理申请的收件人接受或拒绝。
+    [[nodiscard]] std::string_view respondFriend(std::int64_t     user,
+                                                 std::string_view creatorId,
+                                                 bool             accept);
+    /// @brief 读取本人云端设置的当前版本，查看确认页时可仅取时间和版本号。
+    [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
+    cloudSettings(std::int64_t user, bool includeContent) const;
+    /// @brief
+    /// 仅在版本与用户确认时一致的情况下替换设置，防止覆盖其他设备的写入。
+    [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
+    saveCloudSettings(std::int64_t user, std::int64_t expectedRevision,
+                      std::string_view settings, std::int64_t now);
+    /// @brief 只向在线好友发出有时限的项目邀请；未接受前不共享凭据。
+    [[nodiscard]] std::string_view createRoomInvite(
+        std::int64_t user, std::string_view peer, std::string_view id,
+        std::string_view key, std::string_view projectName, std::int64_t now,
+        std::int64_t onlineSince);
+    /// @brief 查询本人当前邀请，已拒绝的邀请只需通知原发件人。
+    [[nodiscard]] std::expected<std::vector<CreatorRoomInvitation>,
+                                std::string_view>
+    roomInvites(std::int64_t user, std::int64_t now) const;
+    /// @brief 仅收件人能处理自己尚未过期且未经处理的邀请。
+    [[nodiscard]] std::string_view respondRoomInvite(std::int64_t     user,
+                                                     std::string_view id,
+                                                     bool             accept,
+                                                     std::int64_t     now);
+    /// @brief 接受后只允许原邀请者在指定房间就绪时发布一次房间编号。
+    [[nodiscard]] std::string_view publishInviteRoom(std::int64_t     user,
+                                                     std::string_view id,
+                                                     std::string_view room,
+                                                     std::int64_t     now);
     /// @brief 读取一条实名发布所关联的头像，调用前须重新确认公开状态。
     /// @param user 展览记录中的账号主键，与公开署名共同确认归属。
     /// @param username 发布时的规范署名，使用逐字节匹配。

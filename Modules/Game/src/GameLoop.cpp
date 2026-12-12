@@ -183,10 +183,11 @@ GameLoop::GameLoop() : g_vkContext(Graphic::VKContext::get())
     }
     // UIManager 保存非拥有访问，shared_ptr 由两个已注册协作视图维持。
     m_uiManager.setCollaborationRoom(collaborationRoom.get());
-    sidebar_manager->registerSubView(
-        "title.collaboration_manager",
-        std::make_unique<UI::CollaborationView>("title.collaboration_manager",
-                                                collaborationRoom));
+    auto collaborationView = std::make_unique<UI::CollaborationView>(
+        "title.collaboration_manager", collaborationRoom);
+    m_uiManager.setCollaborationView(collaborationView.get());
+    sidebar_manager->registerSubView("title.collaboration_manager",
+                                     std::move(collaborationView));
     // 预注册讨论宿主，避免进出展览时改变侧栏子视图所有权和停靠结构。
     sidebar_manager->registerSubView(
         UI::GALLERY_DISCUSSION_SUB_VIEW_ID,
