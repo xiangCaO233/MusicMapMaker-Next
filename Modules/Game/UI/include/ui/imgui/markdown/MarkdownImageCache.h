@@ -17,6 +17,10 @@ struct MarkdownImagePixels {
     unsigned                   width{}, height{};               ///< 图集尺寸。
     unsigned frameWidth{}, frameHeight{}, columns{}, frames{};  ///< 帧布局。
     double   duration{};  ///< 动画循环时长，静态图为零。
+    /// @brief 原帧在一轮播放中的结束毫秒数，区间右端不含该时刻。
+    /// @details 仅完整保留源帧的 GIF 使用。数组严格递增且与图集槽一一对应，
+    /// 上传后随布局保留。静态图和等间隔采样的图集使用空数组。
+    std::vector<unsigned> frameEndsMs;
 };
 /// @brief 解析更新站点相对图片地址；只允许 HTTP(S)，不接受本地文件。
 std::string resolveUpdateImageUrl(std::string_view destination);
@@ -33,7 +37,8 @@ MarkdownImagePixels decodeUpdateImage(
     std::size_t sourceFrameBudget = 128U * 1024U * 1024U);
 
 /// @brief 文本附件仅接受 PNG、JPEG、GIF；损坏或超预算的数据返回空布局。
-/// @param staticEdge 静态图最长边。动画使用更小的帧以限制单图集显存。
+/// @param staticEdge
+/// 静态图最长边。动画还会按源帧数量限制最长边，确保图集不超过单页预算。
 /// @warning 仅文件线程调用；预扫描 GIF 帧数且不回退到磁盘或外部解码。
 MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
                                       unsigned staticEdge = 640U);
