@@ -1,6 +1,8 @@
 # iOS TestFlight
 
-在 GitHub Actions 选择 **Self Hosted CI Runner → Run workflow → main → ci-build-testflight**，完整构建、测试和聚合通过后，用同一个 SHA 构建 iOS 并交给 `MMM Beta`。普通 `ci-build`、推送 `ci`、PR、网站发布和热修复均不会启动外测。此流程不会提交 App Store 正式审核、修改公开链接或增删测试员。
+在 GitHub Actions 选择 **iOS TestFlight → Run workflow → main**，将 `mode` 设为 `external`，即可为本次选定的 `main` 提交构建 iOS 并交给 `MMM Beta`。默认的 `archive` 只归档，不上传。
+
+TestFlight 仅支持独立手动调度。推送 `ci`、手动完整构建、PR、网站发布和热修复均不会启动它。如需分发已通过完整 CI 的代码，启动前请核对 `main` 仍指向已验证的提交。此流程不会提交 App Store 正式审核、修改公开链接或增删测试员。
 
 ## 首次准备
 
@@ -18,7 +20,7 @@ PYTHONPATH="$PWD/scripts/ios" python3 -B -c 'import testflight_connect as asc; p
 
 ## 单独运行和恢复
 
-选择 **iOS TestFlight → Run workflow → main**。手动工作流的 `mode` 取代原来的 `upload` 复选框。
+按本次操作选择 `mode`。
 
 | mode | 行为 |
 | --- | --- |

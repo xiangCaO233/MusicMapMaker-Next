@@ -5,7 +5,7 @@ on:
     # 普通开发与维护分支不会因 push 自动执行跨平台发布构建。
     branches: [ci]
   workflow_dispatch:
-    # GitHub 页面保留一个下拉菜单作为全部人工操作入口。
+    # 下拉菜单仅管理通用构建和网站、热修复发布，Apple 签名单独调度。
     inputs:
       job:
         # 默认行为仍是普通网站发布，新增 hotfix 不改变旧调用参数。
@@ -13,8 +13,8 @@ on:
         required: true
         type: choice
         default: website-release
-        # 只有专门的选项授权外测，已有 ci-build、ci 推送和正式发布都不上传 iOS。
-        options: [website-release, ci-build, ci-build-testflight, android-build, hotfix]
+        # 完整构建止于测试和聚合，不接入 iOS 归档或外测。
+        options: [website-release, ci-build, android-build, hotfix]
       pgo_instrument:
         # 手动 false 必须传到构建子工作流，不能被表达式回退成 true。
         description: "启用业务模块 PGO 插桩采集（需要 LLVM 工具链）"
@@ -43,30 +43,19 @@ permissions:
   contents: read
 concurrency:
   # 普通 ci push 保留取消行为；hotfix 不允许半途取消。
-  # 外测上传后不能被另一轮普通 CI 取消，否则可能只上传而未送审。
-  # 实际构建和签名仍分别复用原有的跨工作流互斥组。
-  group: self-hosted-ci-${{ github.ref }}-${{ inputs.job == 'ci-build-testflight' && 'testflight' || 'regular' }}
-  cancel-in-progress: ${{ inputs.job != 'hotfix' && inputs.job != 'ci-build-testflight' }}
+  # 保留普通任务原有的分组名，更新工作流期间仍能识别同分支的旧运行。
+  group: self-hosted-ci-${{ github.ref }}-regular
+  cancel-in-progress: ${{ inputs.job != 'hotfix' }}
 jobs:
   build:
     # 子工作流保留固定 Runner、增量缓存、CTest 与聚合顺序。
     # source_ref 使用本次事件 SHA，避免运行期间分支推进导致串版。
     # 普通构建仍包含原来的所有平台和测试。
-    if: >-
-      github.event_name == 'push' || inputs.job == 'ci-build' ||
-      (inputs.job == 'ci-build-testflight' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' || inputs.job == 'ci-build'
     uses: ./.github/workflows/build.yaml
     with:
       source_ref: ${{ github.sha }}
       pgo_instrument: ${{ github.event_name == 'push' || inputs.pgo_instrument }}
-  testflight:
-    # 只有完整矩阵和测试成功后才允许同一提交进入外测，保持网站制品不变。
-    # 不在普通构建链路插入签名步骤，避免其他分支获得 Apple 凭据。
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.job == 'ci-build-testflight' && github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/ios-testflight.yaml
-    with:
-      mode: external
   mmm-website-release:
     # 发布子工作流仍读取已聚合 release，不因网站发布重新编译。
     # 发布串行组由子工作流管理，与 hotfix 切换清单互斥。

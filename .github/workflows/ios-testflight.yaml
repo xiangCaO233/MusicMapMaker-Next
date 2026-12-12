@@ -3,17 +3,7 @@ name: iOS TestFlight
 # 独立于网站、正式版本和热修复。普通 push、PR 和 ci 分支均不触发。
 # 运行时只能选 main，归档绑定调度时的提交，排队期间不跟随分支移动。
 on:
-  # 完整 CI 只传 external，不单独传分支名，确保上传已验证的同一提交。
-  workflow_call:
-    inputs:
-      mode:
-        type: string
-        required: true
-      # 调用方不传编号，确保复用入口也有相同的空字符串默认值。
-      # 禁止把调用方工作流的运行序号映射为 Apple 构建号。
-      build_number:
-        type: string
-        default: ""
+  # 只开放手动调度，防止其他工作流通过复用入口隐式触发上传。
   workflow_dispatch:
     inputs:
       # 单选避免把仅归档、上传和通知测试员混为同一项授权。
@@ -40,7 +30,8 @@ concurrency:
 
 jobs:
   distribute:
-    if: github.ref == 'refs/heads/main'
+    # 签名前同时确认调度来源和分支，防止后续新增事件意外进入发布环境。
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     # 可在此环境设置审核人和受保护分支，审批前不应分配签名主机。
     environment: ios-testflight
     runs-on: [self-hosted, macOS, ARM64, musicmapmaker-next]
@@ -62,7 +53,7 @@ jobs:
       - name: 检查宿主与构建参数
         run: |
           echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          # 单独入口和完整 CI 入口共用检查。拒绝无效的模式与空的续办编号，
+          # 手动调度的参数也可能来自命令行，拒绝无效的模式与空的续办编号，
           # 避免在拼接归档路径时误用上次构建产物。
           case "$MODE" in
             archive|upload|external) ;;
