@@ -484,6 +484,10 @@ bool write(sqlite3* db, const char* sql, Args... args)
 
 /// @brief 返回一分钟内 [begin,end) 对应掩码，端点须位于 [0,60]。
 /// @pre begin 不大于 end。偏移相对于活动分钟的 UTC 起点。
+/// @param begin 首个计入统计的秒在分钟桶内的偏移。
+/// @param end 不计入统计的右边界，允许恰好落在下一分钟。
+/// @pre 起止均来自调用方和分钟区间的交集，最大位移为 60。
+/// @return 低位对应较早的秒，可直接与该分钟任一平台的记录求交。
 std::int64_t mask(int begin, int end)
 {
     // 两个二次幂相减只置位半开区间内的秒，空区间自然得到零。
@@ -496,6 +500,11 @@ std::int64_t mask(int begin, int end)
 /// 不为每次周报重扫历史，也不把跨平台同时写入的秒重复累计。
 /// @param db 当前启动迁移使用的唯一连接，事务由调用者持有。
 /// @return 完整扫描及每账号回填都成功时为真，任一步失败时调用者回滚。
+/// @details 历史迁移与新活动入库必须遵循同一种并集口径。
+/// 按行计数会把同一秒在不同平台的操作重复累计。
+/// 迁移结果在公开主页上表现为全历史时长，与当前年度窗口无关。
+/// @param db 正在执行账号模式迁移的数据库，调用者负责事务边界。
+/// @return 任一账户的读取或更新失败时返回假，不发布部分迁移版本。
 bool backfillLifetime(sqlite3* db)
 {
     // 按账号主键、分钟、平台流式读取，数据库不必把所有历史搬进内存。
@@ -524,6 +533,9 @@ bool backfillLifetime(sqlite3* db)
         const auto id     = rows.number(0);
         const auto bucket = rows.number(1);
         // 切换账户时一次写出已完成总量；切换分钟只累计前一位集。
+        // 账户切换同时关闭前一账户的最后一分钟。
+        // 下一账户即使恰好从同一分钟开始也不能继承已合并的位集。
+        // 首次进入时还没有历史账户需要提交。
         if ( account != id ) {
             if ( !publish() ) return false;
             account = id;
@@ -531,10 +543,14 @@ bool backfillLifetime(sqlite3* db)
             merged  = 0;
             minute  = bucket;
         } else if ( minute != bucket ) {
+            // 同一账户内，分钟改变意味着之前该分钟的所有平台已读完。
+            // 先结算再清空，不能把本行的秒数并到上一分钟。
             total += std::popcount(merged);
             merged = 0;
             minute = bucket;
         }
+        // 合并范围只限一个账号的一分钟。
+        // 遇到空闲分钟时无须补行，因为没有任何位可贡献给总数。
         merged |= static_cast<std::uint64_t>(rows.number(2));
     }
     // 读失败必须放弃整个迁移事务，防止部分账户的总量被固定为零。
@@ -1144,6 +1160,9 @@ bool ActivityStore::revoke(std::string_view digest)
 /// @param user 从已经认证的令牌查出的真实账户主键。
 /// @return 账户存在时返回当前姓名、邮箱和头像，无头像时 Base64 文本为空。
 /// @note 输出不携带会话凭据或密码记录，避免网络层序列化内部身份。
+/// @details 所有者资料与公开主页使用不同的返回类型。
+/// 此处的身份绑定用于设置页和已有会话恢复，不用于展示其他账号。
+/// @note 新增私人偏好无需同时更改公开查询的字段集合。
 std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
 {
     Statement row(
@@ -1167,6 +1186,10 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
 /// @brief 只读取公开资料，避免把私有字段带入访客应答的构造范围。
 /// @param creatorId 服务端分配的公开标识，不是可登录的用户名或凭据。
 /// @return 不存在时为空。头像为空时仍会返回对应账户的规范名。
+/// @details 公开身份有独立的读取频率。好友头像、聊天署名和头像续传
+/// 都可能调用本接口，不能在这里隐式加载活动日历。
+/// @note 先确定该 ID 的当前身份，再由端点按首段请求决定是否附加统计。
+/// 未设置头像的账户同样可以有完整的年度活动。
 std::optional<PublicCreatorProfile> ActivityStore::publicCreator(
     std::string_view creatorId) const
 {
@@ -1182,6 +1205,10 @@ std::optional<PublicCreatorProfile> ActivityStore::publicCreator(
 
 /// @brief 使用发布快照核验公开链接，避免把历史作品误归到新账户。
 /// @warning 只在冷路径读取；调用者须先校验发布内容当前为实名。
+/// @param user 已验证公开作品对应的账户编号，只在存储层参与匹配。
+/// @param username 作品保存时的署名，可能早于创作者最近一次改名。
+/// @return 仅在账号与署名同时匹配时交付主页地址，空串表示不可链接。
+/// @note 只按当前用户名查找会将旧署名错误地指向后来使用该名称的人。
 std::string ActivityStore::publishedCreatorId(std::int64_t     user,
                                               std::string_view username) const
 {
@@ -1575,6 +1602,11 @@ bool ActivityStore::setAvatarDisplay(std::int64_t        user,
 /// @param user 由设备会话解析的账户主键。
 /// @param spans 经过协议校验的同批时段，可以乱序、重复或跨平台重叠。
 /// @return 活动桶、总累计及历史里程碑全部成功提交时返回真。
+/// @details 一次提交可能来自当前设备，也可能包含离线期间的补传。
+/// 记录的到达顺序不能决定活动所属日期，归属只看原始 UTC 区间。
+/// 日历从分钟桶查询，历史累计从里程碑查询，二者必须同时成功。
+/// @note 公开主页没有平台分项，但一个平台上发生过的重叠仍须保留，
+/// 否则所有者查看分平台统计时会丢失实际使用时长。
 bool ActivityStore::record(std::int64_t                  user,
                            std::span<const ActivitySpan> spans)
 {
@@ -1586,6 +1618,9 @@ bool ActivityStore::record(std::int64_t                  user,
     // 一个批次复用查询和写入语句。查询只查当前账号分钟的五个平台。
     // 主键的账号和分钟前缀约束每次读取，单次最多访问五个平台的桶。
     // 重复补传只比较受影响分钟，与账号积累的总年数无关。
+    // 写入只影响一个平台，计算新增量却必须读取同一分钟的所有平台。
+    // 因此读取条件不带平台键，而更新冲突键必须包含平台。
+    // 两个查询都在本次事务内复用，避免对每个秒段重新准备语句。
     Statement readMasks(
         db, "SELECT mask FROM activity WHERE account_id=? AND minute=?");
     // 位或保留服务端原有区间，不把迟到的记录用整行覆盖线上数据。
@@ -1593,7 +1628,9 @@ bool ActivityStore::record(std::int64_t                  user,
                       "INSERT INTO activity(account_id,minute,platform,mask) "
                       "VALUES(?,?,?,?) ON CONFLICT(account_id,minute,platform) "
                       "DO UPDATE SET mask=activity.mask | excluded.mask");
-    auto      first = spans.front().m_start;
+    // 以首个真实时间初始化候选最早值。
+    // 批次可能未排序，不能用上一批的结束时间推断本批的起点。
+    auto first = spans.front().m_start;
     // 跨分钟累计的值只在写入全批成功后用于更新历史总时长。
     std::int64_t added         = 0;
     int          usedPlatforms = 0;
@@ -1611,8 +1648,10 @@ bool ActivityStore::record(std::int64_t                  user,
             // 分钟边界只影响位图布局，不舍入来自客户端的剩余时间。
             const auto minute = start / 60 * 60;
             const auto next   = std::min(span.m_end, minute + 60);
-            const auto bits   = mask(static_cast<int>(start - minute),
-                                     static_cast<int>(next - minute));
+            // 用半开区间表达恰好在分钟边界结束的记录。
+            // 例如最后有效秒位为 59 时，右端点取 60，不多建一个空桶。
+            const auto bits = mask(static_cast<int>(start - minute),
+                                   static_cast<int>(next - minute));
 
             // 先取写前所有平台的并集，仅加首次出现的秒。
             // 查询在同一事务中可见本批较早写入的位集，保证批内也不会重复累加。
@@ -1622,12 +1661,16 @@ bool ActivityStore::record(std::int64_t                  user,
             auto status = readMasks.step();
             for ( ; status == SQLITE_ROW; status = readMasks.step() )
                 existing |= static_cast<std::uint64_t>(readMasks.number(0));
+            // 读到部分结果时不能计算增量。漏掉任何已有平台都可能把历史总量抬高，
+            // 而之后按位合并得到的日历仍会去重，使两个读数失去一致性。
             if ( status != SQLITE_DONE || !readMasks.reset() ) return false;
             added +=
                 // 平台内重复、平台间重叠与批次重试统一通过该增量去重。
                 std::popcount(static_cast<std::uint64_t>(bits) & ~existing);
 
             // 每个平台仍保存自身位集，以便按平台看时长；历史总量独立跨平台去重。
+            // 一个平台上的重复写入也必须是幂等的。
+            // 即使整段都已出现在其他平台，该平台自己的分钟行仍要保存。
             if ( !putMask.bind(user, minute, span.m_platform, bits) ||
                  putMask.step() != SQLITE_DONE || !putMask.reset() )
                 return false;
@@ -1663,6 +1706,15 @@ namespace
 /// @pre 日界点严格递增，比输出的天数多一项；平台输出可省略。
 /// @return 查询完整且所有输出可用时为真，部分结果由调用方丢弃。
 /// @details 使用账号与分钟索引。只保留当前分钟，活动行数不影响额外内存。
+/// @param db 由账号存储管理的连接，调用方可在已有的读取快照中使用。
+/// @param user 经认证或通过公开标识查询得到的内部编号，不来自日期请求。
+/// @param boundaries 递增的 UTC 端点序列，最后一个端点不属于本次统计。
+/// @param days 与区间一一对应的零初始化计数。缺少活动行的日期保持为零。
+/// @param platforms 可选的平台累加数组，公开查询必须留空。
+/// @details 分钟内按平台求并集，不同分钟分处不相交的绝对区间。
+/// 先做集合运算再计数，才能保留同一分钟里只部分重叠的活动。
+/// @note 算法按传入的真实日界分配，不假设所有调用方都使用固定时区。
+/// 因此本机夏令时与公开主页的固定日界可以使用同一条查询。
 bool readActivityDays(sqlite3* db, std::int64_t user,
                       std::span<const std::int64_t> boundaries,
                       std::span<int> days, std::span<int> platforms = {})
@@ -1678,6 +1730,9 @@ bool readActivityDays(sqlite3* db, std::int64_t user,
         return false;
     }
     // 按分钟合并多平台，再按日界线统计。平台占比仍保留实际的交叠使用量。
+    // 分钟游标保留的是绝对时间，不是当天的分钟序号。
+    // 即使中间数月没有记录，下一行也可以直接跳到新的日期。
+    // 零掩码标识尚无待结算的秒，不必专门查询窗口内的第一行。
     std::int64_t previousMinute = 0;
     std::int64_t unionMask      = 0;
     std::size_t  day            = 0;
@@ -1685,12 +1740,17 @@ bool readActivityDays(sqlite3* db, std::int64_t user,
     /// @pre 当前分钟已收齐，且属于 SQL 选出的周范围。
     const auto addMinute = [&] {
         // 行按分钟递增，本地日游标也只向前跳过空白日期。
+        // SQL 的末端严格小于最后一个边界，游标必能在有效日期中停下。
+        // 首桶可能早于第一个边界，下面仍需裁掉窗口之外的位。
+        // 用小于等于跳过已结束的日期，恰好午夜的记录落在新的一天。
         while ( boundaries[day + 1] <= previousMinute ) ++day;
         for ( auto index = day;
               index < days.size() && boundaries[index] < previousMinute + 60;
               ++index ) {
             // 与日边界取交集，跨午夜的同一分钟由两个本地日各取其有效秒。
             // 直接使用日界线可保留夏令时切换日的实际长度。
+            // 先算绝对秒的交集，再转为分钟内偏移。
+            // 即使调用者的边界未按分钟对齐，两个日期的掩码也不会重叠。
             const auto begin = std::max(boundaries[index], previousMinute);
             const auto end =
                 std::min(boundaries[index + 1], previousMinute + 60);
@@ -1703,6 +1763,8 @@ bool readActivityDays(sqlite3* db, std::int64_t user,
           status     = stmt.step() ) {
         if ( status != SQLITE_ROW ) return false;
         const auto minute = stmt.number(0);
+        // 当前行属于下一桶，必须先把旧掩码分配给各日。
+        // 日期游标不随平台切换重置，整个窗口只需从前到后扫描一次。
         if ( minute != previousMinute ) {
             // 进入下一分钟即表示旧分钟的平台记录已全部消费。
             if ( unionMask != 0 ) addMinute();
@@ -1710,11 +1772,17 @@ bool readActivityDays(sqlite3* db, std::int64_t user,
             unionMask      = 0;
         }
         // 首尾桶可能含有周外的有效位。先裁剪，再分别累加平台用量和跨平台并集。
+        // 总查询范围可能只覆盖首末分钟的一部分。
+        // 先剔除这两个桶的越界位，使平台分项也使用同一统计窗口。
+        // 日期内部的细分留给结算函数，避免对每个平台分别推进日期游标。
         const auto begin = std::max(boundaries.front(), minute);
         const auto end   = std::min(boundaries.back(), minute + 60);
         const auto bits =
             stmt.number(2) & mask(static_cast<int>(begin - minute),
                                   static_cast<int>(end - minute));
+        // 无论是否需要平台分项，都只把本行纳入同一分钟的并集。
+        // 平台分项则使用原行的有效位，不扣除其他平台已经贡献的秒。
+        // 公开查询不分配平台输出，也不需要对外解释平台编号。
         unionMask |= bits;
         // 历史日历只需要跨设备并集，不再累计各平台用量。
         if ( !platforms.empty() )
@@ -1733,16 +1801,24 @@ bool readActivityDays(sqlite3* db, std::int64_t user,
 /// @return 查询成功时返回统计，包括没有活动的零值周。数据库错误时返回空。
 /// @details 端点由协议层确保相邻且有序，此处允许首尾落在分钟内部。
 /// @note 周范围按索引扫描，逐个归并，不需要为一周所有记录分配数组。
+/// @note 公开主页只复用按日去重和历史累计的口径，不返回整份周报。
+/// 最近一年的各日相加未必等于累计，因为旧记录可以早于图表首日。
+/// 私人周报与公开主页的时区也可能不同，不能按星期几直接对齐。
 std::optional<ActivityWeek> ActivityStore::summarize(
     std::int64_t user, const std::array<std::int64_t, 8>& boundaries) const
 {
     ActivityWeek week;
     {
         // 历史里程碑独立于选择的这周和设备时区。
+        // 平台位集和首次活动描述历史，不能从这一周有记录的平台倒推。
+        // 主页累计与这里读取同一列，但不会输出另外两项个人里程碑。
+        // 按账户定位单行，不把最近一周的日期条件附在此查询上。
         Statement milestones(m_db.get(),
                              "SELECT first_second,platform_mask,total_seconds "
                              "FROM activity_milestones WHERE account_id=?");
         if ( !milestones.bind(user) ) return std::nullopt;
+        // 没有里程碑行与语句执行失败是两种情况。
+        // 前者允许展示空周报，后者不能把已有累计时间重置成零。
         const auto status = milestones.step();
         if ( status == SQLITE_ROW ) {
             // 位集中每个平台只有一位，计数不受所选周的平台使用情况影响。
@@ -1750,6 +1826,8 @@ std::optional<ActivityWeek> ActivityStore::summarize(
             // 总量已在写入事务中跨平台去重，不是当前七天的聚合结果。
             // 无里程碑的空账号仍保持结构体默认的零值总量。
             week.m_lifetimeSeconds = milestones.number(2);
+            // 平台位序服从活动记录的协议常量，不能依照平台名称排序。
+            // 用无符号表示做位计数，结果与设备数量无关。
             week.m_usedPlatforms =
                 std::popcount(static_cast<std::uint64_t>(milestones.number(1)));
         } else if ( status != SQLITE_DONE ) {
@@ -1764,6 +1842,10 @@ std::optional<ActivityWeek> ActivityStore::summarize(
 }
 /// @brief 仅查询日历覆盖的分钟，不访问里程碑或计算平台小计。
 /// @pre 日界点已通过协议校验，不能跨到不受控的历史范围。
+/// @param user 私人日历的拥有者，来源为已经确认的登录会话。
+/// @param boundaries 当前设备的真实日长，和公开主页的固定区间分开构造。
+/// @return 序号与请求日序一致，每一项只保留该日所有平台的并集秒数。
+/// @note 即使窗口内没有记录也返回完整日序，不使用缺失日期表示零。
 std::optional<std::array<int, ACTIVITY_CALENDAR_DAYS>> ActivityStore::calendar(
     std::int64_t                                                user,
     const std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1>& boundaries)
@@ -1774,5 +1856,59 @@ std::optional<std::array<int, ACTIVITY_CALENDAR_DAYS>> ActivityStore::calendar(
     if ( !readActivityDays(m_db.get(), user, boundaries, days) )
         return std::nullopt;
     return days;
+}
+/// @brief 公开主页使用固定北京时间日界，访客不能移动窗口反推某分钟的操作。
+/// @param creatorId 与公开头像相同的稳定随机标识，改名不改变创作记录归属。
+/// @param now 服务端 UTC 秒。日期编号只用来标注图表，查询仍使用 UTC 秒。
+/// @return 累计时长与最近一年的逐日总量。任何查询错误都丢弃整个统计结果。
+/// @warning 只在用户显式打开主页时查询，不用于好友轮询或头像分片。
+/// @details 数据来源分为固定大小的里程碑和按分钟索引的一段有界历史。
+/// 里程碑提供所有时间的并集，年度窗口只用于展示每日分布。
+/// 同一个账户可能有旧名称和多台设备，整个查询只用稳定标识定位。
+/// @note 这个查询不触及设备会话，也不更新被查看账号的在线状态。
+/// 在同一时刻由不同地区访问主页时，返回的首日和日期序列相同。
+std::optional<PublicCreatorActivity> ActivityStore::publicActivity(
+    std::string_view creatorId, std::int64_t now) const
+{
+    // 用主键关联里程碑。尚未创作的账户没有里程碑行，却仍有可查看的主页。
+    // 保持查询语句存活到年度扫描完成，两个读操作共享同一 SQLite 读快照。
+    Statement row(m_db.get(),
+                  "SELECT a.id,COALESCE(m.total_seconds,0) FROM account a "
+                  "LEFT JOIN activity_milestones m ON m.account_id=a.id "
+                  "WHERE a.creator_id=?");
+    if ( !row.bind(creatorId) || row.step() != SQLITE_ROW ) return std::nullopt;
+
+    PublicCreatorActivity result;
+    // 里程碑按账户唯一，不需要对分钟表和里程碑做多行连接。
+    // 若把累计列连接到原始记录后再求和，会按活动行数重复累计。
+    result.m_lifetimeSeconds = row.number(1);
+    // 记录和里程碑在同一事务更新。空账号不必访问分钟表。
+    // 固定窗口含今天和此前 364 个自然日，不按闰年的年初截断。
+    constexpr std::int64_t DAY    = 86400;
+    constexpr std::int64_t OFFSET = 8 * 3600;
+    // 先把当前时刻映射到东八区的自然日，再按整日向前推算。
+    // 对历史时间逐秒应用本机时区会让结果依赖服务器所在地区。
+    // 返回的是日期序号，客户端应直接按公历展示，不能再次叠加时差。
+    result.m_firstDay = (now + OFFSET) / DAY -
+                        static_cast<std::int64_t>(ACTIVITY_CALENDAR_DAYS - 1);
+    // 空日历与非空日历使用同一个首日。
+    // 不能在计算日期之前提前返回，否则新账号会看到纪元起点。
+    if ( result.m_lifetimeSeconds == 0 ) return result;
+    // 最后一个端点为明日零点，左闭右开使相邻格子不重复计算午夜。
+    // 只在生成边界时换算时区，数据库索引仍以绝对分钟起点定位。
+    std::array<std::int64_t, ACTIVITY_CALENDAR_DAYS + 1> boundaries{};
+    // 查询使用绝对秒，所以把公历午夜还原到 UTC 时要减去偏移。
+    // 窗口的左端点与右端点使用相同规则，跨年也无需特殊分支。
+    auto start = result.m_firstDay * DAY - OFFSET;
+    for ( auto& bound : boundaries ) {
+        bound = start;
+        start += DAY;
+    }
+    // 与私人统计共享秒位并集算法。内部主键只在本次调用栈中使用，
+    // 不经由公开 DTO 暴露平台构成、单次编辑的起止时刻或私人账号字段。
+    if ( !readActivityDays(
+             m_db.get(), row.number(0), boundaries, result.m_days) )
+        return std::nullopt;
+    return result;
 }
 }  // namespace MMM::Network::CollaborationServer

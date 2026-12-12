@@ -21,6 +21,9 @@ public:
     /// @brief 验证完整日序列后替换显示快照，失败时保留最后已确认的数据。
     /// @return 成功或旧服务器不支持时为真，供调用者使用常规刷新间隔。
     bool accept(const nlohmann::json& reply);
+    /// @brief 从公开主页指定的公历首日开始读入固定 UTC+8 日序。
+    /// @return 旧版本缺少统计或日期非法时返回假，不能当成零时长显示。
+    bool acceptPublic(const nlohmann::json& reply);
     /// @brief 绘制月标、每日格子、颜色图例及悬浮提示。
     /// @warning 每帧读取固定大小快照，不联网、不解析 JSON、不等待锁。
     void draw(bool chinese) const;
