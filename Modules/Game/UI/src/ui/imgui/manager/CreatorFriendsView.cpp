@@ -503,6 +503,43 @@ private:
 class CreatorFriendsView::Impl
 {
 public:
+    /// @brief 在收到关系数据时合并同一账号，生成好友和申请共用的列表。
+    /// @warning 只在列表或单人查询回执到达时调用，缩放和重绘不触发重排。
+    /// @details 公开资料和好友搜索都可能先于列表确认某人已是好友。
+    /// 已确认的身份必须进入普通联系人表格，不能占用申请操作行。
+    void refreshContacts()
+    {
+        if ( !m_target.m_id.empty() ) {
+            // 用不可变的公开标识处理改名、分页与两个请求的回执乱序。
+            const auto it =
+                std::ranges::find(m_contacts, m_target.m_id, &Contact::m_id);
+            if ( it != m_contacts.end() && it->m_state == "accepted" ) {
+                // 列表已经接管在线状态，之后的刷新无需继续补入查询结果。
+                m_target = {};
+            } else if ( m_target.m_state == "accepted" ) {
+                // 查询先确认时补入缺失行或覆盖旧申请，同一人只计数一次。
+                if ( it == m_contacts.end() )
+                    m_contacts.push_back(m_target);
+                else
+                    *it = m_target;
+            }
+        }
+        // 在线率只针对已确认关系。主动发出的申请仍可用于核对资料页，
+        // 但不进入收件人的待办计数。
+        int friends = 0, online = 0, pending = 0;
+        for ( const auto& contact : m_contacts ) {
+            if ( contact.m_state == "accepted" ) {
+                ++friends;
+                if ( contact.m_online ) ++online;
+            } else if ( contact.m_state == "incoming" )
+                ++pending;
+        }
+        // 合并后统一排序，输入框的完整姓名匹配也依赖此顺序。
+        std::ranges::sort(m_contacts, {}, &Contact::m_name);
+        m_presence = std::to_string(online) + "/" + std::to_string(friends);
+        m_pending  = pending ? std::to_string(pending) : std::string{};
+    }
+
     /// @brief 定时公布在线状态并替换上一份完整快照。
     /// @warning 每帧检查本地时钟与 future。排序仅发生在网络回执就绪时。
     /// @param manager 当前登录账户所在的工作区。
@@ -511,51 +548,71 @@ public:
     {
         // 房间邀请与好友申请使用不同的轮询节奏，不能被当前的分段选择阻断。
         m_invitations.poll(manager);
+        bool changed = false;
         if ( ready(m_listJob) ) {
             auto       reply = m_listJob.get();
             const auto rows  = reply.find("contacts");
             // 失败时沿用已有关系和人数，避免临时断网让已确认的好友消失。
             if ( rows != reply.end() && rows->is_array() ) {
                 // 新申请和好友由同一张关系表导出，一次替换避免两部分互相矛盾。
-                int friends = 0, online = 0, pending = 0;
+                changed = true;
                 m_contacts.clear();
                 for ( const auto& row : *rows ) {
                     auto contact = readContact(row);
-                    // 空标识既不能作为按钮身份，也不能用作后续关系写入的目标。
-                    if ( contact.m_id.empty() ) continue;
-                    // 在线率只针对已确认关系，待处理计数只包括收到的申请。
-                    if ( contact.m_state == "accepted" ) {
-                        ++friends;
-                        if ( contact.m_online ) ++online;
-                    } else if ( contact.m_state == "incoming" )
-                        ++pending;
-                    // 保留主动发出的申请供查找结果核对，不能将其混入收到的申请。
+                    // 关系列表只包含好友与申请。陌生人的 none
+                    // 只能由单人查询返回。
+                    // 丢弃缺失标识或状态异常的行，不能用它覆盖精确查询结果。
+                    if ( contact.m_id.empty() ||
+                         (contact.m_state != "accepted" &&
+                          contact.m_state != "incoming" &&
+                          contact.m_state != "outgoing") )
+                        continue;
                     m_contacts.push_back(std::move(contact));
                 }
-                // 人数文本与这一批记录一同生成。初次加载完成后即使无人在线，
-                // 也要显示零值，以便与服务还未返回时的空串区分。
-                m_presence =
-                    std::to_string(online) + "/" + std::to_string(friends);
-                m_pending = pending ? std::to_string(pending) : std::string{};
-                // 先按姓名排好全表再按关系过滤，切换分类不改变同一组的相对顺序。
-                std::ranges::sort(m_contacts, {}, &Contact::m_name);
+                // 首页缺少某个账号不能说明没有关系，资料入口需区分是否还有续页。
+                m_hasMore    = reply.contains("next");
                 m_listFailed = false;
             } else {
                 m_listFailed = true;
             }
         }
-        // 精确查询与心跳可同时完成，各自消费自己的结果，互不替换数据源。
-        if ( ready(m_lookupJob) ) {
-            m_target   = readContact(m_lookupJob.get());
-            m_notFound = m_target.m_id.empty();
+        // 公开资料只提供身份。首次进入时单独核对关系，避免把未知当成陌生人。
+        // 即使列表还在加载，精确查询也可以独立给出已确认的关系。
+        if ( !m_profileId.empty() && !m_lookupJob.valid() ) {
+            m_lookupJob = request(
+                manager,
+                { { "type", "creator_find" }, { "username", m_profileName } });
+            // 无法派发时结束本次意图，不在后续每帧重试。
+            if ( !m_lookupJob.valid() ) {
+                m_profileId.clear();
+                m_notFound = true;
+            }
         }
+        if ( ready(m_lookupJob) ) {
+            m_target = readContact(m_lookupJob.get());
+            // 原用户名可能已被别人注册，不能把原资料页的操作转给另一个账号。
+            if ( !m_profileId.empty() && m_profileId != m_target.m_id )
+                m_target = {};
+            // 本次标识约束只针对从资料页发起的查找，不能带入手动搜索。
+            m_profileId.clear();
+            // 缺失或无法识别的关系不能回退成可发送状态。
+            const auto& state = m_target.m_state;
+            if ( state != "none" && state != "accepted" &&
+                 state != "outgoing" && state != "incoming" )
+                m_target = {};
+            m_notFound = m_target.m_id.empty();
+            changed    = changed || state == "accepted";
+        }
+        // 两个回执同时到达时只发布一次，避免中间状态进入导航计数。
+        if ( changed ) refreshContacts();
         if ( ready(m_updateJob) ) {
             const auto reply   = m_updateJob.get();
             const auto updated = reply.contains("updated");
             m_updateFailed     = !updated;
             // 等待期间用户可能已换了搜索目标。只更新原申请对应的展示状态，
             // 其余关系由下一次联系人刷新统一确认。
-            if ( updated && !m_sentTo.empty() && m_target.m_id == m_sentTo )
+            if ( updated && !m_sentTo.empty() && m_target.m_id == m_sentTo &&
+                 m_target.m_state == "none" )
                 m_target.m_state = "outgoing";
             m_sentTo.clear();
             // 即使过期申请被服务拒绝，也重新读取列表以撤下已经失效的控件。
@@ -577,8 +634,8 @@ public:
     {
         // 连续回车不会重复提交，空词只用于恢复本地完整列表。
         if ( m_lookupJob.valid() || m_filter.front() == '\0' ) return;
-        // 新查询开始后隐藏上一次的结果和错误，避免旧按钮仍指向另一用户。
-        m_target   = {};
+        m_showRequests = false;
+        m_target       = {};
         m_notFound = m_updateFailed = false;
         m_lookupJob                 = request(
             manager,
@@ -721,6 +778,16 @@ public:
             m_showRequests = requestsClicked;
     }
 
+    /// @brief 判断精确查找结果是否还需要独立的申请行。
+    /// @return 只有未加入好友列表的目标需要申请操作或待处理提示。
+    /// @warning 搜索栏、操作区与空态每帧共享此判断，不能再次扫描列表。
+    bool hasApplicationTarget() const
+    {
+        // 查询先返回时仍需暂存已确认好友，供下一次分页列表按标识去重。
+        // 这份暂存数据不应占用搜索框的关闭按钮或挡住新朋友空态。
+        return !m_target.m_id.empty() && m_target.m_state != "accepted";
+    }
+
     /// @brief 合并本地筛选与显式的完整用户名查找。
     /// @param manager 提供查找时所需的设备会话。
     /// @param width 搜索框与末尾操作所占的总宽度。
@@ -757,24 +824,42 @@ public:
             // 查找结果只属于提交时的用户名，改字后不再展示或接收旧结果。
             m_target = {};
             // 放弃的只是工作池回执，后台任务不持有当前视图的引用。
-            m_lookupJob    = {};
+            m_lookupJob = {};
+            m_profileId.clear();
             m_notFound     = false;
             m_showRequests = false;
         }
         // 布局与预算使用同一个内部间距，避免宽边距主题把按钮推到下一行。
         ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
-        // 等待、命中和未命中都可由同一位置收起，按钮图标随状态切换。
-        const bool showing =
-            !m_target.m_id.empty() || m_notFound || m_lookupJob.valid();
+        // 列表在接收回执时已按规范用户名排序。沿用服务端的大小写语义，
+        // 只在完整命中时把加号替换为清空，部分匹配依然允许查找其他账号。
+        const std::string_view query(m_filter.data());
+        const auto match = query.empty()
+                               ? m_contacts.end()
+                               : std::ranges::lower_bound(
+                                     m_contacts, query, {}, &Contact::m_name);
+        const bool isFriend = match != m_contacts.end() &&
+                              match->m_name == query &&
+                              match->m_state == "accepted";
+        const bool showing = isFriend || hasApplicationTarget() || m_notFound ||
+                             m_lookupJob.valid();
         const bool pressed = FeedbackButton(
             showing ? ICON_MMM_CLOSE : ICON_MMM_PLUS, { side, side });
-        if ( !showing && ImGui::IsItemHovered() )
-            ImGui::SetTooltip("%s", TR_CACHE("ui.friends.add").data());
-        // 收起查询结果不影响已提交的好友申请，也不清空本地搜索词。
+        if ( ImGui::IsItemHovered() )
+            ImGui::SetTooltip("%s",
+                              showing
+                                  ? TR_CACHE("ui.settings.search.clear").data()
+                                  : TR_CACHE("ui.friends.lookup").data());
+        // 取消查询只撤下本地结果，不影响已经提交的好友申请。
         if ( pressed && showing ) {
-            m_target    = {};
-            m_lookupJob = {};
-            m_notFound  = false;
+            m_filter.front() = '\0';
+            m_target         = {};
+            m_lookupJob      = {};
+            m_profileId.clear();
+            m_notFound = false;
+        } else if ( enter && isFriend ) {
+            // 已加好友直接展示筛选结果，不再重复一次远端查询和一行申请操作。
+            m_showRequests = false;
         } else if ( enter || pressed ) {
             // 空输入保留为本地筛选的初始状态，避免无意义的账号请求。
             if ( m_filter.front() )
@@ -838,7 +923,7 @@ public:
                 if ( m_notFound )
                     ImGui::TextWrapped("%s",
                                        TR_CACHE("ui.friends.not_found").data());
-                if ( !m_target.m_id.empty() ) drawTarget(manager);
+                if ( hasApplicationTarget() ) drawTarget(manager);
                 // 写入和刷新可能独立失败。提示根据当前宽度换行，旧列表仍然可用。
                 if ( m_updateFailed )
                     ImGui::TextWrapped(
@@ -863,23 +948,20 @@ public:
         // 搜索后可能已在别处处理申请，优先显示列表中同一公开标识的关系。
         const auto known =
             std::ranges::find(m_contacts, m_target.m_id, &Contact::m_id);
+        // 已确认好友只通过普通列表绘制，申请区不重复显示身份或关系说明。
         const auto& item = known == m_contacts.end() ? m_target : *known;
-        // 同一账号可以同时命中搜索和本地列表，两处头像使用不同的按钮作用域。
+        if ( item.m_state == "accepted" ) return;
         ImGui::PushID("FriendLookup");
         manager.drawPublicCreatorIdentity(
             item.m_id, {}, item.m_name.c_str(), ImGui::GetFrameHeight());
         // 状态与提交按钮都要给长用户名留出换行余地。
-        const auto* caption = item.m_state == "accepted"
-                                  ? TR_CACHE("ui.friends.already_added").data()
-                              : item.m_state == "outgoing"
-                                  ? TR_CACHE("ui.friends.requested").data()
-                              : item.m_state == "incoming"
-                                  ? TR_CACHE("ui.friends.requests").data()
-                                  : TR_CACHE("ui.friends.request").data();
-        const auto& style   = ImGui::GetStyle();
-        const bool  knownState = item.m_state == "accepted" ||
-                                 item.m_state == "outgoing" ||
-                                 item.m_state == "incoming";
+        const auto* caption    = item.m_state == "outgoing"
+                                     ? TR_CACHE("ui.friends.requested").data()
+                                 : item.m_state == "incoming"
+                                     ? TR_CACHE("ui.friends.requests").data()
+                                     : TR_CACHE("ui.friends.request").data();
+        const auto& style      = ImGui::GetStyle();
+        const bool  knownState = item.m_state != "none";
         const float width      = ImGui::CalcTextSize(caption).x +
                                  (knownState ? 0 : style.FramePadding.x * 2);
         const float available  = ImGui::GetContentRegionAvail().x;
@@ -1047,7 +1129,7 @@ public:
         }
         // 查询未完成、服务错误和真正空列表互斥，避免展示相互矛盾的提示。
         if ( m_listFailed || m_presence.empty() || m_lookupJob.valid() ||
-             m_notFound || !m_target.m_id.empty() )
+             m_notFound || hasApplicationTarget() )
             return;
         // 申请不参与好友搜索，空态也按当前分类解释。
         const auto* message = m_showRequests
@@ -1092,6 +1174,12 @@ public:
     bool m_showRequests = false;
     /// @brief 保留上一列表时提示最近一次刷新失败。
     bool m_listFailed = false;
+    /// @brief 服务端尚有未加载的联系人，未命中不代表无关系。
+    bool m_hasMore = true;
+    /// @brief 来自资料页的公开标识，仅约束本次精确查询。
+    std::string m_profileId;
+    /// @brief 从资料页读取的当前用户名，不能复用历史搜索词。
+    std::string m_profileName;
     /// @brief 最近一次用户名查找没有可用目标。
     bool m_notFound = false;
     /// @brief 最近一次关系更新未获确认。
@@ -1127,6 +1215,27 @@ CreatorFriendsView::CreatorFriendsView()
 /// @brief 已派发任务只持有独立请求，可自然结束。
 CreatorFriendsView::~CreatorFriendsView() = default;
 
+/// @brief 优先采用已登录用户的关系快照，再考虑单独查找的结果。
+/// @param creatorId 公开资料对应的稳定标识，改名不改变匹配结果。
+/// @return 已确认的关系或空视图。空视图只能提供中性导航入口。
+/// @details 查询和列表回执相互独立，已确认的好友优先于旧的待办信息。
+/// 服务端未返回完整列表时，由用户点击后执行带身份校验的查询。
+/// @warning 公开资料可见时每帧调用，返回文本借用当前快照，不做网络查询。
+std::string_view CreatorFriendsView::contactState(
+    std::string_view creatorId) const
+{
+    const auto& contacts = m_impl->m_contacts;
+    const auto  it = std::ranges::find(contacts, creatorId, &Contact::m_id);
+    if ( it != contacts.end() ) return it->m_state;
+    // 发出申请后，精确查询的目标可能先于下一次列表更新收到确认。
+    if ( m_impl->m_target.m_id == creatorId ) return m_impl->m_target.m_state;
+    // 未加载、读取失败、存在下页时都无法根据缺席推断关系。
+    if ( m_impl->m_presence.empty() || m_impl->m_listFailed ||
+         m_impl->m_hasMore )
+        return {};
+    return "none";
+}
+
 /// @brief 从工作区入口聚焦好友页，来自资料的目标直接在该页确认。
 /// @param creatorId 可选的公开标识，空值表示仅聚焦好友工作区。
 /// @param username 资料页当前显示的用户名，只与给定标识一起使用。
@@ -1140,9 +1249,15 @@ void CreatorFriendsView::open(std::string_view creatorId,
     if ( !creatorId.empty() ) {
         // 从资料直接打开时撤下旧搜索提示，避免同时显示目标与“未找到”。
         m_impl->m_notFound = false;
-        m_impl->m_target   = {
-            std::string(creatorId), std::string(username), "none", false
-        };
+        const auto state   = contactState(creatorId);
+        // 从收件人的资料进入直接切换到申请列表，不再重复绘制一条搜索结果。
+        m_impl->m_showRequests   = state == "incoming";
+        m_impl->m_filter.front() = '\0';
+        m_impl->m_profileId =
+            m_impl->m_showRequests ? std::string{} : std::string(creatorId);
+        // 保留精确查找所需的原名。输入框仅负责本地筛选，不能覆盖这一副本。
+        m_impl->m_profileName = username;
+        m_impl->m_target      = {};
         // 旧查找涉及另一创作者，后到回执不可覆盖资料传入的新目标。
         m_impl->m_lookupJob = {};
     }

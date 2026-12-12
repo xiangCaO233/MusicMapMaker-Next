@@ -8,6 +8,7 @@
 #include "runtime/AppThreadPool.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/DockNodeIds.h"
+#include "ui/imgui/manager/CreatorFriendsView.h"
 #include "ui/utils/UIWidgetUtils.h"
 
 #include <ice/thread/ThreadPool.hpp>
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <future>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace MMM::UI
@@ -168,14 +170,46 @@ void PublicCreatorView::update(UIManager* manager)
             if ( FeedbackButton(TR_CACHE("ui.creator.public_retry").data()) )
                 open(*manager, m_impl->m_creatorId, m_impl->m_displayName);
         }
-        // 只有完成公开身份读取后才能把该身份传给申请入口。
+        // 公开资料本身不含双方关系。认证信息由好友视图统一管理，
+        // 既不把令牌附给公开请求，也不按可能变化的署名判断是否已添加。
         if ( manager->isCreatorSignedIn() && !m_impl->m_job.valid() &&
              !m_impl->m_failed &&
              m_impl->m_displayName !=
-                 Config::AppConfig::instance().getAccountCreatorForUi() &&
-             FeedbackButton(TR_CACHE("ui.friends.add").data()) )
-            manager->openCreatorFriends(m_impl->m_creatorId,
-                                        m_impl->m_displayName);
+                 Config::AppConfig::instance().getAccountCreatorForUi() ) {
+            // 资料标签也可以独立注册。没有好友视图时只提供公开信息，
+            // 不创建缺失处理目的地的按钮，也不额外启动一个轮询任务。
+            const auto* friends = manager->getView<CreatorFriendsView>(
+                CreatorFriendsView::VIEW_NAME);
+            if ( friends ) {
+                // 已确认和已发送只显示状态，收到的申请则转到原有应答入口。
+                // 关系文本借用当前帧快照，不能缓存在可跨登录保留的公开资料内。
+                // 每次显示重新读取，因此在其他标签同意申请后无需重开资料页。
+                const std::string_view state =
+                    friends->contactState(m_impl->m_creatorId);
+                // 状态说明在窄面板允许换行，不占用按钮的内边距。
+                // 已加好友依然可以从原列表查看在线状态与邀请协作。
+                if ( state == "accepted" )
+                    ImGui::TextWrapped(
+                        "%s", TR_CACHE("ui.friends.already_added").data());
+                else if ( state == "outgoing" )
+                    ImGui::TextWrapped("%s",
+                                       TR_CACHE("ui.friends.requested").data());
+                else {
+                    // 快照尚未就绪或只返回了首页时，保留中性入口。
+                    // 点击后仍需核对公开标识，绝不在资料页直接提交申请。
+                    const auto* label =
+                        state == "incoming"
+                            ? TR_CACHE("ui.friends.requests").data()
+                        : state == "none" ? TR_CACHE("ui.friends.add").data()
+                                          : TR_CACHE("ui.friends.title").data();
+                    // 仅在用户明确点击后转交当前公开标识与最新用户名。
+                    // 返回好友页后若名称已变更，仍以原标识校验查找结果。
+                    if ( FeedbackButton(label) )
+                        manager->openCreatorFriends(m_impl->m_creatorId,
+                                                    m_impl->m_displayName);
+                }
+            }
+        }
         ImGui::EndGroup();
     }
     // 未选中的停靠页仍然与 Begin 配对，维持其他业务窗口的 ImGui 栈。
