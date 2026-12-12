@@ -28,10 +28,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <future>
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -157,7 +157,10 @@ public:
             m_refreshAt = now + 4.0;
             m_list = request(manager, { { "type", "creator_room_invites" } });
         }
-        if ( now >= m_inviteUntil ) {
+        if ( now >= m_inviteUntil &&
+             (!m_hostId.empty() || !m_guestId.empty()) ) {
+            // 本机接受后只有取得房号才转交协作窗口，等待超时也需要原地反馈。
+            if ( !m_guestId.empty() ) notifyGuest("ui.friends.invite.failed");
             // 离线或项目切换造成的旧邀请不可无限拦住下一次用户请求。
             m_hostId.clear();
             m_guestId.clear();
@@ -176,7 +179,9 @@ public:
     {
         const auto* project = inviteProject(manager);
         // 已在等待对方的邀请必须继续关联原工程，禁止用二次点击替换它。
-        if ( !project || m_action.valid() || !m_hostId.empty() ) return;
+        if ( !project || m_action.valid() || !m_hostId.empty() ||
+             !m_guestId.empty() )
+            return;
         // 主窗口可能只剩启动标签，此时没有可交给协作房间的活动谱面。
         if ( !Logic::EditorEngine::instance().getActiveNonLogoSession() ) {
             m_status = "ui.friends.invite.no_chart";
@@ -212,50 +217,109 @@ public:
                                 { "projectName", std::move(title) } });
     }
 
-    /// @brief 绘制邀请处理项。只有本机明确接受的邀请才会自动加入。
-    /// @warning 可见帧只绘制经过认证的邀请快照。
-    /// @param manager 当前账号的协作状态，决定是否允许立即应答。
-    /// @details 邀请属于项目协作，在两个联系人分类下均可处理。
-    void draw(UIManager& manager)
+    /// @brief 好友页仅反馈本机主动发出的邀请，不在联系人表格中插入收件操作。
+    /// @warning 每帧只翻译当前状态，不读取网络。
+    void drawSenderStatus() const
     {
-        // 只保存翻译键，切换界面语言后仍按当前语言显示最近的操作结果。
         if ( m_status ) ImGui::TextWrapped("%s", TR(m_status).data());
-        // 收到的协作邀请独立于输入框的本地好友筛选，不因对方改名而被过滤。
-        for ( const auto& invite : m_rows ) {
-            // 发出的邀请由本机主持状态推进。就绪记录也不需要第二次确认。
-            if ( invite.m_outgoing || invite.m_state == 2 ) continue;
-            // 同名工程可以有多条邀请，按钮作用域以服务端邀请编号区分。
+    }
+
+    /// @brief 将当前待处理邀请锚定在主工作区右下角，不依赖好友页可见性。
+    /// @param manager 提供本机当前房间和应答通道。
+    /// @warning 每帧仅读取当前索引，不复制列表或访问网络。
+    /// @details
+    /// 快照或操作结果决定展示对象，关闭好友页不会丢失用户尚未处理的请求。
+    /// 弹窗不记录停靠布局，也不创建系统级通知，因此不会脱离当前账号工作区。
+    void drawPopup(UIManager& manager)
+    {
+        if ( m_popup >= m_rows.size() ) return;
+        const auto& invite   = m_rows[m_popup];
+        const auto* viewport = ImGui::GetMainViewport();
+        const auto  work     = viewport->WorkSize;
+        if ( work.x <= 0 || work.y <= 0 ) return;
+
+        // 使用绝对时间插值，高刷与低刷的入场时长一致。主窗口缩放时重算终点，
+        // 而非累计像素步长，以免窗口移到不同缩放比例的显示器后跳动。
+        const float em = ImGui::GetFontSize();
+        const float t  = std::clamp(
+            static_cast<float>((ImGui::GetTime() - m_appearAt) / 0.24),
+            0.0F,
+            1.0F);
+        const float remain = (1 - t) * (1 - t) * (1 - t);
+        const float pad    = std::min(em, work.x * 0.04F);
+        const float width  = std::min(23.0F * em, work.x - 2 * pad);
+        // 从右向左滑入并渐显。强制归属主视口，避免入场时在屏幕边缘生成新平台窗口。
+        // 右下锚点同时固定纵向位置，项目名换行时向上扩展。
+        ImGui::SetNextWindowViewport(viewport->ID);
+        ImGui::SetNextWindowPos(
+            { viewport->WorkPos.x + work.x - pad + remain * width * 0.35F,
+              viewport->WorkPos.y + work.y - 2.6F * em },
+            ImGuiCond_Always,
+            { 1, 1 });
+        // 宽度由主工作区限定，高度随换行结果测量。保留下方状态栏的操作空间。
+        ImGui::SetNextWindowSize({ width, 0 }, ImGuiCond_Always);
+        // 读取皮肤的弹窗底色和圆角，入场透明度与用户设置相乘。
+        // 弹窗本身不进入模态栈，不能借用系统菜单的自动关闭机制。
+        const auto& style = ImGui::GetStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * (1 - remain));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { pad, pad });
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, style.PopupRounding);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,
+                            std::max(1.0F, style.PopupBorderSize));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg,
+                              ImGui::GetStyleColorVec4(ImGuiCol_PopupBg));
+        // 使用普通非模态窗口。出现时不抢占编辑器焦点，移动途中也不能截获原来的操作。
+        ImGuiWindowFlags flags =
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_AlwaysAutoResize;
+        if ( t < 1.0F ) flags |= ImGuiWindowFlags_NoInputs;
+        if ( ImGui::Begin("###CreatorRoomInvitation", nullptr, flags) ) {
+            // 同名工程可能由不同用户邀请，按邀请标识隔离按下和释放两帧的按钮状态。
             ImGui::PushID(invite.m_id.c_str());
-            ImGui::TextWrapped(
-                "%s · %s", invite.m_sender.c_str(), invite.m_title.c_str());
-            if ( invite.m_state == 0 ) {
-                const auto* room = manager.getCollaborationRoom();
-                // 本机已有房间或正在等待另一房号时不能再接受，拒绝不需要创建房间。
-                ImGui::BeginDisabled(!room || room->isActive() ||
-                                     m_action.valid() || !m_guestId.empty());
-                if ( FeedbackButton(
-                         TR_CACHE("ui.friends.invite.accept").data()) )
-                    respond(manager, invite.m_id, true);
-                ImGui::EndDisabled();
-                // 协作邀请也可能出现在窄栏。按译文和当前主题的实际边距换行。
-                const auto* decline =
-                    TR_CACHE("ui.friends.invite.decline").data();
-                if ( ImGui::GetItemRectMax().x +
-                         ImGui::GetStyle().ItemSpacing.x +
-                         ImGui::CalcTextSize(decline).x +
-                         2 * ImGui::GetStyle().FramePadding.x <=
-                     ImGui::GetCursorScreenPos().x +
-                         ImGui::GetContentRegionAvail().x )
-                    ImGui::SameLine();
-                if ( FeedbackButton(decline) )
-                    respond(manager, invite.m_id, false);
-            } else {
-                // 已接受但尚无可用房号时只显示等待信息，避免再次应答同一条记录。
-                ImGui::TextDisabled(
-                    "%s", TR_CACHE("ui.friends.invite.preparing").data());
-            }
+            ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextLink),
+                               "%s  %s",
+                               ICON_MMM_MUSIC,
+                               TR_CACHE("ui.friends.invite.received").data());
+            ImGui::Spacing();
+            // 远端文案以纯文本显示，工程名中的百分号不能作为格式串解释。
+            ImGui::TextWrapped("%s", invite.m_sender.c_str());
+            ImGui::TextWrapped("%s", invite.m_title.c_str());
+            ImGui::Spacing();
+            const auto* accept  = TR_CACHE("ui.friends.invite.accept").data();
+            const auto* decline = TR_CACHE("ui.friends.invite.decline").data();
+            const float available = ImGui::GetContentRegionAvail().x;
+            const float half =
+                std::floor((available - style.ItemSpacing.x) * 0.5F);
+            // 小屏和较长译文优先保证文字完整，必要时两行排列。
+            const bool stack = half < std::max(ImGui::CalcTextSize(accept).x,
+                                               ImGui::CalcTextSize(decline).x) +
+                                          2 * style.FramePadding.x;
+            const ImVec2 size{ stack ? available : half,
+                               std::max(2.2F * em, ImGui::GetFrameHeight()) };
+            const auto*  room = manager.getCollaborationRoom();
+            // 同一写入请求在途时两个按钮都禁用。已有房间只限制接受，仍可以拒绝。
+            ImGui::BeginDisabled(m_action.valid());
+            const bool reject = FeedbackButton(decline, size);
+            if ( !stack ) ImGui::SameLine();
+            // 房主和来宾共用本机的协作会话，正在等好友回应时不能并发建立第二个房间。
+            // 拒绝仅变更对应的服务端邀请，不会撤销其它已在进行的交接。
+            ImGui::BeginDisabled(!room || room->isActive() ||
+                                 !m_guestId.empty() || !m_hostId.empty());
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  ImGui::GetColorU32(ImGuiCol_TextLink, 0.28F));
+            const bool join = FeedbackButton(accept, size);
+            ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
             ImGui::PopID();
+            // 两个控件都提交后才改变写入状态，避免一个点击被当成两次选择。
+            if ( join || reject ) respond(manager, invite.m_id, join);
         }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(4);
     }
 
 private:
@@ -280,14 +344,38 @@ private:
     /// @brief 邀请操作按明确类型分流回执，禁止并行覆盖正在确认的动作。
     enum class Operation { Send, Respond, Publish };
 
-    /// @brief 消费已认证邀请列表，并给新到达的项目邀请发送应用内提示。
-    /// @param rows 已确认是数组的一次完整邀请快照。
-    /// @note 只根据相邻两份有效快照判断新增，短暂的通信失败不清空去重集合。
+    /// @brief 只在邀请快照或应答状态变化时选择下一条收件。
+    /// @details 保留正在操作的邀请，新到的记录不会替换鼠标下的按钮。
+    /// 服务按过期时间降序返回，原邀请消失后优先呈现最早到期的待办。
+    void selectPopup()
+    {
+        // 这里重建的是当次列表内的索引，不能保留上一轮 vector 元素的地址。
+        // 用尾后位置表示无可操作记录，空列表也满足相同的绘制前置检查。
+        m_popup = m_rows.size();
+        for ( std::size_t i = 0; i < m_rows.size(); ++i ) {
+            const auto& row = m_rows[i];
+            // 发件、其他设备已应答及已经进入房间交接的邀请均不要求再次确认。
+            if ( row.m_outgoing || row.m_state != 0 ) continue;
+            // 后遇到的候选过期更早；若遇到正在显示的编号，则以交互稳定性为先。
+            m_popup = i;
+            if ( row.m_id == m_popupId ) return;
+        }
+        // 重复快照沿用原动画时钟。只有实际切换到下一项才重新入场。
+        if ( m_popup == m_rows.size() )
+            m_popupId.clear();
+        else {
+            // 仅切换目标时保留一份独立编号，后续刷新可先释放上一份快照。
+            m_popupId  = m_rows[m_popup].m_id;
+            m_appearAt = ImGui::GetTime();
+        }
+    }
+
+    /// @brief 消费已认证邀请列表，刷新展示索引和原有房间交接数据。
+    /// @param rows 服务确认的有界快照，通信失败时不调用。
     void receive(const Json& rows)
     {
         // 已完成或撤回的邀请可能直接从服务端消失，因此以整份快照为准。
         m_rows.clear();
-        std::set<std::string> seen;
         for ( const auto& row : rows ) {
             auto       id    = contactText(row, "inviteId");
             const auto state = row.find("state");
@@ -295,19 +383,13 @@ private:
             if ( id.empty() || state == row.end() ||
                  !state->is_number_integer() )
                 continue;
-            const bool outgoing =
-                row.contains("outgoing") && row["outgoing"] == true;
-            const int status = state->get<int>();
-            // 通知仅面向收到的待确认邀请，与新朋友申请的待办计数相互独立。
-            if ( !outgoing && status == 0 ) {
-                seen.insert(id);
-                if ( !m_seen.contains(id) ) {
-                    // 通知依赖图形上下文，缺失时仍需保留邀请供用户稍后操作。
-                    if ( auto graphic = Graphic::VKContext::get() )
-                        graphic->get().showCenterNotification(
-                            TR_CACHE("ui.friends.invite.received").toString());
-                }
-            }
+            // 只有明确属于本账号的收件才可以弹窗。方向缺失时不能把发件当作邀请。
+            const auto direction = row.find("outgoing");
+            if ( direction == row.end() || !direction->is_boolean() ||
+                 *state < 0 || *state > 3 )
+                continue;
+            const bool outgoing = direction->get<bool>();
+            const int  status   = state->get<int>();
             // 快照跨越多帧使用，所有展示文本都需要独立于原回执存活。
             // 已处理的条目仍可能携带发布房号所需的信息，不在绘制过滤前删除。
             m_rows.push_back({ std::move(id),
@@ -318,8 +400,7 @@ private:
                                outgoing,
                                status });
         }
-        // 仅保留当前仍待处理的编号，避免集合随历史邀请无限增长。
-        m_seen = std::move(seen);
+        selectPopup();
     }
 
     /// @brief 记录本机接受动作，账号其他设备不能被这份回执自动切换到房间。
@@ -329,18 +410,28 @@ private:
     void respond(UIManager& manager, const std::string& id, bool accept)
     {
         if ( m_action.valid() ) return;
-        // 其他登录设备能看到相同快照，但没有这次本地点击留下的编号。
-        if ( accept ) {
-            m_guestId = id;
-            // 等待期限基于应用时钟，切换标签页不会延长这次授权。
-            m_inviteUntil = ImGui::GetTime() + 180.0;
-        }
+        // 只记录本机选择，服务端确认后才允许访客准备逻辑使用该编号。
         m_operation = Operation::Respond;
-        m_status    = nullptr;
         m_action    = request(manager,
                               { { "type", "creator_respond_room_invite" },
                                 { "inviteId", id },
                                 { "accept", accept } });
+        // 派发失败时没有可消费的回执，不能据此移除邀请或占用来宾槽位。
+        if ( !m_action.valid() ) {
+            notifyGuest("ui.friends.invite.failed");
+            return;
+        }
+        // 列表请求可能早于写入返回，不能让应答依赖当前展示索引。
+        m_responseId = id;
+        m_accept     = accept;
+    }
+
+    /// @brief 访客的应答结果在当前工作区提示，不能要求打开好友页查看。
+    /// @param key 仅使用本地翻译键，不展示服务的原始错误。
+    void notifyGuest(const char* key) const
+    {
+        if ( auto graphic = Graphic::VKContext::get() )
+            graphic->get().showCenterNotification(TR(key).toString());
     }
 
     /// @brief 交接写入后立即刷新，不等待下一次轮询周期。
@@ -363,10 +454,31 @@ private:
                                                    : "ui.friends.invite.failed";
             m_opening = false;
             m_hostId.clear();
-        } else if ( !answer.contains("updated") ) {
-            // 接受未得到服务确认时撤销本机意向，防止稍后的列表触发错误加入。
-            m_guestId.clear();
-            m_status = "ui.friends.invite.failed";
+        } else {
+            // 舍弃应答前发出的读取句柄。线程池任务不借用视图，
+            // 返回的旧快照也就不能让已应答的邀请再次弹出。
+            m_list = {};
+            if ( !answer.contains("updated") || answer["updated"] != true ) {
+                // 网络失败保留原按钮供重试。过期或其它设备已响应时由新快照撤下。
+                notifyGuest("ui.friends.invite.failed");
+            } else {
+                // 读写可能交错，按应答编号定位，不能移除刚切换显示的另一条邀请。
+                auto row =
+                    std::ranges::find(m_rows, m_responseId, &Invite::m_id);
+                // 如果房主已发布房号，保留新快照中的凭据，不把就绪状态退回已接受。
+                if ( row != m_rows.end() && row->m_state == 0 )
+                    row->m_state = m_accept ? 1 : 3;
+                if ( m_accept ) {
+                    // 只有明确接受的设备等待房主准备。拒绝不会授权后续任何入房。
+                    m_guestId     = m_responseId;
+                    m_inviteUntil = ImGui::GetTime() + 180.0;
+                    notifyGuest("ui.friends.invite.preparing");
+                }
+                selectPopup();
+            }
+            // 本次写入对应的编号只使用一次。后续轮询即使仍有同名工程，
+            // 也只能通过新的点击建立新的授权，不能从名称恢复已消费的应答。
+            m_responseId.clear();
         }
     }
 
@@ -393,14 +505,15 @@ private:
         if ( m_guestId.empty() ) return;
         const auto invite = std::ranges::find(m_rows, m_guestId, &Invite::m_id);
         // 访客只能使用同一条就绪记录中的房号和凭据，分批到达时等待下次刷新。
-        if ( invite == m_rows.end() || invite->m_state != 2 ||
-             invite->m_key.empty() || invite->m_room.empty() )
+        if ( invite == m_rows.end() || invite->m_outgoing ||
+             invite->m_state != 2 || invite->m_key.empty() ||
+             invite->m_room.empty() )
             return;
         // 将后续工程切换交给已有的协作入口，当前视图不直接操作编辑会话。
         const bool joining = manager.joinCreatorInvite(
             invite->m_room, invite->m_title, invite->m_key);
         // 加入阶段与关闭确认都已有协作侧栏状态；这里仅保留入口异常反馈。
-        m_status = joining ? nullptr : "ui.friends.invite.failed";
+        if ( !joining ) notifyGuest("ui.friends.invite.failed");
         // 无论入口是否成功，同一轮询结果都不能重复拉起加入确认。
         m_guestId.clear();
     }
@@ -473,8 +586,16 @@ private:
 
     /// @brief 当前账号的有界邀请快照。
     std::vector<Invite> m_rows;
-    /// @brief 当前已提示过的待处理邀请。
-    std::set<std::string> m_seen;
+    /// @brief 仅在本次列表有效的索引，等于列表长度时不绘制。
+    std::size_t m_popup = 0;
+    /// @brief 用稳定编号在列表刷新后重新定位同一条提醒。
+    std::string m_popupId;
+    /// @brief 本条提醒首次展示时的界面时间。
+    double m_appearAt = 0;
+    /// @brief 应答时冻结的邀请标识，不跟随下一次列表排序。
+    std::string m_responseId;
+    /// @brief 与应答编号一起冻结，写入确认后区分接受和拒绝。
+    bool m_accept = false;
     /// @brief 原始项目根，只用于本机比较。
     std::filesystem::path m_project;
     /// @brief 当前设备发出的邀请。
@@ -929,7 +1050,8 @@ public:
                 if ( m_listFailed )
                     ImGui::TextWrapped(
                         "%s", TR_CACHE("ui.friends.list_failed").data());
-                m_invitations.draw(manager);
+                // 发送结果仍靠近主动操作的位置，受邀者的确认入口由工作区统一绘制。
+                m_invitations.drawSenderStatus();
                 drawContacts(manager);
             }
             // 即使停靠面板被裁剪，子窗口的结束操作也要与开始操作配对。
@@ -1283,6 +1405,8 @@ void CreatorFriendsView::update(UIManager* manager)
     m_impl->m_connected = true;
     // 隐藏标签仍维持登录心跳，并允许用户先前接受的协作邀请继续推进。
     m_impl->poll(*manager);
+    // 提醒是账号级窗口，好友页从未打开、后台停靠或已经关闭都不影响应答。
+    m_impl->m_invitations.drawPopup(*manager);
     if ( !m_isOpen ) return;
 
     // 主 DockSpace 提交后再解析中心节点，避免先打开好友时形成独立浮窗。
