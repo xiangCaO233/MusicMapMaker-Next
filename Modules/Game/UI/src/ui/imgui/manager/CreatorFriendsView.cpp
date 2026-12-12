@@ -2,6 +2,7 @@
 /// @brief 创作者关注和协作邀请共用的工作区页面。
 #include "ui/imgui/manager/CreatorFriendsView.h"
 
+#include "EditorAccountForm.h"
 #include "config/AppConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "graphic/imguivk/VKContext.h"
@@ -1197,11 +1198,15 @@ void CreatorFriendsView::drawFollowAction(UIManager&       manager,
     if ( !m_impl->m_loaded ) {
         // 重试只要求重新获取关系，不重复请求头像和年度活动日历。
         if ( m_impl->m_listFailed ) {
-            if ( FeedbackButton(TR_CACHE("ui.creator.public_retry").data()) )
+            if ( CreatorSettingsCard::centeredButton(
+                     TR_CACHE("ui.creator.public_retry").data()) )
                 m_impl->m_refreshContacts = true;
         } else {
-            ImGui::TextDisabled("%s",
-                                TR_CACHE("ui.creator.public_loading").data());
+            // 联系人快照可能比公开资料稍晚到达，等待提示也沿用资料卡中线。
+            ImGui::BeginDisabled();
+            CreatorSettingsCard::drawCenteredText(
+                TR_CACHE("ui.creator.public_loading").data());
+            ImGui::EndDisabled();
         }
         return;
     }
@@ -1213,13 +1218,15 @@ void CreatorFriendsView::drawFollowAction(UIManager&       manager,
         contacts.end();
     // 资料页和搜索结果共用操作槽，不会因重复点击并发翻转目标状态。
     ImGui::BeginDisabled(m_impl->m_updateJob.valid());
-    if ( FeedbackButton(following ? TR_CACHE("ui.friends.unfollow").data()
-                                  : TR_CACHE("ui.friends.follow").data()) )
+    if ( CreatorSettingsCard::centeredButton(
+             following ? TR_CACHE("ui.friends.unfollow").data()
+                       : TR_CACHE("ui.friends.follow").data()) )
         m_impl->setFollowing(manager, creatorId, !following);
     ImGui::EndDisabled();
     // 报错只在对应主页显示，换看下一位创作者时不能沿用上一笔操作的提示。
     if ( m_impl->m_failedId == creatorId )
-        ImGui::TextWrapped("%s", TR_CACHE("ui.friends.update_failed").data());
+        CreatorSettingsCard::drawCenteredText(
+            TR_CACHE("ui.friends.update_failed").data());
 }
 
 /// @brief 仅导航到关注列表，切换标签不会更改任何关系。
