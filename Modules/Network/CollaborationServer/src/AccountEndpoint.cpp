@@ -319,7 +319,7 @@ nlohmann::json profileResponse(const AccountProfile& profile)
     return result;
 }
 
-/// @brief 校验公开创作者标识，统一好友及公开资料路由使用的键格式。
+/// @brief 校验公开创作者标识，统一关注及公开资料路由使用的键格式。
 /// @param id 作品署名、关系列表或已验证聊天身份提供的公开地址。
 /// @return 符合生成器的固定长度与字符集合才可继续查库。
 /// @note 格式通过不代表账号存在，更不赋予查看其私人属性的权限。
@@ -329,21 +329,19 @@ bool validCreatorId(std::string_view id)
            id.find_first_not_of(HEX) == std::string_view::npos;
 }
 
-/// @brief 编码关系角色；在线状态只随已确认的好友关系返回。
+/// @brief 编码关系角色；在线状态只随本人主动关注的关系返回。
 /// @param contact 当前登录者视角下的目标身份，由存储层计算关系方向。
-/// @return 供好友列表和精确查询复用的字段，不携带可用于登录的凭证。
+/// @return 供关注列表和精确查询复用的字段，不携带可用于登录的凭证。
 /// @details 点击头像时仅传递公开标识和可见名称。关系状态应保留在
 /// 登录者的视图中，不能写入所有访问者共享的公开资料。
 nlohmann::json contactResponse(const CreatorContact& contact)
 {
-    // 主动请求与被动收到申请都还不是好友。
-    // 客户端需要依据方向决定显示等待还是提供同意入口。
+    // 对方单独关注本人时依然返回 none，发起关注不要求先知道对方的选择。
     std::string_view state = "none";
     switch ( contact.m_state ) {
     case CreatorContactState::None: break;
-    case CreatorContactState::Incoming: state = "incoming"; break;
-    case CreatorContactState::Outgoing: state = "outgoing"; break;
-    case CreatorContactState::Accepted: state = "accepted"; break;
+    case CreatorContactState::Following: state = "following"; break;
+    case CreatorContactState::Mutual: state = "mutual"; break;
     }
     return { { "creatorId", contact.m_creatorId },
              { "username", contact.m_username },
@@ -818,7 +816,7 @@ private:
     /// @param now 服务端取得的时间，不能由请求体指定。
     /// @return 首段包含公开身份。仅主页主动请求统计，后续只返回头像分片。
     /// @note ID 是地址而非验证凭据，公开资料分派不借用设备登录状态。
-    /// @details 客户端可凭实名展览、好友或协作中的公开标识打开资料。
+    /// @details 客户端可凭实名展览、关注或协作中的公开标识打开资料。
     /// 输入中的显示名可能已过期，查询只使用不可变标识。
     /// 服务端返回当前名称供主页展示，不改动发布时的作品署名。
     /// @par 兼容性
@@ -862,7 +860,7 @@ private:
         auto result         = avatarPage(value->m_avatarBase64, 0, hash);
         result["creatorId"] = id;
         result["username"]  = value->m_username;
-        // 好友列表与展览里的头像共用此路由，不能为每个缩略图查询年度记录。
+        // 关注列表与展览里的头像共用此路由，不能为每个缩略图查询年度记录。
         // 使用显式布尔开关保留旧响应形状。续段早已返回，不重算或重传统计。
         // 日序长度固定为 365。每项至多五位十进制数字，
         // 即使每天都有活动，也能与头像首片共同放入资料帧预算。
@@ -925,20 +923,27 @@ private:
         return { { "contacts", std::move(rows) } };
     }
 
-    /// @brief 发送或处理好友申请。收件人和状态的写入约束由事务保证。
-    nlohmann::json updateFriend(const nlohmann::json& input, std::int64_t user,
-                                bool response)
+    /// @brief 写入当前会话的关注意愿，不再接受替别人批准关系的请求。
+    /// @param input 必须同时给出公开标识与明确的布尔目标。
+    /// @param user 由设备令牌解析的发起人。
+    /// @param now 回执使用与后台列表相同的在线判断窗口。
+    /// @return 完整联系人回执，客户端无需等待下一轮心跳。
+    nlohmann::json setFollowing(const nlohmann::json& input, std::int64_t user,
+                                std::int64_t now)
     {
         const auto id = field(input, "creatorId");
         if ( !validCreatorId(id) ) return error("not_found");
-        const auto accept = input.find("accept");
-        if ( response && (accept == input.end() || !accept->is_boolean()) )
-            return error("invalid_response");
+        const auto desired = input.find("following");
+        // 忽略缺失参数会让旧客户端或损坏的数据意外变成取消关注。
+        if ( desired == input.end() || !desired->is_boolean() )
+            return error("invalid_follow");
         const auto result =
-            response ? m_store.respondFriend(user, id, accept->get<bool>())
-                     : m_store.requestFriend(user, id);
-        return result.empty() ? nlohmann::json{ { "updated", true } }
-                              : error(result);
+            m_store.setFollowing(user,
+                                 id,
+                                 desired->get<bool>(),
+                                 now,
+                                 now - CREATOR_PRESENCE_SECONDS);
+        return result ? contactResponse(*result) : error(result.error());
     }
 
     /// @brief 拼接固定宽度内容摘要和原始署名。仅同名账号可为匹配的消息授权。
@@ -1020,7 +1025,8 @@ private:
         return { { "authors", std::move(authors) } };
     }
 
-    /// @brief 仅向在线好友发出当前工程的邀请，生成独立邀请标识及房间凭据。
+    /// @brief
+    /// 仅向在线且互相关注的创作者发出当前工程的邀请，生成独立邀请标识及房间凭据。
     nlohmann::json inviteCreator(const nlohmann::json& input, std::int64_t user,
                                  std::int64_t now)
     {
@@ -1441,10 +1447,8 @@ private:
         if ( action == "creator_find" ) return findContact(input, *user, now);
         if ( action == "creator_contacts" )
             return contacts(input, *user, tokenDigest, now);
-        if ( action == "creator_request_friend" )
-            return updateFriend(input, *user, false);
-        if ( action == "creator_respond_friend" )
-            return updateFriend(input, *user, true);
+        if ( action == "creator_set_follow" )
+            return setFollowing(input, *user, now);
         if ( action == "creator_invite_room" )
             return inviteCreator(input, *user, now);
         if ( action == "creator_room_invites" ) return roomInvites(*user, now);

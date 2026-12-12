@@ -961,7 +961,14 @@ def run_username_change(service):
 
 
 def run_creator_contacts(service):
-    """验证申请方向、对称好友记录和独立设备的在线状态。"""
+    """从两个账号、三个设备核对关注方向、邀请交接和上线状态。
+
+    第一个账号用于操作当前工程，另一个账号同时在两台设备登录。
+    邀请只绑定账号，在线则由还在发送心跳的有效会话决定。
+    所有关系修改都通过真实账户协议，避免测试绕开公开标识的鉴权。
+    """
+    # 两个目标来自前面已经通过改名和密码恢复校验的账号。
+    # 重新登录取得有效设备，避免复用在密码变更时撤销的旧令牌。
     applicant = service.request("login", username="谱师乙", password="4321")["token"]
     peer = service.request("login", username="Recovery_Writer", password="1111")["token"]
     other_device = service.request("login", username="Recovery_Writer", password="1111")["token"]
@@ -976,37 +983,119 @@ def run_creator_contacts(service):
     assert service.request("creator_find", token=applicant,
                            username="recovery_writer")["error"] == "not_found"
 
-    # 发起人无法批准自己的申请，双方同时点击添加仍保留首个申请的方向。
+    # 以下写入只使用不随改名变化的公开编号。客户端不传发起人的身份，
+    # 否则构造反向请求可能在没有第二个登录设备参与时得到互关权限。
     peer_id, applicant_id = target["creatorId"], sender["creatorId"]
-    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
-    assert service.request("creator_request_friend", token=peer, creatorId=applicant_id)["updated"]
-    assert service.request("creator_respond_friend", token=applicant,
-                           creatorId=peer_id, accept=True)["error"] == "not_found"
-    incoming = service.request("creator_contacts", token=peer)["contacts"]
-    assert len(incoming) == 1 and incoming[0]["state"] == "incoming"
-    assert not incoming[0]["online"]
-    assert service.request("creator_contacts", token=applicant)["contacts"][0]["state"] == "outgoing"
 
-    # 拒绝后双方均无这条关系；重新发送并明确批准后双方都有好友记录。
-    assert service.request("creator_respond_friend", token=peer,
-                           creatorId=applicant_id, accept=False)["updated"]
-    assert service.request("creator_contacts", token=applicant)["contacts"] == []
-    assert service.request("creator_request_friend", token=applicant, creatorId=peer_id)["updated"]
-    assert service.request("creator_respond_friend", token=peer,
-                           creatorId=applicant_id, accept=True)["updated"]
+    def follow(token, creator, desired=True):
+        """发送绝对目标，重复点击与网络重试都不能反转当前状态。"""
+        return service.request("creator_set_follow", token=token, creatorId=creator,
+                               following=desired)
+
+    def contacts(token):
+        """读完整的本页快照，同时为对应设备建立有效心跳。"""
+        return service.request("creator_contacts", token=token)["contacts"]
+
+    def invite_from(token, creator):
+        """直接调用服务端，测试不依赖客户端是否绘制邀请按钮。"""
+        return service.request("creator_invite_room", token=token, creatorId=creator,
+                               projectName="Test project")
+
+    # 拒绝未认证的写入，也不能通过公开资料页的自身编号关注自己。
+    # 布尔值必须严格检查，省略参数或把字符串当成布尔值都可能误取消。
+    assert service.request("creator_set_follow", creatorId=peer_id,
+                           following=True)["error"] == "unauthorized"
+    assert follow(applicant, applicant_id)["error"] == "not_found"
+    assert follow(applicant, peer_id, "false")["error"] == "invalid_follow"
+    assert service.request("creator_set_follow", token=applicant,
+                           creatorId=peer_id)["error"] == "invalid_follow"
+
+    # 先让两端都在线。接下来的拒绝只能由关系方向决定，
+    # 不能因为其中一端从未写过心跳而碰巧通过测试。
+    assert not contacts(applicant)
+    assert invite_from(applicant, peer_id)["error"] == "friend_unavailable"
+    # 写入回执直接驱动资料页按钮，必须与随后读取的关注列表完全一致。
+    # 同向重试应当继续返回单向关注，不能把自己当成回关者。
+    one = follow(applicant, peer_id)
+    # 单个联系人的响应外层带有协议版本，列表只在数组外提供一次版本号。
+    # 精确比较公开字段可以发现意外带出的账户编号、令牌或其他私有信息。
+    listed = {key: one[key] for key in ("creatorId", "username", "state", "online")}
+    assert one["state"] == "following" and one["online"]
+    # 在已有关系上重试无效写入，确保校验发生在改动数据之前。
+    # 空表上的错误响应不足以证明服务没有把缺少的字段解释为取消。
+    assert service.request("creator_set_follow", token=applicant,
+                           creatorId=peer_id)["error"] == "invalid_follow"
+    assert contacts(applicant) == [listed]
+    # 即使服务端已经提交过同一方向，也必须允许客户端安全重放。
+    assert follow(applicant, peer_id) == one
+    assert contacts(applicant) == [listed]
+    assert service.request("creator_find", token=applicant, username="Recovery_Writer") == one
+    # 对方收到的是关注而非申请。其列表应保持为空，精确查找仍按未关注处理，
+    # 尤其不能借本人刚写过的心跳反向推断在线状态。
+    assert not contacts(peer)
+    assert service.request("creator_find", token=peer, username="谱师乙") == sender
+    assert invite_from(applicant, peer_id)["error"] == "friend_unavailable"
+    assert invite_from(peer, applicant_id)["error"] == "friend_unavailable"
+    # 没有主动关注的一方提交取消时，不能删除另一方已有的单向意愿。
+    assert follow(peer, applicant_id, False)["state"] == "none"
+    assert contacts(applicant) == [listed]
+
+    # 仅反方向的主动关注才建立互关。这一状态也兼容旧版已接受的好友行。
+    # 重复设置互关的一端不能降低对方权限或写出第二条记录。
+    assert follow(peer, applicant_id)["state"] == "mutual"
+    assert follow(applicant, peer_id)["state"] == "mutual"
     for token, expected in ((peer, applicant_id), (applicant, peer_id)):
-        contacts = service.request("creator_contacts", token=token)["contacts"]
-        assert len(contacts) == 1 and contacts[0]["state"] == "accepted"
-        assert contacts[0]["creatorId"] == expected and contacts[0]["online"]
+        rows = contacts(token)
+        assert len(rows) == 1 and rows[0]["state"] == "mutual"
+        assert rows[0]["creatorId"] == expected and rows[0]["online"]
+    # 游标从上一页末项之后开始。不应从反向索引再次读到同一个账号。
     assert service.request("creator_contacts", token=applicant, after=peer_id)["contacts"] == []
+
+    # 已经弹出邀请时由接收方取消关注。旧弹窗即使来不及撤下，
+    # 也不能继续接受或者在恢复互关后重新交接同一邀请。
+    stale = invite_from(applicant, peer_id)["inviteId"]
+    assert follow(peer, applicant_id, False)["state"] == "none"
+    assert contacts(applicant) == [listed] and not contacts(peer)
+    assert follow(peer, applicant_id)["state"] == "mutual"
+    assert service.request("creator_respond_room_invite", token=peer,
+                           inviteId=stale, accept=True)["error"] == "not_found"
+
+    # 模拟房主已经收到同意，但尚未把房间号写回服务的时间段。
+    # 由原发起人取消关注，覆盖配对记录的另一端和另一种降级方向。
+    stale = invite_from(applicant, peer_id)["inviteId"]
+    assert service.request("creator_respond_room_invite", token=peer,
+                           inviteId=stale, accept=True)["updated"]
+    removed = follow(applicant, peer_id, False)
+    assert removed["state"] == "none" and not removed["online"]
+    assert not contacts(applicant) and contacts(peer)[0]["state"] == "following"
+    assert service.request("creator_publish_invite_room", token=applicant,
+                           inviteId=stale, roomId="ROOM123456")["error"] == "not_found"
+    # 服务端清理需要覆盖双方视图。不能只靠隐藏申请按钮实现失效。
+    for token in (applicant, peer):
+        assert not service.request("creator_room_invites", token=token)["invitations"]
+    # 最后一个方向取消后恢复完全陌生。重新关注的顺序与第一次相反，
+    # 避免把内部编号较小的一方错误当作固定发起者。
+    assert follow(peer, applicant_id, False)["state"] == "none"
+    assert not contacts(peer)
+    assert follow(peer, applicant_id)["state"] == "following"
+    assert follow(applicant, peer_id)["state"] == "mutual"
 
     # 协作凭据只在明确接受及实际开房后分阶段交接，从未公开给陌生人。
     invite = service.request("creator_invite_room", token=applicant,
                              creatorId=peer_id, projectName="Test project")["inviteId"]
+    # 房间凭据不能出现在待接受的任何一方快照。双方即使互关，
+    # 也必须让受邀者先明确选择接受，不能直接启动房间交接。
     sender_row = service.request("creator_room_invites", token=applicant)["invitations"][0]
     incoming_row = service.request("creator_room_invites", token=peer)["invitations"][0]
+    # 同一个邀请在两端展示不同的对方资料，交接时依靠编号对应，
+    # 不使用当前用户名或列表中的次序来猜测受邀对象。
+    assert sender_row["inviteId"] == incoming_row["inviteId"] == invite
+    assert sender_row["username"] == "Recovery_Writer"
+    assert incoming_row["username"] == "谱师乙"
     assert sender_row["outgoing"] and not incoming_row["outgoing"]
     assert "inviteKey" not in sender_row and "inviteKey" not in incoming_row
+    # 互关只允许发起邀请，不允许越过对方确认直接进入工程。
+    # 检查发送者既不能代为接受，也不能在等待期间抢先发布地址。
     assert service.request("creator_respond_room_invite", token=applicant,
                            inviteId=invite, accept=True)["error"] == "not_found"
     assert service.request("creator_publish_invite_room", token=applicant,
@@ -1015,18 +1104,24 @@ def run_creator_contacts(service):
                            inviteId=invite, accept=True)["updated"]
     assert service.request("creator_publish_invite_room", token=peer,
                            inviteId=invite, roomId="ROOM123456")["error"] == "not_found"
+    # 接受后先向房主交付建房凭据。被邀请方此时尚无确定的房号，
+    # 提前交付可能让旧的客户端拿着新凭据进入前一次房间。
     accepted = service.request("creator_room_invites", token=applicant)["invitations"][0]
     assert len(accepted["inviteKey"]) == 64 and "roomId" not in accepted
     assert "inviteKey" not in service.request("creator_room_invites",
                                               token=peer)["invitations"][0]
     assert service.request("creator_publish_invite_room", token=applicant,
                            inviteId=invite, roomId="ROOM123456")["updated"]
+    # 正式房号只允许绑定一次，检查两个设备看到的是同一份交接材料。
+    # 在下一次心跳之前也不能通过重复提交悄悄重定向房间。
     ready = service.request("creator_room_invites", token=peer)["invitations"][0]
     assert ready["roomId"] == "ROOM123456" and ready["inviteKey"] == accepted["inviteKey"]
     assert service.request("creator_publish_invite_room", token=applicant,
                            inviteId=invite, roomId="ROOM123457")["error"] == "not_found"
 
     # 消息正文从未交给账号服务。其它账号使用相同摘要也不能替原署名授权。
+    # 互关时双方都知道公开编号，私聊署名仍必须与签发令牌的主体相符。
+    # 先让对方提交相同摘要，再让真正署名者提交，排除以先到者为准的实现。
     fingerprint = "1" * 64
     candidate = {"fingerprint": fingerprint, "username": "谱师乙"}
     assert service.request("creator_attest_chat", fingerprints=[fingerprint])["error"] == "unauthorized"
@@ -1035,18 +1130,46 @@ def run_creator_contacts(service):
     assert service.request("creator_chat_authors", messages=[candidate])["authors"] == [None]
     assert service.request("creator_attest_chat", token=applicant,
                            fingerprints=[fingerprint])["updated"]
+    # 批量解析必须按原下标返回。即使用户名相同，未确认的摘要也要留空。
+    # 公开署名仅返回展示身份，不应把请求者与作者之间的关注方向附在结果里。
     authors = service.request("creator_chat_authors", messages=[
         candidate, {**candidate, "fingerprint": "2" * 64}
     ])["authors"]
     assert set(authors[0]) == {"creatorId", "username", "avatarDigest"}
     assert authors[0]["creatorId"] == applicant_id and authors[1] is None
 
+    # 房号已就绪但访客还没读取时也可能解除互关。
+    # 服务不能抹掉已交付的密钥，但必须停止向后来轮询的设备分发该密钥。
+    # 这里验证未进入房间的交接，不改变已经进行中的协作会话。
+    assert follow(peer, applicant_id, False)["state"] == "none"
+    assert not service.request("creator_room_invites", token=other_device)["invitations"]
+    # 恢复互关并从另一个设备登录态发起邀请，验证授权与账号绑定。
+    # 前面的房主在此轮成为收件人，避免单向测试掩盖排序端点错误。
+    assert follow(other_device, applicant_id)["state"] == "mutual"
+    # 原设备恢复的互关可由同一账户的另一设备使用。
+    # 一旦解除过互关，重新建立时必须创建新的编号，避免复用失效邀请。
+    reverse = invite_from(other_device, applicant_id)["inviteId"]
+    assert reverse != invite
+    assert service.request("creator_respond_room_invite", token=applicant,
+                           inviteId=reverse, accept=False)["updated"]
+    # 被拒绝不会导致自动取消关注，双方依旧具备下一次邀请的关系条件。
+    assert contacts(applicant)[0]["state"] == "mutual"
+
+    # 在第三台设备上主动拉取关注列表，确保它确实已经有独立心跳。
     # 一个设备退出后仍能看到另一设备在线；最后一份会话撤销后立即生效。
+    # 此时双方仍互关，邀请失败应当来自在线检查，不能顺带删除关注关系。
     assert service.request("creator_contacts", token=other_device)["contacts"][0]["online"]
+    # 退出只让当前设备的心跳失效，不能把整个账号标记为离线。
+    # 不等在线窗口自然过期，立即查询以测试撤销令牌与心跳的关联。
     assert service.request("logout", token=peer)["revoked"]
     assert service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
     assert service.request("logout", token=other_device)["revoked"]
-    assert not service.request("creator_contacts", token=applicant)["contacts"][0]["online"]
+    # 检查完整关系而非仅检查一个布尔值，区分离线和被移除。
+    # 同时核对搜索投影，防止资料卡与列表在最后设备离线后给出矛盾状态。
+    offline = contacts(applicant)[0]
+    assert not offline["online"] and offline["state"] == "mutual"
+    assert service.request("creator_find", token=applicant,
+                           username="Recovery_Writer") == dict(offline, version=1)
     assert service.request("creator_invite_room", token=applicant,
                            creatorId=peer_id, projectName="Test project")["error"] == "friend_unavailable"
 

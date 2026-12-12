@@ -194,8 +194,10 @@ END;
 PRAGMA user_version=8;
 )sql";
 
-/// @brief 用一条无向记录保存一段关系，同时保留申请方向。
-/// @details 在线状态绑定设备会话，任一设备退出或凭据被撤销时无需更改好友关系。
+/// @brief 沿用版本九的配对表。requester 表示单向关注的发起人，accepted
+/// 表示互关。旧好友天然互关，原申请只保留发起方意愿，不会自动替收件人回关。
+/// 两端编号排序仅用于唯一索引，与关注方向无关。
+/// @details 在线状态绑定设备会话，任一设备退出或凭据被撤销时无需更改关注关系。
 constexpr auto MIGRATE_CREATOR_CONTACTS = R"sql(
 CREATE TABLE creator_friend (
     low_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
@@ -1186,7 +1188,7 @@ std::optional<AccountProfile> ActivityStore::profile(std::int64_t user) const
 /// @brief 只读取公开资料，避免把私有字段带入访客应答的构造范围。
 /// @param creatorId 服务端分配的公开标识，不是可登录的用户名或凭据。
 /// @return 不存在时为空。头像为空时仍会返回对应账户的规范名。
-/// @details 公开身份有独立的读取频率。好友头像、聊天署名和头像续传
+/// @details 公开身份有独立的读取频率。关注列表头像、聊天署名和头像续传
 /// 都可能调用本接口，不能在这里隐式加载活动日历。
 /// @note 先确定该 ID 的当前身份，再由端点按首段请求决定是否附加统计。
 /// 未设置头像的账户同样可以有完整的年度活动。
@@ -1221,26 +1223,23 @@ std::string ActivityStore::publishedCreatorId(std::int64_t     user,
     return std::string(row.string(0));
 }
 
-/// @brief 按统一列顺序解释 SQL 查询的联系人状态，只为已接受关系输出在线位。
-/// @param row 已推进至联系人行的查询，申请者列为空时按零处理。
-/// @param user 当前账户，用于区分申请方向。
-static CreatorContact readContact(const Statement& row, std::int64_t user)
+/// @brief 搜索与分页均按同一列顺序读取本人可见的关注状态。
+/// @param row 只有本人主动关注的关系才参与连接，未关注时关系两列为零。
+/// @return 独立持有名称和公开编号，不跨语句保留 SQLite 的字符串视图。
+static CreatorContact readContact(const Statement& row)
 {
-    const auto          requester = row.number(2);
-    CreatorContactState state     = CreatorContactState::None;
-    if ( row.number(3) != 0 ) {
-        state = CreatorContactState::Accepted;
-    } else if ( requester != 0 ) {
-        state = requester == user ? CreatorContactState::Outgoing
-                                  : CreatorContactState::Incoming;
-    }
+    // 单向关注同样可以看在线状态，互关只影响邀请权限。
+    const auto state = row.number(2) == 0 ? CreatorContactState::None
+                       : row.number(3)    ? CreatorContactState::Mutual
+                                          : CreatorContactState::Following;
     return { std::string(row.string(0)),
              std::string(row.string(1)),
              state,
-             state == CreatorContactState::Accepted && row.number(4) != 0 };
+             state != CreatorContactState::None && row.number(4) != 0 };
 }
 
-/// @brief 精确搜索当前用户名，并且仅在好友关系已成立时查询在线状态。
+/// @brief 区分大小写搜索当前用户名，仅主动关注者可见目标的心跳。
+/// @details 反向单关注在左连接中表现为没有关系，避免意外公开关注者列表。
 std::expected<CreatorContact, std::string_view> ActivityStore::findContact(
     std::int64_t user, std::string_view username, std::int64_t now,
     std::int64_t onlineSince) const
@@ -1248,12 +1247,13 @@ std::expected<CreatorContact, std::string_view> ActivityStore::findContact(
     // 通过用户名索引定位候选账号，再以排序后的主键配对关系；历史名称不参与搜索。
     Statement row(m_db.get(), R"sql(
         SELECT a.creator_id, a.username, f.requester, f.accepted,
-            CASE WHEN f.accepted=1 THEN EXISTS(
+            CASE WHEN f.requester IS NOT NULL THEN EXISTS(
                 SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
                 WHERE s.account_id=a.id AND s.expires>?1 AND p.last_seen>=?2)
             ELSE 0 END
         FROM account a LEFT JOIN creator_friend f
             ON f.low_id=min(?3,a.id) AND f.high_id=max(?3,a.id)
+            AND (f.requester=?3 OR f.accepted=1)
         WHERE a.username=?4 COLLATE BINARY AND a.id<>?3
     )sql");
     if ( !row.bind(now, onlineSince, user, username) )
@@ -1261,11 +1261,11 @@ std::expected<CreatorContact, std::string_view> ActivityStore::findContact(
     const auto status = row.step();
     if ( status == SQLITE_DONE ) return std::unexpected("not_found");
     if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
-    return readContact(row, user);
+    return readContact(row);
 }
 
 /// @brief 刷新当前设备的在线状态，并取得按不变公开标识分页的关系列表。
-/// @details 待处理申请与好友共享同一份快照，客户端按状态分组。
+/// @details 在分页之前过滤反向单关注，确保每页和续页游标只包含本人关注的账号。
 std::expected<std::vector<CreatorContact>, std::string_view>
 ActivityStore::contacts(std::int64_t user, std::string_view sessionDigest,
                         std::int64_t now, std::int64_t onlineSince,
@@ -1285,19 +1285,18 @@ ActivityStore::contacts(std::int64_t user, std::string_view sessionDigest,
                                  user) )
         return std::unexpected("storage_error");
 
-    // 分别走配对主键和反向索引，任意一端都可取得同一段关系。
+    // 按两个索引分别取出当前账号位于低端和高端的关系。
+    // 两组记录由严格的 low_id < high_id 保证不相交，不需要去重。
     Statement rows(db, R"sql(
         WITH related(peer,requester,accepted) AS (
             SELECT high_id,requester,accepted FROM creator_friend WHERE low_id=?1
             UNION ALL
             SELECT low_id,requester,accepted FROM creator_friend WHERE high_id=?1)
         SELECT a.creator_id,a.username,f.requester,f.accepted,
-            CASE WHEN f.accepted=1 THEN EXISTS(
-                SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
-                WHERE s.account_id=a.id AND s.expires>?2 AND p.last_seen>=?3)
-            ELSE 0 END
+            EXISTS(SELECT 1 FROM session s JOIN creator_presence p ON p.session_digest=s.digest
+                   WHERE s.account_id=a.id AND s.expires>?2 AND p.last_seen>=?3)
         FROM related f JOIN account a ON a.id=f.peer
-        WHERE a.creator_id>coalesce(?4,'')
+        WHERE (f.requester=?1 OR f.accepted=1) AND a.creator_id>coalesce(?4,'')
         ORDER BY a.creator_id LIMIT ?5
     )sql");
     // 多读一行仅用于决定是否公布续页游标，改名不会让已读记录跳页。
@@ -1307,60 +1306,86 @@ ActivityStore::contacts(std::int64_t user, std::string_view sessionDigest,
     std::vector<CreatorContact> result;
     int                         status;
     while ( (status = rows.step()) == SQLITE_ROW )
-        result.push_back(readContact(rows, user));
+        result.push_back(readContact(rows));
     if ( status != SQLITE_DONE ) return std::unexpected("storage_error");
     return result;
 }
 
-/// @brief 向稳定公开 ID 发送申请，同时保留已到达的反向申请。
-std::string_view ActivityStore::requestFriend(std::int64_t     user,
-                                              std::string_view creatorId)
+/// @brief 在同一事务内修改自己的关注、撤销失效邀请并取得联系人回执。
+/// @param user 已认证的账号编号，绝不接受客户端指定发起方。
+/// @param creatorId 稳定的目标编号，输入过的用户名可能已发生变化。
+/// @param following 期望的最终状态，设备重试不应翻转已确认的选择。
+/// @param now 服务器时钟，用来排除到期会话。
+/// @param onlineSince 判断在线状态的下限，与列表和邀请校验一致。
+/// @return 只返回当前方向可见的公开字段，失败时整笔关系变更回滚。
+std::expected<CreatorContact, std::string_view> ActivityStore::setFollowing(
+    std::int64_t user, std::string_view creatorId, bool following,
+    std::int64_t now, std::int64_t onlineSince)
 {
-    auto* db = m_db.get();
-    // 查询与插入同属一次事务，账号消失时不能把请求错误报告成已成功发送。
+    auto*       db = m_db.get();
     Transaction txn(db);
-    if ( !txn ) return "storage_error";
+    if ( !txn ) return std::unexpected("storage_error");
     std::int64_t peer;
+    std::string  username;
     {
-        Statement row(db,
-                      "SELECT id FROM account WHERE creator_id=? AND id<>?");
-        if ( !row.bind(creatorId, user) ) return "storage_error";
+        // 排除本人；按公开编号确认当前名称，后续读回与改名操作不会交错。
+        Statement row(
+            db, "SELECT id,username FROM account WHERE creator_id=? AND id<>?");
+        if ( !row.bind(creatorId, user) )
+            return std::unexpected("storage_error");
         const auto status = row.step();
-        if ( status == SQLITE_DONE ) return "not_found";
-        if ( status != SQLITE_ROW ) return "storage_error";
-        peer = row.number(0);
+        if ( status == SQLITE_DONE ) return std::unexpected("not_found");
+        if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
+        peer     = row.number(0);
+        username = row.string(1);
     }
-    // 冲突时保留原状态，双向同时申请不会越过显式接受。
-    if ( !write(db,
-                "INSERT INTO creator_friend(low_id,high_id,requester) "
-                "VALUES(?,?,?) ON CONFLICT(low_id,high_id) DO NOTHING",
-                std::min(user, peer),
-                std::max(user, peer),
-                user) ||
-         !txn.commit() )
-        return "storage_error";
-    return {};
-}
+    const auto low  = std::min(user, peer);
+    const auto high = std::max(user, peer);
+    if ( following ) {
+        // 同向重试不改变记录，只有补上另一方的意愿才升级为互关。
+        if ( !write(db,
+                    R"sql(
+            INSERT INTO creator_friend(low_id,high_id,requester) VALUES(?,?,?)
+            ON CONFLICT(low_id,high_id) DO UPDATE SET accepted=1
+            WHERE requester<>excluded.requester AND accepted=0
+        )sql",
+                    low,
+                    high,
+                    user) )
+            return std::unexpected("storage_error");
+    } else {
+        // 先删除本人的单向关注，再将互关降为对方单向关注。
+        // 已经只有对方关注时两条语句都不会修改对方的记录。
+        if ( !write(db,
+                    "DELETE FROM creator_friend WHERE low_id=? AND high_id=? "
+                    "AND requester=? AND accepted=0",
+                    low,
+                    high,
+                    user) ||
+             !write(db,
+                    "UPDATE creator_friend SET requester=?,accepted=0 "
+                    "WHERE low_id=? AND high_id=? AND accepted=1",
+                    peer,
+                    low,
+                    high) )
+            return std::unexpected("storage_error");
 
-/// @brief 处理指定创作者发给当前账户的申请，任何其他关系都无法写入。
-std::string_view ActivityStore::respondFriend(std::int64_t     user,
-                                              std::string_view creatorId,
-                                              bool             accept)
-{
-    // 写语句中核验发件人、收件人和待处理状态，过期的界面无法覆盖新状态。
-    const auto* sql = accept ? R"sql(
-        UPDATE creator_friend SET accepted=1
-        WHERE accepted=0 AND requester=(SELECT id FROM account WHERE creator_id=?1)
-            AND ((low_id=?2 AND high_id=requester) OR (high_id=?2 AND low_id=requester))
-    )sql"
-                             : R"sql(
-        DELETE FROM creator_friend
-        WHERE accepted=0 AND requester=(SELECT id FROM account WHERE creator_id=?1)
-            AND ((low_id=?2 AND high_id=requester) OR (high_id=?2 AND low_id=requester))
-    )sql";
-    auto*       db  = m_db.get();
-    if ( !write(db, sql, creatorId, user) ) return "storage_error";
-    return sqlite3_changes(db) == 1 ? "" : "not_found";
+        // 双向邀请在互关解除时一并失效，包括已接受但还未交接的房间凭据。
+        // 重新关注也不能恢复旧凭据。已进入的协作会话由房间自身管理。
+        if ( !write(db,
+                    R"sql(
+            DELETE FROM creator_room_invite
+            WHERE (sender=?1 AND recipient=?2) OR (sender=?2 AND recipient=?1)
+        )sql",
+                    user,
+                    peer) )
+            return std::unexpected("storage_error");
+    }
+    // 复用搜索投影，取消关注的回执不会泄露对方的在线状态。
+    auto result = findContact(user, username, now, onlineSince);
+    if ( !result || result->m_creatorId != creatorId || !txn.commit() )
+        return std::unexpected("storage_error");
+    return result;
 }
 
 /// @brief 通过认证账户的主键读取设置。版本和正文来自同一次快照。
@@ -1412,7 +1437,7 @@ ActivityStore::saveCloudSettings(std::int64_t     user,
     return result;
 }
 
-/// @brief 检查好友及有效在线会话，并短期保存一次受邀开房的授权交接。
+/// @brief 检查互关及有效在线会话，并短期保存一次受邀开房的授权交接。
 std::string_view ActivityStore::createRoomInvite(
     std::int64_t user, std::string_view peer, std::string_view id,
     std::string_view key, std::string_view projectName, std::int64_t now,
@@ -1424,6 +1449,7 @@ std::string_view ActivityStore::createRoomInvite(
     // 新建操作同时清理过期凭据，读取路径无需执行写事务。
     if ( !write(db, "DELETE FROM creator_room_invite WHERE expires<=?", now) )
         return "storage_error";
+    // 只有 accepted=1 表示双方都已关注。单向的在线信息不等同于房间授权。
     // 资格检查、同账号发件限制和插入处在同一事务，防止并发窗口内重复邀请。
     if ( !write(db,
                 R"sql(
@@ -1467,7 +1493,9 @@ ActivityStore::roomInvites(std::int64_t user, std::int64_t now) const
                  THEN i.join_key ELSE '' END,
             i.outgoing,i.state
         FROM own i JOIN account a ON a.id=i.peer
-        ORDER BY i.expires DESC LIMIT 20
+        -- 优先交付仍影响本机操作的邀请，防止近期已结束的发件挤掉有效交接。
+        -- 收件上限 16，等待中的发件上限 1，余量才用于发件历史。
+        ORDER BY (i.outgoing=0 OR i.state<2) DESC,i.expires DESC LIMIT 20
     )sql");
     if ( !rows.bind(user, now) ) return std::unexpected("storage_error");
     std::vector<CreatorRoomInvitation> result;
@@ -1861,7 +1889,7 @@ std::optional<std::array<int, ACTIVITY_CALENDAR_DAYS>> ActivityStore::calendar(
 /// @param creatorId 与公开头像相同的稳定随机标识，改名不改变创作记录归属。
 /// @param now 服务端 UTC 秒。日期编号只用来标注图表，查询仍使用 UTC 秒。
 /// @return 累计时长与最近一年的逐日总量。任何查询错误都丢弃整个统计结果。
-/// @warning 只在用户显式打开主页时查询，不用于好友轮询或头像分片。
+/// @warning 只在用户显式打开主页时查询，不用于关注列表轮询或头像分片。
 /// @details 数据来源分为固定大小的里程碑和按分钟索引的一段有界历史。
 /// 里程碑提供所有时间的并集，年度窗口只用于展示每日分布。
 /// 同一个账户可能有旧名称和多台设备，整个查询只用稳定标识定位。
