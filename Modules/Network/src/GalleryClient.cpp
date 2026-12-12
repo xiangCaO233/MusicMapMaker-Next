@@ -18,8 +18,10 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace MMM::Network
 {
@@ -187,22 +189,43 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
 }
 
 /// @brief 针对独立公开身份读取头像，复用账户传输的分片实现。
+/// @param session 公开请求只读取端点，不能携带访问者的账号令牌。
+/// @param creatorId 关系服务公开的稳定标识，响应中的标识必须与之相等。
+/// @return 完整且验证通过的头像数据。失败不交付任何局部分片。
+/// @param digest 非空时绑定上游摘要。未携带摘要的好友条目允许查询当前头像。
+/// @param resolvedDigest 接收本次验证过的内容摘要，供界面按内容共享纹理。
 /// @warning 后台请求，任何响应都不能将调用者导向另一头像版本。
 std::vector<unsigned char> readPublicCreatorAvatar(
     const GallerySession& session, std::string_view creatorId,
-    std::string_view digest)
+    std::string_view digest, std::string* resolvedDigest)
 {
-    if ( creatorId.empty() || !Internal::validGalleryDigest(digest) ) return {};
+    // 输出字符串由调用方独占，不能与输入视图共享底层存储。
+    // 仅显式请求解析版本时才允许省略摘要。旧调用方传错或缺失版本时仍拒绝。
+    // 输出先复位，所有早退分支都不能把上次的图像版本留给下一个账号。
+    if ( resolvedDigest ) resolvedDigest->clear();
+    if ( creatorId.empty() ||
+         (digest.empty() ? !resolvedDigest
+                         : !Internal::validGalleryDigest(digest)) )
+        return {};
     // 不复制设备登录令牌。这类署名本来就是用户选择展示的公开头像。
     const auto reply = requestEditorActivity(
         session.m_host,
         session.m_port,
         session.m_tls,
         { { "type", "public_creator" }, { "creatorId", creatorId } });
+    // 公开资料首段必须回显原标识。昵称可以改变，不能用作图像归属依据。
+    // 传输层负责核对各分片的版本和总长，此处仍要校验首段和完整内容。
+    const auto version = field(reply, "avatarDigest");
     if ( field(reply, "creatorId") != creatorId ||
-         field(reply, "avatarDigest") != digest )
+         !Internal::validGalleryDigest(version) ||
+         (!digest.empty() && version != digest) )
         return {};
-    return verifiedAvatar(field(reply, "avatarBase64"), digest);
+
+    // 摘要覆盖拼接完成的 Base64 字符串，不能对 PNG 字节重新计算后比较。
+    // 空头像也可能带有合法的空串摘要，不为它建立可复用的纹理键。
+    auto bytes = verifiedAvatar(field(reply, "avatarBase64"), version);
+    if ( resolvedDigest && !bytes.empty() ) *resolvedDigest = version;
+    return bytes;
 }
 
 /// @brief 顺序读取和上传文件，确认后交付可写入展览的资源元数据。
