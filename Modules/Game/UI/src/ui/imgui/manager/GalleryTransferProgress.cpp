@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <stop_token>
 #include <utility>
 
 namespace MMM::UI
@@ -101,12 +102,41 @@ void GalleryTransferProgress::finishFile()
 
 /// @brief 保留文件和字节统计，同时推进到下一项批次操作。
 /// @param stage 发布请求、谱面解析等在分片完成之后仍有实际工作的阶段。
-/// @note 该操作只变更文案，不能被视为后台任务已经结束。
-void GalleryTransferProgress::finishBatch(GalleryTransferStage stage)
+/// @return 一旦允许进入发表阶段，界面就不能再承诺取消未发表的草稿。
+/// @note 解析谱面仍可放弃结果，只有向服务端提交才是不可撤回的边界。
+bool GalleryTransferProgress::finishBatch(GalleryTransferStage stage)
 {
     const std::lock_guard lock(m_mutex);
+    // 在同一临界区裁决取消和发表，防止点击取消后帖子仍上线。
+    if ( m_current.m_cancelling ) return false;
     m_current.m_stage = stage;
     ++m_current.m_revision;
+    return true;
+}
+
+/// @brief 将取消信号传递到网络等待，不向传输层暴露 UI。
+/// @note 每个文件都取自相同的源，文件切换期间也不会漏掉取消。
+std::stop_token GalleryTransferProgress::stopToken() const
+{
+    return m_stop.get_token();
+}
+
+/// @brief 停止仍可撤销的传输，重复关闭窗口不会触发第二次唤醒。
+void GalleryTransferProgress::cancel()
+{
+    {
+        const std::lock_guard lock(m_mutex);
+        // 渲染快照可能落后一帧，所以必须重新确认是否已进入最终发布请求。
+        if ( m_current.m_stage == GalleryTransferStage::Publishing ||
+             m_current.m_cancelling )
+            return;
+        // 在释放锁之前记录取消，避免网络唤醒与后台进入发表阶段之间有空隙。
+        // 后续的进度通知只更新计数，不能清除这个标记。
+        m_current.m_cancelling = true;
+        ++m_current.m_revision;
+    }
+    // 取消回调可能唤醒后台等待器，不在进度锁内执行回调。
+    m_stop.request_stop();
 }
 
 /// @brief 尽力复制后台状态，确保同一帧的计数、文件名和阶段相匹配。
