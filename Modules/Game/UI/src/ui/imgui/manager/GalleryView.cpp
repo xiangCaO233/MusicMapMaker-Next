@@ -52,6 +52,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -807,8 +808,6 @@ enum class GalleryAction {
     OpenExhibition,
     /// @brief 修改本人已有评论或批注。
     EditEntry,
-    /// @brief 修改当前会话的一票，由服务端原子更新相关消息。
-    React,
     /// @brief 获取本人评论的一页点赞来源。
     Likers
 };
@@ -1601,10 +1600,6 @@ public:
             if ( !acceptEntries(result.m_response) )
                 m_error = "invalid_response";
             break;
-        case GalleryAction::React:
-            // 回执后刷新当前页，不修改编辑草稿、滚动目标或楼层过滤。
-            requestEntries(m_entryCursor);
-            break;
         case GalleryAction::Likers:
             // 弹层只持有当前一页，翻页不需要保留之前浏览过的头像。
             m_likers.clear();
@@ -1791,6 +1786,10 @@ public:
     {
         if ( signedIn == m_signedIn ) return;
         m_signedIn = signedIn;
+        // 未发出的选择不能借用下一个登录者的令牌，已发出的任务只持有旧会话。
+        m_reactions.clear();
+        m_reactionJob    = {};
+        m_reactionFailed = false;
         // 后台可能早已确认写入。只放弃旧数据结果，不阻断文件或写操作。
         // 通用登录边沿不能撤销后台事务；返回值仍与被派发时的同一账号绑定。
         // 清除当前列表避免过渡帧错误地展示旧帐号所属的按钮。
@@ -1950,6 +1949,7 @@ public:
         if ( id != m_activeExhibition ) {
             const bool projectHandoff = m_waitingExhibition;
             m_activeExhibition        = id;
+            m_reactionFailed          = false;
             m_annotationRefresh       = {};
             m_entryRefresh            = {};
             // 表格和画布可以保留公开内容，旧账号的编辑权不能继续被弹窗借用。
@@ -3393,6 +3393,10 @@ public:
         }
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
+        if ( m_reactionFailed )
+            wrapped(label(zh,
+                          "赞踩同步失败，请重试。",
+                          "Could not sync votes. Please try again."));
         if ( m_job.valid() && m_action == GalleryAction::Discuss &&
              !m_commentImages.empty() )
             ImGui::TextDisabled("%s",
@@ -3692,14 +3696,98 @@ public:
         }
     }
 
-    /// @brief 通过现有展览任务槽派发一次反应或点赞列表查询。
-    /// @details 请求只使用真实已读楼层和当前会话。服务端原子确认最终结果。
+    /// @brief 将一条回执合入当前可见的评论快照，保留发送后新增的选择。
+    /// @param result 含发送时的绝对选择。计数为负说明服务端结果尚不确定。
+    /// @details 只推进已确认的基线，不用整页重载打断用户的输入。
+    /// 这里不能推算帖子的修订号，其他用户也可能在同一期间更新讨论。
+    /// @warning 仅在批次完成时定位受影响的楼层，常态绘制不遍历评论页。
+    void acceptReaction(const Network::GalleryReaction& result)
+    {
+        const auto it = m_reactions.find({ result.m_post, result.m_entry });
+        if ( it == m_reactions.end() ) return;
+        // 同一楼层至多一个请求在途。来回切换后仍与发送值相同也无需再发。
+        // 如果在途期间点了撤销，即使与旧页面相同也要等本次确认后再送出。
+        const bool newer = it->second.m_target != result.m_value;
+        if ( newer )
+            it->second.m_sending = false;
+        else
+            m_reactions.erase(it);
+        // 用户可能已经切换到另一张谱面。旧帖仍能写完，但不能清除新帖的查询。
+        if ( result.m_post != m_postId ) return;
+        // 静默读取可能早于本轮写入，不能让晚到的旧页覆盖已确认的票数。
+        // 不改变滚动锚点、楼层游标或草稿，下一次定时刷新仍按正常周期执行。
+        m_entryRefresh = {};
+        if ( result.m_likes < 0 ) {
+            // 撤掉本地覆盖就会显示上次确认值。丢回执也可能实际写入，静默复核。
+            if ( !newer ) m_reactionFailed = true;
+            m_nextEntriesPoll = 0.0;
+            return;
+        }
+        // 展开回复时主楼独立于分页列表。已翻走的楼层由下次加载取得最新值。
+        // 回执包含其他人的票数，直接替换基线，不能再加本地预测的差量。
+        const auto apply = [&](Entry& entry) {
+            entry.m_reaction = result.m_value;
+            entry.m_likes    = result.m_likes;
+            entry.m_dislikes = result.m_dislikes;
+        };
+        if ( m_discussionRoot && m_discussionRoot->m_id == result.m_entry )
+            apply(*m_discussionRoot);
+        else if ( auto row = std::ranges::find(
+                      m_entries, result.m_entry, &Entry::m_id);
+                  row != m_entries.end() )
+            apply(*row);
+    }
+
+    /// @brief 赞踩共用一个停手时间，跨楼层合并，同一时刻只允许一批写入。
+    /// @details 只有派发和收回时才遍历待同步的楼层。其间即使新增其他评论的
+    /// 操作，也由下一批一起提交，保证旧回执不能覆盖后发请求。
+    /// @warning 每帧只检查队列、时钟及任务就绪状态，禁止等待网络或休眠消抖。
+    void pollReactions()
+    {
+        if ( m_reactionJob.valid() ) {
+            // 显式翻页也可能读到了旧数据。先让主任务消费该页，再应用写回结果。
+            // 等待期间仍以最新本地选择绘制，不需要给讨论区加忙碌遮罩。
+            if ( (m_job.valid() && m_action == GalleryAction::Entries) ||
+                 m_reactionJob.wait_for(std::chrono::seconds{ 0 }) !=
+                     std::future_status::ready )
+                return;
+            for ( const auto& result : m_reactionJob.get() )
+                acceptReaction(result);
+        }
+        // 网络耗时可能已超过停手时间。收回任务后沿用上次点击的截止点，
+        // 不以回包时间重新计时，否则慢连接下的连续切换会多等一个周期。
+        if ( m_reactions.empty() ||
+             std::chrono::steady_clock::now() < m_sendReactionsAt )
+            return;
+        // 只有确定要发送才复制凭据和构造快照。工作线程不持有界面或评论地址。
+        auto  snapshot = session(true);
+        auto* pool     = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !snapshot || !pool ) {
+            if ( !pool ) m_error = "worker_unavailable";
+            m_reactions.clear();
+            return;
+        }
+        // 入队前冻结发送值。之后界面仍可改写目标，不与工作线程共享容器。
+        std::vector<Network::GalleryReaction> batch;
+        batch.reserve(m_reactions.size());
+        for ( auto& [key, pending] : m_reactions ) {
+            pending.m_sending = true;
+            batch.push_back({ key.first, key.second, pending.m_target });
+        }
+        m_reactionJob = pool->enqueue([snapshot = std::move(*snapshot),
+                                       batch    = std::move(batch)]() mutable {
+            return Network::setGalleryReactions(snapshot, std::move(batch));
+        });
+    }
+
+    /// @brief 通过现有展览任务槽派发点赞列表查询。
+    /// @details 名单是服务端确认过的公开身份，不从本地预测的票数拼装。
     /// @warning 由显式点击调用，常态绘制不触发消息写入。
-    void requestReaction(GalleryAction action, Json request)
+    void requestLikers(Json request)
     {
         if ( auto snapshot = session(true) ) {
             request["id"] = m_postId;
-            enqueue(action,
+            enqueue(GalleryAction::Likers,
                     [snapshot = std::move(*snapshot),
                      request  = std::move(request)]() mutable {
                         JobResult result;
@@ -3711,15 +3799,31 @@ public:
     }
 
     /// @brief 绘制单条评论的反应按钮以及本人评论的点赞名单入口。
-    /// @details 计数和选中颜色以服务端回执为准。再次点击已选项发送零值撤销。
+    /// @param entry 最近一次读页或写回确认的楼层，不保存本地未确认状态。
+    /// @param zh 决定点赞名单及其分页操作的语言。
+    /// @details 在服务端快照上只叠加本人的一票，刷新与回执都不会重复加减。
     /// @warning 每帧只格式化固定长按钮标签，列表查询由点击触发。
     void drawEntryReactions(const Entry& entry, bool zh)
     {
-        const auto vote = [&](const char*  icon,
-                              const char*  control,
-                              std::int64_t count,
-                              int          value,
-                              ImVec4       tint) {
+        // 只查找，不为可见但未操作的评论分配记录。翻页返回时沿用同一份选择。
+        const auto key = std::pair{ m_postId, entry.m_id };
+        const auto it  = m_reactions.find(key);
+        const auto target =
+            it == m_reactions.end() ? entry.m_reaction : it->second.m_target;
+        // 两个按钮共用同一帧的选择。只调整发生变化的一侧，容忍异常计数边界。
+        const auto projected = [&](std::int64_t count, int value) {
+            // 静默刷新有可能先于写回任务读到用户的新票，此时已经计入总数。
+            if ( target == entry.m_reaction ) return count;
+            if ( target == value && count < INT64_MAX ) return count + 1;
+            if ( entry.m_reaction == value && count > 0 ) return count - 1;
+            return count;
+        };
+        const auto likes = projected(entry.m_likes, 1);
+        const auto vote  = [&](const char*  icon,
+                               const char*  control,
+                               std::int64_t count,
+                               int          value,
+                               ImVec4       tint) {
             std::array<char, 64> text{};
             fmt::format_to_n(text.data(),
                              text.size() - 1,
@@ -3728,7 +3832,7 @@ public:
                              count,
                              control);
             discussionSameLineIfFits(discussionButtonWidth(text.data()));
-            const bool selected = entry.m_reaction == value;
+            const bool selected = target == value;
             // 选中只覆盖文字色，按钮的交互与皮肤反馈仍通过公共入口。
             ImGui::BeginDisabled(!m_signedIn || m_job.valid());
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{});
@@ -3738,26 +3842,32 @@ public:
             ImGui::PopStyleColor();
             ImGui::EndDisabled();
             if ( changed ) {
-                requestReaction(GalleryAction::React,
-                                { { "type", "gallery_set_reaction" },
-                                  { "entryId", entry.m_id },
-                                  { "reaction", selected ? 0 : value } });
+                auto& pending    = m_reactions[key];
+                pending.m_target = selected ? 0 : value;
+                // 停手前回到原值可直接抵消，已发出的请求则必须保留反向操作。
+                if ( !pending.m_sending &&
+                     pending.m_target == entry.m_reaction )
+                    m_reactions.erase(key);
+                m_reactionFailed = false;
+                // 每次点击立即生效，只推迟网络发送。跨楼层的连点也复用一次握手。
+                m_sendReactionsAt = std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds{ 400 };
             }
         };
         vote(ICON_MMM_THUMBS_UP,
              "GalleryLike",
-             entry.m_likes,
+             likes,
              1,
              { 0.24F, 0.57F, 1.0F, 1.0F });
         vote(ICON_MMM_THUMBS_DOWN,
              "GalleryDislike",
-             entry.m_dislikes,
+             projected(entry.m_dislikes, -1),
              -1,
              { 1.0F, 0.30F, 0.34F, 1.0F });
         if ( !m_signedIn || !entry.m_own ) return;
 
         const auto* more = label(zh, "查看点赞", "View likes");
-        if ( entry.m_likes > 0 ) {
+        if ( likes > 0 ) {
             discussionSameLineIfFits(discussionButtonWidth(more));
             ImGui::BeginDisabled(m_job.valid());
             const bool open = discussionButton(more);
@@ -3766,9 +3876,8 @@ public:
                 m_likers.clear();
                 m_likersNext.clear();
                 FeedbackOpenPopup("GalleryLikers");
-                requestReaction(GalleryAction::Likers,
-                                { { "type", "gallery_likers" },
-                                  { "entryId", entry.m_id } });
+                requestLikers({ { "type", "gallery_likers" },
+                                { "entryId", entry.m_id } });
             }
         }
         // 弹层 ID 继承评论 ID。切到其它评论不会误把旧结果绑定到新用户列表。
@@ -3794,10 +3903,9 @@ public:
                 "%s", label(zh, "暂无可显示的账号", "No creators to show"));
         if ( !m_likersNext.empty() && !m_job.valid() &&
              FeedbackButton(label(zh, "下一页", "Next page")) )
-            requestReaction(GalleryAction::Likers,
-                            { { "type", "gallery_likers" },
-                              { "entryId", entry.m_id },
-                              { "afterCreatorId", m_likersNext } });
+            requestLikers({ { "type", "gallery_likers" },
+                            { "entryId", entry.m_id },
+                            { "afterCreatorId", m_likersNext } });
         ImGui::EndPopup();
     }
 
@@ -4185,6 +4293,22 @@ public:
     std::future<Json> m_feedRefresh;
     /// @brief 侧栏静默刷新使用独立槽，不占用发布、翻页或编辑命令的忙碌状态。
     std::future<Json> m_entryRefresh;
+    /// @brief 楼层本地覆盖独立于分页数据，后台刷新不能重置用户正在改变的选择。
+    struct PendingReaction {
+        /// @brief 本人最新选择，同时控制选中色和两个按钮的计数差量。
+        std::int64_t m_target = 0;
+        /// @brief 此楼层是否在尚未收回的批次中，发送值保存在任务快照内。
+        bool m_sending = false;
+    };
+    /// @brief 使用帖子和楼层编号定位，不依赖会因翻页失效的行地址。
+    std::map<std::pair<std::int64_t, std::int64_t>, PendingReaction>
+        m_reactions;
+    /// @brief 最后一次点击决定整批最早发送时刻，隐藏讨论面板也继续推进。
+    std::chrono::steady_clock::time_point m_sendReactionsAt{};
+    /// @brief 独立于整页交互任务，后台串行提交避免同楼层写入乱序。
+    std::future<std::vector<Network::GalleryReaction>> m_reactionJob;
+    /// @brief 当前讨论区存在未能确认的操作，下次点击或离开时清除。
+    bool m_reactionFailed = false;
     std::future<DecodedImage>
         /// @brief 单个并行封面解码，和业务请求独立。
         m_coverJob;
@@ -4461,6 +4585,8 @@ void GalleryView::update(UIManager* sourceManager)
     const bool signedIn = sourceManager->isCreatorSignedIn();
     m_impl->syncIdentity(signedIn);
     m_impl->poll();
+    // 即使切走讨论页也要处理最后一次点击，不能依赖按钮再次进入绘制范围。
+    m_impl->pollReactions();
     m_impl->pollCover();
     const auto exhibition =
         Logic::EditorEngine::instance().currentGalleryPostId();
