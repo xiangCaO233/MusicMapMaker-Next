@@ -29,6 +29,9 @@
 #include "ui/project/ProjectOpenProgressState.h"
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
+#ifdef MMM_MOBILE
+#    include "ui/workspace/MobileDockLayout.h"
+#endif
 
 #ifdef MMM_MOBILE
 #    include <SDL3/SDL_video.h>
@@ -2820,7 +2823,10 @@ public:
         const float footerHeight =
             feed ? buttonHeight + ImGui::GetStyle().ItemSpacing.y : 0.0F;
         // 目录和发布按钮共用随字号缩放的外边距，列表顶部也与停靠标签留出距离。
-        const float feedInset = ImGui::GetFontSize() * 0.8F;
+        // 窄分栏限制外边距占比，确保内容不会被窗口和表格两层留白过度压缩。
+        const float feedInset =
+            std::min(ImGui::GetFontSize() * 0.8F,
+                     ImGui::GetContentRegionAvail().x * 0.04F);
         // 无边框子窗默认不采纳 WindowPadding，需要为目录显式开启。
         if ( feed )
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
@@ -2874,6 +2880,7 @@ public:
     /// @brief 目录采用可读的主题行，封面独立位于每一行的左侧。
     /// @param zh 是否使用简体中文列标题和交互文案。
     /// @details 宽停靠窗口同时显示统计和最近活动，窄窗口把两项并入主题行。
+    /// 最窄时合并封面与主题列，缺图记录不再为缩略图预留横向空白。
     /// 列间距、行内留白和封面位置使用渲染字号，与全局界面缩放一致。
     /// 行高由缩略图和实际换行后的文字决定，两侧单元格共用这一尺寸。
     /// 目录外边距由滚动子窗统一控制，表格样式只负责各列自身的边距。
@@ -2909,18 +2916,26 @@ public:
         // 宽表两侧也计入 CellPadding，防止刚跨过阈值时仍然挤掉按钮的留白。
         const bool wide = width >= thumb + countsWidth + activityWidth +
                                        font * 13.0F + cellPadding.x * 8.0F;
+        // 封面独占一列会同时消耗两侧单元格留白。按抽屉实际宽度而非屏幕分辨率
+        // 选择布局，保证至少能放下作者、短日期和当前语言的查看按钮。
+        const auto* open = label(zh, "查看谱面", "Open topic");
+        const bool  stacked =
+            !wide &&
+            width < thumb + cellPadding.x * 4.0F +
+                        std::max(font * 9.0F, discussionButtonWidth(open));
         // 样式只包围表格，分页入口与固定页脚沿用其他管理面板的按钮间距。
         ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, cellPadding);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, itemSpacing);
         if ( ImGui::BeginTable("GalleryFeed",
-                               wide ? 4 : 2,
+                               wide ? 4 : (stacked ? 1 : 2),
                                ImGuiTableFlags_RowBg |
                                    ImGuiTableFlags_BordersInnerH |
                                    ImGuiTableFlags_PadOuterX |
                                    ImGuiTableFlags_SizingFixedFit) ) {
-            ImGui::TableSetupColumn(label(zh, "封面", "Cover"),
-                                    ImGuiTableColumnFlags_WidthFixed,
-                                    thumb);
+            if ( !stacked )
+                ImGui::TableSetupColumn(label(zh, "封面", "Cover"),
+                                        ImGuiTableColumnFlags_WidthFixed,
+                                        thumb);
             ImGui::TableSetupColumn(label(zh, "谱面主题", "Chart topic"),
                                     ImGuiTableColumnFlags_WidthStretch);
             if ( wide ) {
@@ -2931,8 +2946,8 @@ public:
                                         ImGuiTableColumnFlags_WidthFixed,
                                         activityWidth);
             }
-            // 只在宽模式放单独的列，窄窗则将计数并入主题文字区域。
-            ImGui::TableHeadersRow();
+            // 单列直接展示主题，不再为一行表头压缩首屏可滚动范围。
+            if ( !stacked ) ImGui::TableHeadersRow();
             for ( const auto& post : m_feed ) {
                 ImGui::PushID(post.m_key.c_str());
                 // TableNextRow 的最小高度包含上下内边距，图像本身不能占用留白。
@@ -2941,8 +2956,11 @@ public:
                 // 缺封面保留同样的行高，图片异步加载完成后不会改变当前阅读位置。
                 float contentHeight = thumb;
                 // 先绘制主题列，以换行后的实际内容高度对齐封面与右侧统计。
-                if ( ImGui::TableSetColumnIndex(1) ) {
+                if ( ImGui::TableSetColumnIndex(stacked ? 0 : 1) ) {
                     ImGui::BeginGroup();
+                    // 单列有图时仍保留原封面预览，缺图不在标题上方留空。
+                    if ( stacked && !post.m_cover.empty() )
+                        cover(post.m_cover, thumb);
                     wrapped(post.m_title);
                     const char* author =
                         post.m_anonymous || post.m_author.empty()
@@ -2951,7 +2969,7 @@ public:
                     ImGui::PushStyleColor(
                         ImGuiCol_Text,
                         ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                    // 署名自带头像，窄列中整体限宽，保留悬浮查看完整用户名。
+                    // 署名自带头像，窄列中整体限宽，触屏通过折行展示完整用户名。
                     // 作者导航和查看谱面彼此独立，点击前者保留当前展览和分页状态。
                     // 头像与用户名在同一个限宽控件里，不挤占右侧时间列。
                     drawCreatorBadge(post.m_id,
@@ -2982,7 +3000,19 @@ public:
                     ImGui::PopStyleColor();
                     // 入口使用固定 ImGui ID，来自用户的贴名不进入控件身份。
                     // 行号只用于当前表格的遍历；打开以服务器的帖子身份发起请求。
-                    if ( FeedbackButton(label(zh, "查看谱面", "Open topic")) )
+                    // 单列入口整行可点。极窄时缩短文案，保留原操作的语义和触摸范围。
+                    const float room      = ImGui::GetContentRegionAvail().x;
+                    const auto* openLabel = room >= discussionButtonWidth(open)
+                                                ? open
+                                                : label(zh, "打开", "Open");
+                    // 单列不再有表头和独立封面列，保留与关注列表相近的触摸高度。
+                    // 主题本身提供更高的控件时沿用主题高度。
+                    const ImVec2 buttonSize =
+                        stacked ? ImVec2{ std::max(1.0F, room),
+                                          std::max(ImGui::GetFrameHeight(),
+                                                   font * 1.9F) }
+                                : ImVec2{};
+                    if ( FeedbackButton(openLabel, buttonSize) )
                         enterPost(post.m_id);
                     if ( m_signedIn && post.m_own ) {
                         // 目录按认证结果提供作者权限。匿名行即使无署名也能由发布者管理。
@@ -2994,18 +3024,21 @@ public:
                                 : label(zh,
                                         "匿名发布者###PostVisibility",
                                         "Hide publisher name###PostVisibility");
-                        // 同行预留当前皮肤的按钮留白。窄窗不足时完整按钮落在查看入口下方。
-                        const auto& style = ImGui::GetStyle();
-                        const float remaining =
-                            ImGui::GetCursorScreenPos().x +
-                            ImGui::GetContentRegionAvail().x -
-                            ImGui::GetItemRectMax().x;
-                        if ( remaining >=
-                             ImGui::CalcTextSize(toggle, nullptr, true).x +
-                                 2.0F * style.FramePadding.x +
-                                 style.ItemSpacing.x )
-                            ImGui::SameLine();
-                        if ( FeedbackButton(toggle) )
+                        // 缩短发布者按钮的文案时保留原控件 ID。
+                        if ( room < discussionButtonWidth(toggle) )
+                            toggle = post.m_anonymous
+                                         ? label(zh,
+                                                 "公开署名###PostVisibility",
+                                                 "Show name###PostVisibility")
+                                         : label(zh,
+                                                 "隐藏署名###PostVisibility",
+                                                 "Hide name###PostVisibility");
+                        // 单列下查看按钮已占满一行，发布者操作独占下一行。
+                        // 其他布局依照缩短后的实际文案测量，避免长译文挤出表格。
+                        if ( !stacked )
+                            discussionSameLineIfFits(
+                                discussionButtonWidth(toggle));
+                        if ( FeedbackButton(toggle, buttonSize) )
                             togglePostVisibility(post);
                     }
                     ImGui::EndGroup();
@@ -3018,7 +3051,7 @@ public:
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
                                          (contentHeight - itemHeight) * 0.5F);
                 };
-                if ( ImGui::TableSetColumnIndex(0) ) {
+                if ( !stacked && ImGui::TableSetColumnIndex(0) ) {
                     // 以方形占位而非原图高度对齐，横向封面不会改变相邻栏的基线。
                     centerCell(thumb);
                     cover(post.m_cover, thumb);
@@ -3043,7 +3076,10 @@ public:
         if ( m_feedCursor > 0 ) {
             if ( FeedbackButton(label(zh, "返回首页", "First page")) )
                 requestFeed(0);
-            if ( m_feedNext > 0 ) ImGui::SameLine();
+            // 表格内的单列布局不影响分页，两枚入口也要按页脚的剩余空间排版。
+            if ( m_feedNext > 0 )
+                discussionSameLineIfFits(
+                    discussionButtonWidth(label(zh, "下一页", "Next page")));
         }
         if ( m_feedNext > 0 &&
              FeedbackButton(label(zh, "下一页", "Next page")) )
@@ -3256,10 +3292,16 @@ public:
     void drawDetails(bool zh)
     {
         if ( m_post.m_id == 0 ) return;
-        const float imageSize = ImGui::GetFrameHeight() * 4.25F;
+        // 详情可能在下载失败后仍留在窄栏内，进入按钮和完整作者名必须可读。
+        // 宽度不足时把封面单独排一行，避免正文组只剩一个头像的空间。
+        const float width = std::max(1.0F, ImGui::GetContentRegionAvail().x);
         if ( !m_post.m_cover.empty() ) {
+            const float imageSize =
+                std::min(width, ImGui::GetFrameHeight() * 4.25F);
             cover(m_post.m_cover, imageSize);
-            ImGui::SameLine();
+            if ( width >= imageSize + ImGui::GetStyle().ItemSpacing.x +
+                              ImGui::GetFontSize() * 9.0F )
+                ImGui::SameLine();
         }
         ImGui::BeginGroup();
         wrapped(m_post.m_title);
@@ -3272,7 +3314,11 @@ public:
                          m_post.m_avatarDigest,
                          author,
                          ImGui::GetFontSize() * 1.7F);
-        ImGui::TextDisabled("%s", m_post.m_activity.c_str());
+        // 时间可在日期和时分之间断开，不让右端的分钟数落到裁剪区外。
+        ImGui::PushStyleColor(ImGuiCol_Text,
+                              ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        wrapped(m_post.m_activity);
+        ImGui::PopStyleColor();
         ImGui::EndGroup();
         // 正文从服务读取并按纯文本输出，不渲染外部图片链接或执行项目插件。
         if ( !m_post.m_body.empty() ) {
@@ -3281,7 +3327,11 @@ public:
         }
 
         // 传输期间保留按钮原位，由顶部进度信息承接准备、下载和项目切换。
-        if ( FeedbackButton(label(zh, "进入展览", "Enter exhibition")) ) {
+        // 这里重新测量详情页宽度，资源加载期间分隔条可能已经移动。
+        const auto* enter = label(zh, "进入展览", "Enter exhibition");
+        if ( width < discussionButtonWidth(enter) )
+            enter = label(zh, "进入", "Enter");
+        if ( FeedbackButton(enter) ) {
             prepareExhibition();
         }
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
@@ -3594,7 +3644,7 @@ public:
     {
         const auto& style   = ImGui::GetStyle();
         const float gap     = style.ItemInnerSpacing.x;
-        const auto  text    = ImGui::CalcTextSize(author);
+        auto        text    = ImGui::CalcTextSize(author);
         const float natural = side + gap + text.x + style.FramePadding.x;
         const float width   = ImGui::GetContentRegionAvail().x;
         // 楼层和姓名按同一字号测量。只有主楼在右侧留空，其他调用不消耗额外间距。
@@ -3604,9 +3654,30 @@ public:
         const float space = tag.x + gap + style.FramePadding.x;
         const float reserved =
             tag.x > 0.0F && width >= side + space ? space : 0.0F;
-        // 姓名过长时连同按钮热区一并裁剪，保留悬停查看完整姓名的能力。
-        const ImVec2 size{ std::max(1.0F, std::min(natural, width - reserved)),
-                           side };
+        // available 只包含身份控件，楼层号另由右侧独立绘制。
+        // 零宽按钮会采用默认尺寸，保留一个像素以免控件重新扩展到操作列。
+        const float available = std::max(1.0F, width - reserved);
+        float       wrap      = 0.0F;
+        float       offsetX   = side + gap;
+        float       offsetY   = 0.0F;
+#ifdef MMM_MOBILE
+        // 触屏无法依赖悬停查看全名。使用当前单元格给出的剩余空间，
+        // 状态列和主楼序号均不参加换行，不会被长用户名覆盖。
+        if ( text.x > available - offsetX ) {
+            // 狭窄到头像旁连两个全角字都放不下时，让姓名独占头像下一行。
+            // 右列的状态和按钮仍以头像对齐，不用缩小触摸范围。
+            if ( available - offsetX < ImGui::GetFontSize() * 2.0F ) {
+                offsetX = 0.0F;
+                offsetY = side + style.ItemInnerSpacing.y;
+            }
+            // ImGui 以零表示禁止换行；上面的独占行分支保证剩余宽度为正。
+            wrap = available - offsetX;
+            text = ImGui::CalcTextSize(author, nullptr, false, wrap);
+        }
+#endif
+        // 点击范围和裁剪区都要包含最后一行，表格以此高度推进下一条记录。
+        const ImVec2 size{ std::min(natural, available),
+                           std::max(side, offsetY + text.y) };
         // 控件 ID 来自外层楼层或帖子。不把远端名称解释为 ImGui 标签后缀。
         const auto   min = ImGui::GetCursorScreenPos();
         const ImVec2 max{ min.x + side, min.y + side };
@@ -3626,7 +3697,11 @@ public:
             if ( clicked ) m_manager->openPublicCreator(creatorId, author);
             if ( ImGui::IsItemHovered() ) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if ( size.x < natural ) ImGui::SetItemTooltip("%s", author);
+                // 外接鼠标只在文字被裁剪时需要提示，完整折行时不重复遮挡姓名。
+                if ( size.x < natural && wrap == 0.0F &&
+                     ImGui::GetIO().MouseSource !=
+                         ImGuiMouseSource_TouchScreen )
+                    ImGui::SetItemTooltip("%s", author);
             }
         }
         if ( visible ) {
@@ -3649,11 +3724,19 @@ public:
                               floor);
             // 在默认头像、实际图像和长名字之间都使用同一个裁剪区。
             // 图像尺寸从已验证的纹理缓存读取，不参与控件宽度测量。
-            draw->PushClipRect(min, { min.x + size.x, max.y }, true);
-            // 姓名和头像同处一个裁剪区，避免越过窄栏与旁边的统计列重叠。
-            draw->AddText({ max.x + gap, min.y + (side - text.y) * 0.5F },
+            draw->PushClipRect(min, { min.x + size.x, min.y + size.y }, true);
+            // 与上面的高度计算使用同一字体和折行宽度。多行从头像顶端开始，
+            // 单行在头像旁垂直居中，不能让长名称首行向上越过裁剪区。
+            const float top = offsetY > 0.0F
+                                  ? offsetY
+                                  : std::max(0.0F, (side - text.y) * 0.5F);
+            draw->AddText(nullptr,
+                          0.0F,
+                          { min.x + offsetX, min.y + top },
                           ImGui::GetColorU32(ImGuiCol_Text),
-                          author);
+                          author,
+                          nullptr,
+                          wrap);
             // 命中检测和实际绘制共用可见性判定。裁剪区之外不触发后台资料读取。
             if ( const auto* image =
                      visibleAvatar(post, entry, creatorId, digest) ) {
@@ -4756,8 +4839,19 @@ void GalleryView::update(UIManager* sourceManager)
     }
     // 保持与设置标签相同的关闭反馈。关闭标记由拥有它的 IUIView 保存。
     const bool wasOpen = m_isOpen;
+#ifdef MMM_MOBILE
+    // 直接创建的停靠窗口也要使用宿主的触摸标签高度，否则首行会覆盖标签。
+    // 只在 Begin 期间改变内边距，不能把标签的最小高度传给列表控件。
+    ImGui::PushStyleVar(
+        ImGuiStyleVar_FramePadding,
+        MobileDockLayout::tabPadding(
+            Config::AppConfig::instance().getWindowContentScale()));
+#endif
     // 停靠标签没有项目写入依赖，打开它不会改变已编辑的谱面、播放位置或草稿。
     const bool visible = ImGui::Begin(m_impl->m_caption.c_str(), &m_isOpen);
+#ifdef MMM_MOBILE
+    ImGui::PopStyleVar();
+#endif
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     // 切到其他标签允许继续传输，明确关闭窗口才放弃本批。
     if ( !m_isOpen && m_impl->m_transferProgress )

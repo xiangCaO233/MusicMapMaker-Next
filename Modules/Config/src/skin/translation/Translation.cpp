@@ -241,6 +241,27 @@ bool Translator::loadLanguage(const std::string& langID,
         newFieldNames.insert(key);
     }
 
+#ifdef MMM_MOBILE
+    // 移动端首次启动按发布版本下载资源，测试包中的社交功能可能领先一版。
+    // 只在默认字典缺项时补入对应语言的短文案，保留已更新的资源与皮肤覆盖。
+    // 必须在发布锁外补齐字段名和正文，保证后续覆盖校验与查询使用同一键集。
+    using Row                      = std::pair<const char*, const char*>;
+    static constexpr Row CHINESE[] = {
+#    include "Social_zh_cn.inc"
+    };
+    static constexpr Row ENGLISH[] = {
+#    include "Social_en_us.inc"
+    };
+    const auto supplement = [&](const auto& rows) {
+        for ( const auto& [key, value] : rows )
+            if ( newFieldNames.emplace(key).second )
+                entries.emplace_back(key, value);
+    };
+    // 自定义语言不混入中英文，以免掩盖用户翻译表自身的缺项。
+    if ( langID == "zh_cn" ) supplement(CHINESE);
+    if ( langID == "en_us" ) supplement(ENGLISH);
+#endif
+
     // 发布阶段独占全部共享容器，读线程只会看到旧字典或完整新字典。
     std::unique_lock lock(m_impl->mutex);
     // 预留节点数量降低池化大量翻译时的 rehash 次数。
