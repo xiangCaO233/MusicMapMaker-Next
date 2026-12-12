@@ -20,6 +20,9 @@
 #include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/utils/UIThemeUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
+#ifdef MMM_MOBILE
+#    include "ui/workspace/MobileDockLayout.h"
+#endif
 
 #include <ice/thread/ThreadPool.hpp>
 #include <imgui.h>
@@ -945,8 +948,20 @@ public:
             // 首次查询没有人数，测量终点取标题末尾，完成后自动改为计数末尾。
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(ICON_MMM_USERS);
-            ImGui::SameLine();
-            ImGui::TextUnformatted(TR_CACHE("ui.friends.title").data());
+            // 极窄分栏优先保留图标和完整人数，避免计数只显示到斜杠。
+            // 宽度从图标右缘开始计算，标题和人数之间另外留一次间距。
+            const auto* title = TR_CACHE("ui.friends.title").data();
+            const float room  = inner - (ImGui::GetItemRectMax().x -
+                                         ImGui::GetCursorScreenPos().x);
+            // 未收到第一轮关注快照时没有人数，也不应提前消耗两项之间的空隙。
+            const float countWidth =
+                m_presence.empty()
+                    ? 0.0F
+                    : gap + ImGui::CalcTextSize(m_presence.c_str()).x;
+            if ( gap + ImGui::CalcTextSize(title).x + countWidth <= room ) {
+                ImGui::SameLine();
+                ImGui::TextUnformatted(title);
+            }
             if ( !m_presence.empty() ) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", m_presence.c_str());
@@ -1020,7 +1035,8 @@ public:
     /// @brief 每行左侧显示可点击的创作者，右侧并排显示在线状态、互关和操作。
     /// @param manager 提供公开资料和工程邀请入口。
     /// @warning 可见帧只扫描一次当前快照，译文宽度按本帧字体统一测量。
-    /// @details 资料列伸缩，先为右边的状态预留空间，长姓名由原资料控件裁剪。
+    /// @details
+    /// 资料列伸缩，先为右边的状态预留空间，长姓名由原资料控件按平台排版。
     /// 不创建额外的点击层，以免覆盖头像、完整姓名提示或邀请按钮。
     void drawContacts(UIManager& manager)
     {
@@ -1047,8 +1063,17 @@ public:
         // 为头像、姓名和两列间距留出空间，余下部分按译文实际宽度分配。
         // 使用互关且在线这一最长情况，避免列表滚动和在线人数变化时列宽跳动。
         // 没有打开可邀请的工程时完全收回邀请列预算，留给姓名和状态。
-        // 可见姓名至少预留短名称的空间。更长的名称可通过署名悬停查看。
-        const float budget = width - 2 * padding - side - em * 2.5F;
+        // 移动端没有悬停补读，优先给常用短名称留出四个全角字的位置。
+        // 头像与姓名之间也有间距，计算可分配宽度时不能把这部分算进文字。
+        // 这是切换短标签的阈值，不能设为硬性最小列宽，否则会将取关推出屏幕。
+        // 达到最紧凑布局后由身份控件根据实际列宽换行，不按用户名字节数截断。
+#ifdef MMM_MOBILE
+        const float nameSpace =
+            em * 4.0F + ImGui::GetStyle().ItemInnerSpacing.x;
+#else
+        const float nameSpace = em * 2.5F;
+#endif
+        const float budget = width - 2 * padding - side - nameSpace;
         // 状态之间只需要一个间距，最后一项和按钮间的间距计入按钮自身。
         // 从最宽的邀请操作开始收缩，优先保留两个状态的可读文字。
         const float badges = presenceWidth + gap + mutualWidth;
@@ -1101,7 +1126,8 @@ public:
                     ImGui::PopStyleVar(2);
                     return;
                 }
-                // 姓名热区服从可伸缩列的裁剪边界，悬浮时仍可查看完整名称。
+                // 姓名热区服从可伸缩列的裁剪边界，触屏换行后表格跟随实际高度。
+                // 不能给所有行设置同一个固定高度，否则长名称会覆盖后面的用户。
                 // 操作列始终保留，点击取关不应因姓名长度变化而误开主页。
                 ImGui::TableSetupColumn("##Identity",
                                         ImGuiTableColumnFlags_WidthStretch);
@@ -1350,8 +1376,19 @@ void CreatorFriendsView::update(UIManager* manager)
     }
     // 记录关闭前的状态，只有从打开到关闭的转换才产生窗口反馈。
     const bool wasOpen = m_isOpen;
+#ifdef MMM_MOBILE
+    // 直接创建的停靠窗口也要使用宿主的触摸标签高度，否则首行会覆盖标签。
+    // 只在 Begin 期间改变内边距，不能把标签的最小高度传给列表控件。
+    ImGui::PushStyleVar(
+        ImGuiStyleVar_FramePadding,
+        MobileDockLayout::tabPadding(
+            Config::AppConfig::instance().getWindowContentScale()));
+#endif
     const bool visible =
         ImGui::Begin(TR_CACHE("ui.friends.window").data(), &m_isOpen);
+#ifdef MMM_MOBILE
+    ImGui::PopStyleVar();
+#endif
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     // 隐藏的标签仍要完成窗口配对，避免影响后续停靠窗口的绘制。
     if ( visible && m_isOpen ) m_impl->draw(*manager);
