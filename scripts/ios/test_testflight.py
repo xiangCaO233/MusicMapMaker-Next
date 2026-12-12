@@ -46,6 +46,16 @@ class TestFlightTest(unittest.TestCase):
             with self.subTest(fields=list(change)), self.assertRaises(SystemExit):
                 tf.signing_info({**profile, **change}, identity)
 
+    # 模拟 Xcode 的真机工具输出，确保归档声明能被 App Store Connect 识别。
+    def test_device_capabilities(self):
+        # 只有已验证的平台和架构才能写入该声明，不能靠元数据把模拟器包伪装成真机包。
+        responses = ["  platform IOS\n  sdk 26.1", "arm64", "26.1",
+                     "Xcode 26.1\nBuild version 17B55", "23B77", "25B78"]
+        with patch.object(tf, "read", side_effect=responses):
+            info = tf.device_metadata("binary")
+        # Apple 校验的是设备能力数组，单独写归档的 Architectures 字段仍会被拒绝。
+        self.assertEqual(info["UIRequiredDeviceCapabilities"], ["arm64"])
+
     def test_simulator(self):
         # 模拟器和设备同为 arm64 时应先检查实际链接平台。
         # 模拟 vtool 原始输出的尾部，避免平台判断只检查 IOS 子串。
