@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <fstream>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -36,9 +37,9 @@ constexpr std::size_t CHUNK_BYTES = 24000;
 /// @details 服务端仍可针对谱面或封面设置更低限额，客户端不放松服务器校验。
 constexpr std::uint64_t MAX_TRANSFER_BYTES = 256U * 1024U * 1024U;
 
-/// @brief 一整个资源的截止时间 ‒ 进展不能无限延长事务。
+/// @brief 仅供没有取消入口的后台资源请求使用，防止预取长期占用文件线程。
 /// @details 多次交换共用截止时间；超时后不自行重试发表，避免重复内容。
-constexpr auto TRANSFER_TIMEOUT = std::chrono::minutes(12);
+constexpr auto BACKGROUND_TRANSFER_TIMEOUT = std::chrono::minutes(12);
 
 /// @brief 公开头像的字节和编码预算，两个来源都以同样的边界解码。
 constexpr std::size_t MAX_AVATAR_PNG    = 120U * 1024U;
@@ -289,7 +290,8 @@ std::vector<unsigned char> readPublicCreatorAvatar(
 nlohmann::json uploadGalleryAsset(const GallerySession&        session,
                                   const std::filesystem::path& path,
                                   std::string_view             kind,
-                                  const GalleryAssetProgress&  progress)
+                                  const GalleryAssetProgress&  progress,
+                                  std::stop_token              stop)
 {
     // 显式检查普通文件，避免把设备、目录或无界管道作为上传输入。
     std::error_code error;
@@ -308,7 +310,7 @@ nlohmann::json uploadGalleryAsset(const GallerySession&        session,
     if ( progress ) progress(0, size, GalleryAssetTransferStage::Transferring);
     return Internal::withGallerySocket(
         session,
-        TRANSFER_TIMEOUT,
+        BACKGROUND_TRANSFER_TIMEOUT,
         [&](const Internal::GalleryExchange& exchange) -> nlohmann::json {
             // 创建草稿由服务端分配不透明 ID，本机没有指定后端路径的权限。
             auto reply = exchange({ { "type", "gallery_upload_begin" },
@@ -370,7 +372,8 @@ nlohmann::json uploadGalleryAsset(const GallerySession&        session,
                          { "kind", kind },
                          { "size", size },
                          { "sha256", digest } } } };
-        });
+        },
+        stop);
 }
 
 namespace
@@ -386,7 +389,8 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
                                  const Internal::GalleryAssetManifest& manifest,
                                  std::string_view                      assetId,
                                  const std::filesystem::path& destination,
-                                 const GalleryAssetProgress&  progress)
+                                 const GalleryAssetProgress&  progress,
+                                 std::stop_token              stop)
 {
     // 正式文件在最终校验之后才会创建或替换。既有文件失败时可继续使用。
     Config::StagedOutputFile output(destination, std::ios::binary);
@@ -442,6 +446,8 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
         return { { "error", "asset_digest_mismatch" } };
     // 再检查暂存文件的关闭和重命名，避免把写入缓存中的内容当作已同步到目标。
     // 暂存写入正确不代表目标已就绪。提交还可能因同名文件被其他应用锁定而失败。
+    // 末块已到达时仍可能取消。此时只回收暂存文件，不替换已有目标。
+    if ( stop.stop_requested() ) return { { "error", "cancelled" } };
     if ( !output.commit() ) return { { "error", "file_write_failed" } };
     // 缓存由上层在交付成功后维护，不写入用户选定路径内的资源索引。
     return { { "downloaded", true } };
@@ -462,11 +468,12 @@ nlohmann::json fetchGalleryAsset(const Internal::GalleryExchange&      exchange,
 nlohmann::json downloadGalleryAsset(const GallerySession&        session,
                                     std::string_view             assetId,
                                     const std::filesystem::path& destination,
-                                    const GalleryAssetProgress&  progress)
+                                    const GalleryAssetProgress&  progress,
+                                    std::stop_token              stop)
 {
     return Internal::withGallerySocket(
         session,
-        TRANSFER_TIMEOUT,
+        BACKGROUND_TRANSFER_TIMEOUT,
         [&](const Internal::GalleryExchange& exchange) -> nlohmann::json {
             const auto reply = exchange(
                 { { "type", "gallery_asset_info" }, { "assetId", assetId } });
@@ -506,12 +513,13 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
 
             // 缓存缺失和校验失败走相同传输路径，从零报告网络写入偏移。
             auto result = fetchGalleryAsset(
-                exchange, manifest, assetId, destination, progress);
+                exchange, manifest, assetId, destination, progress, stop);
             // 用户文件首先成功交付，再尝试把同一内容加入有空间上限的持久缓存。
-            if ( !result.contains("error") )
+            if ( !stop.stop_requested() && !result.contains("error") )
                 Internal::storeGalleryCache(manifest, destination);
             // 缓存跳过时仍报告交付结果，用户不依赖缓存目录权限才能保存资产。
             return result;
-        });
+        },
+        stop);
 }
 }  // namespace MMM::Network

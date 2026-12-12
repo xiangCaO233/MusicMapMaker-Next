@@ -13,7 +13,9 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,44 +43,71 @@ constexpr std::size_t MAX_AVATAR_BYTES = 160 * 1024;
 /// @brief 表示一次网络交换的限时，以单调时钟避免系统校时延长等待。
 using Clock = std::chrono::steady_clock;
 
-/// @brief 等待 libcurl 的原生 socket，无平台专属 I/O 或 TLS 降级逻辑。
-/// @warning 仅后台线程调用，等待时间受一次请求的总截止时间限制。
-/// @param poller libcurl 事件轮询句柄，仅用于等待原生 socket。
-/// @param socket 当前已升级的连接，无所有权转移。
+/// @brief 一次连接只选一种结束条件，避免将握手时限延续到逐片传输。
+struct ExchangeLimit {
+    /// @brief 常规请求的绝对截止时间，交互传输不读取此值。
+    Clock::time_point m_deadline;
+    /// @brief 仅由可取消的前台传输提供，生命周期覆盖整条连接。
+    /// @details 进度槽随文件任务存活，保证等待期间取消来源不会无故消失。
+    std::stop_token m_stop;
+
+    /// @brief 每次重试前检查，套接字一直可读写时也能响应取消。
+    [[nodiscard]] bool active() const
+    {
+        return m_stop.stop_possible() ? !m_stop.stop_requested()
+                                      : Clock::now() < m_deadline;
+    }
+};
+
+/// @brief 等待底层套接字可读写。握手已完成，连接只由文件线程操作。
+/// @param poller 与当前连接同寿命的独立等待器，未挂载其他请求。
+/// @param socket 当前 easy 句柄拥有的已升级连接，函数只借用描述符。
 /// @param direction 发送时监听可写，等待应答时监听可读。
-/// @param deadline 原请求截止时间；重复恢复发送不能延长截止时间。
-/// @return 检测到 I/O 事件时为真；超时和底层轮询故障归为可重试连接错误。
-/// @details 不将 easy 句柄添加到 multi，WebSocket 协议已交由同步交换处理。
+/// @param limit 由调用方为整条连接选定，中途不能换用新令牌或延长时间。
+/// @return 收到事件且仍允许继续交换时为真，具体读写错误交由协议层识别。
+/// @warning 仅后台调用。用户取消会唤醒当前或下一次等待，不需要定时探测。
 bool waitSocket(CURLM* poller, curl_socket_t socket, short direction,
-                Clock::time_point deadline)
+                const ExchangeLimit& limit)
 {
-    // 每次进入时重新取剩余时长，阻止重复 CURLE_AGAIN 累积额外等待。
-    // 当前只有一个请求句柄，不需要维护多连接的事件索引。
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                              Clock::now());
-    if ( remaining.count() <= 0 ) return false;
-    // 描述符只在同步等待期间借用，各平台均由 libcurl 提供事件适配。
-    // 窗口来自整个交换，第二次等待不会额外获得完整时长。
-    curl_waitfd descriptor{ socket, direction, 0 };
-    return curl_multi_poll(poller,
-                           &descriptor,
-                           1,
-                           static_cast<int>(remaining.count()),
-                           nullptr) == CURLM_OK &&
-           descriptor.revents != 0;
+    // 先注册再检查，覆盖检查与进入 poll 之间收到取消的竞态。
+    // 回调只唤醒，不从 UI 线程关闭或读写后台拥有的连接。
+    // 局部回调先于连接析构，退出函数后不会再访问等待器。
+    // 普通控制请求使用空令牌，不会注册回调，仍沿用原来的总截止时间。
+    std::stop_callback wake(limit.m_stop,
+                            [poller] { curl_multi_wakeup(poller); });
+    while ( limit.active() ) {
+        // poll 的参数只能表示有限毫秒数。交互传输到达单次等待上限后继续等，
+        // 不将等待器的表示范围解释为整个文件的传输时限。
+        int timeout = std::numeric_limits<int>::max();
+        if ( !limit.m_stop.stop_possible() ) {
+            // 系统提前唤醒后只等剩余时间，不能为每次等待重新计算完整窗口。
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    limit.m_deadline - Clock::now());
+            if ( remaining.count() <= 0 ) return false;
+            timeout = static_cast<int>(remaining.count());
+        }
+        curl_waitfd descriptor{ socket, direction, 0 };
+        if ( curl_multi_poll(poller, &descriptor, 1, timeout, nullptr) !=
+             CURLM_OK )
+            return false;
+        // 唤醒并不保证有网络事件。只有真实的读写事件才交给协议层。
+        if ( descriptor.revents != 0 ) return limit.active();
+    }
+    return false;
 }
 
 /// @brief 发送完整文本消息，若网络暂不可写则等待剩余字节可写。
 /// @param curl 已完成握手的连接句柄。
+/// @param limit 每次部分发送后仍检查同一份取消状态，防止重发已消费的字节。
 /// @param body 完整 UTF-8 JSON 请求。该函数借用文本直至全部发出。
 /// @details 若连接只能接受部分数据，从已消费位置继续，
 /// 不能从头发出第二次注册请求或者半份会话凭据。
 /// @return 只有整个请求都进入传输层才允许等待业务应答。
 bool sendFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
-               std::string_view body, Clock::time_point deadline)
+               std::string_view body, const ExchangeLimit& limit)
 {
-    while ( !body.empty() && Clock::now() < deadline ) {
+    while ( !body.empty() && limit.active() ) {
         std::size_t sent = 0;
         const auto  result =
             curl_ws_send(curl, body.data(), body.size(), &sent, 0, CURLWS_TEXT);
@@ -90,7 +119,7 @@ bool sendFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
         }
         // 对端关闭和网络错误必须终止。仅暂不可写或无进展才等待。
         if ( (result != CURLE_AGAIN && result != CURLE_OK) ||
-             !waitSocket(poller, socket, CURL_WAIT_POLLOUT, deadline) )
+             !waitSocket(poller, socket, CURL_WAIT_POLLOUT, limit) )
             return false;
     }
     return body.empty();
@@ -98,16 +127,17 @@ bool sendFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
 
 /// @brief 读取分片后的一个文本响应；握手或异常帧不能被解释为业务应答。
 /// @param socket 由当前 curl easy 句柄提供的活跃连接。
+/// @param limit 协议流里可能持续有控制帧，不可仅依靠套接字空闲来检查取消。
 /// @param maxMessageBytes 当前业务允许累计接收的消息字节数，不按分片重置。
 /// @return 完整 JSON 文本；不可接受的控制帧和超限消息都返回空值。
 /// @details WebSocket 数据可被分为多次读取。只有读完最后一帧才解析 JSON。
 /// 控制帧不会写入累计消息，关闭帧结束本次请求。
 std::string readFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
-                      Clock::time_point deadline, std::size_t maxMessageBytes)
+                      const ExchangeLimit& limit, std::size_t maxMessageBytes)
 {
     std::string            result;
     std::array<char, 1024> bytes{};
-    while ( Clock::now() < deadline ) {
+    while ( limit.active() ) {
         const curl_ws_frame* frame    = nullptr;
         std::size_t          received = 0;
         const auto           status =
@@ -115,7 +145,7 @@ std::string readFrame(CURL* curl, CURLM* poller, curl_socket_t socket,
         // 先尝试读取 libcurl 内部已缓冲的数据，避免等不到新的 socket 事件。
         // 下一段还未到达时才进行可读等待，不在客户端线程忙轮询。
         if ( status == CURLE_AGAIN ) {
-            if ( !waitSocket(poller, socket, CURL_WAIT_POLLIN, deadline) )
+            if ( !waitSocket(poller, socket, CURL_WAIT_POLLIN, limit) )
                 return {};
             continue;
         }
@@ -197,14 +227,17 @@ const std::string* textField(const Json& json, const char* field)
 
 /// @brief 一次逻辑操作独占的 WebSocket，分块确认不跨连接重放。
 /// @details
-/// 如有多个请求，握手、发送和读取共用同一截止时间，上一块确认后再继续。
+/// 握手单独限时。多个请求复用连接，上一块确认后再继续。
 class AccountConnection
 {
 public:
-    /// @brief 保存已经过路径约束的目标及本次事务唯一截止时间。
+    /// @brief 保存已经过路径约束的目标及本次事务的结束条件。
     /// @details 构造时不建立连接，使无效请求能在访问远端前返回错误。
-    AccountConnection(std::string url, Clock::time_point deadline)
-        : m_url(std::move(url)), m_deadline(deadline)
+    /// @param deadline 由上层确定的常规操作时限，不影响可取消传输。
+    /// @param stop 交互操作借此结束阻塞中的收发，不能中断已生效的服务端操作。
+    AccountConnection(std::string url, Clock::time_point deadline,
+                      std::stop_token stop = {})
+        : m_url(std::move(url)), m_limit{ deadline, std::move(stop) }
     {
     }
 
@@ -215,6 +248,9 @@ public:
     /// @return 已验证协议版本的对象，或包含本机错误码的对象。
     Json exchange(Json request, std::size_t messageLimit)
     {
+        // 已取消的批次不为后续文件重新建连。
+        if ( m_limit.m_stop.stop_requested() )
+            return { { "error", "cancelled" } };
         // 版本由传输层固定。在尝试连接前检查实际串行化后的大小。
         request["version"] = 1;
         const auto body =
@@ -227,11 +263,11 @@ public:
         // 只在收到完整确认后发下一片，便于服务端把同一连接作为上传事务边界。
         // 此处不自动转连新 socket；重连不能继续已部分提交的头像。
         auto* poller = m_poller.get();
-        if ( !sendFrame(handle, poller, m_socket, body, m_deadline) )
+        if ( !sendFrame(handle, poller, m_socket, body, m_limit) )
             return { { "error", "connection_failed" } };
         // 只接受版本受支持的对象。格式错误或超限时不尝试继续读下一片。
         auto reply = Json::parse(
-            readFrame(handle, poller, m_socket, m_deadline, messageLimit),
+            readFrame(handle, poller, m_socket, m_limit, messageLimit),
             nullptr,
             false);
         const auto version = reply.find("version");
@@ -247,7 +283,7 @@ private:
     bool open()
     {
         // 不重定向、不使用系统代理，账户数据只发给经过验证的固定入口。
-        // 连接时限只约束升级阶段；建连之后收发由事务总时限控制。
+        // 连接时限只约束升级阶段，之后由收发策略控制。
         m_curl.reset(createCurlHandle());
         auto* handle = m_curl.get();
         if ( !handle ||
@@ -260,6 +296,11 @@ private:
              curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
              curl_easy_perform(handle) != CURLE_OK )
             return false;
+        // Windows 的 TLS 写入在升级后仍可能读取 easy 句柄的总时限。
+        // 仅为交互传输清除握手计时，不修改账号请求和后台预取的等待策略。
+        if ( m_limit.m_stop.stop_possible() &&
+             curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 0L) != CURLE_OK )
+            return false;
         // 多路句柄只用于可移植的 socket 等待，仍由 easy 句柄维护协议状态。
         m_poller.reset(curl_multi_init());
         return m_poller &&
@@ -270,8 +311,8 @@ private:
 
     /// @brief 整个事务固定的账户 URL，保留至握手完成。
     std::string m_url;
-    /// @brief 所有分块都受此限制，活跃连接不会被每块的进展无限续期。
-    Clock::time_point m_deadline;
+    /// @brief 同一连接的所有分片共享结束条件，避免在重试时延长控制请求。
+    ExchangeLimit m_limit;
     /// @brief 建立协议的 curl 句柄，析构时关闭连接并终止未完成上传。
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> m_curl{
         nullptr, curl_easy_cleanup
@@ -455,14 +496,17 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
 /// @details 传输层只在一次事务的副本中携带令牌，不写入下载文件或诊断日志。
 nlohmann::json Internal::withGallerySocket(
     const GallerySession& session, std::chrono::seconds timeout,
-    const std::function<nlohmann::json(const GalleryExchange&)>& task)
+    const std::function<nlohmann::json(const GalleryExchange&)>& task,
+    std::stop_token                                              stop)
 {
     auto url = accountUrl(
         session.m_host, session.m_port, session.m_tls, "/mmm-gallery");
     if ( url.empty() ) return { { "error", "invalid_endpoint" } };
     // 固定入口只建立一次连接，多片文件上传复用同一条 TLS 会话。
     // 公网明文地址在组装阶段即拒绝。任何错误都不会回退到其他路线。
-    AccountConnection connection(std::move(url), Clock::now() + timeout);
+    // 同一令牌同时覆盖首次文件请求、每一片数据和最后的资产确认。
+    // 最终帖子发布由调用方另起普通请求，不在这里自动重试或撤销。
+    AccountConnection connection(std::move(url), Clock::now() + timeout, stop);
     // 每片沿用原始账号，不依赖界面线程当前是否切换了已登录身份。
     // 展览另用自己的消息上限。旧账户的控制和头像分片上限不动。
     const GalleryExchange exchange = [&](nlohmann::json request) {
@@ -471,6 +515,10 @@ nlohmann::json Internal::withGallerySocket(
         if ( !session.m_token.empty() ) request["token"] = session.m_token;
         return connection.exchange(std::move(request), 256U * 1024U);
     };
-    return task(exchange);
+    auto reply = task(exchange);
+    // 取消可以打断发送、等待或接收。统一覆盖由中断产生的底层错误，
+    // 避免将用户主动结束误报为无法连接或无效应答。
+    if ( stop.stop_requested() ) return { { "error", "cancelled" } };
+    return reply;
 }
 }  // namespace MMM::Network
