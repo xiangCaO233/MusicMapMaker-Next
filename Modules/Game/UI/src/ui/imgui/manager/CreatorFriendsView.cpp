@@ -872,22 +872,18 @@ public:
     /// @brief 按可用宽度组合搜索、导航和独立滚动的好友列表。
     /// @param manager 提供公开资料入口与账号操作。
     /// @warning 可见帧只测量固定数量的控件。布局变化不得引发网络读取。
-    /// @details 内容列相对当前停靠面板居中，窗口外其他面板不计入宽度。
+    /// @details 停靠窗口统一绘制主题背景，内容区随面板宽度伸缩。
     /// 搜索与分类固定在顶部，列表滚动条只占用下方内容区。
     void draw(UIManager& manager)
     {
         const auto& style = ImGui::GetStyle();
         const float em    = ImGui::GetFontSize();
-        // 超宽停靠区限制内容行长，避免搜索和操作落在屏幕两端。
-        const float available = ImGui::GetContentRegionAvail().x;
-        // 主列按字高限制上界，保留足够的三列空间并缩短超宽屏上的视线移动。
-        const float width = std::clamp(available, 1.0F, em * 62.0F);
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                             (available - width) * 0.5F);
-        // 内边距由当前皮肤控制。断点使用扣除这部分留白后的实际宽度。
+        // 外层和滚动区都沿用父窗口底色，避免主题的子窗口底色在边缘形成色带。
+        // 零尺寸占满剩余区域，保留皮肤内边距以隔开停靠标签和工具行。
         if ( ImGui::BeginChild("FriendsPane",
-                               { width, 0 },
-                               ImGuiChildFlags_AlwaysUseWindowPadding) ) {
+                               {},
+                               ImGuiChildFlags_AlwaysUseWindowPadding,
+                               ImGuiWindowFlags_NoBackground) ) {
             // 外层给出的宽度包含窗口边距，布局断点和输入宽度均以子窗口内测量为准。
             const float inner =
                 std::max(1.0F, ImGui::GetContentRegionAvail().x);
@@ -915,8 +911,11 @@ public:
 
             // 申请处理、搜索结果与邀请都留在滚动区内，避免挤走固定搜索入口。
             // 两个分类各自保留滚动位置，切换到短申请列表不会沿用长好友列表的偏移。
-            if ( ImGui::BeginChild(m_showRequests ? "RequestsList"
-                                                  : "FriendsList") ) {
+            if ( ImGui::BeginChild(
+                     m_showRequests ? "RequestsList" : "FriendsList",
+                     {},
+                     ImGuiChildFlags_None,
+                     ImGuiWindowFlags_NoBackground) ) {
                 if ( m_lookupJob.valid() )
                     ImGui::TextDisabled(
                         "%s", TR_CACHE("ui.friends.searching").data());
