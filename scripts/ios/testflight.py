@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 
+import testflight_connect as asc
+
 # 身份与 Modules/Main 中的设备目标一致。不能根据输入路径推断并签署其他应用。
 # 包名只决定归档目录名，签名授权以描述文件里的应用标识为准。
 APP = "MusicMapMaker-Next"
@@ -35,7 +37,7 @@ def require(condition, reason):
 def build_number(value):
     """采用最多四位的正整数，同一营销版本的每次上传必须递增。"""
     # 保留字符串类型写入 CFBundleVersion；营销版本独立继承自 CMake。
-    # 由调用方结合 App Store Connect 历史选择下一个号码，离线时不猜测云端状态。
+    # 仅手动指定时经过该入口；自动模式分别合并本机归档和 Apple 记录。
     require(re.fullmatch(r"[1-9][0-9]{0,3}", value), "构建号应为 1 到 9999 的整数")
     return value
 
@@ -129,11 +131,18 @@ def archive(args):
             "缺少应用图标或启动字体，请检查 Git LFS")
     # 先验证平台，再操作签名材料。模拟器应用绝不能进入开发钥匙串授权流程。
     info.update(device_metadata(source / APP))
-    info["CFBundleVersion"] = args.build_number
     # 版本还会参与目标路径计算，只接受仓库使用的三段式数值。
     # 归档按营销版本分组，升级版本后可以重新使用短构建号。
     version = info["CFBundleShortVersionString"]
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "请检查项目版本")
+    # 即使 Mac 还保留上一次增量包，也不能给错误的营销版本分配构建号。
+    require(version == args.version, "应用版本与 APPVER 不一致，请重新构建")
+    # 持有工作流互斥锁直至送审结束，防止两次调度并行申请同一号码。
+    # 构建号只写到归档副本，不回写源码，也不修改桌面构建的版本。
+    if not args.build_number:
+        args.build_number = asc.next_number(args.api, args.build_dir, APP, version)
+    info["CFBundleVersion"] = args.build_number
+    print(f"TestFlight {version} ({args.build_number})", flush=True)
     dest = args.build_dir / f"{APP}-{version}-{args.build_number}.xcarchive"
     require(not dest.exists(), "同一构建号的归档已存在，请检查后选择新的构建号")
 
@@ -189,7 +198,7 @@ def archive(args):
 
 
 def upload(path, team, credentials):
-    """仅提交到 App Store Connect，外测分组、审核和公开链接由管理员管理。"""
+    """仅上传构建，外测在确认上传成功后单独处理。"""
     # 不让 Xcode 隐式修改用户指定的构建号；允许外测但不自动发送邀请。
     # 默认依赖本机 Xcode 账号。无人值守时通过文件路径指定团队 API 密钥。
     # automatic 允许 Xcode 把开发签名替换成与应用团队一致的分发签名。
@@ -214,20 +223,43 @@ def main():
     """本地和手动工作流共用入口，归档模式不访问 App Store Connect。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True, help="真机构建目录")
-    parser.add_argument("--profile", type=Path, required=True, help="开发描述文件")
-    parser.add_argument("--build-number", required=True, type=build_number)
+    parser.add_argument("--profile", type=Path, help="签名用开发描述文件，恢复外测无需提供")
+    parser.add_argument("--build-number", type=build_number, help="留空自动递增")
+    parser.add_argument("--external", action="store_true", help="上传后分发给 MMM Beta")
+    parser.add_argument("--resume", action="store_true", help="仅处理已上传的指定构建")
     parser.add_argument("--upload", action="store_true", help="使用 Xcode 自动分发签名并上传")
     args = parser.parse_args()
     require(sys.platform == "darwin", "需要在装有 Xcode 的 Mac 上归档")
     # 在任何外部工具启动前固定路径。构建目录的软链接可能指向另一块磁盘。
     args.build_dir = args.build_dir.resolve()
-    require(args.profile.is_file(), "找不到开发描述文件")
+    # 版本以本次检出的仓库为准，续传时也不能猜测最新上传的是哪一版。
+    root = Path(__file__).resolve().parents[2]
+    match = re.search(r'(?m)^set\(APPVER "([0-9]+\.[0-9]+\.[0-9]+)"\)$',
+                      (root / "CMakeLists.txt").read_text(encoding="utf-8"))
+    require(match, "请检查根工程的 APPVER")
+    args.version = match[1]
+    args.api = None
+    if args.resume:
+        # 恢复路径绝不重新签名或上传，也不使用另一次调度传入的最新构建号。
+        require(args.build_number and not args.upload and not args.external, "恢复外测必须单独指定原构建号")
+        # 恢复也要重新检查群组和包名，防止两次运行之间团队配置发生变化。
+        api = asc.Connect()
+        asc.verify_target(api, BUNDLE)
+        asc.distribute(api, args.version, args.build_number)
+        return
+    require(not args.external or args.upload, "外测须同时显式启用上传")
+    require(args.profile and args.profile.is_file(), "找不到开发描述文件")
     credentials = []
     if args.upload:
         # 只有上传需要开发者门户权限，单纯导出本地归档无需额外提供 API 密钥。
         # 密钥不会出现在归档的元数据中，也不由 Python 解析或复制。
         # 三个字段要么全部给出，要么全部留空。部分配置不能静默回退到个人账号。
         key, kid, issuer = [os.getenv("MMM_ASC_" + k) for k in ("KEY_PATH", "KEY_ID", "ISSUER_ID")]
+        # 自动编号不可只看本地归档，其他开发者也可能用 Organizer 上传。
+        # 只有指定构建号且无需外测的旧用法可以不配置 API 密钥。
+        if args.external or not args.build_number:
+            args.api = asc.Connect()
+            asc.verify_target(args.api, BUNDLE)
         if key or kid or issuer:
             require(key and kid and issuer and Path(key).is_file(), "App Store Connect API 密钥配置不完整")
             credentials = ["-authenticationKeyPath", key, "-authenticationKeyID", kid,
@@ -236,6 +268,9 @@ def main():
     path, team = archive(args)
     if args.upload:
         upload(path, team, credentials)
+        # 只有 Xcode 成功退出才可启动分组。单独上传仍由管理员决定测试范围。
+        if args.external:
+            asc.distribute(args.api, args.version, args.build_number)
 
 
 if __name__ == "__main__":
