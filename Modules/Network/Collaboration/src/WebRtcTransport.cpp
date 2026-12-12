@@ -1044,10 +1044,16 @@ private:
         }
         connection.dataChannelId = dataChannelId;
         rtcSetUserPointer(dataChannelId, &connection);
-        rtcSetOpenCallback(dataChannelId, &Impl::onDataChannelOpen);
-        rtcSetMessageCallback(dataChannelId, &Impl::onDataChannelMessage);
+        // 先接收关闭事件，避免补检与关闭交错时重新启用已离开的参与者。
         rtcSetClosedCallback(dataChannelId, &Impl::onDataChannelClosed);
         rtcSetErrorCallback(dataChannelId, &Impl::onDataChannelError);
+        rtcSetOpenCallback(dataChannelId, &Impl::onDataChannelOpen);
+        // 房主收到的是远端创建的通道，安装回调时它可能已经打开。
+        // 与 WebSocket 一样补检一次，复用 open 的幂等门闩，不在每帧轮询。
+        // 补检后再接收积压帧，避免身份已确认但尚未设置连接标记时丢掉首包。
+        if ( rtcIsOpen(dataChannelId) )
+            onDataChannelOpen(dataChannelId, &connection);
+        rtcSetMessageCallback(dataChannelId, &Impl::onDataChannelMessage);
     }
 
     /// @brief 为新访客分配当前房间内未使用的 PeerId。
@@ -1156,7 +1162,14 @@ private:
                       assignedPeerId,
                       creator,
                       "peer_connection_create_failed");
+            return;
         }
+        // 身份校验完成后才能用分配到的编号关联两端日志。
+        // 这条记录仍属于信令阶段，不能据此开放谱面操作。
+        pushEvent(WebRtcTransportEventType::SignalingConnected,
+                  connection.remotePeerId,
+                  connection.remoteCreator,
+                  "p2p_identity_accepted");
     }
 
     /// @brief 处理房主接受访客后的身份配置消息。
@@ -1236,7 +1249,14 @@ private:
                       static_cast<PeerId>(hostId),
                       hostCreator,
                       "peer_connection_create_failed");
+            return;
         }
+        // 身份校验完成后才能用分配到的编号关联两端日志。
+        // 这条记录仍属于信令阶段，不能据此开放谱面操作。
+        pushEvent(WebRtcTransportEventType::SignalingConnected,
+                  connection.remotePeerId,
+                  connection.remoteCreator,
+                  "p2p_identity_accepted");
     }
 
     /// @brief 处理 SDP 或 ICE candidate 信令。
@@ -1279,6 +1299,13 @@ private:
                           connection.remotePeerId,
                           connection.remoteCreator,
                           "remote_description_failed");
+            } else {
+                // 只标记远端描述成功交给 RTC 的边界，候选地址不进入协作日志。
+                // 此后即使未收到通道回调，也能排除身份握手未完成。
+                pushEvent(WebRtcTransportEventType::SignalingConnected,
+                          connection.remotePeerId,
+                          connection.remoteCreator,
+                          "p2p_remote_description_set");
             }
             return;
         }
@@ -1499,7 +1526,7 @@ private:
             }
             pushEvent(WebRtcTransportEventType::SignalingConnected,
                       connection.remotePeerId,
-                      {},
+                      m_isHost ? connection.approvedCreator : std::string{},
                       "p2p_signaling_ready");
             return true;
         }
@@ -1848,12 +1875,21 @@ private:
     /// @param pointer 对应 Peer 连接。
     ///
     /// @details FAILED 先上报明确错误；DISCONNECTED/CLOSED 统一通过
-    ///          notifyDisconnected 生成幂等离开事件。其他过渡态不暴露给产品层。
+    ///          notifyDisconnected
+    ///          生成幂等离开事件。连接建立后仍要等待通道打开。
     static void onPeerConnectionState(int, rtcState state, void* pointer)
     {
         auto* connection = static_cast<Connection*>(pointer);
         if ( !connection || !connection->owner ) return;
-        if ( state == RTC_FAILED ) {
+        if ( state == RTC_CONNECTED ) {
+            // ICE 与安全传输已建立仍不意味着协作 DataChannel 已经可用。
+            // 单独留下传输层里程碑，便于区分网络路径失败与通道打开失败。
+            connection->owner->pushEvent(
+                WebRtcTransportEventType::SignalingConnected,
+                connection->remotePeerId,
+                connection->remoteCreator,
+                "p2p_transport_connected");
+        } else if ( state == RTC_FAILED ) {
             connection->owner->pushEvent(WebRtcTransportEventType::Error,
                                          connection->remotePeerId,
                                          connection->remoteCreator,
@@ -1918,7 +1954,10 @@ private:
         Impl& owner = *connection->owner;
         {
             std::scoped_lock lock(owner.m_mutex);
-            if ( connection->connectedEventSent || owner.m_stopping ) return;
+            // 回调与主动补检允许同时到达。关闭是终态，优先于迟到的打开。
+            if ( connection->connectedEventSent ||
+                 connection->disconnectedEventSent || owner.m_stopping )
+                return;
             connection->connectedEventSent = true;
         }
         // 事件先于人数上报和 ready 发送，使产品层不会错过已建立连接事实。

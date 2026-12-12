@@ -63,10 +63,14 @@ using GalleryAssetProgress =
 
 /// @brief 读取独立公开创作者身份的图像，例如点赞者与消息来源。
 /// @details 使用账户公开端点，不读或发送当前设备会话。
+/// @param session 只使用服务器地址、端口和传输设置。
+/// @param creatorId 由服务端分配的公开账号标识。
+/// @param digest 可见投影指定的版本；好友列表没有版本时传空值。
+/// @param resolvedDigest 可选输出，返回已验证的最新版本，失败或无头像时清空。
 /// @warning 后台调用，校验投影摘要后才交付解码后的 PNG。
 [[nodiscard]] std::vector<unsigned char> readPublicCreatorAvatar(
     const GallerySession& session, std::string_view creatorId,
-    std::string_view digest);
+    std::string_view digest, std::string* resolvedDigest = nullptr);
 
 /// @brief 分块上传本地文件，以完整服务端确认返回 {asset:{id,name,kind,size}}。
 /// @param kind chart、audio、cover 或 resource，对应服务端配置的存储后端。

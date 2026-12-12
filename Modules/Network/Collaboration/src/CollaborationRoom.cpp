@@ -21,6 +21,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -463,6 +464,10 @@ struct CollaborationRoom::Impl {
 
     /// @brief 中心目录与当前连接设置，重连计时与目录客户端使用同一生命周期。
     DirectoryConnection m_directoryConnection;
+
+    /// @brief 仅访客在中心配对完成后设置，直到可靠数据通道打开。
+    /// @note 由房间更新线程独占，不计入房主决定是否批准所用的时间。
+    std::optional<std::chrono::steady_clock::time_point> m_channelDeadline;
 
     /// @brief
     /// 本地编码由逻辑线程在队列锁下访问，权威文档由单一后台消费者推进。UI
@@ -1222,8 +1227,10 @@ void CollaborationRoom::resetOnlineSessionState()
     m_peer.reset();
     m_pendingTransport.reset();
     m_transport = nullptr;
-    m_state     = CollaborationRoomState::Idle;
-    m_isHost    = false;
+    // 重新加入不能继承上一条信令连接的协商时限。
+    m_impl->m_channelDeadline.reset();
+    m_state  = CollaborationRoomState::Idle;
+    m_isHost = false;
     m_roomId.clear();
     m_roomName.clear();
     m_creator.clear();
@@ -1299,6 +1306,20 @@ void CollaborationRoom::update()
         if ( !m_transport->receiveEvent(event) ) break;
         handleTransportEvent(event);
         if ( !m_transport ) break;
+    }
+    // 先处理已到达的连接事件，避免窗口暂停后恢复时误杀已打开的通道。
+    // 仅在配对和通道打开之间读取时钟，不轮询 RTC，也不阻塞本地交互。
+    if ( m_state == CollaborationRoomState::Joining &&
+         m_impl->m_channelDeadline &&
+         std::chrono::steady_clock::now() >= *m_impl->m_channelDeadline ) {
+        // 与意外断线共用释放路径，让房主收到关闭，访客能重新发起连接。
+        // 保留稳定的失败原因，禁止继续向迟到的传输层交付操作。
+        m_lastError = "p2p_data_channel_timeout";
+        appendLog(
+            CollaborationLogEventType::Error, DEFAULT_HOST_ID, {}, m_lastError);
+        XWARN("Collaboration peer negotiation timed out after approval");
+        resetOnlineSessionState();
+        return;
     }
     ensureGuestPeer();
     if ( m_peer ) {
@@ -1975,6 +1996,21 @@ void CollaborationRoom::handleTransportEvent(const WebRtcTransportEvent& event)
 {
     switch ( event.type ) {
     case WebRtcTransportEventType::SignalingConnected:
+        // 只有房主批准并成功配对后才会开始交换身份及 SDP。
+        // 不把批准等同于入房，成员注册仍以可靠通道的 PeerConnected 为准。
+        // 后续协商进度或重复回执不能延长截止时间，也不能覆盖终态。
+        if ( !m_isHost &&
+             m_state == CollaborationRoomState::AwaitingApproval ) {
+            constexpr auto CHANNEL_TIMEOUT = std::chrono::seconds(30);
+            m_state                        = CollaborationRoomState::Joining;
+            m_impl->m_channelDeadline =
+                std::chrono::steady_clock::now() + CHANNEL_TIMEOUT;
+        }
+        // 仅记录本地定义的阶段码，不记录信令正文、网络地址或邀请凭据。
+        XINFO("Collaboration {} phase={} peer={}",
+              m_isHost ? "host" : "guest",
+              event.detail,
+              event.peerId);
         appendLog(CollaborationLogEventType::SignalingConnected,
                   event.peerId,
                   event.creator,
@@ -2062,6 +2098,12 @@ void CollaborationRoom::handleTransportEvent(const WebRtcTransportEvent& event)
                         return pending.peerId == event.peerId;
                     });
                 if ( !alreadyPending ) {
+                    // 这时通道已经打开，需明确区分等待权威文档与网络协商。
+                    appendLog(CollaborationLogEventType::SignalingConnected,
+                              event.peerId,
+                              event.creator,
+                              "waiting_host_snapshot",
+                              event.participantId);
                     m_impl->m_replication.m_pendingPeerConnections.push_back(
                         event);
                 }
@@ -2084,6 +2126,8 @@ void CollaborationRoom::handleTransportEvent(const WebRtcTransportEvent& event)
             }
             sendResourceManifest(event.peerId);
         } else {
+            // 数据通道就绪后，后续大文件下载不再受连接时限影响。
+            m_impl->m_channelDeadline.reset();
             m_state = CollaborationRoomState::Connected;
         }
         appendLog(CollaborationLogEventType::ParticipantJoined,

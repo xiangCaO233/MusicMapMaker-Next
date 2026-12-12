@@ -22,6 +22,11 @@ public:
     bool isOpen() const override { return true; }
     /// @brief 打开好友标签。由资料页打开时附带一个待确认的公开身份。
     void open(std::string_view creatorId, std::string_view username);
+    /// @brief 从当前账号的好友快照读取公开资料对应的关系。
+    /// @param creatorId 服务端公开标识，不能用可能改名的用户名代替。
+    /// @return 协议关系名，尚无可靠结果时返回空视图。
+    /// @warning 仅供 UI 线程当帧读取，不跨列表更新持有，不发起网络请求。
+    std::string_view contactState(std::string_view creatorId) const;
     /// @brief 推进非阻塞好友同步，在可见标签绘制好友和申请。
     /// @warning 每帧调用，只在周期到期或点击后派发网络请求。
     void update(UIManager* manager) override;

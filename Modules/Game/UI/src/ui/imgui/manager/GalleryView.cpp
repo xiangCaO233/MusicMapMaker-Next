@@ -74,6 +74,18 @@ namespace Fs = std::filesystem;
 /// @brief 列表封面的缓存槽数，限制打开窗口期间占用的 GPU 纹理。
 /// @details 正在使用的纹理保留到窗口注销时的安全释放阶段。
 constexpr std::size_t COVER_CACHE_LIMIT = 64;
+/// @brief 公开账号版本索引的独立容量。每项只含摘要和时间，不持有像素。
+/// @details 一屏可能同时显示多列好友，已加载的申请也会继续使用相同索引。
+/// 预留多批纹理的身份信息，让无头像用户的重试限制不受纹理回收影响。
+constexpr std::size_t AVATAR_VERSION_LIMIT = 512;
+/// @brief 未指定版本的公开身份每五分钟重新确认一次头像。
+/// @note 好友服务只投影关系和在线状态，不会主动推送换图通知。
+/// 该间隔只决定下一次读取，不限制用户打开资料或发送好友请求。
+constexpr double AVATAR_VERSION_SECONDS = 300.0;
+/// @brief 空头像和传输错误共用较短的冷却时间。
+/// @details 首次设置头像和断网恢复后均可以再次查询；相比每次关系心跳重试，
+/// 降低无头像好友较多时对公开资料端点的持续负荷。
+constexpr double AVATAR_RETRY_SECONDS = 60.0;
 /// @brief 封面和正文图集共用显存预算，动态附件不会仅以槽数无限放大占用。
 constexpr std::size_t GALLERY_TEXTURE_BYTES = 96U * 1024U * 1024U;
 /// @brief 展览批注正文内部引用，解析时还必须匹配当前帖已经发表的附件清单。
@@ -2315,6 +2327,26 @@ public:
                                     "PNG, JPEG or GIF, up to 4 images"));
     }
 
+    /// @brief 单个图像任务的交付物，随 future 一起移交给界面线程。
+    /// @details 好友列表只给公开账号标识，下载完成后才知道具体头像摘要。
+    /// 把摘要和像素一起返回，避免依赖列表当前位置或引用后台执行期间可变的行。
+    struct DecodedImage {
+        /// @brief 已解码的图集或静态图像，空像素表示没有可上传的纹理。
+        MarkdownImagePixels m_pixels;
+        /// @brief 仅在按账号解析公开头像时使用，其他任务沿用排队时的键。
+        std::string m_resolvedDigest;
+    };
+
+    /// @brief 联系人标识到当前头像内容的短期索引，不拥有 GPU 资源。
+    /// @details 好友列表按在线状态定期刷新，资料下载不应与心跳等频。
+    /// 离开可见区域后不安排后台刷新，重新出现时才检查上次解析结果。
+    struct AvatarVersion {
+        /// @brief 内容摘要指向现有头像缓存；空串表示本次没有取得可用的图片。
+        std::string m_digest;
+        /// @brief 使用界面单调时钟，系统校时不应导致整批头像同时失效。
+        double m_refreshAt = 0.0;
+    };
+
     /// @brief 只为当前页中已提交到 ImGui 的封面或评论图片启动工作。
     /// @param id 已公开的资产 ID，也作为本窗口纹理缓存键。
     /// @param outputSide 此用途的预览最长边。
@@ -2346,30 +2378,93 @@ public:
         m_coverId       = id;
         m_coverJob =
             pool->enqueue([id, outputSide, snapshot = std::move(*snapshot)] {
-                return readCover(snapshot, id, outputSide);
+                // 封面的资产键在列表里已知，无需通过账号索引重新解析。
+                return DecodedImage{ readCover(snapshot, id, outputSide), {} };
             });
     }
 
+    /// @brief 绘制阶段只借用缓存项，不转移图形资源所有权。
+    struct Texture;
+
+    /// @brief 根据可见身份查找头像，缺少数据时向共享工作槽提交一次请求。
+    /// @param post 发帖来源。零只代表独立公开资料，不代表任意帖子。
+    /// @param entry 讨论楼层，用于让服务端重新检查署名可见性。
+    /// @param creatorId 关系接口或公开署名提供的账号标识，不接受显示名。
+    /// @param digest 投影明确指定的版本，非空时始终优先，不能被账号索引覆盖。
+    /// @return 当前绘制可借用的纹理，空指针要求调用者绘制同尺寸的占位。
+    /// @warning 每个可见署名每帧调用。只做内存查找与非阻塞排队，
+    /// 不允许在这里解码图像，也不能持有跨帧的纹理地址。
+    const Texture* visibleAvatar(std::int64_t post, std::int64_t entry,
+                                 const std::string& creatorId,
+                                 const std::string& digest)
+    {
+        // 标识来自服务端生成的十六进制随机数。缺少有效标识时不尝试猜测，
+        // 尤其不能用匿名讨论中显示的文本反查账户资料。
+        const auto* key     = &digest;
+        bool        refresh = false;
+        if ( digest.empty() ) {
+            // 展览条目撤销头像后仍可能保留跳转链接，这时不得走公开查询。
+            if ( post != 0 || entry != 0 || creatorId.size() != 32 ||
+                 creatorId.find_first_not_of("0123456789abcdef") !=
+                     std::string::npos )
+                return nullptr;
+            // 联系人列表会因在线情况重排。版本索引以身份为键而非依赖行号，
+            // 好友申请转为正式好友的那一帧也可以直接沿用已经解析的内容。
+            const auto known = m_avatarVersions.find(creatorId);
+            if ( known != m_avatarVersions.end() ) {
+                key     = &known->second.m_digest;
+                refresh = ImGui::GetTime() >= known->second.m_refreshAt;
+                // 无图与临时失败只占索引项，避免挤占 GPU 缓存容量。
+                if ( key->empty() && !refresh ) return nullptr;
+            }
+        }
+
+        // 内容摘要与账号版本索引独立淘汰。即使索引仍然有效，
+        // 也要允许刚被显存预算清退的头像从可见行重新加载。
+        if ( !key->empty() ) {
+            const auto image = m_avatarTextures.find(*key);
+            if ( image != m_avatarTextures.end() ) {
+                if ( image->second.m_texture ) {
+                    // 版本过期只触发后台刷新，下一张图上传前仍可借用当前纹理。
+                    // 空摘要查询不会从纹理表删除任何对象，下方地址继续有效。
+                    if ( refresh )
+                        queueCreatorAvatar(post, entry, digest, creatorId);
+                    return &image->second;
+                }
+                // 上传或分配失败的空槽按自己的时钟退避，避免连续重试。
+                if ( ImGui::GetTime() < image->second.m_retryAt )
+                    return nullptr;
+            }
+        }
+        // 下载槽忙时保持占位，后续可见帧重试。不可见的项目不保留排队任务。
+        queueCreatorAvatar(post, entry, digest, creatorId);
+        return nullptr;
+    }
+
     /// @brief 为可见的实名署名排队下载头像，复用封面的后台解码槽。
+    /// @pre 已由 visibleAvatar 确认内容键没有在用纹理，或仅刷新账号索引。
     /// @param post 所属展览，列表可能不同于当前已加载讨论的展览。
     /// @param id 楼层标识。零时请求展览发布者。
-    /// @param digest 来自当前公开投影的图像摘要。
-    /// @param creatorId 未关联展览楼层的点赞列表从公开账户入口读取头像。
+    /// @param digest 来自当前公开投影的图像摘要。只有独立身份允许缺省。
+    /// @param creatorId 未关联展览楼层的好友或点赞者使用公开账户入口。
+    /// @details 两种路径最终都按不可变摘要复用纹理。缺摘要时先用账号标识
+    /// 关联本次在途请求，等校验完成后再替换成实际图像的摘要。
+    /// 账号标识永远不直接作为纹理键，避免用户换头像后复用过期的图像。
+    /// @note 楼层必须经过展览可见性验证，不能降级为按账号直接下载。
     /// @warning 普通帧只查有限内存缓存；下载、校验和解码在后台完成。
     void queueCreatorAvatar(std::int64_t post, std::int64_t id,
                             const std::string& digest,
                             const std::string& creatorId)
     {
         if ( m_coverJob.valid() || m_pendingCover ) return;
-        // 错误返回后以缓存项中的重试时刻节流。
-        // 正在排队和等待上传的图像共享同一个槽位，防止滚动时排出重复下载。
-        const auto previous = m_avatarTextures.find(digest);
-        if ( previous != m_avatarTextures.end() ) {
-            if ( previous->second.m_texture ||
-                 ImGui::GetTime() < previous->second.m_retryAt )
-                return;
-            // 只回收空占位，已提交 GPU 的头像留到资源准备阶段处理。
-            m_avatarTextures.erase(previous);
+        // 仅在抢到空闲下载槽之后回收失败占位。绘制阶段不可释放在用纹理。
+        // 公开账号首次查图没有摘要，占位与重试都归账号索引管理。
+        if ( !digest.empty() ) {
+            const auto old = m_avatarTextures.find(digest);
+            if ( old != m_avatarTextures.end() ) {
+                if ( old->second.m_texture ) return;
+                m_avatarTextures.erase(old);
+            }
         }
         auto  snapshot = m_manager->creatorGallerySession();
         auto* pool     = Runtime::AppThreadPool::instance().getFileThreadPool();
@@ -2379,18 +2474,29 @@ public:
         // 保留旧图的地方只以公开摘要取用，旧图即使到达也不能给匿名楼层匹配。
         // 头像接口仅访问公开信息，缓存任务不持有登录令牌。
         // 账号切换也不改变已在途的公开读取语义。
-        m_imageIsAvatar = true;
-        m_coverId       = digest;
+        m_imageIsAvatar   = true;
+        m_coverId         = digest.empty() ? creatorId : digest;
+        m_resolvingAvatar = digest.empty();
         // 异步只持有公开 ID、摘要和端点。匿名切换后的请求由服务端拒绝。
         m_coverJob = pool->enqueue(
             [snapshot = std::move(*snapshot), post, id, digest, creatorId] {
-                // 点赞者没有来源楼层，按公开互动返回的创作者标识查找。
-                const auto png = post > 0 ? Network::readGalleryEntryAvatar(
-                                                snapshot, post, id, digest)
-                                          : Network::readPublicCreatorAvatar(
-                                                snapshot, creatorId, digest);
+                // 只发起一次公开资料请求，在同一份响应上验证身份、摘要和字节。
+                // 若只取摘要再下载图像，不仅耗费两倍传输，还可能遇到中途换图。
+                DecodedImage result;
+                const auto   png =
+                    post > 0 ? Network::readGalleryEntryAvatar(
+                                   snapshot, post, id, digest)
+                             : Network::readPublicCreatorAvatar(
+                                   snapshot,
+                                   creatorId,
+                                   digest,
+                                   digest.empty() ? &result.m_resolvedDigest
+                                                  : nullptr);
+                // 后台任务不借用视图的版本表。此处即使列表已关闭，结果仍是
+                // 独立的公开图像；不会持有被好友列表刷新所释放的内容。
                 // 账号已经把上传图片重采样为小图，异常尺寸不能占用讨论纹理槽。
-                return staticMedia(decodeGalleryImage(png, 256));
+                result.m_pixels = staticMedia(decodeGalleryImage(png, 256));
+                return result;
             });
     }
 
@@ -2422,6 +2528,11 @@ public:
     }
 
     /// @brief 把图像解码结果转交给下一轮纹理准备，失败时保存占位结果。
+    /// @details 队列空闲、后台解码和等待上传三个状态互斥。
+    /// m_coverId 只在任务被受理及解析出最终内容键时写入，
+    /// 不能在用户切换标签或新的好友列表到达时重新推导。
+    /// @note 若另一个页面此前已上传相同的摘要，这一轮在 CPU 端直接结束。
+    /// 重新提交相同内容既浪费显存，也可能引起不必要的整批缓存淘汰。
     /// @details 已解码像素和 ID 同时留在视图，交给下一次资源准备。
     /// 上传前不能启动另一张封面，确保像素与原资产命名一致。
     /// @warning 每帧只以零等待轮询一个后台图像结果。
@@ -2430,8 +2541,39 @@ public:
         if ( !m_coverJob.valid() || m_coverJob.wait_for(std::chrono::seconds{
                                         0 }) != std::future_status::ready )
             return;
-        // 失败也是已知结果，统一在纹理准备阶段登记空槽并处理容量。
-        m_pendingCover = m_coverJob.get();
+        auto result = m_coverJob.get();
+        if ( std::exchange(m_resolvingAvatar, false) ) {
+            // 账号索引与 GPU 纹理有不同的生命周期。许多空头像也可能填满索引，
+            // 不能让它们挤走已上传的封面，亦不能随历史搜索次数无限增长。
+            // 只在完成一项异步请求时更新映射，不在每帧清扫整个好友列表。
+            if ( m_avatarVersions.size() >= AVATAR_VERSION_LIMIT &&
+                 !m_avatarVersions.contains(m_coverId) )
+                m_avatarVersions.clear();
+            auto& version = m_avatarVersions[m_coverId];
+            // 解析失败和账户未设置头像都继续使用主题占位。
+            // 在重试时刻之前不再排队，避免列表首个无头像用户占住下载槽。
+            if ( result.m_pixels.pixels.empty() ||
+                 result.m_resolvedDigest.empty() ) {
+                version = { {}, ImGui::GetTime() + AVATAR_RETRY_SECONDS };
+                return;
+            }
+            // 只有完整解码的像素才能建立正向索引。压缩包摘要有效仍不保证
+            // 图片尺寸合法，或解码器能识别其中的 PNG 数据。
+            // 刷新时仍可使用旧纹理，解码成功后再切换摘要。
+            // 旧图可能还在另一篇讨论中显示，不能在消费 future 时直接释放。
+            version             = { std::move(result.m_resolvedDigest),
+                                    ImGui::GetTime() + AVATAR_VERSION_SECONDS };
+            m_coverId           = version.m_digest;
+            const auto existing = m_avatarTextures.find(m_coverId);
+            if ( existing != m_avatarTextures.end() ) {
+                // 两名联系人可以使用相同图片，命中已有描述符就丢弃重复的像素。
+                // 之前上传失败的空槽没有 GPU 所有权，可安全让位给新结果。
+                if ( existing->second.m_texture ) return;
+                m_avatarTextures.erase(existing);
+            }
+        }
+        // 对于键已知的其他请求，失败结果仍由纹理准备阶段登记占位。
+        m_pendingCover = std::move(result.m_pixels);
     }
 
     /// @brief 将单张待显示封面交给 Vulkan 上传，空纹理保留列表占位。
@@ -2461,6 +2603,8 @@ public:
               m_textureBytes + bytes > GALLERY_TEXTURE_BYTES) ) {
             (void)logicalDevice.waitIdle();
             textures.clear();
+            // 版本索引仅保存字符串，不会留下失效的描述符或纹理观察指针。
+            // 无需同步清空它，否则无头像账号的退避时间也会被重置。
             // 头像缓存有独立的槽位，回收头像不影响原封面和动图的字节计量。
             if ( !m_imageIsAvatar ) m_textureBytes = 0;
         }
@@ -3353,7 +3497,7 @@ public:
     /// @param post 署名所在的展览。
     /// @param entry 楼层编号，发布者使用零。
     /// @param creatorId 可打开的公开资料标识，匿名或缺失资料则展示普通署名。
-    /// @param digest 由公开投影提供，空值保留头像占位。
+    /// @param digest 由公开投影提供，独立账号缺省时异步查询当前版本。
     /// @param author 已完成匿名替换的可见显示名称。
     /// @param side 以当前字体尺度计算的头像边长。
     /// @details 形状由观看者的设置决定。主评论、回复和跳转预览共用此入口。
@@ -3414,27 +3558,22 @@ public:
             draw->AddText({ max.x + gap, min.y + (side - text.y) * 0.5F },
                           ImGui::GetColorU32(ImGuiCol_Text),
                           author);
-            if ( !digest.empty() ) {
-                const auto image = m_avatarTextures.find(digest);
-                if ( image != m_avatarTextures.end() &&
-                     image->second.m_texture ) {
-                    // 旧头像按中心取正方形，两种形状都不拉伸原图。
-                    const float aspect = image->second.m_aspect;
-                    const float u =
-                        (1.0F - std::min(1.0F, 1.0F / aspect)) * 0.5F;
-                    const float v = (1.0F - std::min(1.0F, aspect)) * 0.5F;
-                    draw->AddImageRounded(image->second.m_id,
-                                          min,
-                                          max,
-                                          { u, v },
-                                          { 1.0F - u, 1.0F - v },
-                                          IM_COL32_WHITE,
-                                          rounding);
-                    draw->PopClipRect();
-                    return;
-                }
-                // 只有可见作者能在这里排队，渲染命令不会等待后台网络传输。
-                queueCreatorAvatar(post, entry, digest, creatorId);
+            // 命中检测和实际绘制共用可见性判定。裁剪区之外不触发后台资料读取。
+            if ( const auto* image =
+                     visibleAvatar(post, entry, creatorId, digest) ) {
+                // 旧头像按中心取正方形，两种形状都不拉伸原图。
+                const float aspect = image->m_aspect;
+                const float u = (1.0F - std::min(1.0F, 1.0F / aspect)) * 0.5F;
+                const float v = (1.0F - std::min(1.0F, aspect)) * 0.5F;
+                draw->AddImageRounded(image->m_id,
+                                      min,
+                                      max,
+                                      { u, v },
+                                      { 1.0F - u, 1.0F - v },
+                                      IM_COL32_WHITE,
+                                      rounding);
+                draw->PopClipRect();
+                return;
             }
             // 通用占位只继承观看者的形状偏好，匿名作者不暴露个人外观。
             const ImVec2 mid{ min.x + radius, min.y + radius };
@@ -4046,16 +4185,24 @@ public:
     std::future<Json> m_feedRefresh;
     /// @brief 侧栏静默刷新使用独立槽，不占用发布、翻页或编辑命令的忙碌状态。
     std::future<Json> m_entryRefresh;
-    std::future<MarkdownImagePixels>
+    std::future<DecodedImage>
         /// @brief 单个并行封面解码，和业务请求独立。
         m_coverJob;
     std::optional<MarkdownImagePixels>
         /// @brief Vulkan 阶段上传前暂存的像素。
         m_pendingCover;
-    /// @brief 上述两段任务内部共享的同一资源身份。
+    /// @brief 上述两段任务共享的资源标识，公开身份解析期间暂存账号键。
+    /// @note m_resolvingAvatar 为真时仅作账号查询，上传之前必须换成摘要。
+    /// 其他资源从排队到上传保持相同的已知内容标识。
     std::string m_coverId;
-    /// @brief 当前单槽图片任务是讨论头像，准备纹理时选择对应缓存。
+    /// @brief 标记当前任务是头像还是普通资产，准备纹理时选择对应缓存。
+    /// @note 身份解析在 CPU 阶段就已结束，上传不能用 m_resolvingAvatar
+    /// 代替这个标志。已知摘要的楼层头像从排队开始也会设置本标志。
     bool m_imageIsAvatar = false;
+    /// @brief 仅在公开账号查询在途时为真，消费结果时恢复为普通资产键语义。
+    bool m_resolvingAvatar = false;
+    /// @brief 由界面线程维护，空头像也按账号独立退避，后台任务不访问此表。
+    std::unordered_map<std::string, AvatarVersion> m_avatarVersions;
     std::unordered_map<std::string, Texture>
         /// @brief 有界、按远端对象键组织。
         m_textures;
@@ -4282,6 +4429,13 @@ void GalleryView::openComment(std::int64_t post, std::int64_t thread,
 }
 
 /// @brief 缺少楼层来源的公开署名按独立公开创作者标识取得头像。
+/// @param manager 提供本帧资料跳转和账号服务端点，不随任务进入后台线程。
+/// @param creatorId 经业务接口公开的账号标识。为空时保留不可点击的占位。
+/// @param digest 已知版本或空串。好友列表和精确搜索没有预先计算的摘要。
+/// @param author 本帧显示名，与图像加载状态无关。
+/// @param side 调用方依照当前行高分配的头像尺寸。
+/// @details 即使从未打开过展览窗口，也要保持共享图像任务的消费入口。
+/// 这是好友、消息和协作署名跨界面共用同一批纹理的生命周期约束。
 /// @warning 可见帧只复用现有图像槽，不等待下载。
 void GalleryView::drawPublicCreatorIdentity(UIManager&         manager,
                                             const std::string& creatorId,
