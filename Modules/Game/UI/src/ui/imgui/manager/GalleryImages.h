@@ -16,6 +16,12 @@ struct GallerySession;
 
 namespace MMM::UI
 {
+/// @brief 从已发布的楼层或通知中提取按展示顺序排列的图片键。
+/// @param field 正文使用 images，引用的原评论使用 targetImages。
+/// @return 未提供或不合法的引用不会触发网络访问。
+[[nodiscard]] std::vector<std::string> readCommentImageIds(
+    const nlohmann::json& entry, const char* field = "images");
+
 /// @brief 解码前的压缩体积上限，同时与下载后处理规模隔离。
 /// @details 大图仍可作为资产下载，列表只预览可低成本缩略的图片。
 /// 封面读取会分配原始编码缓冲，因此先用文件尺寸检查输入。

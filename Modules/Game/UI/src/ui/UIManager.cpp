@@ -1214,6 +1214,13 @@ void UIManager::drawPublicCreatorIdentity(const std::string& creatorId,
         *this, creatorId, digest, author, side);
 }
 
+/// @brief 消息中心与讨论区共用同一组评论纹理和放大预览。
+/// @warning 可见行按需调用。宿主首次创建后，仅通过注册表借用现有视图。
+void UIManager::drawGalleryCommentImages(const std::vector<std::string>& ids)
+{
+    galleryView().drawPublicCommentImages(*this, ids);
+}
+
 /// @brief 将多处公共署名的导航集中到同一个独立标签。
 /// @param creatorId 已核验公开身份，匿名或旧服务器可能不提供。
 /// @param displayName 公开源上的作者署名，供读取详情时显示。

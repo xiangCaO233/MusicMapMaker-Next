@@ -1,5 +1,7 @@
 #include "ui/imgui/manager/GalleryInboxView.h"
 
+#include "GalleryImages.h"
+
 #include "config/skin/SkinConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "graphic/glfw/window/NativeWindow.h"
@@ -126,6 +128,10 @@ struct Message {
     std::string m_body;
     /// @brief 回复引用的原评论摘要。
     std::string m_target;
+    /// @brief 回复所带的配图，点赞时对应收件人原评论的配图。
+    std::vector<std::string> m_images;
+    /// @brief 只在回复中提供，指向直接被回复的楼层，不一定是主楼。
+    std::vector<std::string> m_targetImages;
     /// @brief 按本地时区格式化的交互时间。
     std::string m_date;
 };
@@ -164,6 +170,8 @@ std::vector<Message> readMessages(const Json& response)
                            text(row, "title"),
                            text(row, "body"),
                            text(row, "targetBody"),
+                           readCommentImageIds(row),
+                           readCommentImageIds(row, "targetImages"),
                            date(number(row, "createdAt")) });
     }
     return result;
@@ -217,12 +225,15 @@ void drawSender(UIManager& manager, const Message& item, const char* author,
 }
 
 /// @brief 竖线内只列出收件人的原评论，避免把原文误认成对方发来的内容。
+/// @param manager 提供展览共用的图片缓存和大图弹窗。
 /// @param body 通知中附带的原文摘要，纯图片评论可能没有文字。
+/// @param images 原文附件与回复附件使用不同控件作用域，但共享纹理。
 /// @param em 正文字号，同时用于缩进和细线宽度。
 /// @warning 每帧按实际换行高度绘制，表情仍走讨论区的字形缓存。
-void drawOriginalComment(const std::string& body, float em)
+void drawOriginalComment(UIManager& manager, const std::string& body,
+                         const std::vector<std::string>& images, float em)
 {
-    if ( body.empty() ) return;
+    if ( body.empty() && images.empty() ) return;
     const auto start = ImGui::GetCursorScreenPos();
     // 缩进同时收窄可换行范围，第二行也从引用文字的左沿起笔。
     const float indent = em * 0.6F;
@@ -230,6 +241,14 @@ void drawOriginalComment(const std::string& body, float em)
     ImGui::PushStyleColor(ImGuiCol_Text, secondaryInk(0.68F));
     Graphic::drawEmojiText(body);
     ImGui::PopStyleColor();
+    // 只给文字降亮度。即使原文没有文字，竖线也会延伸至最后一排图片。
+    if ( !images.empty() ) {
+        // 同一条消息中两组图片均从第零格开始编号，单独划分引用的点击范围。
+        // 点击原图只打开该附件，不消费下方的查看评论动作。
+        ImGui::PushID("OriginalImages");
+        manager.drawGalleryCommentImages(images);
+        ImGui::PopID();
+    }
     ImGui::Unindent(indent);
     // 表情混排时同样以最后一个布局项为准，不按字节数估算行数。
     const float end = ImGui::GetItemRectMax().y;
@@ -374,8 +393,17 @@ bool drawMessage(UIManager& manager, const Message& item, bool replies)
                    replies ? TR_CACHE("ui.inbox.replied").data()
                            : TR_CACHE("ui.inbox.liked").data());
         // 回复的正文来自对方，引用的是自己的评论。点赞没有新正文，只列一次原文。
-        if ( replies ) Graphic::drawEmojiText(item.m_body);
-        drawOriginalComment(replies ? item.m_target : item.m_body, em);
+        if ( replies ) {
+            Graphic::drawEmojiText(item.m_body);
+            // 图片按钮只打开放大预览，不会触发已读请求或跳转到展览。
+            if ( !item.m_images.empty() )
+                manager.drawGalleryCommentImages(item.m_images);
+            drawOriginalComment(
+                manager, item.m_target, item.m_targetImages, em);
+        } else {
+            // 点赞没有额外的回复内容，避免在署名下和引用内重复绘制同一组图。
+            drawOriginalComment(manager, item.m_body, item.m_images, em);
+        }
         if ( !separate ) open = drawMessageSource(item.m_title);
 
         // 点击来源仍须画完本行，不能因短路跳过按钮导致下一行位置跳动。
