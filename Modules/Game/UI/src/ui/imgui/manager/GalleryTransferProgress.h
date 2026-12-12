@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stop_token>
 #include <string>
 
 namespace MMM::UI
@@ -25,6 +26,8 @@ enum class GalleryTransferStage : std::uint8_t {
 struct GalleryTransferView {
     /// @brief 仅在进度发生变化时更新 UI 保留的副本。
     std::uint64_t m_revision{};
+    /// @brief 用户已放弃结果，等待文件线程释放暂存资源。
+    bool m_cancelling{};
     /// @brief 整个任务的阶段文案来源。
     GalleryTransferStage m_stage = GalleryTransferStage::PreparingUpload;
     /// @brief 当前文件的缓存、分片或最终确认阶段。
@@ -50,7 +53,7 @@ struct GalleryTransferView {
 
 /// @brief 界面和单个后台传输任务共享的进度槽。
 /// @details 后台任务只更新短状态，锁范围不包含任何文件或网络操作。
-/// 进度槽不持有 UI 对象。界面关闭后，在途资产仍按各自的会话正常收尾。
+/// 进度槽不持有 UI 对象，窗口关闭时通知在途资产收尾。
 class GalleryTransferProgress
 {
 public:
@@ -72,7 +75,14 @@ public:
     void finishFile();
 
     /// @brief 整批文件确认后切换到发表请求或谱面解析。
-    void finishBatch(GalleryTransferStage stage);
+    /// @return 取消先于阶段切换时返回假，调用方不得继续提交。
+    [[nodiscard]] bool finishBatch(GalleryTransferStage stage);
+
+    /// @brief 每个文件共享本批令牌，取消后不得启动下一条连接。
+    [[nodiscard]] std::stop_token stopToken() const;
+
+    /// @brief 由关闭或取消动作触发，已经提交发布的帖子不再接受撤回。
+    void cancel();
 
     /// @brief 将最近状态读到 UI 自己的副本。并发写入时保留上一帧。
     /// @warning 渲染期间只允许尝试加锁，绝对不能等待背景线程。
@@ -81,6 +91,8 @@ public:
 private:
     /// @brief 仅保护一份小型进度值；调用者不会持锁执行传输或 UI 绘制。
     mutable std::mutex m_mutex;
+    /// @brief 生命周期覆盖界面和工作线程，取消只触发当前批次的等待器。
+    std::stop_source m_stop;
     /// @brief 后台作者的当前状态，UI 不允许直接借用字符串存储。
     GalleryTransferView m_current;
 };
