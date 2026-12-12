@@ -169,6 +169,235 @@ std::vector<Message> readMessages(const Json& response)
     return result;
 }
 
+/// @brief 次要信息从当前正文色降低不透明度，保证深浅皮肤下的相对层次。
+/// @param opacity 相对正文的不透明度，不包含全局的窗口透明度。
+/// @warning 每帧读取当前主题。不能缓存换肤前的色值或重复乘入全局透明度。
+ImVec4 secondaryInk(float opacity)
+{
+    auto color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    color.w *= opacity;
+    return color;
+}
+
+/// @brief 署名使用独立的正文起点，名称和互动说明只在宽度允许时同排。
+/// @param manager 只有点击实名署名时才请求切换资料页。
+/// @param item 来自公开投影的发送者，不能用收件人或展览作者补全匿名身份。
+/// @param author 与头像共用的已处理显示名。
+/// @param action 由当前分类提供的本地化说明，不能由正文是否为空推断。
+/// @warning 每帧按当前字体测量，不保存换肤前的尺寸或字体指针。
+void drawSender(UIManager& manager, const Message& item, const char* author,
+                const char* action)
+{
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float gap   = ImGui::GetFontSize() * 0.7F;
+    // 仅放大姓名，保留皮肤字体和主题正文色。长名字直接换行，不能截掉后缀。
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.15F);
+    // 使用放大后的实际尺寸决定说明能否跟在名字后面，英文长名也适用。
+    const float nameWidth = ImGui::CalcTextSize(author).x;
+    ImGui::PushTextWrapPos();
+    ImGui::TextUnformatted(author);
+    ImGui::PopTextWrapPos();
+    // 名称不是控件标签，用户名中的井号照常显示，匿名占位也没有链接。
+    if ( !item.m_creatorId.empty() && ImGui::IsItemHovered() ) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if ( ImGui::IsItemClicked() )
+            manager.openPublicCreator(item.m_creatorId, author);
+    }
+    ImGui::PopFont();
+
+    // 恢复普通字体再测量动词，避免长用户名在临界宽度下与说明重叠。
+    // 互动说明仍是区分回复、点赞的重要内容，不使用皮肤可能极淡的禁用色。
+    if ( nameWidth + gap + ImGui::CalcTextSize(action).x <= width )
+        ImGui::SameLine(0.0F, gap);
+    ImGui::PushStyleColor(ImGuiCol_Text, secondaryInk(0.72F));
+    ImGui::PushTextWrapPos();
+    ImGui::TextUnformatted(action);
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+}
+
+/// @brief 竖线内只列出收件人的原评论，避免把原文误认成对方发来的内容。
+/// @param body 通知中附带的原文摘要，纯图片评论可能没有文字。
+/// @param em 正文字号，同时用于缩进和细线宽度。
+/// @warning 每帧按实际换行高度绘制，表情仍走讨论区的字形缓存。
+void drawOriginalComment(const std::string& body, float em)
+{
+    if ( body.empty() ) return;
+    const auto start = ImGui::GetCursorScreenPos();
+    // 缩进同时收窄可换行范围，第二行也从引用文字的左沿起笔。
+    const float indent = em * 0.6F;
+    ImGui::Indent(indent);
+    ImGui::PushStyleColor(ImGuiCol_Text, secondaryInk(0.68F));
+    Graphic::drawEmojiText(body);
+    ImGui::PopStyleColor();
+    ImGui::Unindent(indent);
+    // 表情混排时同样以最后一个布局项为准，不按字节数估算行数。
+    const float end = ImGui::GetItemRectMax().y;
+    ImGui::GetWindowDrawList()->AddLine(
+        start,
+        { start.x, end },
+        ImGui::GetColorU32(ImGuiCol_Text, 0.25F),
+        std::max(1.0F, em * 0.13F));
+}
+
+/// @brief 展览标题作为来源链接，保持原始表情和自动折行。
+/// @param title 通知返回的谱面标题，空标题不绘制孤立的图标。
+/// @return 点击时与查看评论使用相同的已读确认和楼层定位。
+/// @warning 每帧绘制已有通知数据，不额外逐条请求展览详情。
+bool drawMessageSource(const std::string& title)
+{
+    if ( title.empty() ) return false;
+    // 窄窗口里标题紧邻评论内容，用展览馆入口的同一个图标标明出处。
+    // 按图标的实际宽度预留缩进，避免换行时第二行覆盖图标列。
+    const float inset =
+        ImGui::CalcTextSize(ICON_MMM_GALLERY).x + ImGui::GetFontSize() * 0.4F;
+    ImGui::PushStyleColor(ImGuiCol_Text, secondaryInk(0.66F));
+    ImGui::BeginGroup();
+    if ( ImGui::GetContentRegionAvail().x > 3.0F * inset ) {
+        ImGui::TextUnformatted(ICON_MMM_GALLERY);
+        ImGui::SameLine(0.0F, ImGui::GetFontSize() * 0.4F);
+    }
+    // 组的内外边界各有用途：外层合并命中区，内层更新文字的左侧缩进。
+    // 将标题本身分组，使多行文本保持同一个起点。
+    ImGui::BeginGroup();
+    Graphic::drawEmojiText(title);
+    ImGui::EndGroup();
+    ImGui::EndGroup();
+    ImGui::PopStyleColor();
+    // 整组共用一处点击判断，点图标或任何一行标题均定位到该楼层。
+    if ( !ImGui::IsItemHovered() ) return false;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    return ImGui::IsItemClicked();
+}
+
+/// @brief 在正文列下方放置时间和查看评论入口。
+/// @param item 时间已在消息返回时格式化，已读状态使用服务端确认值。
+/// @return 点击查看入口时为真，悬浮或滚动不会触发确认。
+/// @warning 每帧使用当前语言测量。窄栏回退到图标时不创建临时标签。
+bool drawMessageFooter(const Message& item)
+{
+    const auto* caption = item.m_seen ? TR_CACHE("ui.inbox.open").data()
+                                      : TR_CACHE("ui.inbox.open_unread").data();
+    const auto& style   = ImGui::GetStyle();
+    const float space   = ImGui::GetContentRegionAvail().x;
+    // 透明按钮与时间属于同一行，缩小左右内边距，换行后仍与正文对齐。
+    const float pad     = ImGui::GetFontSize() * 0.15F;
+    const bool  compact = ImGui::CalcTextSize(caption).x + 2.0F * pad > space;
+    const auto* label   = compact ? ICON_MMM_COMMENT : caption;
+    const float button  = ImGui::CalcTextSize(label).x + 2.0F * pad;
+    // 以最终选用的按钮宽度决定是否换行，时间本身也允许在日期后折行。
+    const bool sameRow = ImGui::CalcTextSize(item.m_date.c_str()).x +
+                             style.ItemSpacing.x + button <=
+                         space;
+    // 与按钮同行才需要对齐基线，否则会把按钮内边距叠加到单行日期上。
+    if ( sameRow ) ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, secondaryInk(0.6F));
+    ImGui::PushTextWrapPos();
+    ImGui::TextUnformatted(item.m_date.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    if ( sameRow ) ImGui::SameLine();
+    // 保留统一点击反馈，用主题链接色突出尚未查看的楼层。
+    // 图标模式也提供未读文案，防止使用者仅能通过颜色判断。
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        { pad, style.FramePadding.y });
+    Utils::UIThemeUtils::pushTransparentButtonStyles();
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          item.m_seen
+                              ? secondaryInk(0.75F)
+                              : ImGui::GetStyleColorVec4(ImGuiCol_TextLink));
+    const bool clicked = FeedbackButton(label);
+    ImGui::PopStyleColor();
+    Utils::UIThemeUtils::popTransparentButtonStyles();
+    ImGui::PopStyleVar();
+    if ( compact && ImGui::IsItemHovered() )
+        ImGui::SetItemTooltip("%s", caption);
+    return clicked;
+}
+
+/// @brief 头像、消息内容和来源按列排布，窄窗口把来源移到正文下方。
+/// @param manager 提供公共身份组件和头像缓存，不要求已经打开展览标签。
+/// @param item 本帧借用的通知快照，点击结果必须在替换分页数据前消费。
+/// @pre 调用方已按通知编号划分 ID 作用域，同一楼层可出现多位点赞者。
+/// @param replies 当前页的消息类型，决定正文和被引用内容的归属。
+/// @return 仅在用户明确打开评论或来源时返回真，打开作者主页不消费通知。
+/// @warning 每帧只渲染当前页的公开快照，头像复用展览的异步纹理缓存。
+bool drawMessage(UIManager& manager, const Message& item, bool replies)
+{
+    const float em    = ImGui::GetFontSize();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const auto  start = ImGui::GetCursorScreenPos();
+    // 右栏给展览标题保留有限宽度，窗口增宽时优先把空间分给正文。
+    // 断点只取消息区净宽，侧边栏、停靠分割线和滚动条都不计入。
+    // 头像在极窄停靠区随宽度收缩，给用户名留出连续的文字空间。
+    const bool  separate = width >= 32.0F * em && !item.m_title.empty();
+    const float side     = std::floor(std::min(width * 0.18F, em * 3.1F));
+    const float gap      = std::min(width * 0.05F, em * 0.9F);
+    const auto* author = item.m_author.empty()
+                             ? TR_CACHE("ui.annotation.table.anonymous").data()
+                             : item.m_author.c_str();
+    bool        open   = false;
+    // CellPadding 作用于左右两个单元格，所以两边只各取半份间距。
+    // 外侧已经有消息列表的窗口内边距，不再让首列头像二次缩进。
+    // 每条通知独立测量行高。单元格限制正文和表情的折行范围，右栏不被长回复挤走。
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
+                        ImVec2{ gap * 0.5F, em * 0.95F });
+    if ( ImGui::BeginTable("##Notification",
+                           separate ? 3 : 2,
+                           ImGuiTableFlags_NoPadOuterX |
+                               ImGuiTableFlags_SizingStretchProp) ) {
+        ImGui::TableSetupColumn(
+            "##Avatar", ImGuiTableColumnFlags_WidthFixed, std::max(1.0F, side));
+        ImGui::TableSetupColumn(
+            "##Content", ImGuiTableColumnFlags_WidthStretch, 1.0F);
+        if ( separate )
+            ImGui::TableSetupColumn("##Source",
+                                    ImGuiTableColumnFlags_WidthFixed,
+                                    std::min(width * 0.2F, em * 9.0F));
+        // 固定列由当前可用宽度重新计算，正文列吸收 DPI 取整带来的差额。
+        // 不为不同高度的消息建立内部滚动区，整页只有外层窗口滚动。
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        // 头像控件会按可用宽度裁剪署名。固定列只显示头像，点击仍指向真实作者。
+        // 头像形状沿用当前用户设置，匿名或尚未加载时占位尺寸不变。
+        manager.drawPublicCreatorIdentity(
+            item.m_creatorId,
+            item.m_avatarDigest,
+            author,
+            std::max(1.0F, ImGui::GetContentRegionAvail().x));
+        ImGui::TableNextColumn();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                            ImVec2{ gap, em * 0.55F });
+        drawSender(manager,
+                   item,
+                   author,
+                   replies ? TR_CACHE("ui.inbox.replied").data()
+                           : TR_CACHE("ui.inbox.liked").data());
+        // 回复的正文来自对方，引用的是自己的评论。点赞没有新正文，只列一次原文。
+        if ( replies ) Graphic::drawEmojiText(item.m_body);
+        drawOriginalComment(replies ? item.m_target : item.m_body, em);
+        if ( !separate ) open = drawMessageSource(item.m_title);
+
+        // 点击来源仍须画完本行，不能因短路跳过按钮导致下一行位置跳动。
+        if ( drawMessageFooter(item) ) open = true;
+        ImGui::PopStyleVar();
+        if ( separate ) {
+            ImGui::TableNextColumn();
+            if ( drawMessageSource(item.m_title) ) open = true;
+        }
+        ImGui::EndTable();
+        // 分隔线从正文左沿开始，头像列保持连贯。
+        // 使用整行底边，长标题高于内容时也不会与分隔线相交。
+        const float bottom = ImGui::GetItemRectMax().y;
+        ImGui::GetWindowDrawList()->AddLine(
+            { start.x + side + gap, bottom },
+            { start.x + width, bottom },
+            ImGui::GetColorU32(ImGuiCol_Separator));
+    }
+    ImGui::PopStyleVar();
+    return open;
+}
+
 /// @brief 在宽屏分类栏顶部居中绘制纸飞机和消息中心标题。
 /// @param width 分类子窗口的实际内容宽度，已扣除可能出现的滚动条。
 /// @param em 当前皮肤菜单字体的显示字号。
@@ -781,42 +1010,10 @@ void GalleryInboxView::update(UIManager* manager)
             for ( const auto& item : m_impl->m_items ) {
                 // 刷新可在列表头插入消息。使用通知标识使悬浮反馈跟随原记录。
                 ImGui::PushID(item.m_key.c_str());
-                // 身份入口复用公开资料组件，缺少实名时仅展示匿名占位。
-                manager->drawPublicCreatorIdentity(
-                    item.m_creatorId,
-                    item.m_avatarDigest,
-                    item.m_author.empty()
-                        ? TR_CACHE("ui.annotation.table.anonymous").data()
-                        : item.m_author.c_str(),
-                    ImGui::GetFrameHeight() * 1.25F);
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s",
-                                    showingReplies
-                                        ? TR_CACHE("ui.inbox.replied").data()
-                                        : TR_CACHE("ui.inbox.liked").data());
-                // 与展览讨论共用表情图集及换行逻辑，避免普通字体把表情替换为问号。
-                // 点赞消息的正文就是目标摘要，只有回复需要另列引用。
-                Graphic::drawEmojiText(item.m_body);
-                if ( showingReplies && !item.m_target.empty() ) {
-                    // 引用沿用主题的弱化文字色，表情本身仍按原色绘制。
-                    ImGui::PushStyleColor(
-                        ImGuiCol_Text,
-                        ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                    Graphic::drawEmojiText(item.m_target);
-                    ImGui::PopStyleColor();
-                }
-                ImGui::TextDisabled("%s", item.m_date.c_str());
-                // 浏览分类本身不确认已读，只有打开对应评论才消费通知。
-                if ( FeedbackButton(
-                         item.m_seen
-                             ? TR_CACHE("ui.inbox.open").data()
-                             : TR_CACHE("ui.inbox.open_unread").data()) )
+                // 导航只带本次点击的通知和楼层标识，匿名消息也能打开原讨论。
+                // 切换分类时尚未清除旧页，用与栏头相同的类型解释这一帧。
+                if ( drawMessage(*manager, item, showingReplies) )
                     m_impl->follow(*manager, item);
-                if ( !item.m_title.empty() ) {
-                    ImGui::SameLine();
-                    Graphic::drawEmojiText(item.m_title);
-                }
-                ImGui::Separator();
                 ImGui::PopID();
             }
             // 初次请求尚未完成时不显示空状态，避免在正常网络延迟期间闪烁。
