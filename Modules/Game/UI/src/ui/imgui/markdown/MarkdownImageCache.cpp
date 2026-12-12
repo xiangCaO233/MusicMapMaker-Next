@@ -37,7 +37,7 @@
 /// - 远程 GIF 源帧内存预算 128 MiB，可信打包教程原图最多 512 MiB；
 /// - 单张输入宽高最多 4096 像素；
 /// - GIF 时长最多 120 秒；
-/// - GIF 采样最多 96 帧且目标约 15 FPS；
+/// - GIF 图集最多保留 96 帧，容量允许时按原帧时长播放；
 /// - 更新日志缩略动画单帧最长边 320 像素，放大和教程最多 1280 像素；
 /// - 单个高清图集最多使用 128 MiB，采样帧数按尺寸自适应；
 /// - 静态图最长边缩小到 1280 像素；
@@ -279,7 +279,7 @@ MarkdownImagePixels makeAtlas(unsigned width, unsigned height, unsigned frames,
 /// @brief 按 RGBA 图集预算收紧采样帧数，保留尽可能高的预览分辨率。
 /// @param width GIF 逻辑画布宽度。
 /// @param height GIF 逻辑画布高度。
-/// @param requested 按时长计算的目标采样帧数。
+/// @param requested 受源帧数或视频采样率约束的目标帧数。
 /// @param animatedEdge 本次缓存允许的单帧最长边。
 /// @return 带有最后一行空槽开销时仍能落在单图预算内的帧数。
 /// @details 帧宽先按最终缩放倍率计算，再用与 makeAtlas 相同的列数和
@@ -315,7 +315,7 @@ unsigned boundedAtlasFrames(unsigned width, unsigned height, unsigned requested,
 /// @return 解码成功时返回动画图集，否则返回空布局。
 /// @param animatedEdge 内置教程与远程图片各自的帧尺寸上限。
 /// @details 仅对源帧容量经过预扫描的 GIF 使用此路径，避免依赖可选的
-/// FFmpeg GIF 解复用器；输出仍按约 15 FPS 和 96 帧上限采样。
+/// FFmpeg GIF 解复用器。仅图集容纳不下源帧时才按总时长均匀采样。
 /// @warning 后台资源路径：完整 GIF 解码会分配源帧缓冲，禁止在 UI 热路径调用。
 MarkdownImagePixels decodeBoundedGif(std::span<const unsigned char> bytes,
                                      unsigned    expectedWidth,
@@ -352,15 +352,34 @@ MarkdownImagePixels decodeBoundedGif(std::span<const unsigned char> bytes,
         if ( durationMs > 120000.0 ) return {};
     }
     const double duration = durationMs / 1000.0;
-    // 图集帧数只依赖总时长，不随源文件的帧数线性增长。
+    // 即使源帧数与目标帧数相同，等间隔取样仍可能多次选中长帧并漏掉短帧。
+    // 先按实际帧数申请空间，再由单张图集的字节预算决定是否必须抽帧。
     const unsigned requested =
-        std::clamp(static_cast<unsigned>(std::ceil(duration * 15.0)), 1U, 96U);
+        std::min(static_cast<unsigned>(sourceFrames), 96U);
     const unsigned frames = boundedAtlasFrames(
         expectedWidth, expectedHeight, requested, animatedEdge);
     auto out = makeAtlas(
         expectedWidth, expectedHeight, frames, duration, animatedEdge);
     const auto frameBytes =
         static_cast<std::size_t>(expectedWidth) * expectedHeight * 4U;
+    if ( frames == static_cast<unsigned>(sourceFrames) ) {
+        // 一个源帧只写一个槽。延时在累计前沿用总时长计算的下限，
+        // 确保首帧从零开始，末帧恰好在整轮结束时切回首帧。
+        out.frameEndsMs.reserve(frames);
+        unsigned endMs = 0;
+        for ( unsigned index = 0; index < frames; ++index ) {
+            endMs += static_cast<unsigned>(std::max(delays.get()[index], 10));
+            out.frameEndsMs.push_back(endMs);
+            copyFrame(out,
+                      index,
+                      pixels.get() + index * frameBytes,
+                      expectedWidth,
+                      expectedHeight);
+        }
+        return out;
+    }
+
+    // 超预算时仍覆盖整个周期，不截掉结尾。等间隔槽使用原有的相位计算。
     int    sourceIndex = 0;
     double sourceEndMs = std::max(delays.get()[0], 10);
     for ( unsigned index = 0; index < frames; ++index ) {
@@ -461,7 +480,7 @@ MarkdownImagePixels loadUpdateImage(const std::string& url,
 /// @param staticEdge 静态缩略图最长边。动画尺寸还受单页纹理和播放成本约束。
 /// @return 图集像素和播放参数，失败时不向调用者交付局部帧。
 /// @details 每张图最多展开 64 MiB 源帧。动态图一律在内存内解码，
-/// 按现有 GIF 动画时基抽帧。缓存按实际图集字节计量，不按原始压缩长短估算。
+/// 图集优先保留原帧间隔。缓存按实际图集字节计量，不按原始压缩长短估算。
 /// 与教程图片不同，协作和展览内容始终视为不可信，禁止启动逐帧视频路径。
 /// @warning 后台工作路径，不能在 Markdown 测量或绘制时调用。
 MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
@@ -469,8 +488,6 @@ MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
 {
     constexpr std::size_t BYTE_LIMIT   = 8U * 1024U * 1024U;
     constexpr std::size_t FRAME_BUDGET = 64U * 1024U * 1024U;
-    // 取 160 边长时，即使 96 张正方形帧也只需要一页纹理和约 10 MiB。
-    constexpr unsigned ANIMATED_EDGE = 160U;
     if ( bytes.size() < 8U || bytes.size() > BYTE_LIMIT || staticEdge == 0U ||
          staticEdge > PREVIEW_GIF_EDGE )
         return {};
@@ -497,12 +514,40 @@ MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
     // 上传字节上限不能代替解压上限。预扫描必须完整通过后才分配源帧。
     const auto frames =
         boundedGifFrameCount(bytes, width, height, FRAME_BUDGET);
-    return frames == 0U ? MarkdownImagePixels{}
-                        : decodeBoundedGif(bytes,
-                                           width,
-                                           height,
-                                           frames,
-                                           std::min(staticEdge, ANIMATED_EDGE));
+    if ( !frames ) return {};
+
+    // 短动图可保留原始分辨率，避免有抖色的 GIF 先被最近邻缩小再放大产生网纹。
+    // 帧数每增至四倍就把边长减半。计入末行空槽，最坏分别为 6×640²、
+    // 24×320²、100×160² 个像素，均在原先单页 10 MiB 预算内。
+    const unsigned edge = frames <= 6U ? 640U : frames <= 24U ? 320U : 160U;
+    return decodeBoundedGif(
+        bytes, width, height, frames, std::min(staticEdge, edge));
+}
+
+/// @brief 将动画时钟映射到图集槽，正文和分页预览使用同一个时间边界。
+/// @param layout 已成功解码且至少含一帧的布局。
+/// @param elapsedSeconds 自开始播放起的秒数，负值按首帧处理。
+/// @warning 渲染热路径。仅在已有时间表上二分查找，不分配、不访问源像素。
+static unsigned animationFrame(const MarkdownImagePixels& layout,
+                               double                     elapsedSeconds)
+{
+    if ( layout.frames <= 1U || layout.duration <= 0.0 ) return 0U;
+    const double elapsed = std::max(0.0, elapsedSeconds);
+    if ( !layout.frameEndsMs.empty() ) {
+        // 先舍入到微秒再取模，避免浮点秒数在多轮后恰好落在帧边界前一瞬。
+        // GIF 时间以毫秒记录，保留亚毫秒精度不会让整毫秒之前的画面提前切换。
+        const auto& ends = layout.frameEndsMs;
+        const auto  phaseMs =
+            std::fmod(std::round(elapsed * 1'000'000.0), ends.back() * 1000.0) /
+            1000.0;
+        // 结束时刻归下一帧。周期边界取模得到零，查找结果必在有效槽内。
+        return static_cast<unsigned>(
+            std::upper_bound(ends.begin(), ends.end(), phaseMs) - ends.begin());
+    }
+    // 超过图集预算的动画和逐帧视频回退路径仅保存等间隔采样。
+    return std::min(layout.frames - 1U,
+                    static_cast<unsigned>(std::fmod(elapsed, layout.duration) /
+                                          layout.duration * layout.frames));
 }
 
 /// @brief 按播放时间返回附件图集中一张可直接绘制的帧。
@@ -510,7 +555,7 @@ MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
 /// @param texture 同一布局对应的已登记图集纹理。
 /// @param elapsedSeconds 该纹理显示后的单调时间，不用于叠加区域的填色。
 /// @return 纹理、单帧尺寸与 UV，可直接供图片或 Markdown 渲染。
-/// @warning 每帧只做一次取模和索引计算，无纹理资源写入。
+/// @warning 每帧只读取动画时间表和图集布局，无纹理资源写入。
 MarkdownImage inlineMediaFrame(const MarkdownImagePixels& layout,
                                ImTextureID texture, double elapsedSeconds)
 {
@@ -521,13 +566,9 @@ MarkdownImage inlineMediaFrame(const MarkdownImagePixels& layout,
     if ( layout.frames == 1U || layout.duration <= 0.0 )
         return { texture, size };
     // 整页未分页。用循环相位求当前帧，半像素内缩避免周围帧串色。
-    const auto frame =
-        std::min(layout.frames - 1U,
-                 static_cast<unsigned>(
-                     std::fmod(std::max(0.0, elapsedSeconds), layout.duration) /
-                     layout.duration * layout.frames));
-    const float x = (frame % layout.columns) * size.x;
-    const float y = (frame / layout.columns) * size.y;
+    const auto  frame = animationFrame(layout, elapsedSeconds);
+    const float x     = (frame % layout.columns) * size.x;
+    const float y     = (frame / layout.columns) * size.y;
     return { texture,
              size,
              { (x + 0.5F) / layout.width, (y + 0.5F) / layout.height },
@@ -990,15 +1031,7 @@ MarkdownImage MarkdownImageCache::findImage(std::string_view destination) const
     const auto& layout = entry.m_layout;
     // 动画按 ImGui 单调时间循环，静态图固定使用第零帧。
     const unsigned frame =
-        layout.duration > 0.0
-            ? std::min(
-                  layout.frames - 1U,
-                  static_cast<unsigned>(
-                      std::fmod(
-                          std::max(0.0, ImGui::GetTime() - entry.m_startTime),
-                          layout.duration) /
-                      layout.duration * layout.frames))
-            : 0U;
+        animationFrame(layout, ImGui::GetTime() - entry.m_startTime);
     // 帧索引按图集列数转换为左上角像素位置。
     // 行号再映射到页号；页内高度可能比完整页短，UV 必须用实际高度。
     const float x =
