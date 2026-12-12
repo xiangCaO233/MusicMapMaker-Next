@@ -38,6 +38,46 @@ add_library(
 # 公开 include 根只暴露稳定配置接口，src 下的加载细节不得成为传递依赖。
 target_include_directories(Config PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
+# 手机测试包可能先于公开资源发布。只嵌入社交界面所需的两份小型缺省词表， 不将整个资源包写入应用，也不改动用户目录里已安装的语言文件。
+if(MMM_MOBILE)
+  foreach(lang IN ITEMS zh_cn en_us)
+    set(dictionary "${CMAKE_SOURCE_DIR}/assets/translations/${lang}.lua")
+    # 译文变化时重新生成，增量编译不能继续沿用上一次的按钮文案。
+    set_property(
+      DIRECTORY
+      APPEND
+      PROPERTY CMAKE_CONFIGURE_DEPENDS "${dictionary}")
+    # 公开主页可从关注、消息和展览进入，因此同时补齐它的字段。 账号表单仍由已发布的语言文件提供，避免意外扩大皮肤可覆盖的键集。
+    #
+    # 仅接受语言表中纯字符串形式的单行记录，不在配置阶段执行 Lua。
+    file(
+      STRINGS "${dictionary}" social_rows
+      ENCODING UTF-8
+      REGEX [=["ui[.](friends[.]|gallery[.]|inbox[.]|creator[.]public_)]=])
+    # 语言之间不能共享上轮内容，缺少某个语言时也不能静默回退到另一份字典。
+    set(fallback "")
+    foreach(row IN LISTS social_rows)
+      # 保留标签中的 ### 和 UTF-8 原文，复杂转义必须由运行时语言文件解析。
+      if(row MATCHES [=[\["([^"]+)"\] *= *"([^"\\]*)",]=])
+        string(APPEND fallback
+               "{\"${CMAKE_MATCH_1}\", \"${CMAKE_MATCH_2}\"},\n")
+      endif()
+    endforeach()
+    # 生成空数组既会掩盖字段改名，也会让不支持零长数组的工具链在编译期才失败。 此处只验证回退表存在，完整翻译键对齐仍由语言资源测试负责。
+    if(NOT fallback)
+      message(FATAL_ERROR "未能提取移动端社交界面译文 ${dictionary}")
+    endif()
+    # file(GENERATE) 仅在内容变化时更新，未修改译文的配置无需重编翻译单元。 每份文件都仅含初始化列表元素，类型及可见范围由
+    # Translation.cpp 决定。
+    file(
+      GENERATE
+      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Social_${lang}.inc"
+      CONTENT "${fallback}")
+  endforeach()
+  # 只有内部翻译实现消费生成物，避免让业务模块依赖特定构建目录。
+  target_include_directories(Config PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 # LuaJIT、sol2 和 JSON 属于公开头契约，消费方需继承其包含与链接要求。
 target_link_libraries(Config PUBLIC Utf8Path luajit::luajit 3rd_nlohmann_json
                                     3rd_sol2 fmt::fmt Log)
