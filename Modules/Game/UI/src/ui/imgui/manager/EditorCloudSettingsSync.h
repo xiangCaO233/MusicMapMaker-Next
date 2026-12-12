@@ -35,19 +35,25 @@ private:
     void request(const Config::CollaborationServerSettings& server,
                  std::string_view token, nlohmann::json payload, Stage stage);
 
-    Stage m_stage  = Stage::Idle;  ///< @brief 当前确认或传输阶段。
-    bool  m_upload = false;        ///< @brief 当前方向为从本机覆盖云端。
-    bool  m_revealConfirmation =
-        false;  ///< @brief 首次展开时把确认操作滚入可见区。
-    const char*  m_status    = nullptr;  ///< @brief 最近一次操作的反馈翻译键。
-    std::int64_t m_version   = 0;  ///< @brief 已展示并等待用户确认的云端版本。
-    std::int64_t m_cloudTime = 0;  ///< @brief 该版本的服务端同步时间。
-    double       m_nextTimeUpdate = 0.0;  ///< @brief 本地时钟的秒级刷新边界。
-    std::array<char, 24>
-        m_localTimeText{};  ///< @brief 当前本机时间的显示缓存。
-    std::array<char, 24>
-        m_cloudTimeText{};  ///< @brief 已确认云端时间的显示缓存。
-    std::future<nlohmann::json>
-        m_job;  ///< @brief 同步请求与统计和头像使用不同的槽位。
+    /// @brief 当前确认或传输阶段。
+    Stage m_stage = Stage::Idle;
+    /// @brief 当前方向为从本机覆盖云端。
+    bool m_upload = false;
+    /// @brief 首次展开分别等待卡片测量和父级滚动范围更新，之后不再干预滚动。
+    int m_revealFrames = 0;
+    /// @brief 最近一次操作的反馈翻译键。
+    const char* m_status = nullptr;
+    /// @brief 已展示并等待用户确认的云端版本。
+    std::int64_t m_version = 0;
+    /// @brief 该版本的服务端同步时间。
+    std::int64_t m_cloudTime = 0;
+    /// @brief 本地时钟的秒级刷新边界。
+    double m_nextTimeUpdate = 0.0;
+    /// @brief 当前本机时间的显示缓存。
+    std::array<char, 24> m_localTimeText{};
+    /// @brief 已确认云端时间的显示缓存。
+    std::array<char, 24> m_cloudTimeText{};
+    /// @brief 同步请求与统计和头像使用不同的槽位。
+    std::future<nlohmann::json> m_job;
 };
 }  // namespace MMM::UI
