@@ -27,6 +27,9 @@ public:
     /// @return 协议关系名，尚无可靠结果时返回空视图。
     /// @warning 仅供 UI 线程当帧读取，不跨列表更新持有，不发起网络请求。
     std::string_view contactState(std::string_view creatorId) const;
+    /// @brief 与新朋友标签使用同一份计数，排除已成为好友和主动发出的申请。
+    /// @warning 每帧读取 UI 快照，不遍历联系人。
+    [[nodiscard]] int pendingRequests() const;
     /// @brief 推进非阻塞好友同步，在可见标签绘制好友和申请。
     /// @warning 每帧调用，只在周期到期或点击后派发网络请求。
     void update(UIManager* manager) override;

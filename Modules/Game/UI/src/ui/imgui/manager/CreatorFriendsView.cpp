@@ -16,6 +16,7 @@
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/DockNodeIds.h"
+#include "ui/imgui/manager/GalleryInboxView.h"
 #include "ui/utils/UIThemeUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
 
@@ -537,10 +538,12 @@ public:
         // 合并后统一排序，输入框的完整姓名匹配也依赖此顺序。
         std::ranges::sort(m_contacts, {}, &Contact::m_name);
         m_presence = std::to_string(online) + "/" + std::to_string(friends);
-        m_pending  = pending ? std::to_string(pending) : std::string{};
+        // 消息入口使用整数，页内导航用预排好的字符串，两者同帧生效。
+        m_pendingCount = pending;
+        m_pending      = pending ? std::to_string(pending) : std::string{};
     }
 
-    /// @brief 定时公布在线状态并替换上一份完整快照。
+    /// @brief 从账号轮询器取走联系人回执，替换上一份完整快照。
     /// @warning 每帧检查本地时钟与 future。排序仅发生在网络回执就绪时。
     /// @param manager 当前登录账户所在的工作区。
     /// @note 即使窗口关闭也要推进心跳和已确认的协作交接。
@@ -549,9 +552,12 @@ public:
         // 房间邀请与好友申请使用不同的轮询节奏，不能被当前的分段选择阻断。
         m_invitations.poll(manager);
         bool changed = false;
-        if ( ready(m_listJob) ) {
-            auto       reply = m_listJob.get();
-            const auto rows  = reply.find("contacts");
+        // 消息页即使从未显示也持有当前登录的计时器。这里不再维护第二套心跳。
+        auto* inbox =
+            manager.getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME);
+        Json reply;
+        if ( inbox && inbox->takeContacts(m_refreshContacts, reply) ) {
+            const auto rows = reply.find("contacts");
             // 失败时沿用已有关系和人数，避免临时断网让已确认的好友消失。
             if ( rows != reply.end() && rows->is_array() ) {
                 // 新申请和好友由同一张关系表导出，一次替换避免两部分互相矛盾。
@@ -616,14 +622,7 @@ public:
                 m_target.m_state = "outgoing";
             m_sentTo.clear();
             // 即使过期申请被服务拒绝，也重新读取列表以撤下已经失效的控件。
-            m_refreshAt = 0.0;
-        }
-        const double now = ImGui::GetTime();
-        // 用户操作可以提前刷新，但仍需等已有的列表请求交付，防止旧结果覆盖新列表。
-        if ( !m_listJob.valid() && now >= m_refreshAt ) {
-            m_refreshAt = now + 8.0;
-            // 一次读取同时提供设备心跳和列表，分类导航不另行维护在线计时器。
-            m_listJob = request(manager, { { "type", "creator_contacts" } });
+            m_refreshContacts = true;
         }
     }
 
@@ -1183,8 +1182,8 @@ public:
     bool m_notFound = false;
     /// @brief 最近一次关系更新未获确认。
     bool m_updateFailed = false;
-    /// @brief 下次允许派发列表请求的应用时间。
-    double m_refreshAt = 0.0;
+    /// @brief 主动打开或应答后置位，由后台计时器确认接收后复位。
+    bool m_refreshContacts = false;
     /// @brief 完整用户名的 UTF-8 输入上限。
     std::array<char, 129> m_filter{};
     /// @brief 当前账号最近确认的关系列表。
@@ -1193,8 +1192,8 @@ public:
     Contact m_target;
     /// @brief 正在提交的发件目标，旧回执不能修改新搜索结果。
     std::string m_sentTo;
-    /// @brief 同步好友列表及在线心跳。
-    std::future<Json> m_listJob;
+    /// @brief 服务确认的收件申请数，搜索筛选与标签切换不改变它。
+    int m_pendingCount = 0;
     /// @brief 活动的精确用户名查询。
     std::future<Json> m_lookupJob;
     /// @brief 串行提交单个关系变更，防止重复点击。
@@ -1235,6 +1234,13 @@ std::string_view CreatorFriendsView::contactState(
     return "none";
 }
 
+/// @brief 只有处理申请或重新同步关系才会改变气泡，不因查看页面消失。
+/// @warning 侧栏每帧借用 UI 已发布的计数，不访问后台信箱。
+int CreatorFriendsView::pendingRequests() const
+{
+    return m_impl->m_pendingCount;
+}
+
 /// @brief 从工作区入口聚焦好友页，来自资料的目标直接在该页确认。
 /// @param creatorId 可选的公开标识，空值表示仅聚焦好友工作区。
 /// @param username 资料页当前显示的用户名，只与给定标识一起使用。
@@ -1244,7 +1250,7 @@ void CreatorFriendsView::open(std::string_view creatorId,
 {
     m_isOpen = m_impl->m_focus = true;
     // 仅标记需要尽早刷新，由下一次界面更新统一检查网络槽。
-    m_impl->m_refreshAt = 0.0;
+    m_impl->m_refreshContacts = true;
     if ( !creatorId.empty() ) {
         // 从资料直接打开时撤下旧搜索提示，避免同时显示目标与“未找到”。
         m_impl->m_notFound = false;

@@ -2,6 +2,8 @@
 
 #include "ui/IUIView.h"
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <cstdint>
 #include <memory>
 
@@ -24,6 +26,12 @@ public:
     /// @brief 展览入口上的未读数，从 UI 持有的快照读取。
     /// @warning 侧栏每帧读取，不发起网络请求。
     [[nodiscard]] std::int64_t unread() const;
+    /// @brief 将后台合并分页后的最新关系列表移交给好友页。
+    /// @param refresh 要求提前刷新，计时器接收意图后清零。
+    /// @param reply 仅在成功取得新回执时更新，交接后由 UI 线程独占。
+    /// @return 是否有新回执，业务错误也要交由好友页判断。
+    /// @warning 每帧只尝试取一次，锁忙时保留刷新意图。
+    bool takeContacts(bool& refresh, nlohmann::json& reply);
     /// @brief 推进独立的未读轮询，并在打开的标签中绘制分类列表。
     /// @warning 每帧非阻塞探测后台句柄。
     void update(UIManager* manager) override;
