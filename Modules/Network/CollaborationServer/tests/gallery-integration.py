@@ -400,6 +400,15 @@ def verify_comment_thread(port, alice, bob, post, root, reply, annotation):
     main = rpc(port, "gallery_entries", id=post, kind="comment", rootsOnly=True)
     assert [(item["id"], item["replyCount"]) for item in main["entries"]] == [
         (root, 9), (other["id"], 1)]
+    # 中间有批注和回复占用条目编号，但第二条主评论仍应紧邻第一条。
+    assert [item["floor"] for item in main["entries"]] == [1, 2]
+    # 模拟通知从不连续的全局游标直达第二楼，进一步验证详情页的根投影。
+    jump = rpc(port, "gallery_entries", id=post, kind="comment", rootsOnly=True,
+               cursor=other["id"] - 1)
+    assert [item["floor"] for item in jump["entries"]] == [2]
+    detail = rpc(port, "gallery_entries", id=post, kind="comment", threadId=other["id"])
+    assert detail["root"]["floor"] == 2
+    assert all("floor" not in child for item in main["entries"] for child in item["previews"])
     # 主楼首屏的两项是该串最早回复，较新的回复不应抢占匿名楼层的稳定位置。
     # 计数仍表示该串的总量，供客户端决定是否显示继续查看入口。
     previews = main["entries"][0]["previews"]
@@ -418,6 +427,8 @@ def verify_comment_thread(port, alice, bob, post, root, reply, annotation):
     assert "avatarDigest" not in first["root"]
     assert len(first["entries"]) == 8 and len(last["entries"]) == 1 and last["nextCursor"] is None
     entries = first["entries"] + last["entries"]
+    # 串内不产生第二套楼层，跨页仍保留同一主楼序号。
+    assert first["root"]["floor"] == 1 and all("floor" not in item for item in entries)
     assert [item["id"] for item in entries] == sorted({item["id"] for item in entries})
     # 根关联一律相同，但回复子楼层时仍保留其直接编号用于展示引用。
     assert all(item["threadRootId"] == root for item in entries)
@@ -935,6 +946,22 @@ def run(executable, probe, directory, backend_port):
         # 复用上面已经核对过编码字节的文件，覆盖两种对象后端的完整上传流程。
         assert not message["body"]
         assert message["images"] == [{key: draft[key] for key in gif}]
+
+        # 追加交替署名的主楼直到分页。旧主楼的回复、批注和新回复都不能占号。
+        # 在所有通知断言之后写入，避免额外评论改变原有收件箱。
+        for i in range(8):
+            rpc(port, "gallery_add_comment", alice if i % 2 else replacement,
+                id=post_id, body=f"主评论 {i}", anonymous=False)
+        page = rpc(port, "gallery_entries", id=post_id, kind="comment", rootsOnly=True)
+        more = rpc(port, "gallery_entries", id=post_id, kind="comment", rootsOnly=True,
+                   cursor=page["nextCursor"])
+        roots = page["entries"] + more["entries"]
+        assert len(roots) > 8 and more["nextCursor"] is None
+        assert [row["floor"] for row in roots] == list(range(1, len(roots) + 1))
+        # 本人筛选跨过其他作者的主楼，展示顺序应当和未筛选页完全一致。
+        mine = rpc(port, "gallery_entries", replacement, id=post_id, kind="comment",
+                   rootsOnly=True, filter="mine")["entries"]
+        assert [row["floor"] for row in mine][-4:] == [row["floor"] for row in roots[-8::2]]
 
 
 if __name__ == "__main__":
