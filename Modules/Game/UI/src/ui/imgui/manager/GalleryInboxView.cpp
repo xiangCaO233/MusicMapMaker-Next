@@ -2,6 +2,7 @@
 
 #include "config/skin/SkinConfig.h"
 #include "config/skin/translation/Translation.h"
+#include "graphic/imguivk/EmojiText.h"
 #include "graphic/imguivk/VKContext.h"
 #include "network/GalleryClient.h"
 #include "runtime/AppThreadPool.h"
@@ -552,11 +553,17 @@ void GalleryInboxView::update(UIManager* manager)
                                     showingReplies
                                         ? TR_CACHE("ui.inbox.replied").data()
                                         : TR_CACHE("ui.inbox.liked").data());
-                // 用户正文按普通字符串处理，不能让其中的百分号参与格式解析。
+                // 与展览讨论共用表情图集及换行逻辑，保留正文中的组合表情。
                 // 点赞消息的正文就是目标摘要，只有回复需要另列引用。
-                ImGui::TextWrapped("%s", item.m_body.c_str());
-                if ( showingReplies && !item.m_target.empty() )
-                    ImGui::TextDisabled("%s", item.m_target.c_str());
+                Graphic::drawEmojiText(item.m_body);
+                if ( showingReplies && !item.m_target.empty() ) {
+                    // 引用沿用主题的弱化文字色，表情本身仍按原色绘制。
+                    ImGui::PushStyleColor(
+                        ImGuiCol_Text,
+                        ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                    Graphic::drawEmojiText(item.m_target);
+                    ImGui::PopStyleColor();
+                }
                 ImGui::TextDisabled("%s", item.m_date.c_str());
                 // 浏览分类本身不确认已读，只有打开对应评论才消费通知。
                 if ( FeedbackButton(
@@ -564,8 +571,10 @@ void GalleryInboxView::update(UIManager* manager)
                              ? TR_CACHE("ui.inbox.open").data()
                              : TR_CACHE("ui.inbox.open_unread").data()) )
                     m_impl->follow(*manager, item);
-                ImGui::SameLine();
-                ImGui::TextWrapped("%s", item.m_title.c_str());
+                if ( !item.m_title.empty() ) {
+                    ImGui::SameLine();
+                    Graphic::drawEmojiText(item.m_title);
+                }
                 ImGui::Separator();
                 ImGui::PopID();
             }
