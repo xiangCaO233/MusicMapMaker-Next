@@ -3,21 +3,33 @@ name: iOS TestFlight
 # 独立于网站、正式版本和热修复。普通 push、PR 和 ci 分支均不触发。
 # 运行时只能选 main，归档绑定调度时的提交，排队期间不跟随分支移动。
 on:
-  workflow_dispatch:
+  # 完整 CI 只传 external，不单独传分支名，确保上传已验证的同一提交。
+  workflow_call:
     inputs:
-      # 同一版本的上传可能来自手动打包或不同工作流，不能直接复用运行序号。
-      # 保留字符串类型，在检出源码前拒绝负号、小数或前导零。
-      build_number:
-        description: "同一应用版本内递增的构建号（1 到 9999）"
+      mode:
         type: string
         required: true
-      # GitHub 的重跑会复用上次输入，脚本遇到已有归档会停止而不覆盖。
-      upload:
-        description: "导出并上传至 App Store Connect，留空仅在 Mac 生成归档"
-        type: boolean
-        default: false
+      # 调用方不传编号，确保复用入口也有相同的空字符串默认值。
+      # 禁止把调用方工作流的运行序号映射为 Apple 构建号。
+      build_number:
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      # 单选避免把仅归档、上传和通知测试员混为同一项授权。
+      mode:
+        description: "archive 仅归档，upload 仅上传，external 上传并送审外测，resume 继续已上传构建的外测"
+        type: choice
+        options: [archive, upload, external, resume]
+        default: archive
+      # 同一版本还可能从 Organizer 手工上传，不能直接复用运行序号。
+      # 新构建通常留空，续办时必须指定原号码，禁止使用最新构建兜底。
+      build_number:
+        description: "构建号（留空自动递增，resume 必填原号）"
+        type: string
+        required: false
 
-# 只需要读取代码，脚本不会创建正式版本、改写 tag 或发出测试邀请。
+# 不创建正式版本、不改写 tag，也不改变公开链接和测试员名单。
 permissions:
   contents: read
 
@@ -42,6 +54,7 @@ jobs:
       # 开发证书的私钥留在该用户钥匙串，不能把导出的证书包作为构建产物。
       # 此处使用开发描述文件，App Store 分发签名交由 Xcode 导出阶段处理。
       PROFILE: ${{ vars.MMM_IOS_PROFILE }}
+      MODE: ${{ inputs.mode }}
       BUILD_NUMBER: ${{ inputs.build_number }}
     steps:
       # 系统服务启动的 Runner 不一定加载 Homebrew 环境。
@@ -49,10 +62,17 @@ jobs:
       - name: 检查宿主与构建参数
         run: |
           echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "构建号无效"; exit 1; }
+          # 单独入口和完整 CI 入口共用检查。拒绝无效的模式与空的续办编号，
+          # 避免在拼接归档路径时误用上次构建产物。
+          case "$MODE" in
+            archive|upload|external) ;;
+            resume) [[ -n "$BUILD_NUMBER" ]] || { echo "请指定原构建号"; exit 1; } ;;
+            *) echo "不支持的 TestFlight 操作"; exit 1 ;;
+          esac
+          [[ -z "$BUILD_NUMBER" || "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "构建号无效"; exit 1; }
           # 默认使用当前 Runner 账号的配置，允许环境变量指向其他受控位置。
           PROFILE="${PROFILE:-$HOME/.config/mmm-testflight/development.mobileprovision}"
-          [[ "$PROFILE" == /* && -f "$PROFILE" ]] || { echo "请配置 MMM_IOS_PROFILE"; exit 1; }
+          [[ "$MODE" == resume || ( "$PROFILE" == /* && -f "$PROFILE" ) ]] || { echo "请配置 MMM_IOS_PROFILE"; exit 1; }
           echo "MMM_PROFILE_PATH=$PROFILE" >> "$GITHUB_ENV"
           xcodebuild -version
 
@@ -69,7 +89,14 @@ jobs:
           lfs: false
 
       # 与本地入口一样从仓库根目录运行，子模块版本由当前提交固定。
+      # 模拟接口的用例不访问账号，不会为测试向真实群组发送通知。
+      - name: 验证编号和外测状态转换
+        working-directory: ios-source
+        run: python3 -B -m unittest discover -s "$PWD/scripts/ios" -p 'test_*.py'
+
       - name: 编译 arm64 真机包和崩溃符号
+        # 已上传构建遇到审核冲突或合规暂停时，不重编、不重新分配号码。
+        if: inputs.mode != 'resume'
         working-directory: ios-source
         run: |
           # 仓库默认排除全部 LFS 对象，只取 actool 母图与冷启动字体。
@@ -80,17 +107,27 @@ jobs:
 
       # 归档含开发描述文件及诊断符号，只在受信任的 Mac 上保存。
       # 不把开发归档附加到公开 Release，也不上传为可下载的 Actions 附件。
-      - name: 归档与可选上传
+      - name: 归档、上传或按原号恢复外测
         working-directory: ios-source
         env:
-          # 三项均为空时使用 Xcode 已登录的账号，配置不全则拒绝上传。
+          # 只有这一步需要 Apple 的 API 配置。私钥从未在 GitHub 存储或传输。
+          # 合规授权仅限已确认的版本，加密或分发范围变化前须撤销。
+          # 仅允许复用已人工确认的客户端加密代码基线，失配时保留原构建供续办。
+          # 摘要由维护人员复核后在环境中设置，任务本身只有仓库读权限。
+          MMM_ASC_EXEMPT_FINGERPRINT: ${{ vars.MMM_ASC_EXEMPT_FINGERPRINT }}
+          MMM_ASC_EXEMPT_VERSION: ${{ vars.MMM_ASC_EXEMPT_VERSION }}
           MMM_ASC_KEY_PATH: ${{ vars.MMM_ASC_KEY_PATH }}
           MMM_ASC_KEY_ID: ${{ vars.MMM_ASC_KEY_ID }}
           MMM_ASC_ISSUER_ID: ${{ vars.MMM_ASC_ISSUER_ID }}
-          UPLOAD: ${{ inputs.upload }}
         run: |
-          # 通过 inputs 上下文保留手动选择，不把非空字符串 false 当成允许上传。
-          # 显式布尔值是唯一上传入口。失败时保留归档供本机诊断。
-          args=(--profile "$MMM_PROFILE_PATH" --build-number "$BUILD_NUMBER" --build-dir "$HOME/build_mmm_testflight")
-          if [[ "$UPLOAD" == true ]]; then args+=(--upload); fi
-          python3 "$PWD/scripts/ios/testflight.py" "${args[@]}"
+          # 每个模式只映射到一种操作，默认归档时不访问 Apple。
+          # 外测在 Apple 确认群组和送审状态后结束，无需占用 Runner 等人工审批。
+          args=(--profile "$MMM_PROFILE_PATH" --build-dir "$HOME/build_mmm_testflight")
+          # 自动模式不传空字符串，保留 argparse 对显式错误输入的拒绝行为。
+          if [[ -n "$BUILD_NUMBER" ]]; then args+=(--build-number "$BUILD_NUMBER"); fi
+          case "$MODE" in
+            upload) args+=(--upload) ;;
+            external) args+=(--upload --external) ;;
+            resume) args+=(--resume) ;;
+          esac
+          python3 -u "$PWD/scripts/ios/testflight.py" "${args[@]}"

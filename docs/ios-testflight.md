@@ -1,22 +1,35 @@
 # iOS TestFlight
 
-日常分发使用 GitHub Actions 的 **iOS TestFlight** 手动工作流。它和网站、GitHub Release、热修复及 `ci` 分支独立。工作流合入默认分支后可在 Actions 打开。首次操作建议先只归档，再用 Xcode Organizer 验证 Apple 账号和分发权限。
+在 GitHub Actions 选择 **Self Hosted CI Runner → Run workflow → main → ci-build-testflight**，完整构建、测试和聚合通过后，用同一个 SHA 构建 iOS 并交给 `MMM Beta`。普通 `ci-build`、推送 `ci`、PR、网站发布和热修复均不会启动外测。此流程不会提交 App Store 正式审核、修改公开链接或增删测试员。
 
 ## 首次准备
 
 1. 在 [App Store Connect](https://appstoreconnect.apple.com/apps) 确认有 iOS 应用记录，Bundle ID 为 `top.xiang233.musicmapmaker-next`。如果需要新建，先核对开发者团队和现有 macOS 应用记录。上传需要有效的 Apple Developer Program 团队及相应权限。
 2. 使用自托管 Apple Silicon Mac，准备 Xcode 26 或更高版本、iOS 26 或更高版本 SDK、CMake 3.31+、Ninja、Python 3、Git LFS、递归子模块及 NAS 资源访问权限。给全源码构建、ThinLTO 对象和 dSYM 留足磁盘空间。
 3. 在运行账号的钥匙串安装 Apple Development 身份和私钥，将对应的 iOS 开发描述文件保存为 `~/.config/mmm-testflight/development.mobileprovision`。也可在 GitHub 环境 `ios-testflight` 的变量 `MMM_IOS_PROFILE` 中指定其他绝对路径。首次签名可能需要在 Mac 本机允许钥匙串访问。无图形会话时若出现 `errSecInternalComponent`，先在已登录的 Mac 终端执行下方归档命令确认钥匙串可用。
-4. 在 Xcode 中登录具有分发权限的团队账号。需要无人值守认证时，在同一环境中同时配置 `MMM_ASC_KEY_PATH`、`MMM_ASC_KEY_ID` 和 `MMM_ASC_ISSUER_ID`。第一项为 Mac 上团队 API 私钥的绝对路径，后两项分别是 Key ID 和 Issuer ID。私钥文件放在仓库和工作目录外，仅授权运行账号读取。API 密钥不替代本地开发签名。
+4. 为自动编号上传和外测准备具有 App 管理权限的 App Store Connect 团队密钥，在同一环境中同时配置 `MMM_ASC_KEY_PATH`、`MMM_ASC_KEY_ID` 和 `MMM_ASC_ISSUER_ID`。第一项为 Mac 上团队 API 私钥的绝对路径，后两项分别是 Key ID 和 Issuer ID。私钥文件放在仓库和工作目录外，仅授权运行账号读取。API 密钥不替代本地开发签名。
 5. 建议在 GitHub 的 `ios-testflight` 环境限制仅 `main` 可部署，并按需设置审批人。开发归档会包含设备描述文件，保留在受控的 Mac 上。
+6. 在 Apple 维护外测资料和 `MMM Beta` 群组。脚本会核对 Bundle ID 和群组 ID，重建群组后要复核目标。Mac 需保持 Runner 所在桌面会话的登录钥匙串可用。
+7. 默认由管理员在 Apple 后台答复出口合规。仅在确认适用豁免后，才将 `MMM_ASC_EXEMPT_VERSION` 设为已确认的营销版本，将 `MMM_ASC_EXEMPT_FINGERPRINT` 设为以下命令输出的摘要。版本或匹配到的客户端加密源文件变更时不会沿用答复。摘要只作为变更提醒，不能识别所有依赖和分发地区的变化。更换加密库、用途或分发范围前应撤下授权并重新核对。已提交的答复不会被脚本覆盖。
 
-## 手动运行
+```bash
+PYTHONPATH="$PWD/scripts/ios" python3 -B -c 'import testflight_connect as asc; print(asc.crypto_snapshot())'
+```
 
-在 Actions 选择 **iOS TestFlight → Run workflow**，分支选 `main`。营销版本沿用根工程的 `APPVER`。填入该版本尚未使用的递增构建号，范围为 1 到 9999。
+## 单独运行和恢复
 
-- 默认只归档，结果位于 Mac 的 `~/build_mmm_testflight/MusicMapMaker-Next-<版本>-<构建号>.xcarchive`。双击归档后可在 Xcode Organizer 选择 **Distribute App → App Store Connect**。需要公开链接时避免选择仅限内部测试的分发方式。
-- 勾选上传时，脚本会在同一次运行中请求 Xcode 自动分发签名并上传符号和构建。该操作需要团队提供相应的分发证书和描述文件，或允许 Xcode 自动管理。不会提交 App Store 正式版，也不会自行创建公开链接。App Store Connect 已配置的自动分发组仍按其规则运行。
-- 同名归档不会被覆盖。上传失败后先查 Apple 的构建记录，未收到时可以用 Organizer 重试已有归档。重新运行工作流时选用新构建号。升级 Xcode 后如果构建目录身份检查失败，应先保存历史归档，再更换构建目录。
+选择 **iOS TestFlight → Run workflow → main**。手动工作流的 `mode` 取代原来的 `upload` 复选框。
+
+| mode | 行为 |
+| --- | --- |
+| `archive`（默认） | 仅在 Mac 的 `~/build_mmm_testflight` 中生成开发归档，离线按本地归档编号。 |
+| `upload` | 归档并上传带符号的构建，外测由管理员管理。 |
+| `external` | 归档、上传，等待 Apple 处理，补齐简体中文测试说明、启用自动通知、追加到已有外测组并按状态送审或启动测试。 |
+| `resume` | 必须填写 `build_number`，为当前 APPVER 下已经上传的构建续办外测，跳过编译、签名和上传。 |
+
+上传时留空 `build_number` 会取当前 iOS 营销版本在 Apple 已有构建、上传记录和本机归档中的最大编号加一。营销版本来自根工程 `APPVER`。编号范围为 1 到 9999，不回绕，不覆盖历史归档。手动上传期间不要同时从 Organizer 上传相同版本。
+
+如果同一版本已有构建在审，Apple 可能暂时不允许提交下一份构建。先核实 Apple 已经收到新包，等待前一份审核结束后使用 `resume`。缺少合规信息时，在 TestFlight 的对应构建旁点「管理」，按实际情况补答，再用 `resume`。避免直接重跑整条上传任务导致产生新构建。工作流确认已送审后即可结束，获批时间由 Apple 决定。
 
 ## Mac 本地运行
 
@@ -32,7 +45,7 @@ python3 "$PWD/scripts/ios/testflight.py" \
   --build-number 1
 ```
 
-示例构建号仅适用于从未使用过 1 的版本。要直接上传，在首次执行归档命令时追加 `--upload`。本地使用 API 时在当前终端导出同名的三项环境变量。可单独运行 `python3 "$PWD/scripts/ios/test_testflight.py"` 检查参数和上传保护，测试不访问 Apple。
+示例构建号仅适用于从未使用过 1 的版本。要直接上传，在首次执行归档命令时追加 `--upload`。本地使用 API 时在当前终端导出同名的三项环境变量。外测追加 `--upload --external`。可运行 `python3 -B -m unittest discover -s "$PWD/scripts/ios" -p 'test_*.py'` 离线验证编号、上传和外测保护。
 
 ## 对外发链接
 
