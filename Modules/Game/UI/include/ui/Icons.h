@@ -47,6 +47,8 @@ constexpr const char* ICON_MMM_THUMBS_DOWN =
     "\xef\x85\xa5";  ///< 点踩，U+F165。
 constexpr const char* ICON_MMM_INBOX =
     "\xef\x80\x9c";  ///< 消息收件箱，U+F01C。
+/// @brief 消息中心分类栏的纸飞机，与侧栏的收件箱入口区分。
+constexpr const char* ICON_MMM_PAPER_PLANE = "\xef\x87\x98";  ///< U+F1D8。
 /// @}
 
 /// @name 播放控制图标
