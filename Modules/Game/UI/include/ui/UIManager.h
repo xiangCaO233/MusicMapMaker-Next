@@ -123,6 +123,9 @@ public:
     void drawPublicCreatorIdentity(const std::string& creatorId,
                                    const std::string& digest,
                                    const char* author, float side);
+    /// @brief 为消息中心绘制已验证的公开评论配图。
+    /// @warning 每帧只借用纹理宿主和当前行的图片键，不读取文件。
+    void drawGalleryCommentImages(const std::vector<std::string>& ids);
     /// @brief 打开中心停靠的公开创作者详情标签。
     /// @warning 由明确点击调用，网络读取始终由文件线程执行。
     void openPublicCreator(std::string_view creatorId,

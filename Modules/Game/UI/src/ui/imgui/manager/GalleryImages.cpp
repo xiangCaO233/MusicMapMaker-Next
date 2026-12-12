@@ -13,8 +13,10 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace MMM::UI
 {
@@ -34,6 +36,38 @@ constexpr std::uintmax_t COMMENT_IMAGE_FILE_LIMIT = 8 * 1024 * 1024;
 /// 编码后仍根据实际文件字节数决定能否上传。
 /// 共用解码函数允许调用方收紧，不允许超出这一上限。
 constexpr int COMMENT_IMAGE_UPLOAD_SIDE = 1280;
+
+/// @brief 在收到分页快照时验证公开图片键，通知和评论使用相同的准入条件。
+/// @details 消息接口的正文与引用都可能只有图片，不能先判断正文是否为空。
+/// @param entry 单条通知或讨论楼层，字段值仅在解析期间借用。
+/// @param field 固定的协议字段名，不能作为文件路径或下载地址。
+/// @return 独立保存经过选择的资产键，供界面按可见性申请纹理。
+std::vector<std::string> readCommentImageIds(const Json& entry,
+                                             const char* field)
+{
+    std::vector<std::string> result;
+    const auto               images = entry.find(field);
+    // 旧服务只返回文本，折叠回复也可能仅有计数，均不需要创建占位图。
+    if ( images == entry.end() || !images->is_array() ) return result;
+    for ( const auto& image : *images ) {
+        // 只接受图片专用键，不借用封面、音频或其他类型资产的缓存入口。
+        const auto key  = image.find("id");
+        const auto kind = image.find("kind");
+        if ( key == image.end() || kind == image.end() ||
+             *kind != "comment_image" )
+            continue;
+        const auto* id = key->get_ptr<const std::string*>();
+        // 服务端发放 i 前缀加十六字节的小写十六进制编号。
+        // 先约束长度，再读取首字符，不尝试修补缺损或异形 ID。
+        if ( id && id->size() == 33U && id->front() == 'i' &&
+             id->find_first_not_of("0123456789abcdef", 1U) ==
+                 std::string::npos )
+            result.push_back(*id);
+        // 单条最多四张，按消息中的次序绘制，不按异步解码完成次序排列。
+        if ( result.size() == MAX_COMMENT_IMAGES ) break;
+    }
+    return result;
+}
 
 /// @brief 以压缩体积及像素总量双重限制解码展览缩略图。
 /// @param source 完整编码字节，返回结果不借用源缓冲。

@@ -265,6 +265,25 @@ def verify_comment_images(port, probe, directory, owner, other, post, png):
     expected = [{key: image[key] for key in ("id", "kind", "size", "sha256")}
                 for image in (first, third, second)]
     assert row["images"] == expected[:1]
+    # 收件人看到的原评论只有图片，匿名回复则带有表情和逆序提交的两张图。
+    # 直接比对讨论区投影，不能将两组图合并，也不能暴露上传时的文件名或作者。
+    notices = rpc(port, "gallery_notifications", owner, kind="reply")["notifications"]
+    received = next(item for item in notices if item["entryId"] == reply["id"])
+    # 匿名作者和公开附件是两种独立的显示条件。即使没有可跳转的个人资料，
+    # 图片仍使用同一个公开资源协议，正文仍保留原始的 Unicode 序列。
+    assert received["body"] == emoji_body and not received["targetBody"]
+    assert received["images"] == expected[1:] and received["targetImages"] == expected[:1]
+    assert not received.get("creatorId") and not received.get("author")
+    # 点赞的来源和目标都是原评论，附件只出现一次。撤销点赞保持后续夹具状态。
+    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=root["id"],
+               reaction=1)["likes"] == 1
+    likes = rpc(port, "gallery_notifications", owner, kind="like")["notifications"]
+    # 点赞人的头像属于操作发起者，图片属于被点赞的楼层。
+    # 按楼层匹配而非取最新消息，避免依赖服务端是否合并了其他提醒。
+    liked = next(item for item in likes if item["entryId"] == root["id"])
+    assert liked["images"] == expected[:1] and "targetImages" not in liked
+    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=root["id"],
+               reaction=0)["likes"] == 0
     # 公开清单只保留摘要与键。原始文件名和属主没有进入图片方法或匿名预览。
     assert all("name" not in image for image in row["images"])
     assert not (set(image["id"] for image in expected)
@@ -427,6 +446,8 @@ def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     assert incoming["postId"] == post and incoming["entryId"] == reply
     assert incoming["threadRootId"] == comment and not incoming["seen"]
     assert incoming["author"] == "GalleryBob"
+    # 无图消息保留原来的响应字段，旧客户端仍能直接读取正文。
+    assert "images" not in incoming and "targetImages" not in incoming
     assert rpc(port, "gallery_notifications", other, kind="reply")["notifications"] == []
     assert rpc(port, "gallery_read_notification", other,
                notificationId=incoming["id"])["seen"] is False
@@ -893,6 +914,27 @@ def run(executable, probe, directory, backend_port):
         assert native_file(probe, port, "download", destination, gif["id"])["downloaded"]
         # 比较编码字节可发现对象后端或公开接口偷偷替换为静态首帧。
         assert destination.read_bytes() == animation
+
+        # 重启后向匿名子楼层回复一张 GIF，正文留空。这里使用新的上传键，
+        # 批注的已发表对象不能直接用作评论草稿，即使二者的图像字节相同。
+        # 放在读取旧回复串之后，以便通过原有顺序取得直接父楼层的稳定编号。
+        parent = thread["entries"][0]
+        draft = native_file(probe, port, "upload", destination, "comment_image", alice)["asset"]
+        nested = rpc(port, "gallery_add_comment", alice, id=post_id,
+                     parentId=parent["id"], images=[draft], anonymous=True)
+        # 直接父层由另一账号发表，主楼属于本次回复者。若服务按主楼选择收件人，
+        # 接收方将找不到本次通知，或错误地取到主楼的那张 PNG。
+        inbox = rpc(port, "gallery_notifications", replacement, kind="reply")["notifications"]
+        message = next(item for item in inbox if item["entryId"] == nested["id"])
+        # 主楼只控制点击后的跳转位置。引用区必须保留父层的表情和两张图的顺序。
+        # 仅比较图片摘要会漏掉串图错误，夹具里的三张 PNG 具有完全相同的内容。
+        assert message["threadRootId"] == image_root and message["targetBody"] == emoji_body
+        assert message["targetImages"] == images[1:]
+        # 新回复无文字也要返回独立清单，保留下载大图需要的公开键。
+        # 以此前批注的公开字段作为白名单，防止私有文件名经嵌套回复进入通知。
+        # 复用上面已经核对过编码字节的文件，覆盖两种对象后端的完整上传流程。
+        assert not message["body"]
+        assert message["images"] == [{key: draft[key] for key in gif}]
 
 
 if __name__ == "__main__":

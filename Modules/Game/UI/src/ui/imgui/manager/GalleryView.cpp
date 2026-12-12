@@ -404,21 +404,8 @@ Entry readEntry(const Json& value)
     entry.m_dislikes = integer(value, "dislikes");
     if ( entry.m_reactionsAvailable )
         entry.m_reaction = *reaction == -1 ? -1 : *reaction == 1 ? 1 : 0;
-    // 不信任旧服务或畸形分页的数组长度。这里只接受图片专用的发布引用。
-    // 旧服务省略两个字段时仍可显示纯文字评论。
-    // 完整楼层和折叠摘要由不同查询提供，不用一个快照替代另一个。
-    if ( const auto images = value.find("images");
-         images != value.end() && images->is_array() ) {
-        for ( const auto& image : *images ) {
-            const auto id = str(image, "id");
-            if ( id.size() == 33U && id.front() == 'i' &&
-                 id.find_first_not_of("0123456789abcdef", 1U) ==
-                     std::string_view::npos &&
-                 str(image, "kind") == "comment_image" )
-                entry.m_imageIds.emplace_back(id);
-            if ( entry.m_imageIds.size() == MAX_COMMENT_IMAGES ) break;
-        }
-    }
+    // 详情与消息共用相同的图片键校验。折叠摘要只有计数，不触发下载。
+    entry.m_imageIds = readCommentImageIds(value);
     entry.m_imageCount =
         std::max(entry.m_imageIds.size(),
                  static_cast<std::size_t>(std::clamp<std::int64_t>(
@@ -3939,27 +3926,27 @@ public:
     /// @brief 在完整评论下排版已公开的图片附件。
     /// @details 至多四张，图片按正文区域宽度排列，窄栏至少保留一列。
     /// 网格和回复文字使用同一滚动与裁剪区，图像加载不会改变滚动锚点。
-    /// @param entry 当前页完整评论，折叠回复未携带图片数据。
+    /// @param ids 当前评论或引用的图片键，空清单不占用布局。
     /// @param zh 是否使用简体中文。折叠回复只显示附件数量。
     /// @details
     /// 列表可见部分才入队，纹理继续复用展览资产缓存、文件校验和渲染准备。
     /// 单张占位不依赖网络返回尺寸，下载完成后不会把下方评论挤离阅读位置。
     /// 只有已读到有效纹理的格子可以打开预览，下载失败不会产生空的弹窗。
     /// @warning 每帧只绘制已加载的像素或小占位，文件读取和解码由后台执行。
-    void drawCommentImages(const Entry& entry, bool zh)
+    void drawCommentImages(const std::vector<std::string>& ids, bool zh)
     {
         // 折叠回复不传完整 ID，保持仅在打开后的正文列表为图片申请纹理。
-        if ( entry.m_imageIds.empty() ) return;
+        if ( ids.empty() ) return;
         const float width   = std::max(1.0F, ImGui::GetContentRegionAvail().x);
         const float tile    = std::min(ImGui::GetFontSize() * 7.0F, width);
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
         const int   columns =
             std::max(1, static_cast<int>((width + spacing) / (tile + spacing)));
         const ImVec2 size{ tile, tile };
-        for ( std::size_t i = 0; i < entry.m_imageIds.size(); ++i ) {
+        for ( std::size_t i = 0; i < ids.size(); ++i ) {
             // 窄窗中列数至少为一。按计算好的列数换行，不依赖异步下载的图像比例。
             if ( i % static_cast<std::size_t>(columns) != 0 ) ImGui::SameLine();
-            const auto& id      = entry.m_imageIds[i];
+            const auto& id      = ids[i];
             const auto  texture = m_textures.find(id);
             const auto  start   = ImGui::GetCursorScreenPos();
             const bool  visible = ImGui::IsRectVisible(size);
@@ -4094,7 +4081,7 @@ public:
         // 也按原文显示。
         // 附件放在正文之后、操作之前，空正文时也保留正常的按钮和作者行。
         Graphic::drawEmojiText(entry.m_body);
-        drawCommentImages(entry, zh);
+        drawCommentImages(entry.m_imageIds, zh);
         drawEntryFooter(entry, zh);
         ImGui::Unindent(inset);
         ImGui::Spacing();
@@ -4600,6 +4587,19 @@ void GalleryView::drawPublicCreatorIdentity(UIManager&         manager,
     m_sharedAvatarHost = true;
     m_impl->m_manager  = &manager;
     m_impl->drawCreatorBadge(0, 0, creatorId, digest, author, side);
+}
+
+/// @brief 仅借用消息携带的附件引用，不改变当前展览、回复目标或阅读位置。
+/// @param manager 提供匿名下载所需的当前服务地址。
+/// @param ids 已由公开投影筛选的附件键，不包含上传文件名。
+/// @warning 普通可见帧不复制附件数组。仅当图片进入视口且资源槽空闲时安排读取。
+void GalleryView::drawPublicCommentImages(UIManager& manager,
+                                          const std::vector<std::string>& ids)
+{
+    // 展览标签未打开时也要推进纹理上传和图片弹窗，复用公开头像宿主。
+    m_sharedAvatarHost = true;
+    m_impl->m_manager  = &manager;
+    m_impl->drawCommentImages(ids, chinese());
 }
 
 /// @brief 推进展览请求并在当前中心停靠位置绘制。

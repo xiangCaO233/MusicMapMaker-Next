@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace MMM::UI
 {
@@ -40,6 +41,10 @@ public:
     /// @brief 在侧栏绘制当前展览的评论和回复输入区。
     /// @warning 每帧只消费已发布的 UI 状态。
     void drawDiscussion();
+    /// @brief 为独立消息窗口绘制与讨论区相同的附件网格。
+    /// @warning 使用既有资源槽，渲染时不执行网络或文件操作。
+    void drawPublicCommentImages(UIManager&                      manager,
+                                 const std::vector<std::string>& ids);
     /// @brief 在批注表中绘制当前展览一条批注的公开署名。
     /// @return 数据仍属当前展览并绘制了控件时为真。
     /// @warning 每个可见单元格只做有序查找，头像加载由后台完成。
