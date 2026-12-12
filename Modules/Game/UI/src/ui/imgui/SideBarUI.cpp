@@ -459,8 +459,8 @@ void SideBarUI::update(UIManager* sourceManager)
                     // 账号消息独立于当前资源分类。
                     sourceManager->openGalleryInbox();
                 } else if ( tab == SideBarTab::CreatorFriends ) {
-                    // 查看与处理分开。这里不把打开列表视为接受申请或清空待办。
-                    // 具体的接受和拒绝操作仍在新朋友列表内进行。
+                    // 打开关注列表时保持当前工程，便于直接邀请在线互关用户。
+                    // 选择创作者后的资料页独立停靠，不会在导航时修改关系。
                     sourceManager->openCreatorFriends();
                 } else {
                     // 点击活动页签收起内容，点击其他页签切换并展开。
@@ -557,12 +557,9 @@ void SideBarUI::update(UIManager* sourceManager)
             }
 
             if ( tab == SideBarTab::GalleryInbox )
-                // 两种角标使用独立的服务状态。按钮提交后立即绘制，
+                // 消息未读数只属于消息标签。按钮提交后立即绘制，
                 // 中间不能创建其它控件，否则角标会锚定到错误的命中矩形。
                 sourceManager->drawGalleryUnreadBadge();
-            else if ( tab == SideBarTab::CreatorFriends )
-                // 只追加绘制指令。点击数字与点击好友图标走同一个导航动作。
-                sourceManager->drawFriendRequestBadge();
             // 完整名称提示固定从按钮右侧展开，补足短标签信息。
             Utils::renderTooltip(TabToTooltip(tab).c_str(),
                                  Utils::TooltipDir::Right);
@@ -652,7 +649,7 @@ void SideBarUI::update(UIManager* sourceManager)
                             DrawSidebarButton(
                                 ICON_MMM_GALLERY, SideBarTab::Gallery, rect);
                         });
-        // 登录账号在展览和设置之间显示消息及好友。访客不预留这两行。
+        // 登录账号在展览和设置之间显示消息及关注。访客不预留这两行。
         if ( sourceManager->isCreatorSignedIn() ) {
             // 两个入口在同一账号边沿显隐，不按待办数量改变设置按钮位置。
             // 可见性仅影响导航布局，实际后台调度独立于侧栏绘制。
@@ -665,7 +662,7 @@ void SideBarUI::update(UIManager* sourceManager)
                                                   rect);
                             });
             // 数量可能在两次布局之间发生变化，因此保持固定的行高与控件键。
-            // 即便当前没有申请，也保留相同的好友入口供主动查找。
+            // 即便列表为空，也保留关注入口供主动查找创作者。
             // 使用与资源入口相同的尺寸，图标和文字都参与原有悬停反馈。
             vbox.addElement("FriendsButton",
                             Sizing::Grow(),

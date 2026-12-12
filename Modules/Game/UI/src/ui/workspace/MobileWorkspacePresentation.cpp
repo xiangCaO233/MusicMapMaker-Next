@@ -999,18 +999,17 @@ void MobileWorkspacePresentation::drawRightDrawer(UIManager& manager,
                 manager.openGalleryInbox();
                 m_model.closeDrawer();
             }
-            // 申请数来自与桌面相同的后台关系表，抽屉展开不单独发起查询。
+            // 关注列表来自与桌面相同的后台关系表，抽屉展开不单独发起查询。
             // 同步响应晚于关闭时，下次打开仍可读取更新后的快照。
             const bool openFriends =
                 MobileActionButton("MobileCreatorFriends",
                                    ICON_MMM_USERS,
                                    TR_CACHE("ui.friends.title").data(),
                                    fullSize);
-            // 绘制气泡后才执行导航，抽屉切换可能改变当前控件的坐标系。
-            // 在入口右上角预留的空间内显示数字，不因申请增加而改变触摸布局。
-            manager.drawFriendRequestBadge();
+            // 关注无需对方处理，写谱邀请由工作区弹窗接收。
+            // 抽屉只负责导航，关闭后也不能停止消息和在线状态更新。
             if ( openFriends ) {
-                // 只有确认或拒绝后的联系人回执才改变待办，关闭抽屉不作已读。
+                // 先发出停靠请求再关闭抽屉，避免切换时丢失焦点。
                 manager.openCreatorFriends();
                 m_model.closeDrawer();
             }

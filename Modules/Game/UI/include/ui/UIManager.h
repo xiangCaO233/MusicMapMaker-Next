@@ -102,17 +102,13 @@ public:
     void openGalleryWindow();
     /// @brief 登录账号在中心停靠区打开消息标签。
     void openGalleryInbox();
-    /// @brief 在工作区中心打开好友标签，可由公开资料带入要添加的创作者。
-    void openCreatorFriends(std::string_view creatorId = {},
-                            std::string_view username  = {});
+    /// @brief 在工作区中心打开关注列表，创作者资料中的关注操作不切换窗口。
+    void openCreatorFriends();
     /// @brief 提供两种工作区所用的未读角标，不触发网络轮询。
     [[nodiscard]] std::int64_t galleryUnreadCount();
     /// @brief 在最近绘制的消息入口右上角叠加未读数。
     /// @warning 只写绘制列表，不新增命中区，也不影响按钮布局。
     void drawGalleryUnreadBadge();
-    /// @brief 仅显示当前账号收到且尚未处理的好友申请数。
-    /// @warning 在入口按钮之后立即调用，使用当前帧已确认的关系快照。
-    void drawFriendRequestBadge();
     /// @brief 从已确认的消息地址打开具体评论。
     void openGalleryComment(std::int64_t post, std::int64_t root,
                             std::int64_t entry);
@@ -207,7 +203,7 @@ public:
     /// @brief 绑定应用级协作房间观察指针供主画布同步视口状态。
     /// @param room 由 GameLoop 创建并由协作视图共同持有的房间对象。
     void setCollaborationRoom(Network::Collaboration::CollaborationRoom* room);
-    /// @brief 绑定由侧栏管理器独占的协作视图，用于从好友入口加入。
+    /// @brief 绑定由侧栏管理器独占的协作视图，用于从互关邀请入口加入。
     void setCollaborationView(CollaborationView* view);
     /// @brief 用账号签发的私有凭据启动既有访客准备流程。
     [[nodiscard]] bool joinCreatorInvite(std::string roomId,

@@ -17,7 +17,7 @@ namespace MMM::Network::CollaborationServer
 {
 /// @brief 连续未使用会话的有效期限，账号请求会滚动延长此期限。
 inline constexpr std::int64_t SESSION_IDLE_SECONDS = 30 * 86400;
-/// @brief 限制单页好友数，使公开名称全部转义时也能装进单个 TLS 记录。
+/// @brief 限制单页关注用户数，使公开名称全部转义时也能装进单个 TLS 记录。
 inline constexpr std::int64_t CREATOR_CONTACT_PAGE_SIZE = 32;
 
 /// @brief 已认证账户的头像展示偏好，默认隐藏工作区头像并采用矩形。
@@ -85,20 +85,19 @@ struct PublicCreatorActivity {
     std::int64_t m_lifetimeSeconds = 0;
 };
 
-/// @brief 从当前账号的视角解释好友记录。
+/// @brief 从登录者视角描述主动关注，不公开单独关注自己的用户。
 enum class CreatorContactState {
-    None,      ///< @brief 尚未建立关系。
-    Incoming,  ///< @brief 正在等待当前账号处理的申请。
-    Outgoing,  ///< @brief 正在等待对方处理的申请。
-    Accepted,  ///< @brief 双方已建立好友关系。
+    None,       ///< @brief 本人未关注，包括只有对方关注自己的情形。
+    Following,  ///< @brief 只有本人关注对方。
+    Mutual,     ///< @brief 双方都关注了对方，在线时可邀请写谱。
 };
 
-/// @brief 好友列表和精确用户名查找共享的公开身份及关系快照。
+/// @brief 关注列表与按用户名精确搜索共用的联系人快照。
 struct CreatorContact {
     std::string         m_creatorId;  ///< @brief 改名后保持不变的公开标识。
     std::string         m_username;   ///< @brief 当前规范用户名。
     CreatorContactState m_state;      ///< @brief 从请求方角度计算的关系。
-    bool                m_online;     ///< @brief 仅向已确认的好友提供。
+    bool                m_online;     ///< @brief 仅向主动关注者提供。
 };
 
 /// @brief 私有设置快照，版本号用于确认时的并发保护，时间用于界面比对。
@@ -192,19 +191,17 @@ public:
     [[nodiscard]] std::expected<CreatorContact, std::string_view> findContact(
         std::int64_t user, std::string_view username, std::int64_t now,
         std::int64_t onlineSince) const;
-    /// @brief 延长设备的在线状态并读取当前账号的申请及好友。
+    /// @brief 延长设备的在线状态并读取当前账号主动关注的创作者。
     /// @param onlineSince 早于此时间的设备心跳视为过期。
     [[nodiscard]] std::expected<std::vector<CreatorContact>, std::string_view>
     contacts(std::int64_t user, std::string_view sessionDigest,
              std::int64_t now, std::int64_t onlineSince,
              std::string_view after);
-    /// @brief 为当前账号申请好友，重复申请保留原来的方向和状态。
-    [[nodiscard]] std::string_view requestFriend(std::int64_t     user,
-                                                 std::string_view creatorId);
-    /// @brief 仅允许待处理申请的收件人接受或拒绝。
-    [[nodiscard]] std::string_view respondFriend(std::int64_t     user,
-                                                 std::string_view creatorId,
-                                                 bool             accept);
+    /// @brief 设置本人对公开标识的关注，重复设置同一方向不会改变对方的选择。
+    /// @return 事务确认后的完整关系，便于资料页与列表立即显示一致的结果。
+    [[nodiscard]] std::expected<CreatorContact, std::string_view> setFollowing(
+        std::int64_t user, std::string_view creatorId, bool following,
+        std::int64_t now, std::int64_t onlineSince);
     /// @brief 读取本人云端设置的当前版本，查看确认页时可仅取时间和版本号。
     [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
     cloudSettings(std::int64_t user, bool includeContent) const;
@@ -213,7 +210,7 @@ public:
     [[nodiscard]] std::expected<CloudCreatorSettings, std::string_view>
     saveCloudSettings(std::int64_t user, std::int64_t expectedRevision,
                       std::string_view settings, std::int64_t now);
-    /// @brief 只向在线好友发出有时限的项目邀请；未接受前不共享凭据。
+    /// @brief 只向在线互关用户发出有时限的项目邀请；未接受前不共享凭据。
     [[nodiscard]] std::string_view createRoomInvite(
         std::int64_t user, std::string_view peer, std::string_view id,
         std::string_view key, std::string_view projectName, std::int64_t now,
