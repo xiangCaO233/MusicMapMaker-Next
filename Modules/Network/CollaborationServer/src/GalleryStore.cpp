@@ -1395,6 +1395,37 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
     std::optional<Statement> reactions;
     if ( comment ) reactions.emplace(db, REACTION_COUNTS);
 
+    // 条目编号在展览间共享，回复和批注也会占号。楼层只看本帖主评论的发布顺序。
+    // 普通首屏从一开始累加；翻页、通知直达和串详情仅在首个主楼校准一次。
+    // 使用与正文相同的读快照，避免客户端根据不连续的 ID 猜测楼层。
+    std::int64_t             floor        = 0;
+    std::int64_t             previousRoot = 0;
+    std::optional<Statement> countRoots;
+    const auto projectFloor = [&](Json& item, std::int64_t current) {
+        // 按作者筛选会跳过别人的主楼。按升序只数两次命中之间的新区间，
+        // 避免同一页从头反复统计，也不会把筛选结果误编号成个人发表顺序。
+        if ( mine || (previousRoot == 0 && (hasThread || *cursor > 0)) ) {
+            // 固定部分索引谓词，在 gallery_thread_page 上只读本帖的根节点。
+            if ( !countRoots )
+                countRoots.emplace(
+                    db,
+                    "SELECT COUNT(*) FROM gallery_entry WHERE post_id=? "
+                    "AND kind='comment' AND thread_root_id IS NULL AND id>? "
+                    "AND id<=?");
+            if ( !countRoots->bind(id, previousRoot, current) ||
+                 countRoots->step() != SQLITE_ROW )
+                return false;
+            floor += countRoots->number(0);
+            if ( !countRoots->reset() ) return false;
+        } else {
+            // 未筛选的升序页不会跳过主楼，穿插多少条回复都只递增一次。
+            ++floor;
+        }
+        previousRoot  = current;
+        item["floor"] = floor;
+        return true;
+    };
+
     // 详情每页带同一快照的主楼。主键点查同时限定帖号、类型与根状态，避免用
     // 其他帖的楼层 ID 读取正文，也不会把子楼层当成另一条可展开的回复串。
     Json root;
@@ -1408,6 +1439,8 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
         if ( status != SQLITE_ROW )
             return error(status == SQLITE_DONE ? "not_found" : "storage_error");
         root = entryRow(selectRoot, viewer, true);
+        // 回复翻页时游标指向串内条目，根楼层始终按自己的编号定位。
+        if ( !projectFloor(root, thread) ) return error("storage_error");
         if ( !projectReaction(*reactions, root, thread, viewer.m_creatorId) )
             return error("storage_error");
         // 主楼作为完整评论显示，与随后分页的子评论采用同样的图片投影。
@@ -1458,6 +1491,9 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
         }
         last = select.number(0);
         items.push_back(entryRow(select, viewer, comment));
+        // 第八列是 thread_root_id，只有主评论为 NULL。预览与串内回复均不编号。
+        if ( comment && !select.number(8) && !projectFloor(items.back(), last) )
+            return error("storage_error");
         if ( reactions &&
              !projectReaction(
                  *reactions, items.back(), last, viewer.m_creatorId) )

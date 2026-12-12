@@ -239,6 +239,55 @@ struct Post {
     std::vector<Asset> m_assets;
 };
 
+/// @brief 主评论的楼层文案。两种语言共用服务端的发布次序。
+/// @details 保留双语快照，切换界面语言时无需重新拉取评论。
+struct FloorLabel {
+    /// @brief 中文使用前三楼的惯用称呼。
+    std::string m_zh;
+    /// @brief 英文序数词不带楼层符号。
+    std::string m_en;
+    /// @brief 快照比较须识别旧服务升级后补齐的楼层。
+    bool operator==(const FloorLabel&) const = default;
+};
+
+/// @brief 生成展示用序数，不改变回复和跳转使用的全局条目编号。
+/// @param number 本帖内从一开始的主评论次序，零代表没有可靠序号。
+/// @return 未确定次序时两种文案均留空。
+/// @warning 仅在接收讨论页时格式化，禁止每帧重复构造字符串。
+FloorLabel floorLabel(std::int64_t number)
+{
+    if ( number <= 0 ) return {};
+    // 以末两位判断例外，111、112、113 等同样只用 th。
+    const auto  tail   = number % 100;
+    const char* suffix = "th";
+    if ( tail < 11 || tail > 13 ) {
+        switch ( number % 10 ) {
+        case 1: suffix = "st"; break;
+        case 2: suffix = "nd"; break;
+        case 3: suffix = "rd"; break;
+        }
+    }
+    FloorLabel result;
+    result.m_en = std::to_string(number) + suffix;
+    // 中文的特殊称呼只适用于每个展览最早的三条主评论。
+    constexpr const char* FIRST[] = { "", "沙发", "板凳", "地板" };
+    if ( number <= 3 ) {
+        result.m_zh = FIRST[number];
+    } else if ( number < 100 ) {
+        // 十至十九省略开头的“一”，整十不读末尾的零。
+        constexpr const char* DIGITS[] = { "",   "一", "二", "三", "四",
+                                           "五", "六", "七", "八", "九" };
+        if ( number >= 20 ) result.m_zh += DIGITS[number / 10];
+        if ( number >= 10 ) result.m_zh += "十";
+        result.m_zh += DIGITS[number % 10];
+        result.m_zh += "楼";
+    } else {
+        // 长讨论用阿拉伯数字节省署名行的宽度。
+        result.m_zh = std::to_string(number) + "楼";
+    }
+    return result;
+}
+
 /// @brief 统一承载讨论回复与谱面批注的显示字段。
 /// @details 批注依附当前帖子中的不可变谱面版本，时间与回复关系不交叉使用。
 /// 评论的父楼层由服务端验证，遇到早于本分页的父楼层仍显示其编号。
@@ -246,6 +295,8 @@ struct Post {
 struct Entry {
     /// @brief 稳定身份用于回复和权限操作。
     std::int64_t m_id = 0;
+    /// @brief 仅主楼具有序数，串内回复、折叠预览与批注保持空值。
+    FloorLabel m_floor;
     /// @brief 在 ImGui 复用每个列表项自己的 ID 栈。
     std::string m_key;
     /// @brief 公开的创作者名称。
@@ -1729,6 +1780,11 @@ public:
             if ( head.m_id != m_discussionRoot->m_id || head.m_parent != 0 )
                 return false;
             // 不沿用旧头像键，避免换图、移除头像或切换匿名后继续显示旧图。
+            // 旧服务未返回序号时，只有从已知主楼展开才可沿用上一级标签。
+            // 从通知直达时没有这个上下文，不能把任意一楼误认成沙发。
+            const auto number = integer(*root, "floor");
+            head.m_floor =
+                number > 0 ? floorLabel(number) : m_discussionRoot->m_floor;
             m_discussionRoot = std::move(head);
         }
         // 入站数组只有在成功读取后替换，传输失败保留此前可以阅读的条目。
@@ -1747,6 +1803,13 @@ public:
                     continue;
             } else {
                 if ( entry.m_parent != 0 ) continue;
+                // 兼容没有 floor
+                // 字段的服务。仅首屏的有序主楼列表能确定绝对位置。
+                // 后续页的游标是全局编号，不能将其直接当作楼层偏移。
+                auto number = integer(object, "floor");
+                if ( number == 0 && m_entryCursor == 0 )
+                    number = static_cast<std::int64_t>(next.size()) + 1;
+                entry.m_floor = floorLabel(number);
                 // 预览是只读投影。按根校验且限制两条，编辑时改读整条回复。
                 // 缩略列表的有界数据同时限制了每帧可见头像请求和布局成本。
                 if ( const auto previews = object.find("previews");
@@ -3518,6 +3581,7 @@ public:
     /// @param digest 由公开投影提供，独立账号缺省时异步查询当前版本。
     /// @param author 已完成匿名替换的可见显示名称。
     /// @param side 以当前字体尺度计算的头像边长。
+    /// @param floor 非空时在署名行右端绘制楼层，点击范围仍然只覆盖创作者。
     /// @details 形状由观看者的设置决定。主评论、回复和跳转预览共用此入口。
     /// 匿名、无图和加载中的占位与实际头像占用相同空间。
     /// @warning 每帧只读内存中的形状设置；缺失资源按可见区域异步获取。
@@ -3526,16 +3590,23 @@ public:
     void drawCreatorBadge(std::int64_t post, std::int64_t entry,
                           const std::string& creatorId,
                           const std::string& digest, const char* author,
-                          float side)
+                          float side, const char* floor = nullptr)
     {
-        const auto&  style   = ImGui::GetStyle();
-        const float  gap     = style.ItemInnerSpacing.x;
-        const auto   text    = ImGui::CalcTextSize(author);
-        const float  natural = side + gap + text.x + style.FramePadding.x;
-        const ImVec2 size{
-            std::max(1.0F, std::min(natural, ImGui::GetContentRegionAvail().x)),
-            side
-        };
+        const auto& style   = ImGui::GetStyle();
+        const float gap     = style.ItemInnerSpacing.x;
+        const auto  text    = ImGui::CalcTextSize(author);
+        const float natural = side + gap + text.x + style.FramePadding.x;
+        const float width   = ImGui::GetContentRegionAvail().x;
+        // 楼层和姓名按同一字号测量。只有主楼在右侧留空，其他调用不消耗额外间距。
+        const auto tag =
+            floor && *floor ? ImGui::CalcTextSize(floor) : ImVec2{};
+        // 左侧头像由外层缩进，右侧同样预留一份内边距，避免楼层紧贴滚动条。
+        const float space = tag.x + gap + style.FramePadding.x;
+        const float reserved =
+            tag.x > 0.0F && width >= side + space ? space : 0.0F;
+        // 姓名过长时连同按钮热区一并裁剪，保留悬停查看完整姓名的能力。
+        const ImVec2 size{ std::max(1.0F, std::min(natural, width - reserved)),
+                           side };
         // 控件 ID 来自外层楼层或帖子。不把远端名称解释为 ImGui 标签后缀。
         const auto   min = ImGui::GetCursorScreenPos();
         const ImVec2 max{ min.x + side, min.y + side };
@@ -3569,6 +3640,13 @@ public:
                     ? radius
                     : std::min(ImGui::GetStyle().FrameRounding, side * 0.2F);
             auto* draw = ImGui::GetWindowDrawList();
+            // 楼层在头像裁剪区外，与姓名垂直居中。降低正文的不透明度以区分层级。
+            // 极端窄窗无法放下完整序号时优先保留可点击头像，避免越过相邻面板。
+            if ( reserved > 0.0F )
+                draw->AddText({ min.x + width - style.FramePadding.x - tag.x,
+                                min.y + (side - tag.y) * 0.5F },
+                              ImGui::GetColorU32(ImGuiCol_Text, 0.7F),
+                              floor);
             // 在默认头像、实际图像和长名字之间都使用同一个裁剪区。
             // 图像尺寸从已验证的纹理缓存读取，不参与控件宽度测量。
             draw->PushClipRect(min, { min.x + size.x, max.y }, true);
@@ -4067,12 +4145,15 @@ public:
         const char* author = entry.m_anonymous || entry.m_author.empty()
                                  ? label(zh, "匿名", "Anonymous")
                                  : entry.m_author.c_str();
-        drawCreatorBadge(m_postId,
-                         entry.m_id,
-                         entry.m_creatorId,
-                         entry.m_avatarDigest,
-                         author,
-                         text * (child ? 1.65F : 2.25F));
+        drawCreatorBadge(
+            m_postId,
+            entry.m_id,
+            entry.m_creatorId,
+            entry.m_avatarDigest,
+            author,
+            text * (child ? 1.65F : 2.25F),
+            child ? nullptr
+                  : (zh ? entry.m_floor.m_zh : entry.m_floor.m_en).c_str());
         // 根已经固定在楼层串开头，只给直接回复其他回复的条目显示引用。
         if ( child && m_discussionRoot &&
              entry.m_parent != m_discussionRoot->m_id )
