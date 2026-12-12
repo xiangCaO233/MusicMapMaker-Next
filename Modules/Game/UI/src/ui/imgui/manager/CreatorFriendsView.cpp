@@ -1,5 +1,5 @@
 /// @file CreatorFriendsView.cpp
-/// @brief 创作者关系、好友申请和协作邀请共用的工作区页面。
+/// @brief 创作者关注和协作邀请共用的工作区页面。
 #include "ui/imgui/manager/CreatorFriendsView.h"
 
 #include "config/AppConfig.h"
@@ -41,7 +41,7 @@ namespace MMM::UI
 {
 namespace
 {
-/// @brief 好友和搜索使用相同的账号路由及字段。
+/// @brief 关注列表和搜索使用相同的账号路由及字段。
 using Json = nlohmann::json;
 
 /// @brief 界面只借助公开身份显示他人信息。
@@ -54,7 +54,7 @@ struct Contact {
     std::string m_name;
     /// @brief 以当前账户视角解释的关系。
     std::string m_state;
-    /// @brief 已确认好友才显示在线状态。
+    /// @brief 已主动关注才显示在线状态。
     bool m_online = false;
 };
 
@@ -70,7 +70,7 @@ std::string contactText(const Json& row, const char* field)
                                                     : std::string{};
 }
 
-/// @brief 将服务器记录按稳定键转换成可渲染的好友条目。
+/// @brief 将服务器记录按稳定键转换成可渲染的关注条目。
 /// @param row 来自联系人数组的元素或单个查找结果。
 /// @return 不携带对原始 JSON 的引用，回执销毁后可以继续绘制。
 Contact readContact(const Json& row)
@@ -173,14 +173,15 @@ public:
 
     /// @brief 发件时冻结当前项目根和供对方展示的标题，不发送本机路径。
     /// @param manager 读取当前工程和账号，不将工程指针传到后台。
-    /// @param contact 好友列表中被点击的在线联系人。
+    /// @param contact 关注列表中被点击的在线联系人。
     /// @pre 仅由邀请按钮触发，发送成功仍需对方确认。
     void send(UIManager& manager, const Contact& contact)
     {
         const auto* project = inviteProject(manager);
         // 已在等待对方的邀请必须继续关联原工程，禁止用二次点击替换它。
-        if ( !project || m_action.valid() || !m_hostId.empty() ||
-             !m_guestId.empty() )
+        // 不能仅凭在线状态发起邀请。服务端在写入时还要重新检查双方的关注。
+        if ( !contact.m_online || contact.m_state != "mutual" || !project ||
+             m_action.valid() || !m_hostId.empty() || !m_guestId.empty() )
             return;
         // 主窗口可能只剩启动标签，此时没有可交给协作房间的活动谱面。
         if ( !Logic::EditorEngine::instance().getActiveNonLogoSession() ) {
@@ -217,18 +218,18 @@ public:
                                 { "projectName", std::move(title) } });
     }
 
-    /// @brief 好友页仅反馈本机主动发出的邀请，不在联系人表格中插入收件操作。
+    /// @brief 关注页仅反馈本机主动发出的邀请，不在联系人表格中插入收件操作。
     /// @warning 每帧只翻译当前状态，不读取网络。
     void drawSenderStatus() const
     {
         if ( m_status ) ImGui::TextWrapped("%s", TR(m_status).data());
     }
 
-    /// @brief 将当前待处理邀请锚定在主工作区右下角，不依赖好友页可见性。
+    /// @brief 将当前待处理邀请锚定在主工作区右下角，不依赖关注页可见性。
     /// @param manager 提供本机当前房间和应答通道。
     /// @warning 每帧仅读取当前索引，不复制列表或访问网络。
     /// @details
-    /// 快照或操作结果决定展示对象，关闭好友页不会丢失用户尚未处理的请求。
+    /// 快照或操作结果决定展示对象，关闭关注页不会丢失用户尚未处理的请求。
     /// 弹窗不记录停靠布局，也不创建系统级通知，因此不会脱离当前账号工作区。
     void drawPopup(UIManager& manager)
     {
@@ -303,7 +304,7 @@ public:
             ImGui::BeginDisabled(m_action.valid());
             const bool reject = FeedbackButton(decline, size);
             if ( !stack ) ImGui::SameLine();
-            // 房主和来宾共用本机的协作会话，正在等好友回应时不能并发建立第二个房间。
+            // 房主和来宾共用本机的协作会话，正在等对方回应时不能并发建立第二个房间。
             // 拒绝仅变更对应的服务端邀请，不会撤销其它已在进行的交接。
             ImGui::BeginDisabled(!room || room->isActive() ||
                                  !m_guestId.empty() || !m_hostId.empty());
@@ -324,7 +325,7 @@ public:
 
 private:
     /// @brief 信令房号与一次性加入凭据只在对应阶段收到。
-    /// @details 与联系人快照分开持有，联系人排序和切换分类不改变交接目标。
+    /// @details 与联系人快照分开持有，联系人排序和筛选不改变交接目标。
     struct Invite {
         /// @brief 用于匹配正在交接的邀请编号。
         std::string m_id;
@@ -400,6 +401,25 @@ private:
                                outgoing,
                                status });
         }
+        // 只有成功读取的邀请快照才会进入此处。网络错误保留交接意图，
+        // 以免一次断网就把真实存在的邀请误报成已撤销。
+        // 服务端优先返回全部待交接邀请。解除互关时记录会直接消失，
+        // 无须等到本地兜底期限，便可释放下一次邀请所需的操作槽。
+        if ( !m_hostId.empty() &&
+             std::ranges::find(m_rows, m_hostId, &Invite::m_id) ==
+                 m_rows.end() ) {
+            // 只终止本次邀请的房号交接，不主动断开用户已建立的协作。
+            m_hostId.clear();
+            m_opening = false;
+            m_status  = "ui.friends.invite.failed";
+        }
+        if ( !m_guestId.empty() &&
+             std::ranges::find(m_rows, m_guestId, &Invite::m_id) ==
+                 m_rows.end() ) {
+            // 受邀方可能在其它页面等待房号，需要使用全局提醒。
+            m_guestId.clear();
+            notifyGuest("ui.friends.invite.failed");
+        }
         selectPopup();
     }
 
@@ -426,7 +446,7 @@ private:
         m_accept     = accept;
     }
 
-    /// @brief 访客的应答结果在当前工作区提示，不能要求打开好友页查看。
+    /// @brief 访客的应答结果在当前工作区提示，不能要求打开关注页查看。
     /// @param key 仅使用本地翻译键，不展示服务的原始错误。
     void notifyGuest(const char* key) const
     {
@@ -444,6 +464,9 @@ private:
         m_refreshAt       = 0.0;
         // 发送成功只拿到邀请编号，后续是否开房取决于同一编号的接受状态。
         if ( m_operation == Operation::Send ) {
+            // 发件前派发的读取不可能可靠反映此次交接。放弃在途回执，
+            // 确保缺少编号的快照确实来自发件之后，避免误判为取消关注。
+            m_list        = {};
             m_hostId      = contactText(answer, "inviteId");
             m_inviteUntil = ImGui::GetTime() + 180.0;
             m_status      = m_hostId.empty() ? "ui.friends.invite.failed"
@@ -518,7 +541,7 @@ private:
         m_guestId.clear();
     }
 
-    /// @brief 好友接受后创建双人私有房间，原始工程已切换时拒绝开房。
+    /// @brief 对方接受后创建双人私有房间，原始工程已切换时拒绝开房。
     /// @warning 开房只在构建指纹准备好后派发，期间不读取磁盘。
     /// @param manager 当前工作区，用于校验工程、账号和活动谱面。
     /// @param invite 本机发出且已经得到接受确认的邀请。
@@ -531,7 +554,7 @@ private:
         // 不能再次套用仅供首次发送时使用的空闲检查。
         if ( m_opening ) {
             if ( room->isHost() && !room->roomId().empty() ) {
-                // 房间号由协作服务分配，不能直接用好友邀请编号充当信令地址。
+                // 房间号由协作服务分配，不能直接用邀请编号充当信令地址。
                 m_operation = Operation::Publish;
                 m_action = request(manager,
                                    { { "type", "creator_publish_invite_room" },
@@ -619,132 +642,135 @@ private:
 };
 }  // namespace
 
-/// @brief 保存单个登录账号的好友快照、筛选和操作回执。
-/// @details 关系快照只在界面线程替换。分类、输入和滚动均为当前视图状态，
+/// @brief 保存单个登录账号的关注快照、筛选和操作回执。
+/// @details 关系快照只在界面线程替换。搜索、输入和滚动均为当前视图状态，
 /// 调整停靠区尺寸时不得重置这些状态或触发额外的联系人请求。
 class CreatorFriendsView::Impl
 {
 public:
-    /// @brief 在收到关系数据时合并同一账号，生成好友和申请共用的列表。
-    /// @warning 只在列表或单人查询回执到达时调用，缩放和重绘不触发重排。
-    /// @details 公开资料和好友搜索都可能先于列表确认某人已是好友。
-    /// 已确认的身份必须进入普通联系人表格，不能占用申请操作行。
-    void refreshContacts()
+    /// @brief 用公开编号合并单人结果，删除操作只移除对应的目标。
+    /// @param item 服务端查询或写入成功后返回的完整联系人。
+    /// @note 只在收到网络回执时执行。重排放在同一轮回执全部处理之后。
+    void replaceContact(Contact item)
     {
-        if ( !m_target.m_id.empty() ) {
-            // 用不可变的公开标识处理改名、分页与两个请求的回执乱序。
-            const auto it =
-                std::ranges::find(m_contacts, m_target.m_id, &Contact::m_id);
-            if ( it != m_contacts.end() && it->m_state == "accepted" ) {
-                // 列表已经接管在线状态，之后的刷新无需继续补入查询结果。
-                m_target = {};
-            } else if ( m_target.m_state == "accepted" ) {
-                // 查询先确认时补入缺失行或覆盖旧申请，同一人只计数一次。
-                if ( it == m_contacts.end() )
-                    m_contacts.push_back(m_target);
-                else
-                    *it = m_target;
-            }
+        const auto it =
+            std::ranges::find(m_contacts, item.m_id, &Contact::m_id);
+        // 公开编号贯穿改名与不同设备上的操作。名称只能用于展示和检索，
+        // 不能当作覆盖行的依据，否则旧用户名被复用时可能改动另一个账号。
+        if ( item.m_state == "none" ) {
+            // 另一个设备可能已经取消了关注，列表缺少目标时同样算成功。
+            if ( it != m_contacts.end() ) m_contacts.erase(it);
+        } else if ( it == m_contacts.end() ) {
+            m_contacts.push_back(std::move(item));
+        } else {
+            // 状态和心跳取自同一份结果，不能只换标记而保留旧在线状态。
+            *it = std::move(item);
         }
-        // 在线率只针对已确认关系。主动发出的申请仍可用于核对资料页，
-        // 但不进入收件人的待办计数。
-        int friends = 0, online = 0, pending = 0;
-        for ( const auto& contact : m_contacts ) {
-            if ( contact.m_state == "accepted" ) {
-                ++friends;
-                if ( contact.m_online ) ++online;
-            } else if ( contact.m_state == "incoming" )
-                ++pending;
-        }
-        // 合并后统一排序，输入框的完整姓名匹配也依赖此顺序。
-        std::ranges::sort(m_contacts, {}, &Contact::m_name);
-        m_presence = std::to_string(online) + "/" + std::to_string(friends);
-        // 消息入口使用整数，页内导航用预排好的字符串，两者同帧生效。
-        m_pendingCount = pending;
-        m_pending      = pending ? std::to_string(pending) : std::string{};
     }
 
-    /// @brief 从账号轮询器取走联系人回执，替换上一份完整快照。
-    /// @warning 每帧检查本地时钟与 future。排序仅发生在网络回执就绪时。
-    /// @param manager 当前登录账户所在的工作区。
-    /// @note 即使窗口关闭也要推进心跳和已确认的协作交接。
+    /// @brief 只在列表变更时刷新在线人数与查找顺序。
+    /// @details 搜索结果命中已关注账号时保留普通列表行，避免重复显示关注按钮。
+    void refreshContacts()
+    {
+        // 用户从搜索结果进入主页后也能关注。只按公开编号消除临时结果，
+        // 不清空搜索词，让用户回到列表后仍能看到刚刚操作的那一行。
+        if ( !m_target.m_id.empty() &&
+             std::ranges::find(m_contacts, m_target.m_id, &Contact::m_id) !=
+                 m_contacts.end() )
+            m_target = {};
+        // 先完成合并再排序，输入框按区分大小写的精确用户名做二分查找。
+        std::ranges::sort(m_contacts, {}, &Contact::m_name);
+        // 分母是账号的完整关注数，筛选文字只改变可见行，不改变这个计数。
+        const auto online =
+            std::ranges::count(m_contacts, true, &Contact::m_online);
+        m_presence =
+            std::to_string(online) + "/" + std::to_string(m_contacts.size());
+    }
+
+    /// @brief 消费关注快照和用户主动触发的操作，回执优先于同帧旧列表。
+    /// @warning 每帧非阻塞推进，排序和合并仅在新回执到达时执行。
+    /// @param manager 当前账号的工作区，关闭标签时仍保持在线心跳与邀请可用。
     void poll(UIManager& manager)
     {
-        // 房间邀请与好友申请使用不同的轮询节奏，不能被当前的分段选择阻断。
+        // 邀请更新与关系快照各有自己的周期，不能等用户打开关注列表才处理。
         m_invitations.poll(manager);
-        bool changed = false;
-        // 消息页即使从未显示也持有当前登录的计时器。这里不再维护第二套心跳。
+        // 同帧可能同时完成整表、搜索及写入，统一在最后更新排序索引和计数。
+        bool  changed = false;
         auto* inbox =
             manager.getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME);
         Json reply;
         if ( inbox && inbox->takeContacts(m_refreshContacts, reply) ) {
             const auto rows = reply.find("contacts");
-            // 失败时沿用已有关系和人数，避免临时断网让已确认的好友消失。
-            if ( rows != reply.end() && rows->is_array() ) {
-                // 新申请和好友由同一张关系表导出，一次替换避免两部分互相矛盾。
-                changed = true;
-                m_contacts.clear();
+            // 底层合并完所有分页后才交付。失败不能清除上次快照，
+            // 否则公开资料会把掉线误显示为可以重新关注。
+            m_listFailed = rows == reply.end() || !rows->is_array();
+            if ( !m_listFailed ) {
+                // 快照包含其它设备发起的取消关注，因此不能只追加本机未见的行。
+                // 暂存整页结果，不能让错误的单行把一个真实关注变成“未关注”。
+                // 如果服务仍返回旧的好友申请枚举，提示刷新失败并保留上次确认的快照。
+                std::vector<Contact> next;
+                next.reserve(rows->size());
                 for ( const auto& row : *rows ) {
                     auto contact = readContact(row);
-                    // 关系列表只包含好友与申请。陌生人的 none
-                    // 只能由单人查询返回。
-                    // 丢弃缺失标识或状态异常的行，不能用它覆盖精确查询结果。
-                    if ( contact.m_id.empty() ||
-                         (contact.m_state != "accepted" &&
-                          contact.m_state != "incoming" &&
-                          contact.m_state != "outgoing") )
-                        continue;
-                    m_contacts.push_back(std::move(contact));
+                    // 服务只返回本人的主动关注，收到其它枚举不能推断邀请资格。
+                    if ( contact.m_id.empty() || contact.m_name.empty() ||
+                         (contact.m_state != "following" &&
+                          contact.m_state != "mutual") ) {
+                        m_listFailed = true;
+                        break;
+                    }
+                    next.push_back(std::move(contact));
                 }
-                // 首页缺少某个账号不能说明没有关系，资料入口需区分是否还有续页。
-                m_hasMore    = reply.contains("next");
-                m_listFailed = false;
-            } else {
-                m_listFailed = true;
-            }
-        }
-        // 公开资料只提供身份。首次进入时单独核对关系，避免把未知当成陌生人。
-        // 即使列表还在加载，精确查询也可以独立给出已确认的关系。
-        if ( !m_profileId.empty() && !m_lookupJob.valid() ) {
-            m_lookupJob = request(
-                manager,
-                { { "type", "creator_find" }, { "username", m_profileName } });
-            // 无法派发时结束本次意图，不在后续每帧重试。
-            if ( !m_lookupJob.valid() ) {
-                m_profileId.clear();
-                m_notFound = true;
+                // 空数组也是成功的首次同步，此时新用户可以从主页发起首次关注。
+                // 失败时保留加载标记的旧值，首次加载和后续刷新使用不同提示。
+                if ( !m_listFailed ) {
+                    m_contacts = std::move(next);
+                    m_loaded   = true;
+                    changed    = true;
+                }
             }
         }
         if ( ready(m_lookupJob) ) {
-            m_target = readContact(m_lookupJob.get());
-            // 原用户名可能已被别人注册，不能把原资料页的操作转给另一个账号。
-            if ( !m_profileId.empty() && m_profileId != m_target.m_id )
-                m_target = {};
-            // 本次标识约束只针对从资料页发起的查找，不能带入手动搜索。
-            m_profileId.clear();
-            // 缺失或无法识别的关系不能回退成可发送状态。
-            const auto& state = m_target.m_state;
-            if ( state != "none" && state != "accepted" &&
-                 state != "outgoing" && state != "incoming" )
-                m_target = {};
-            m_notFound = m_target.m_id.empty();
-            changed    = changed || state == "accepted";
+            auto result = readContact(m_lookupJob.get());
+            // 搜索返回的是单个用户，不把它当作完整列表的就绪信号。
+            // 对列表中已经存在的人优先使用已同步的资料和在线状态。
+            if ( result.m_id.empty() || result.m_name.empty() ) {
+                m_notFound = true;
+            } else if ( result.m_state == "none" ) {
+                // 未关注者不参与总人数统计，也不暴露其可能的反向关注。
+                m_target = std::move(result);
+                changed  = true;
+            } else if ( result.m_state == "following" ||
+                        result.m_state == "mutual" ) {
+                // 其它设备可能刚刚关注此人，提前纳入本地行，不再给出重复入口。
+                replaceContact(std::move(result));
+                changed = true;
+            } else {
+                // 无法识别的关系枚举可能来自不同版本的服务，不能推测为互关。
+                m_listFailed = true;
+            }
         }
-        // 两个回执同时到达时只发布一次，避免中间状态进入导航计数。
-        if ( changed ) refreshContacts();
         if ( ready(m_updateJob) ) {
-            const auto reply   = m_updateJob.get();
-            const auto updated = reply.contains("updated");
-            m_updateFailed     = !updated;
-            // 等待期间用户可能已换了搜索目标。只更新原申请对应的展示状态，
-            // 其余关系由下一次联系人刷新统一确认。
-            if ( updated && !m_sentTo.empty() && m_target.m_id == m_sentTo &&
-                 m_target.m_state == "none" )
-                m_target.m_state = "outgoing";
+            auto result = readContact(m_updateJob.get());
+            // 用户可能已经切换到另一份资料。按操作时冻结的编号核验并更新，
+            // 不把前一个人的回执应用到现在查看的创作者上。
+            // 回关可能发生在点击和提交之间，单向和互关都实现了关注意图。
+            // 取消的合法结果只有 none，不能用空回执代替成功。
+            const bool followed =
+                result.m_state == "following" || result.m_state == "mutual";
+            if ( result.m_id == m_sentTo && !result.m_name.empty() &&
+                 (m_desired ? followed : result.m_state == "none") ) {
+                replaceContact(std::move(result));
+                changed = true;
+            } else {
+                // 保留最近一次确认的关系，以便重试时仍发送原来要求的方向。
+                m_failedId = m_sentTo;
+            }
             m_sentTo.clear();
-            // 即使过期申请被服务拒绝，也重新读取列表以撤下已经失效的控件。
+            // 提前轮询会丢弃尚未返回的旧快照，也能校准服务已写入但回执丢失的情况。
             m_refreshContacts = true;
         }
+        if ( changed ) refreshContacts();
     }
 
     /// @brief 按输入的完整名称查询一位未必在联系人列表中的用户。
@@ -753,159 +779,38 @@ public:
     void lookup(UIManager& manager)
     {
         // 连续回车不会重复提交，空词只用于恢复本地完整列表。
-        if ( m_lookupJob.valid() || m_filter.front() == '\0' ) return;
-        m_showRequests = false;
-        m_target       = {};
-        m_notFound = m_updateFailed = false;
-        m_lookupJob                 = request(
+        if ( m_updateJob.valid() || m_lookupJob.valid() ||
+             m_filter.front() == '\0' )
+            return;
+        // 旧结果及失败提示只能和当时的查询词配对，不能保留到新任务完成。
+        m_target    = {};
+        m_notFound  = false;
+        m_lookupJob = request(
             manager,
             { { "type", "creator_find" }, { "username", m_filter.data() } });
     }
 
-    /// @brief 冻结联系人身份，等待服务对指定关系变更做认证和并发校验。
-    /// @param manager 提供当前登录设备的请求凭据。
-    /// @param creatorId 本次操作的稳定目标，不能使用过滤后的行号。
-    /// @param response 是否处理收到的申请，为假时主动申请成为好友。
-    /// @param accept 仅处理收到的申请时读取，默认拒绝。
-    void updateFriend(UIManager& manager, const std::string& creatorId,
-                      bool response, bool accept = false)
+    /// @brief 搜索和详情共用一个写入槽。发送绝对目标，重试不会反转状态。
+    /// @warning 只由点击触发，任务只持有请求副本，不持有视图或列表行。
+    /// @param manager 提交时读取登录凭据，后续页面切换不改变该请求的主体。
+    /// @param creatorId 仅在当前调用中借用。资料页退出后其字符串可能已释放。
+    /// @param desired 只声明本人对该创作者的意愿；对方是否回关由服务端合并。
+    void setFollowing(UIManager& manager, std::string_view creatorId,
+                      bool desired)
     {
-        // 资料入口与列表共用一个写入槽。即便切换分类也不得覆盖前一个操作。
-        if ( m_updateJob.valid() ) return;
-        auto input = Json{ { "type",
-                             response ? "creator_respond_friend"
-                                      : "creator_request_friend" },
-                           { "creatorId", creatorId } };
-        // 只有应答协议读取接受标志，主动申请不得夹带默认的拒绝值。
-        if ( response ) input["accept"] = accept;
-        // 主动申请需在查找结果上就地显示反馈，应答则由联系人列表直接反映。
-        m_sentTo       = response ? std::string{} : creatorId;
-        m_updateFailed = false;
-        m_updateJob    = request(manager, std::move(input));
-    }
-
-    /// @brief 将好友与待处理申请放在同一条分段导航内。
-    /// @param width 整条导航可用宽度，包含两个等宽点击区。
-    /// @warning 每个可见帧绘制一次。数字来自同一份列表回执，不在此扫描联系人。
-    /// @details 分段区域共享外框。每个半区都包含完整的点击范围，
-    /// 即使只显示图标也能用原来的整段宽度操作。
-    void drawTabs(float width)
-    {
-        const float em     = ImGui::GetFontSize();
-        const float height = ImGui::GetFrameHeight();
-        // 分界点取整，余下不足一个像素的偏差全部交给右段。
-        const float half   = std::max(1.0F, std::floor(width * 0.5F));
-        const auto  origin = ImGui::GetCursorScreenPos();
-        const auto  radius = ImGui::GetStyle().FrameRounding;
-        auto*       draw   = ImGui::GetWindowDrawList();
-        // 共用一块底色；每个选项只有命中区域，选中块与底色间保留一圈内边距。
-        draw->AddRectFilled(origin,
-                            { origin.x + width, origin.y + height },
-                            ImGui::GetColorU32(ImGuiCol_FrameBg),
-                            radius);
-
-        // 从当前翻译表取显示文本。控件身份在下方独立指定，不随本地化改变。
-        const auto* friends  = TR_CACHE("ui.friends.title").data();
-        const auto* requests = TR_CACHE("ui.friends.requests").data();
-        // 两侧一起压缩。先隐藏计数，再用语义图标替代文字。
-        // 翻译和菜单字体都可能在窗口打开时改变，不缓存测量结果。
-        const float friendsWidth  = ImGui::CalcTextSize(friends).x +
-                                    ImGui::CalcTextSize(ICON_MMM_USERS).x;
-        const float requestsWidth = ImGui::CalcTextSize(requests).x +
-                                    ImGui::CalcTextSize(ICON_MMM_INBOX).x;
-        const bool  iconsOnly =
-            half < std::max(friendsWidth, requestsWidth) + em * 1.4F;
-        // 用户数通常比申请数长，不能将两侧最宽的标签和数字错误地累加。
-        const bool counts =
-            half >=
-            std::max(friendsWidth + ImGui::CalcTextSize(m_presence.c_str()).x,
-                     requestsWidth + ImGui::CalcTextSize(m_pending.c_str()).x) +
-                em * 1.9F;
-
-        // 图标、文字和数字共用同一个控件。只使用稳定 ID，更新人数不打断按压。
-        // 透明样式仅覆盖按钮自己的底色，图标与文字最后绘制在反馈之上。
-        Utils::UIThemeUtils::pushTransparentButtonStyles();
-        /// @brief 在单个反馈按钮的命中区内叠绘图标、分类名与可选计数。
-        /// @param incoming 区分申请与好友，既决定几何位置也决定选中语义。
-        /// @param icon 当前图标字体支持的分类字形。
-        /// @param label 未拼接计数的本地化标题。
-        /// @param count 已预先格式化的快照计数，空串不占版面。
-        /// @return 本帧是否激活这一段。
-        /// @warning 每个分类每帧调用一次，不在这里构造带动态计数的按钮标题。
-        const auto tab = [&](bool               incoming,
-                             const char*        icon,
-                             const char*        label,
-                             const std::string& count) {
-            const float w = incoming ? std::max(1.0F, width - half) : half;
-            const bool  clicked = FeedbackButton(
-                incoming ? "##Incoming" : "##Accepted", { w, height });
-            // 从实际命中矩形定位，高缩放下避免手算坐标与按钮像素边界错位。
-            const auto pos      = ImGui::GetItemRectMin();
-            const bool selected = incoming == m_showRequests;
-            const auto tint     = selected ? ImGuiCol_TextLink : ImGuiCol_Text;
-            // 使用当前主题的链接色做轻量底纹，保留统一按钮自带的悬浮过渡。
-            if ( selected ) {
-                // 内缩量跟随字高，外框为直角的皮肤不能得到负圆角半径。
-                const float inset = em * 0.15F;
-                draw->AddRectFilled(
-                    { pos.x + inset, pos.y + inset },
-                    { pos.x + w - inset, pos.y + height - inset },
-                    ImGui::GetColorU32(tint, 0.16F),
-                    std::max(0.0F, radius - inset));
-            }
-            // 计入图标字体自身的字宽。不同图形不能假定各占一个汉字宽。
-            const float iconWidth = ImGui::CalcTextSize(icon).x;
-            const float labelWidth =
-                iconsOnly ? 0 : ImGui::CalcTextSize(label).x + em * 0.4F;
-            // 计数为空时一并撤掉前导间距，避免无待办时标题偏向左侧。
-            const float badge =
-                counts && !count.empty()
-                    ? ImGui::CalcTextSize(count.c_str()).x + em * 0.5F
-                    : 0;
-            const float x = pos.x + (w - iconWidth - labelWidth - badge) * 0.5F;
-            const float y = pos.y + (height - em) * 0.5F;
-            // 仅对非活动项减弱前景，透明度交由当前窗口样式统一合成。
-            const auto color = ImGui::GetColorU32(tint, selected ? 1.0F : 0.8F);
-            // 文字和数字共享纵向基线，改变计数位数只影响整体水平起点。
-            draw->AddText({ x, y }, color, icon);
-            if ( !iconsOnly )
-                draw->AddText({ x + iconWidth + em * 0.4F, y }, color, label);
-            if ( counts && !count.empty() )
-                draw->AddText({ x + iconWidth + labelWidth + em * 0.5F, y },
-                              ImGui::GetColorU32(tint, 0.8F),
-                              count.c_str());
-            // 数字放不下时保留待办圆点，悬停仍可读出完整数量。
-            if ( incoming && !counts && !count.empty() )
-                draw->AddCircleFilled(
-                    { pos.x + w - em * 0.5F, pos.y + em * 0.5F },
-                    em * 0.16F,
-                    ImGui::GetColorU32(ImGuiCol_TextLink));
-            if ( !counts && ImGui::IsItemHovered() )
-                ImGui::SetTooltip("%s  %s", label, count.c_str());
-            return clicked;
-        };
-        const bool friendsClicked =
-            tab(false, ICON_MMM_USERS, friends, m_presence);
-        // 两个半区须完全相接，普通的项目间隙会侵占右侧命中区。
-        ImGui::SameLine(0, 0);
-        const bool requestsClicked =
-            tab(true, ICON_MMM_INBOX, requests, m_pending);
-        // 绘制完导航即恢复按钮样式，旁边的搜索操作应有普通按钮的背景。
-        Utils::UIThemeUtils::popTransparentButtonStyles();
-        // 点击时只换本地筛选。新朋友与好友共享同一快照，不需要重新请求。
-        // 先收齐左右段的点击结果再切换，避免本帧出现两段同时高亮。
-        if ( friendsClicked || requestsClicked )
-            m_showRequests = requestsClicked;
-    }
-
-    /// @brief 判断精确查找结果是否还需要独立的申请行。
-    /// @return 只有未加入好友列表的目标需要申请操作或待处理提示。
-    /// @warning 搜索栏、操作区与空态每帧共享此判断，不能再次扫描列表。
-    bool hasApplicationTarget() const
-    {
-        // 查询先返回时仍需暂存已确认好友，供下一次分页列表按标识去重。
-        // 这份暂存数据不应占用搜索框的关闭按钮或挡住新朋友空态。
-        return !m_target.m_id.empty() && m_target.m_state != "accepted";
+        if ( m_updateJob.valid() || creatorId.empty() ) return;
+        // 先前的精确查找可能还在途中，不让旧结果把刚取消的人插回列表。
+        m_lookupJob = {};
+        m_failedId.clear();
+        // 按钮在收到确认后才改变方向。网络写入失败时无需回滚列表或在线人数。
+        m_desired   = desired;
+        m_sentTo    = creatorId;
+        m_updateJob = request(manager,
+                              { { "type", "creator_set_follow" },
+                                { "creatorId", m_sentTo },
+                                { "following", desired } });
+        // 工作池关闭时没有后续回执，直接恢复可点击状态并给出本次错误。
+        if ( !m_updateJob.valid() ) m_failedId = m_sentTo;
     }
 
     /// @brief 合并本地筛选与显式的完整用户名查找。
@@ -939,15 +844,13 @@ public:
             ImGuiInputTextFlags_EnterReturnsTrue);
         if ( shortHint && ImGui::IsItemHovered() )
             ImGui::SetTooltip("%s", hint);
-        // 分类切换不清空输入，只有实际改字才回到可筛选的好友列表。
+        // 切换资料页保留筛选条件，实际改字才作废上一次精确查找。
         if ( ImGui::IsItemEdited() ) {
             // 查找结果只属于提交时的用户名，改字后不再展示或接收旧结果。
             m_target = {};
             // 放弃的只是工作池回执，后台任务不持有当前视图的引用。
             m_lookupJob = {};
-            m_profileId.clear();
-            m_notFound     = false;
-            m_showRequests = false;
+            m_notFound  = false;
         }
         // 布局与预算使用同一个内部间距，避免宽边距主题把按钮推到下一行。
         ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
@@ -958,11 +861,10 @@ public:
                                ? m_contacts.end()
                                : std::ranges::lower_bound(
                                      m_contacts, query, {}, &Contact::m_name);
-        const bool isFriend = match != m_contacts.end() &&
-                              match->m_name == query &&
-                              match->m_state == "accepted";
-        const bool showing = isFriend || hasApplicationTarget() || m_notFound ||
-                             m_lookupJob.valid();
+        const bool following =
+            match != m_contacts.end() && match->m_name == query;
+        const bool showing = following || !m_target.m_id.empty() ||
+                             m_notFound || m_lookupJob.valid();
         const bool pressed = FeedbackButton(
             showing ? ICON_MMM_CLOSE : ICON_MMM_PLUS, { side, side });
         if ( ImGui::IsItemHovered() )
@@ -970,17 +872,13 @@ public:
                               showing
                                   ? TR_CACHE("ui.settings.search.clear").data()
                                   : TR_CACHE("ui.friends.lookup").data());
-        // 取消查询只撤下本地结果，不影响已经提交的好友申请。
+        // 取消查询只撤下本地结果，不影响已经提交的关注操作。
         if ( pressed && showing ) {
             m_filter.front() = '\0';
             m_target         = {};
             m_lookupJob      = {};
-            m_profileId.clear();
-            m_notFound = false;
-        } else if ( enter && isFriend ) {
-            // 已加好友直接展示筛选结果，不再重复一次远端查询和一行申请操作。
-            m_showRequests = false;
-        } else if ( enter || pressed ) {
+            m_notFound       = false;
+        } else if ( !following && (enter || pressed) ) {
             // 空输入保留为本地筛选的初始状态，避免无意义的账号请求。
             if ( m_filter.front() )
                 lookup(manager);
@@ -989,11 +887,11 @@ public:
         }
     }
 
-    /// @brief 按可用宽度组合搜索、导航和独立滚动的好友列表。
+    /// @brief 按可用宽度组合搜索、导航和独立滚动的关注列表。
     /// @param manager 提供公开资料入口与账号操作。
     /// @warning 可见帧只测量固定数量的控件。布局变化不得引发网络读取。
     /// @details 停靠窗口统一绘制主题背景，内容区随面板宽度伸缩。
-    /// 搜索与分类固定在顶部，列表滚动条只占用下方内容区。
+    /// 搜索与人数固定在顶部，列表滚动条只占用下方内容区。
     void draw(UIManager& manager)
     {
         const auto& style = ImGui::GetStyle();
@@ -1008,43 +906,46 @@ public:
             const float inner =
                 std::max(1.0F, ImGui::GetContentRegionAvail().x);
             const float gap = style.ItemSpacing.x;
-            // 搜索与分段导航使用相同高度。文字放不下时把搜索移到上方独占一行。
+            // 标题按搜索框的内边距对齐，换行时仍保持一致的基线。
             // 仅调整工具行高度，列表内资料和操作需要各自独立的垂直间距。
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                                 ImVec2{ em * 0.65F, em * 0.52F });
-            // 先给分类分配接近一半的宽度，再限制上下界。
-            // 搜索框含有额外的添加按钮，必须保证换行前仍有可编辑空间。
-            const float tabs =
-                std::clamp(inner * 0.48F, 18.0F * em, 25.0F * em);
-            if ( inner >= tabs + gap + 16.0F * em ) {
-                // 同行时先导航再搜索，使左侧列表起点与分类对齐。
-                drawTabs(tabs);
+            // 标题和在线计数不使用固定宽度，以便容纳不同语言与多位数字。
+            // 搜索框含有额外的查找按钮，必须保证换行前仍有可编辑空间。
+            // 宽栏把在线人数和搜索放在同一行，窄栏让搜索框独占下一行。
+            // 首次查询没有人数，测量终点取标题末尾，完成后自动改为计数末尾。
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(ICON_MMM_USERS);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(TR_CACHE("ui.friends.title").data());
+            if ( !m_presence.empty() ) {
                 ImGui::SameLine();
-                drawSearch(manager, inner - tabs - gap);
-            } else {
-                // 换行时把分类紧贴联系人，避免输入框把分类与它控制的列表分开。
-                drawSearch(manager, inner);
-                drawTabs(inner);
+                ImGui::TextDisabled("%s", m_presence.c_str());
             }
-            // 搜索按钮与分段使用的边距不能继承到资料页发来的申请操作。
+            const float used =
+                ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + gap;
+            if ( inner - used >= em * 15.0F ) {
+                ImGui::SameLine();
+                drawSearch(manager, inner - used);
+            } else {
+                drawSearch(manager, inner);
+            }
             ImGui::PopStyleVar();
 
-            // 申请处理、搜索结果与邀请都留在滚动区内，避免挤走固定搜索入口。
-            // 两个分类各自保留滚动位置，切换到短申请列表不会沿用长好友列表的偏移。
-            if ( ImGui::BeginChild(
-                     m_showRequests ? "RequestsList" : "FriendsList",
-                     {},
-                     ImGuiChildFlags_None,
-                     ImGuiWindowFlags_NoBackground) ) {
+            // 只滚动联系人，输入框保持可访问。邀请应答独立于这个子窗口。
+            if ( ImGui::BeginChild("FriendsList",
+                                   {},
+                                   ImGuiChildFlags_None,
+                                   ImGuiWindowFlags_NoBackground) ) {
                 if ( m_lookupJob.valid() )
                     ImGui::TextDisabled(
                         "%s", TR_CACHE("ui.friends.searching").data());
                 if ( m_notFound )
                     ImGui::TextWrapped("%s",
                                        TR_CACHE("ui.friends.not_found").data());
-                if ( hasApplicationTarget() ) drawTarget(manager);
+                if ( !m_target.m_id.empty() ) drawTarget(manager);
                 // 写入和刷新可能独立失败。提示根据当前宽度换行，旧列表仍然可用。
-                if ( m_updateFailed )
+                if ( !m_failedId.empty() && m_failedId == m_target.m_id )
                     ImGui::TextWrapped(
                         "%s", TR_CACHE("ui.friends.update_failed").data());
                 if ( m_listFailed )
@@ -1060,110 +961,59 @@ public:
         ImGui::EndChild();
     }
 
-    /// @brief 展示查找结果或从创作者资料选中的目标，重复申请由服务端去重。
-    /// @warning 每帧只从已缓存的关系推导按钮，不重复查询。
-    /// @param manager 用于显示可点击的公开身份并提交关系变更。
+    /// @brief 精确搜索的未关注结果可直接关注，点击头像仍进入资料页。
+    /// @warning 仅读取本地结果，点击时才冻结公开编号。
     void drawTarget(UIManager& manager)
     {
-        // 搜索后可能已在别处处理申请，优先显示列表中同一公开标识的关系。
-        const auto known =
-            std::ranges::find(m_contacts, m_target.m_id, &Contact::m_id);
-        // 已确认好友只通过普通列表绘制，申请区不重复显示身份或关系说明。
-        const auto& item = known == m_contacts.end() ? m_target : *known;
-        if ( item.m_state == "accepted" ) return;
-        ImGui::PushID("FriendLookup");
-        manager.drawPublicCreatorIdentity(
-            item.m_id, {}, item.m_name.c_str(), ImGui::GetFrameHeight());
-        // 状态与提交按钮都要给长用户名留出换行余地。
-        const auto* caption    = item.m_state == "outgoing"
-                                     ? TR_CACHE("ui.friends.requested").data()
-                                 : item.m_state == "incoming"
-                                     ? TR_CACHE("ui.friends.requests").data()
-                                     : TR_CACHE("ui.friends.request").data();
-        const auto& style      = ImGui::GetStyle();
-        const bool  knownState = item.m_state != "none";
-        const float width      = ImGui::CalcTextSize(caption).x +
-                                 (knownState ? 0 : style.FramePadding.x * 2);
-        const float available  = ImGui::GetContentRegionAvail().x;
-        const float remaining  = ImGui::GetCursorScreenPos().x + available -
-                                 ImGui::GetItemRectMax().x;
-        // 资料入口有自己的点击范围，只有余量足够才把操作右对齐到同一行。
-        const bool inlineAction = remaining >= width + style.ItemSpacing.x;
-        if ( inlineAction ) ImGui::SameLine(0, remaining - width);
-        if ( knownState ) {
-            if ( inlineAction ) ImGui::AlignTextToFramePadding();
-            ImGui::TextWrapped("%s", caption);
-        } else {
-            // 很窄的侧栏可能连整行都放不下英文按钮，仍需保留发送入口。
-            const bool compact = width > available;
-            ImGui::BeginDisabled(m_updateJob.valid());
-            if ( FeedbackButton(compact ? ICON_MMM_PAPER_PLANE : caption,
-                                { inlineAction ? width : available, 0 }) )
-                updateFriend(manager, item.m_id, false);
-            if ( compact && ImGui::IsItemHovered() )
-                ImGui::SetTooltip("%s", caption);
-            ImGui::EndDisabled();
-        }
+        // 临时结果和下面的部分匹配项可同时可见，分别隔离头像与操作的 ID。
+        // 头像与姓名复用资料入口，关注按钮本身不承担导航。
+        ImGui::PushID("FollowLookup");
+        const float width = ImGui::GetContentRegionAvail().x;
+        manager.drawPublicCreatorIdentity(m_target.m_id,
+                                          {},
+                                          m_target.m_name.c_str(),
+                                          ImGui::GetFrameHeight());
+        // 姓名很长时将按钮换到下一行，保留完整的资料点击范围。
+        const auto* label = TR_CACHE("ui.friends.follow").data();
+        const auto& style = ImGui::GetStyle();
+        const float action =
+            ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x;
+        if ( ImGui::GetItemRectSize().x + style.ItemSpacing.x + action <=
+             width )
+            ImGui::SameLine();
+        // 资料页可能正在提交另一个目标，两个入口共用一个串行写入槽。
+        ImGui::BeginDisabled(m_updateJob.valid());
+        if ( FeedbackButton(label) ) setFollowing(manager, m_target.m_id, true);
+        ImGui::EndDisabled();
         ImGui::PopID();
     }
 
-    /// @brief 在独立的操作列中绘制申请按钮或在线状态。
-    /// @param manager 提供当前协作房间与账号绑定。
-    /// @param item 与左侧公开身份同一条联系人记录。
-    /// @param side 以当前正文行高确定的正方形操作尺寸。
-    /// @warning 每帧只对可见单元格调用。只有用户操作才会发送网络请求。
-    void drawActions(UIManager& manager, const Contact& item, float side)
+    /// @brief 资料列下方始终显示在线状态，互关标记不受工程是否打开影响。
+    /// @warning 使用当前主题的文字与链接色，每帧不缓存颜色，换肤立即生效。
+    void drawPresence(const Contact& item) const
     {
-        // 收到的申请才允许同意与拒绝，两项动作必须绑定同一账号。
-        if ( m_showRequests ) {
-            // 图标按钮的宽度由行高给定，宽边距皮肤不能把字形推到裁剪区外。
-            // 一次只允许一项关系写入，正在等待确认时也保留原有按钮尺寸。
-            ImGui::BeginDisabled(m_updateJob.valid());
-            // 应答请求只读取当前行标识，提交后在下一次列表回执中确认分组变化。
-            if ( FeedbackButton(ICON_MMM_CHECK, { side, side }) )
-                updateFriend(manager, item.m_id, true, true);
-            if ( ImGui::IsItemHovered() )
-                ImGui::SetTooltip("%s", TR_CACHE("ui.friends.accept").data());
-            // 横向间距与表格计算操作列宽度使用同一个样式字段。
-            ImGui::SameLine();
-            if ( FeedbackButton(ICON_MMM_CLOSE, { side, side }) )
-                updateFriend(manager, item.m_id, true);
-            if ( ImGui::IsItemHovered() )
-                ImGui::SetTooltip("%s", TR_CACHE("ui.friends.decline").data());
-            ImGui::EndDisabled();
-            return;
-        }
-        // 邀请本身表明好友在线。使用同一操作列，离线项不会出现占位按钮。
-        if ( item.m_online && inviteProject(manager) ) {
-            // 按译文实际字宽选择显示形式，无法完整容纳时以图标和悬浮提示替代。
-            const auto* caption   = TR_CACHE("ui.friends.invite.button").data();
-            const float available = ImGui::GetContentRegionAvail().x;
-            const bool  iconOnly =
-                available < ImGui::CalcTextSize(caption).x +
-                                2 * ImGui::GetStyle().FramePadding.x;
-            if ( FeedbackButton(iconOnly ? ICON_MMM_PAPER_PLANE : caption,
-                                { available, side }) )
-                m_invitations.send(manager, item);
-            if ( iconOnly && ImGui::IsItemHovered() )
-                ImGui::SetTooltip("%s", caption);
-            return;
-        }
-        // 非协作状态只展示在线信息。列宽按两种状态的最大值确定，
-        // 好友上下线时不应使姓名区域来回伸缩。
+        // 文本明确区分在线与离线，低对比度主题下不需要仅凭色差判断。
+        // 用局部颜色副本降低离线文字的透明度，不能改写后续行使用的主题。
         const auto* presence = item.m_online
                                    ? TR_CACHE("ui.friends.online").data()
                                    : TR_CACHE("ui.friends.offline").data();
-        // 文字基线与同一行的头像按钮对齐，无需手动移动整个表格行。
-        ImGui::AlignTextToFramePadding();
-        const auto tint = item.m_online ? ImGuiCol_TextLink : ImGuiCol_Text;
-        // 使用主题原有的前景透明度作为上限，离线项降低强调但仍能阅读。
-        auto color = ImGui::GetStyleColorVec4(tint);
-        if ( !item.m_online ) color.w *= 0.55F;
+        const auto  tint  = item.m_online ? ImGuiCol_TextLink : ImGuiCol_Text;
+        auto        color = ImGui::GetStyleColorVec4(tint);
+        if ( !item.m_online ) color.w *= 0.65F;
         ImGui::TextColored(color, "%s", presence);
+        // 互关表达的是双向关系，离线只影响邀请能力，不移除这枚标记。
+        if ( item.m_state != "mutual" ) return;
+        // 按当前翻译实测可用宽度，窄栏放到下一行，不能覆盖右侧邀请按钮。
+        const auto* mutual = TR_CACHE("ui.friends.mutual").data();
+        if ( ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x +
+                 ImGui::CalcTextSize(mutual).x <=
+             ImGui::GetContentRegionAvail().x )
+            ImGui::SameLine();
+        ImGui::TextWrapped("%s", mutual);
     }
 
     /// @brief 将每个联系人拆为可伸缩的资料列和固定的操作列。
-    /// @param manager 提供公开资料和好友操作入口。
+    /// @param manager 提供公开资料和关注操作入口。
     /// @warning 可见帧只扫描一次已有快照，排序和计数都留给列表回执。
     /// @details 不同宽度只改变每行容纳的联系人数量，记录始终按行依次排列。
     /// 表格由相邻两列表示一名联系人，资料列负责消化剩余宽度，
@@ -1175,29 +1025,22 @@ public:
         // 表格行高与头像共用一套像素尺寸。取整避免相邻行边缘出现半像素偏差。
         const float side  = std::floor(em * 1.9F);
         const auto& style = ImGui::GetStyle();
-        // 本地化可能使离线文本更宽，不能只按最常出现的状态估算列宽。
-        const float status = std::max(
-            ImGui::CalcTextSize(TR_CACHE("ui.friends.online").data()).x,
-            ImGui::CalcTextSize(TR_CACHE("ui.friends.offline").data()).x);
-        // 用两枚按钮的实际占位计算申请操作列。在线状态按较长的本地化文本预留。
-        float actions =
-            m_showRequests ? side * 2 + style.ItemSpacing.x : status;
-        // 有本地项目时预留邀请位置，窄栏至少保留一枚图标的点击宽度。
-        if ( !m_showRequests && inviteProject(manager) )
-            actions = std::max(status, width < em * 18 ? side : em * 4.8F);
+        // 邀请操作仅在本机有可发起协作的工程时占用一列。
+        // 紧凑面板使用带悬浮说明的纸飞机，保留姓名和互关状态的可读宽度。
+        const bool  project = inviteProject(manager) != nullptr;
+        const auto* caption = TR_CACHE("ui.friends.invite.button").data();
+        const float full    = ImGui::CalcTextSize(caption).x + em;
+        const bool  compact = width < em * 14 + full;
+        const float actions = project ? (compact ? side : full) : 0.0F;
         // 超宽屏最多三组。以每组可用的姓名宽度为准，跨过断点时整组换列。
         const float group   = std::max(em * 19.0F, em * 14.0F + actions);
         const int   columns = std::clamp(static_cast<int>(width / group), 1, 3);
         // 紧凑宽度按比例收窄单元格留白，不从固定操作尺寸扣除。
         const float padding = std::min(em * 0.6F, width * 0.025F);
-        const auto  state   = m_showRequests ? "incoming" : "accepted";
         bool        any     = false;
         // 只根据通过当前筛选的条目推进列号，隐藏项不能留下空单元格。
         for ( const auto& item : m_contacts ) {
-            if ( item.m_state != state ) continue;
-            // 筛选只用于已确认好友，避免遗漏新到达的申请。
-            if ( !m_showRequests &&
-                 item.m_name.find(m_filter.data()) == std::string::npos )
+            if ( item.m_name.find(m_filter.data()) == std::string::npos )
                 continue;
             if ( !any ) {
                 // 有命中记录才创建表格，空态保留完整的居中区域。
@@ -1208,10 +1051,10 @@ public:
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                                     ImVec2{ em * 0.25F, (side - em) * 0.5F });
                 // 表格 ID 随列数改变，禁止沿用原先列数时的宽度分配。
-                ImGui::PushID(columns);
+                ImGui::PushID(project ? -columns : columns);
                 // 水平分隔沿用主题线色，禁止持久化临时列宽，避免重新停靠后比例失效。
                 any = ImGui::BeginTable("##Contacts",
-                                        columns * 2,
+                                        columns * (project ? 2 : 1),
                                         ImGuiTableFlags_BordersInnerH |
                                             ImGuiTableFlags_NoSavedSettings);
                 // 表格不可见时没有对应的结束调用，仍需释放外层 ID
@@ -1225,18 +1068,33 @@ public:
                 for ( int i = 0; i < columns; ++i ) {
                     ImGui::TableSetupColumn(
                         "##Identity", ImGuiTableColumnFlags_WidthStretch, 1.0F);
-                    ImGui::TableSetupColumn(
-                        "##Action", ImGuiTableColumnFlags_WidthFixed, actions);
+                    if ( project )
+                        ImGui::TableSetupColumn(
+                            "##Action",
+                            ImGuiTableColumnFlags_WidthFixed,
+                            actions);
                 }
             }
-            // 两列始终同步推进。姓名过长时公共资料组件自行裁剪并提供完整提示。
-            // 使用公开标识而非当前列索引，申请处理后后续条目移位也不会串用反馈。
+            // 按稳定编号隔离各条资料和按钮，关注变化引起的重排不改变点击目标。
             ImGui::PushID(item.m_id.c_str());
-            if ( ImGui::TableNextColumn() )
+            if ( ImGui::TableNextColumn() ) {
                 manager.drawPublicCreatorIdentity(
                     item.m_id, {}, item.m_name.c_str(), side);
-            // 左侧资料被裁剪时仍需独立推进操作列，不能在上一列提前跳到下一条记录。
-            if ( ImGui::TableNextColumn() ) drawActions(manager, item, side);
+                // 状态留在资料单元格内随姓名一起换行，下一列独立保留邀请热区。
+                drawPresence(item);
+            }
+            // 单向关注只展示在线情况。先推进表格列，保证无按钮的条目不会错位。
+            // 显示资格来自最近一次快照，点击时仍由账户服务重新验证，
+            // 避免对方刚取消关注时用旧按钮发出有效邀请。
+            if ( project && ImGui::TableNextColumn() && item.m_online &&
+                 item.m_state == "mutual" ) {
+                if ( FeedbackButton(
+                         compact ? ICON_MMM_PAPER_PLANE : caption,
+                         { ImGui::GetContentRegionAvail().x, side }) )
+                    m_invitations.send(manager, item);
+                if ( compact && ImGui::IsItemHovered() )
+                    ImGui::SetTooltip("%s", caption);
+            }
             ImGui::PopID();
         }
         // 表格结束后恢复上层按钮间距，避免本页临时样式泄漏到其他停靠标签。
@@ -1249,13 +1107,10 @@ public:
         }
         // 查询未完成、服务错误和真正空列表互斥，避免展示相互矛盾的提示。
         if ( m_listFailed || m_presence.empty() || m_lookupJob.valid() ||
-             m_notFound || hasApplicationTarget() )
+             m_notFound || !m_target.m_id.empty() )
             return;
-        // 申请不参与好友搜索，空态也按当前分类解释。
-        const auto* message = m_showRequests
-                                  ? TR_CACHE("ui.friends.no_requests").data()
-                                  : TR_CACHE("ui.friends.empty").data();
-        const auto* icon    = m_showRequests ? ICON_MMM_INBOX : ICON_MMM_USERS;
+        const auto* message = TR_CACHE("ui.friends.empty").data();
+        const auto* icon    = ICON_MMM_USERS;
         // 图标借用当前文字颜色，透明度降低后给下方说明保留主要视觉权重。
         const auto color  = ImGui::GetColorU32(ImGuiCol_Text, 0.48F);
         const auto origin = ImGui::GetCursorScreenPos();
@@ -1286,24 +1141,20 @@ public:
     bool m_focus = false;
     /// @brief 空搜索词点击加号时，下一帧将焦点交给输入框。
     bool m_focusSearch = false;
-    /// @brief 最近一次成功快照中的在线与已确认好友数，首个回执前为空。
+    /// @brief 最近一次成功快照中的在线与关注总数，首个回执前为空。
     std::string m_presence;
-    /// @brief 收到但尚未处理的申请数，不计入主动发出的申请。
-    std::string m_pending;
-    /// @brief 是否正在查看新朋友列表。
-    bool m_showRequests = false;
-    /// @brief 保留上一列表时提示最近一次刷新失败。
+    /// @brief 只有完整列表回执才能证明未命中的人尚未关注。
+    /// @details 该标志属于已登录会话，与关注标签是否可见无关。
+    /// 个人主页先于列表打开时，也必须等到首次轮询返回才能提供操作。
+    bool m_loaded = false;
+    /// @brief 暂时读取失败时保留已展示的联系人。
     bool m_listFailed = false;
-    /// @brief 服务端尚有未加载的联系人，未命中不代表无关系。
-    bool m_hasMore = true;
-    /// @brief 来自资料页的公开标识，仅约束本次精确查询。
-    std::string m_profileId;
-    /// @brief 从资料页读取的当前用户名，不能复用历史搜索词。
-    std::string m_profileName;
     /// @brief 最近一次用户名查找没有可用目标。
     bool m_notFound = false;
-    /// @brief 最近一次关系更新未获确认。
-    bool m_updateFailed = false;
+    /// @brief 失败提示只属于被操作的创作者，不跟随标签切换。
+    std::string m_failedId;
+    /// @brief 当前请求的绝对目标，用于验证响应。
+    bool m_desired = false;
     /// @brief 主动打开或应答后置位，由后台计时器确认接收后复位。
     bool m_refreshContacts = false;
     /// @brief 完整用户名的 UTF-8 输入上限。
@@ -1312,10 +1163,9 @@ public:
     std::vector<Contact> m_contacts;
     /// @brief 查找或从资料选中的目标。
     Contact m_target;
-    /// @brief 正在提交的发件目标，旧回执不能修改新搜索结果。
+    /// @brief 正在修改关注关系的目标，与写谱邀请的收发编号独立。
+    /// @details 只在写入槽占用期间参与校验，页面切换不重定向该编号。
     std::string m_sentTo;
-    /// @brief 服务确认的收件申请数，搜索筛选与标签切换不改变它。
-    int m_pendingCount = 0;
     /// @brief 活动的精确用户名查询。
     std::future<Json> m_lookupJob;
     /// @brief 串行提交单个关系变更，防止重复点击。
@@ -1335,59 +1185,48 @@ CreatorFriendsView::CreatorFriendsView()
 /// @brief 已派发任务只持有独立请求，可自然结束。
 CreatorFriendsView::~CreatorFriendsView() = default;
 
-/// @brief 优先采用已登录用户的关系快照，再考虑单独查找的结果。
-/// @param creatorId 公开资料对应的稳定标识，改名不改变匹配结果。
-/// @return 已确认的关系或空视图。空视图只能提供中性导航入口。
-/// @details 查询和列表回执相互独立，已确认的好友优先于旧的待办信息。
-/// 服务端未返回完整列表时，由用户点击后执行带身份校验的查询。
-/// @warning 公开资料可见时每帧调用，返回文本借用当前快照，不做网络查询。
-std::string_view CreatorFriendsView::contactState(
-    std::string_view creatorId) const
+/// @brief 在资料页根据当前登录者的完整快照提供关注或取消关注操作。
+/// @param manager 与后台轮询共享同一设备会话。
+/// @param creatorId 主页对应的公开编号，不能使用可能已发生变更的历史署名。
+/// @pre 调用方已经确认公开资料加载成功，且当前查看的不是本人。
+/// @warning 每帧仅借用当前快照，设备切换时由 update 清空旧状态。
+void CreatorFriendsView::drawFollowAction(UIManager&       manager,
+                                          std::string_view creatorId)
 {
+    // 初次登录的完整快照到达前，不把未加载误判为未关注。
+    if ( !m_impl->m_loaded ) {
+        // 重试只要求重新获取关系，不重复请求头像和年度活动日历。
+        if ( m_impl->m_listFailed ) {
+            if ( FeedbackButton(TR_CACHE("ui.creator.public_retry").data()) )
+                m_impl->m_refreshContacts = true;
+        } else {
+            ImGui::TextDisabled("%s",
+                                TR_CACHE("ui.creator.public_loading").data());
+        }
+        return;
+    }
+    // 查找范围不受关注页的筛选词影响，直接从展览或消息进入时结果也一致。
+    // 不缓存行指针，周期同步和其它设备的关注操作都可能重建容器。
     const auto& contacts = m_impl->m_contacts;
-    const auto  it = std::ranges::find(contacts, creatorId, &Contact::m_id);
-    if ( it != contacts.end() ) return it->m_state;
-    // 发出申请后，精确查询的目标可能先于下一次列表更新收到确认。
-    if ( m_impl->m_target.m_id == creatorId ) return m_impl->m_target.m_state;
-    // 未加载、读取失败、存在下页时都无法根据缺席推断关系。
-    if ( m_impl->m_presence.empty() || m_impl->m_listFailed ||
-         m_impl->m_hasMore )
-        return {};
-    return "none";
+    const bool  following =
+        std::ranges::find(contacts, creatorId, &Contact::m_id) !=
+        contacts.end();
+    // 资料页和搜索结果共用操作槽，不会因重复点击并发翻转目标状态。
+    ImGui::BeginDisabled(m_impl->m_updateJob.valid());
+    if ( FeedbackButton(following ? TR_CACHE("ui.friends.unfollow").data()
+                                  : TR_CACHE("ui.friends.follow").data()) )
+        m_impl->setFollowing(manager, creatorId, !following);
+    ImGui::EndDisabled();
+    // 报错只在对应主页显示，换看下一位创作者时不能沿用上一笔操作的提示。
+    if ( m_impl->m_failedId == creatorId )
+        ImGui::TextWrapped("%s", TR_CACHE("ui.friends.update_failed").data());
 }
 
-/// @brief 只有处理申请或重新同步关系才会改变气泡，不因查看页面消失。
-/// @warning 侧栏每帧借用 UI 已发布的计数，不访问后台信箱。
-int CreatorFriendsView::pendingRequests() const
-{
-    return m_impl->m_pendingCount;
-}
-
-/// @brief 从工作区入口聚焦好友页，来自资料的目标直接在该页确认。
-/// @param creatorId 可选的公开标识，空值表示仅聚焦好友工作区。
-/// @param username 资料页当前显示的用户名，只与给定标识一起使用。
-/// @note 从侧栏重复进入时保留已有的搜索词和分类选择。
-void CreatorFriendsView::open(std::string_view creatorId,
-                              std::string_view username)
+/// @brief 仅导航到关注列表，切换标签不会更改任何关系。
+void CreatorFriendsView::open()
 {
     m_isOpen = m_impl->m_focus = true;
-    // 仅标记需要尽早刷新，由下一次界面更新统一检查网络槽。
-    m_impl->m_refreshContacts = true;
-    if ( !creatorId.empty() ) {
-        // 从资料直接打开时撤下旧搜索提示，避免同时显示目标与“未找到”。
-        m_impl->m_notFound = false;
-        const auto state   = contactState(creatorId);
-        // 从收件人的资料进入直接切换到申请列表，不再重复绘制一条搜索结果。
-        m_impl->m_showRequests   = state == "incoming";
-        m_impl->m_filter.front() = '\0';
-        m_impl->m_profileId =
-            m_impl->m_showRequests ? std::string{} : std::string(creatorId);
-        // 保留精确查找所需的原名。输入框仅负责本地筛选，不能覆盖这一副本。
-        m_impl->m_profileName = username;
-        m_impl->m_target      = {};
-        // 旧查找涉及另一创作者，后到回执不可覆盖资料传入的新目标。
-        m_impl->m_lookupJob = {};
-    }
+    m_impl->m_refreshContacts  = true;
 }
 
 /// @brief 与消息和设置相同的中心停靠标签，退出时清除当前账号数据。
@@ -1405,11 +1244,11 @@ void CreatorFriendsView::update(UIManager* manager)
     m_impl->m_connected = true;
     // 隐藏标签仍维持登录心跳，并允许用户先前接受的协作邀请继续推进。
     m_impl->poll(*manager);
-    // 提醒是账号级窗口，好友页从未打开、后台停靠或已经关闭都不影响应答。
+    // 提醒是账号级窗口，关注页从未打开、后台停靠或已经关闭都不影响应答。
     m_impl->m_invitations.drawPopup(*manager);
     if ( !m_isOpen ) return;
 
-    // 主 DockSpace 提交后再解析中心节点，避免先打开好友时形成独立浮窗。
+    // 主 DockSpace 提交后再解析中心节点，避免先打开关注列表时形成独立浮窗。
     if ( m_impl->m_focus ) {
         // 停靠树尚未完成初始化时保留焦点意图，下帧重新获取中心节点。
         if ( const auto dock = DockNodeIds::getCenterDockId(); dock != 0 ) {

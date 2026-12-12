@@ -618,9 +618,9 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
     // 计时器按真实登录边沿启动，前台恢复时无需为每个标签单独补轮询。
     registerView(GalleryInboxView::VIEW_NAME,
                  std::make_unique<GalleryInboxView>());
-    // 好友窗口隐藏时仍参与登录账号的在线心跳。
-    // 好友页消费消息中心交付的关系快照，因此二者必须在同一工作区注册。
-    // 移动抽屉和桌面侧栏都只引用这份快照，切换工作区不重置申请。
+    // 关注窗口隐藏时仍参与登录账号的在线心跳。
+    // 关注页消费消息中心交付的关系快照，因此二者必须在同一工作区注册。
+    // 移动抽屉和桌面侧栏都只引用这份快照，切换工作区不重置在线状态。
     registerView(CreatorFriendsView::VIEW_NAME,
                  std::make_unique<CreatorFriendsView>());
 
@@ -1072,18 +1072,15 @@ void UIManager::openGalleryInbox()
     }
 }
 
-/// @brief 好友入口和资料上的添加按钮使用同一个账号好友标签。
-/// @param creatorId 从资料页导航时用于验证查询目标，普通入口留空。
-/// @param username 用于精确查找，不作为操作目标的稳定标识。
-/// @note 打开标签只请求一次提前校准，不能直接清空待处理数量。
-void UIManager::openCreatorFriends(std::string_view creatorId,
-                                   std::string_view username)
+/// @brief 桌面侧栏和移动抽屉打开同一个关注列表。
+/// @note 关注和取消关注留在资料页完成，打开列表仅刷新心跳和联系人。
+void UIManager::openCreatorFriends()
 {
     if ( !isCreatorSignedIn() ) return;
     if ( auto* view =
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
         // 已登录才会暴露关系入口。视图不存在时不启动独立的补偿查询。
-        view->open(creatorId, username);
+        view->open();
 }
 
 /// @brief 角标读取 UI 快照，即使没有消息窗口也不阻塞布局。
@@ -1107,7 +1104,7 @@ void drawAccountBadge(std::int64_t unread)
     // 计数来自不同的网络协议，非正值一律不绘制。
     if ( unread <= 0 ) return;
     // 角标贴在按钮右上角，超过两位的计数显示为 99+。
-    // 导航只需要紧凑的数量提示。完整申请数仍由好友页显示。
+    // 导航只需要紧凑的数量提示。完整的未读状态仍由消息页显示。
     // 预留结尾的零字符，绘制列表和文本测量使用完全相同的长度。
     char label[4]{};
     if ( unread > 99 ) {
@@ -1122,7 +1119,7 @@ void drawAccountBadge(std::int64_t unread)
     // 桌面侧栏可切换为纯图标，移动抽屉则使用整行入口。
     const auto edge = ImGui::GetItemRectMax();
     // 入口本身还要容纳图标与名称。以缩小后的实际数字宽度定位，
-    // 避免单个申请也覆盖图标主体。字体栈只覆盖气泡，不影响后续提示。
+    // 避免单条未读消息也覆盖图标主体。字体栈只覆盖气泡，不影响后续提示。
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.72F);
     const auto text = ImGui::CalcTextSize(label);
     // 按数字的字高缩放，避免高 DPI 时描边挤占文字空间。
@@ -1168,20 +1165,8 @@ void drawAccountBadge(std::int64_t unread)
 /// @warning 只取 UI 缓存。查询消息和确认已读由消息中心负责。
 void UIManager::drawGalleryUnreadBadge()
 {
-    // 好友的应答和评论的已读请求分别生效，入口不合并两个计数。
+    // 写谱邀请通过独立弹窗交接，不计入展览未读消息。
     drawAccountBadge(galleryUnreadCount());
-}
-
-/// @brief 好友入口单独显示待处理请求，不与消息的送达或已读状态混用。
-/// @warning 每帧只借用同步过的视图，不触发标签注册、联系人请求或排序。
-void UIManager::drawFriendRequestBadge()
-{
-    // 注销时导航可以先于后台回执清理执行，因此此处也检查登录状态。
-    if ( !isCreatorSignedIn() ) return;
-    // 关系快照由好友页维护，避免侧栏自行解释协议状态或统计当前过滤结果。
-    const auto* friends =
-        getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME);
-    if ( friends ) drawAccountBadge(friends->pendingRequests());
 }
 
 /// @brief 将已经确认的消息地址交给展览状态机。
@@ -2385,16 +2370,16 @@ void UIManager::onUpdateUI()
 
     // 消息服务先注册用于未读同步，但要在主 DockSpace 提交后绘制标签。
     if ( auto* inbox = getView<GalleryInboxView>(GalleryInboxView::VIEW_NAME) )
-        // 先处理登录边沿，让好友页在首次登录帧即可取得交付入口。
+        // 先处理登录边沿，让关注页在首次登录帧即可取得交付入口。
         inbox->update(this);
     if ( auto* friendsView =
              getView<CreatorFriendsView>(CreatorFriendsView::VIEW_NAME) )
-        // 好友关系和房间握手不依赖标签可见性，在移动抽屉收起后也要推进。
-        // 不能沿用普通视图的可见性过滤，否则关掉标签会冻结申请计数。
+        // 关注关系和房间握手不依赖标签可见性，在移动抽屉收起后也要推进。
+        // 不能沿用普通视图的可见性过滤，否则关掉标签会中断心跳和邀请交接。
         friendsView->update(this);
     // 本地项目关闭期间即使切换侧栏，仍持续推进已经确认过的访客加入。
     if ( m_collaborationView ) {
-        // 邀请应答可能在上面的好友更新中触发交接。
+        // 邀请应答可能在上面的关注更新中触发交接。
         // 由协作视图继续处理工程切换，避免在社交视图里重复加入。
         m_collaborationView->advancePendingGuestJoin(this);
         m_collaborationView->updateChatAuthors(*this);
