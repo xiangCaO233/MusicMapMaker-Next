@@ -172,6 +172,27 @@ endif()
 add_gcc_debug_extract(MusicMapMaker-Next)
 # MinGW 与 MSVC 风格调试信息布局由公共 helper 按实际工具链选择。
 add_mingw_clang_pdb(MusicMapMaker-Next)
+# 真机 TestFlight 的崩溃诊断需要和最终可执行文件 UUID 一致的 dSYM。 Ninja 不会像 Xcode 的 Archive
+# 一样自动收集符号，必须在下方 strip 前读取调试映射。
+if(IOS
+   AND MMM_IOS_ASSET_SDK STREQUAL "iphoneos"
+   AND CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+  # ThinLTO 临时对象默认在链接退出时销毁，dsymutil 随后只能生成空的符号包。
+  # 仅为真机发布目标保留链接中间文件，不能影响其他平台的链接器参数。
+  if(NOT MMM_DISABLE_CLANG_LTO)
+    # 使用目标私有路径，避免并行链接的其他应用覆盖同名中间对象。 路径不在应用束内，Xcode 导出时不会把对象文件当成待签名资源。
+    target_link_options(
+      MusicMapMaker-Next PRIVATE
+      "LINKER:-object_path_lto,${CMAKE_CURRENT_BINARY_DIR}/ios-lto")
+  endif()
+  # 放在应用束外，避免调试信息随安装包分发。模拟器与无调试信息的设备构建不生成。 后处理命令按注册次序执行，后续调整 strip 时需同时核对这个顺序。
+  add_custom_command(
+    TARGET MusicMapMaker-Next
+    POST_BUILD
+    COMMAND xcrun dsymutil "$<TARGET_FILE:MusicMapMaker-Next>" -o
+            "$<TARGET_BUNDLE_DIR:MusicMapMaker-Next>.dSYM"
+    VERBATIM)
+endif()
 # 仅发布型配置剥离主二进制，外置符号仍由前述 helper 保存。
 if(NOT ANDROID)
   # Android 的原始符号保留在原生构建树，APK 裁剪交给 Android 打包工具。
