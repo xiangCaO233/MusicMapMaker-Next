@@ -45,6 +45,16 @@ namespace
 /// @brief 关注列表和搜索使用相同的账号路由及字段。
 using Json = nlohmann::json;
 
+/// @brief 触屏抬手留下的坐标不能用来推断用户还在查看哪条记录。
+/// @return 当前输入设备能够在没有按下动作的情况下提供悬停位置。
+/// @details 不能仅凭是否按下按键判定，因为回执可能在触摸结束后才到达。
+/// 移动端可切换到外接鼠标，不能直接按编译平台屏蔽全部提示。
+/// @warning 每帧只读当前指针来源，外接鼠标移动后仍能查看完整提示。
+bool supportsHover()
+{
+    return ImGui::GetIO().MouseSource != ImGuiMouseSource_TouchScreen;
+}
+
 /// @brief 界面只借助公开身份显示他人信息。
 /// @details 同一结构既可表示列表条目，也可表示精确查询返回的陌生人。
 /// 展示名可以重复参与搜索，只有公开标识可以作为操作目标。
@@ -861,7 +871,7 @@ public:
             m_filter.data(),
             m_filter.size(),
             ImGuiInputTextFlags_EnterReturnsTrue);
-        if ( shortHint && ImGui::IsItemHovered() )
+        if ( shortHint && supportsHover() && ImGui::IsItemHovered() )
             ImGui::SetTooltip("%s", hint);
         // 切换资料页保留筛选条件，实际改字才作废上一次精确查找。
         if ( ImGui::IsItemEdited() ) {
@@ -886,7 +896,7 @@ public:
                              m_notFound || m_lookupJob.valid();
         const bool pressed = FeedbackButton(
             showing ? ICON_MMM_CLOSE : ICON_MMM_PLUS, { side, side });
-        if ( ImGui::IsItemHovered() )
+        if ( supportsHover() && ImGui::IsItemHovered() )
             ImGui::SetTooltip("%s",
                               showing
                                   ? TR_CACHE("ui.settings.search.clear").data()
@@ -1129,11 +1139,13 @@ public:
                 ImGui::TextColored(color, "%s", label);
                 // 图标提示必须紧跟各自的文字项，不能在提交按钮后再绑定。
                 // 否则在窄栏里悬停操作区会误报前一个状态。
-                if ( shortPresence ) ImGui::SetItemTooltip("%s", presence);
+                if ( shortPresence && supportsHover() )
+                    ImGui::SetItemTooltip("%s", presence);
                 if ( paired ) {
                     ImGui::SameLine(0.0F, gap);
                     ImGui::TextUnformatted(mutualLabel);
-                    if ( shortMutual ) ImGui::SetItemTooltip("%s", mutual);
+                    if ( shortMutual && supportsHover() )
+                        ImGui::SetItemTooltip("%s", mutual);
                 }
                 // 取关已经在途时不再为同一人开启邀请，其他行的邀请不受影响。
                 // 当前行即使等待回执也要保持尺寸，不能让相邻操作移动到指针下。
@@ -1146,7 +1158,8 @@ public:
                              compact ? ICON_MMM_PAPER_PLANE : caption,
                              { action - gap, side }) )
                         m_invitations.send(manager, item);
-                    if ( compact ) ImGui::SetItemTooltip("%s", caption);
+                    if ( compact && supportsHover() )
+                        ImGui::SetItemTooltip("%s", caption);
                     ImGui::EndDisabled();
                 }
                 // 取关和资料页复用同一个写入槽，只禁止重复写入。
@@ -1160,9 +1173,13 @@ public:
                     setFollowing(manager, item.m_id, false);
                 // 悬停时显示目标全名，长署名被裁剪时也能在点击前核对身份。
                 // 用户名作为普通文本参数，避免名称中的百分号被解析为格式符。
-                ImGui::SetItemTooltip("%s · %s",
-                                      TR_CACHE("ui.friends.unfollow").data(),
-                                      item.m_name.c_str());
+                // 回执移除这一行后，下一位用户可能刚好补到同一个触点下。
+                // 仅过滤悬停提示，触摸命中和按公开编号发送请求的逻辑保持独立。
+                if ( supportsHover() )
+                    ImGui::SetItemTooltip(
+                        "%s · %s",
+                        TR_CACHE("ui.friends.unfollow").data(),
+                        item.m_name.c_str());
                 ImGui::EndDisabled();
             }
             ImGui::PopID();
