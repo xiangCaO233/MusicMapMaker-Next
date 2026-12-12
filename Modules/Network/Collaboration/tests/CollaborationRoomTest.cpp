@@ -186,8 +186,8 @@ std::shared_ptr<BeatMap> makeBeatmap(double noteTimestamp, std::string author)
     note.m_track           = 2;
     note.m_collaborationId = "room-note-root";
     note.m_sampleBinding   = MMM::AudioSampleBinding{
-          .m_audioResourceId = "tap.wav",
-          .m_volume          = 0.45F,
+        .m_audioResourceId = "tap.wav",
+        .m_volume          = 0.45F,
     };
     note.m_metadata.note_properties[MMM::NoteMetadataType::MMM]["transport"] =
         "preserved";
@@ -1305,11 +1305,11 @@ bool testHostAdmissionControl()
         // 工厂统一绑定同一房间和端点，两个子场景只改变名称与稳定身份。
         auto guest = std::make_unique<CollaborationRoom>();
         CollaborationJoinRoomConfig config;
-        config.creator = std::move(creator);
+        config.creator       = std::move(creator);
         config.participantId = makeRoomTestParticipantId(nextGuestIdentity++);
-        config.roomId   = host.roomId();
-        config.roomName = host.roomName();
-        config.endpoint = endpoint;
+        config.roomId        = host.roomId();
+        config.roomName      = host.roomName();
+        config.endpoint      = endpoint;
         // 用空 unique_ptr 表达同步 join 启动失败，调用方在加入容器后统一检查。
         if ( !guest->join(std::move(config)) ) {
             return std::unique_ptr<CollaborationRoom>{};
@@ -1536,7 +1536,8 @@ bool testHostAdmissionControl()
 /// 后，日志累计次数必须精确增加一次，返回项目只能描述 replacement-main-id，
 /// 且新落盘内容与第二轮模式一致。这确保 prepareHostResources 在活动房间内
 /// 表达“发布新清单”，而非只在建房前生效。
-bool testOneGuestResourceSync()
+/// @param invited 使用好友邀请专用的双人房间，验证自动审批及批准后的中间状态。
+bool testOneGuestResourceSync(bool invited)
 {
     // 与其他集成场景隔离信令服务，使用回环地址和系统分配端口。
     CollaborationSignalingServerConfig serverConfig;
@@ -1591,6 +1592,13 @@ bool testOneGuestResourceSync()
     hostConfig.participantId = makeRoomTestParticipantId(1);
     hostConfig.roomName      = "Resource Test";
     hostConfig.endpoint      = endpoint;
+    // 回环房间不向公网发布。模拟两种平台各自生成的二进制摘要，
+    // 私有邀请允许构建不同，但仍然需要验证身份和实际的数据通道。
+    if ( invited ) {
+        hostConfig.inviteKey                       = std::string(64, 'a');
+        hostConfig.requireMatchingBuildFingerprint = false;
+        hostConfig.buildFingerprint                = std::string(64, 'b');
+    }
     host.prepareHostResources(project, beatmap);
     if ( !host.startHost(hostConfig) ) return false;
     std::vector<std::unique_ptr<CollaborationRoom>> guests;
@@ -1614,19 +1622,44 @@ bool testOneGuestResourceSync()
     joinConfig.roomName          = host.roomName();
     joinConfig.endpoint          = endpoint;
     joinConfig.resourceCacheRoot = directory.path() / "cache";
+    if ( invited ) {
+        joinConfig.inviteKey        = hostConfig.inviteKey;
+        joinConfig.buildFingerprint = std::string(64, 'c');
+    }
     if ( !guest->join(joinConfig) ) return false;
     guests.push_back(std::move(guest));
-    // 资源同步仍受房主审批保护，访客在批准前不得收到项目内容。
+    if ( !invited ) {
+        // 公开房间需要房主手动批准，在此之前不得传输工程。
+        if ( !pumpUntil(
+                 server,
+                 host,
+                 guests,
+                 [&]() {
+                     return guests.front()->state() ==
+                                CollaborationRoomState::AwaitingApproval &&
+                            !host.pendingJoinRequests().empty();
+                 }) ||
+             !host.approveJoinRequest(
+                 host.pendingJoinRequests().front().requestId) )
+            return false;
+    }
+    // 以收到配对回执为观察点，此时必须离开等待批准。
+    // 信令和通道回调在线程间调度，同一轮也可能已经完成全部协商。
+    // 后续仍要等成员列表和资源同步，避免把信令成功误当成数据连接成功。
+    // 自动审批走同一个配对协议，测试不替房主执行手动批准。
     if ( !pumpUntil(server,
                     host,
                     guests,
                     [&]() {
-                        return guests.front()->state() ==
-                                   CollaborationRoomState::AwaitingApproval &&
-                               !host.pendingJoinRequests().empty();
+                        return countLogDetails(*guests.front(),
+                                               "p2p_signaling_ready") == 1;
                     }) ||
-         !host.approveJoinRequest(
-             host.pendingJoinRequests().front().requestId) ) {
+         (guests.front()->state() != CollaborationRoomState::Joining &&
+          guests.front()->state() != CollaborationRoomState::Connected) ||
+         !host.pendingJoinRequests().empty() ||
+         countLogDetails(host, "join_approved") != 1 ) {
+        XERROR("Unexpected guest state after relay pairing: {}",
+               static_cast<int>(guests.front()->state()));
         return false;
     }
     // Connected 与 bundle 回调必须同时成立：前者证明会话建成，后者证明资源
@@ -1651,8 +1684,21 @@ bool testOneGuestResourceSync()
         }
         return false;
     }
+    // 本机回环常在同一轮触发回调与主动补检。两条路径都看到打开状态时，
+    // 房主和访客也只能各登记一次对方，不应重复发送清单或重置下载。
+    // 双方都要完成身份握手并安装远端描述。单看房间号不能证明
+    // 身份匹配，单看访客收到清单也无法发现房主重复注册同一参与者。
+    for ( const auto* room : { &host, guests.front().get() } ) {
+        // 协商可能有新的描述，只有首次身份分配必须严格唯一。
+        if ( countLogDetails(*room, "data_channel_open") != 1 ||
+             countLogDetails(*room, "p2p_identity_accepted") != 1 ||
+             countLogDetails(*room, "p2p_remote_description_set") == 0 )
+            return false;
+    }
     // 首轮同步应各产生一次宿主清单日志和访客完成日志，防止重复发布回调。
-    if ( !receivedBundle->project ||
+    if ( host.participants().size() != 2 ||
+         guests.front()->participants().size() != 2 ||
+         !receivedBundle->project ||
          receivedBundle->project->m_audioResources.size() != 1U ||
          countLogs(host, CollaborationLogEventType::ResourceManifest) != 1U ||
          countLogs(*guests.front(),
@@ -1959,7 +2005,10 @@ bool testExternalPublicDirectoryWebRtcRoom(CollaborationServerEndpoint endpoint)
 
 /// @brief 根据命令行模式执行本机 P2P、资源同步或公网部署验收。
 /// @param argc 参数数量。
-/// @param argv 参数数组；第一个业务参数为 follow、p2p、resource 或 external。
+/// @param argv 参数数组；首个业务参数为 follow、p2p、resource、invite 或
+/// external。
+/// @note invite 与 resource 使用同一份分块和替换校验，仅改变准入方式。
+/// 两者独立运行，以免上一轮缓存或已授权会话影响访客身份判定。
 /// @return 0 表示所选场景通过，1/2 表示场景失败，3 表示参数无效，4 表示
 ///         协作构建指纹初始化失败。
 ///
@@ -2052,9 +2101,9 @@ int main(int argc, char** argv)
         result = testPublicDirectoryWebRtcRoom() && testHostAdmissionControl()
                      ? 0
                      : 1;
-    } else if ( mode == "resource" && argc == 2 ) {
+    } else if ( (mode == "resource" || mode == "invite") && argc == 2 ) {
         // 资源模式单独返回 2，便于 CTest 区分资源链路与普通协作失败。
-        result = testOneGuestResourceSync() ? 0 : 2;
+        result = testOneGuestResourceSync(mode == "invite") ? 0 : 2;
     } else if ( mode == "external" && argc == 5 ) {
         // external 参数依次为地址、十进制端口和严格小写 TLS 布尔值。
         std::uint32_t          port = 0;
