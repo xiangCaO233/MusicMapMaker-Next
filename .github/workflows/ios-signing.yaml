@@ -1,0 +1,55 @@
+name: iOS Signing Maintenance
+
+# 周检只能运行签名检查，不能调用上传、送审或通知操作。
+# UTC 周一 02:17 对应北京时间周一 10:17，避开整点任务高峰。
+on:
+  schedule:
+    - cron: "17 2 * * 1"
+  # 单独的手动检查入口也没有版本、上传模式或分支覆盖参数。
+  workflow_dispatch:
+
+# 无需写入 Git、发布制品或触发其他工作流。
+permissions:
+  contents: read
+
+# 与手动发布共用并发锁，避免两个任务为同一旧证书创建下一代。
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # 与 GitHub 环境的部署规则独立校验，非主线不能取得口令。
+    if: github.ref == 'refs/heads/main'
+    environment: ios-testflight
+    runs-on: [self-hosted, macOS, ARM64, musicmapmaker-next]
+    # 限制主机故障时对发布并发组的占用。证书申请可从同一私钥续办。
+    timeout-minutes: 30
+    steps:
+      # 只检出签名代码及根目录版本声明，不拉取子模块或设备资源。
+      - uses: actions/checkout@v6
+        with:
+          # 避开现有 iOS 编译目录，周检不影响下次增量构建。
+          path: ios-signing
+          ref: ${{ github.sha }}
+          # 检出后无需携带仓库认证信息。
+          persist-credentials: false
+          sparse-checkout: scripts/ios
+      # 每次都按实际签名流程验证密钥，无需先产生候选归档。
+      - name: 检查分发身份并在剩余三十天内续签
+        shell: bash
+        working-directory: ios-signing
+        env:
+          # 长期私钥只存在于 Mac，环境密文只提供解锁口令。
+          # 临期才使用 API 凭据，未配置出口合规和外测参数。
+          MMM_IOS_SIGNING_PASSWORD: ${{ secrets.MMM_IOS_SIGNING_PASSWORD }}
+          MMM_ASC_KEY_PATH: ${{ vars.MMM_ASC_KEY_PATH }}
+          MMM_ASC_KEY_ID: ${{ vars.MMM_ASC_KEY_ID }}
+          MMM_ASC_ISSUER_ID: ${{ vars.MMM_ASC_ISSUER_ID }}
+        run: |
+          # 使用与真机归档相同的 OpenSSL，避免系统 LibreSSL 的参数差异。
+          export PATH="/opt/homebrew/bin:$PATH"
+          # 设备构建目录仅用于命令行接口兼容，周检不会更新其中的产物。
+          # 检查开关在脚本内与上传和恢复模式互斥。
+          python3 -B "$PWD/scripts/ios/testflight.py" --runner-signing --check-signing \
+            --build-dir "$HOME/build_mmm_testflight"
