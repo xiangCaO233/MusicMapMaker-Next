@@ -61,9 +61,9 @@ jobs:
 
       - uses: actions/checkout@v6
         with:
-          # 在独立目录检出，避免默认清理策略删除桌面构建的增量树。
-          # 此路径固定，保证 CMake 缓存的源码根目录在多次调度间一致。
-          path: ios-source
+          # 与桌面构建共用 Runner 工作区根目录，按本次调度的提交切换源码。
+          # 禁用检出前的全量清理，保留根目录下的 build_ci_macos_arm64。
+          clean: false
           ref: ${{ github.sha }}
           # 真机构建需要完整递归依赖。大体积的预编译库不属于 iOS 构建输入。
           submodules: recursive
@@ -74,13 +74,11 @@ jobs:
       # 与本地入口一样从仓库根目录运行，子模块版本由当前提交固定。
       # 模拟接口的用例不访问账号，不会为测试向真实群组发送通知。
       - name: 验证编号和外测状态转换
-        working-directory: ios-source
         run: python3 -B -m unittest discover -s "$PWD/scripts/ios" -p 'test_*.py'
 
       - name: 编译 arm64 真机包和崩溃符号
         # 已上传构建遇到审核冲突或合规暂停时，不重编、不重新分配号码。
         if: inputs.mode != 'resume'
-        working-directory: ios-source
         run: |
           # 仓库默认排除全部 LFS 对象，只取 actool 母图与冷启动字体。
           git lfs pull --include="packaging/ios/Assets.xcassets/**,assets/skins/mmm-default/resources/font/NotoSansMonoCJKsc-Regular.otf" --exclude=""
@@ -91,7 +89,6 @@ jobs:
       # 归档含分发描述文件及诊断符号，只在受信任的 Mac 上保存。
       # 不把开发归档附加到公开 Release，也不上传为可下载的 Actions 附件。
       - name: 归档、上传或按原号恢复外测
-        working-directory: ios-source
         env:
           # 只有这一步需要 Apple 的 API 配置。私钥从未在 GitHub 存储或传输。
           # 合规授权仅限已确认的版本，加密或分发范围变化前须撤销。
