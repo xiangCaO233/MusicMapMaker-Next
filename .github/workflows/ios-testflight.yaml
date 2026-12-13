@@ -8,7 +8,7 @@ on:
     inputs:
       # 单选避免把仅归档、上传和通知测试员混为同一项授权。
       mode:
-        description: "archive 仅归档，upload 仅上传，external 上传并送审外测，resume 继续已上传构建的外测"
+        description: "archive 归档并本地验证 IPA，upload 仅上传，external 上传并送审外测，resume 继续已上传构建的外测"
         type: choice
         options: [archive, upload, external, resume]
         default: archive
@@ -41,10 +41,6 @@ jobs:
         # 参数通过环境变量和数组传入，路径中的空格不会拆成多个选项。
         shell: bash
     env:
-      # 描述文件和 API 私钥均由 Mac 在检出目录外持有，变量只存路径或标识。
-      # 开发证书的私钥留在该用户钥匙串，不能把导出的证书包作为构建产物。
-      # 此处使用开发描述文件，App Store 分发签名交由 Xcode 导出阶段处理。
-      PROFILE: ${{ vars.MMM_IOS_PROFILE }}
       MODE: ${{ inputs.mode }}
       BUILD_NUMBER: ${{ inputs.build_number }}
     steps:
@@ -61,10 +57,6 @@ jobs:
             *) echo "不支持的 TestFlight 操作"; exit 1 ;;
           esac
           [[ -z "$BUILD_NUMBER" || "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "构建号无效"; exit 1; }
-          # 默认使用当前 Runner 账号的配置，允许环境变量指向其他受控位置。
-          PROFILE="${PROFILE:-$HOME/.config/mmm-testflight/development.mobileprovision}"
-          [[ "$MODE" == resume || ( "$PROFILE" == /* && -f "$PROFILE" ) ]] || { echo "请配置 MMM_IOS_PROFILE"; exit 1; }
-          echo "MMM_PROFILE_PATH=$PROFILE" >> "$GITHUB_ENV"
           xcodebuild -version
 
       - uses: actions/checkout@v6
@@ -96,7 +88,7 @@ jobs:
           bash "$PWD/scripts/ios/build.sh" --target device \
             --build-type RelWithDebInfo --build-dir "$HOME/build_mmm_testflight"
 
-      # 归档含开发描述文件及诊断符号，只在受信任的 Mac 上保存。
+      # 归档含分发描述文件及诊断符号，只在受信任的 Mac 上保存。
       # 不把开发归档附加到公开 Release，也不上传为可下载的 Actions 附件。
       - name: 归档、上传或按原号恢复外测
         working-directory: ios-source
@@ -105,15 +97,18 @@ jobs:
           # 合规授权仅限已确认的版本，加密或分发范围变化前须撤销。
           # 仅允许复用已人工确认的客户端加密代码基线，失配时保留原构建供续办。
           # 摘要由维护人员复核后在环境中设置，任务本身只有仓库读权限。
+          # 续办只读写 Apple 现有记录，不需要解密本机的分发私钥。
+          # 归档模式也会检查到期时间，临期允许更新签名材料，但不会上传。
+          MMM_IOS_SIGNING_PASSWORD: ${{ inputs.mode != 'resume' && secrets.MMM_IOS_SIGNING_PASSWORD || '' }}
           MMM_ASC_EXEMPT_FINGERPRINT: ${{ vars.MMM_ASC_EXEMPT_FINGERPRINT }}
           MMM_ASC_EXEMPT_VERSION: ${{ vars.MMM_ASC_EXEMPT_VERSION }}
           MMM_ASC_KEY_PATH: ${{ vars.MMM_ASC_KEY_PATH }}
           MMM_ASC_KEY_ID: ${{ vars.MMM_ASC_KEY_ID }}
           MMM_ASC_ISSUER_ID: ${{ vars.MMM_ASC_ISSUER_ID }}
         run: |
-          # 每个模式只映射到一种操作，默认归档时不访问 Apple。
+          # 每个模式只映射到一种操作，默认归档只在本地导出，不上传。
           # 外测在 Apple 确认群组和送审状态后结束，无需占用 Runner 等人工审批。
-          args=(--profile "$MMM_PROFILE_PATH" --build-dir "$HOME/build_mmm_testflight")
+          args=(--runner-signing --build-dir "$HOME/build_mmm_testflight")
           # 自动模式不传空字符串，保留 argparse 对显式错误输入的拒绝行为。
           if [[ -n "$BUILD_NUMBER" ]]; then args+=(--build-number "$BUILD_NUMBER"); fi
           case "$MODE" in
