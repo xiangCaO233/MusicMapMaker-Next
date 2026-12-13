@@ -4,6 +4,12 @@
 
 TestFlight 仅支持独立手动调度。推送 `ci`、手动完整构建、PR、网站发布和热修复均不会启动它。如需分发已通过完整 CI 的代码，启动前请核对 `main` 仍指向已验证的提交。此流程不会提交 App Store 正式审核、修改公开链接或增删测试员。
 
+## Mac Runner 工作区
+
+macOS 桌面构建、TestFlight 和签名维护共用 `$GITHUB_WORKSPACE` 根目录，各任务在同一 Runner 上串行检出指定提交。三者都保留 `clean: false`，签名维护也不启用稀疏检出。桌面构建使用 `$GITHUB_WORKSPACE/build_ci_macos_arm64`，iOS 构建和归档使用 `$HOME/build_mmm_testflight`。
+
+从独立检出迁移时，先确认 Runner 空闲且旧检出没有独有改动。若 `.mmm-ios-build` 和 `CMakeCache.txt` 指向旧的 `ios-source`，请保留历史 `.xcarchive` 和同一工具链的 `_deps`，清理旧的 iOS 构建中间文件及路径标记，再移除旧检出。下一次手动构建会按共享源码路径重新配置。
+
 ## 首次准备
 
 1. 在 [App Store Connect](https://appstoreconnect.apple.com/apps) 确认有 iOS 应用记录，Bundle ID 为 `top.xiang233.musicmapmaker-next`。如果需要新建，先核对开发者团队和现有 macOS 应用记录。上传需要有效的 Apple Developer Program 团队及相应权限。

@@ -26,19 +26,18 @@ jobs:
     # 限制主机故障时对发布并发组的占用。证书申请可从同一私钥续办。
     timeout-minutes: 30
     steps:
-      # 只检出签名代码及根目录版本声明，不拉取子模块或设备资源。
+      # 复用桌面与 TestFlight 的完整源码树，周检不更新子模块和设备资源。
       - uses: actions/checkout@v6
         with:
-          # 避开现有 iOS 编译目录，周检不影响下次增量构建。
-          path: ios-signing
+          # 不在共享目录启用稀疏检出，也不清除桌面的增量构建目录。
+          clean: false
           ref: ${{ github.sha }}
           # 检出后无需携带仓库认证信息。
           persist-credentials: false
-          sparse-checkout: scripts/ios
+          lfs: false
       # 每次都按实际签名流程验证密钥，无需先产生候选归档。
       - name: 检查分发身份并在剩余三十天内续签
         shell: bash
-        working-directory: ios-signing
         env:
           # 长期私钥只存在于 Mac，环境密文只提供解锁口令。
           # 临期才使用 API 凭据，未配置出口合规和外测参数。
