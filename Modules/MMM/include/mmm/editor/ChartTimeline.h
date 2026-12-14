@@ -129,7 +129,7 @@ std::vector<ChartTimelineRow> projectChartTimeline(
 std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
                                      const ChartBeatPosition& position);
 
-/// @brief 将同一谱面版本的时间线投影到本页物件的起点。
+/// @brief 将同一谱面版本的时间线投影到本页物件的起点、长条尾点和折线节点。
 /// @details 只添加派生位置，保持实际时间和分页次序。调用时不应持有会话锁。
 void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
                                       std::vector<ChartTimingPoint> points,

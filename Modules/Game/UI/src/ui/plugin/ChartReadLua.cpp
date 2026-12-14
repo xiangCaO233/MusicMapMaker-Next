@@ -308,6 +308,15 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
                 if ( item.m_beatPosition )
                     row["beatPosition"] = projectValueToLua(
                         lua, nlohmann::json(*item.m_beatPosition));
+                // 只在确有路径字段时建立中间
+                // JSON，普通点按沿用原来的直接表构造。
+                // 子段数组的顺序和端点缺省规则与 MCP 输出完全相同。
+                if ( item.m_type == "hold" || item.m_type == "polyline" ) {
+                    nlohmann::json path;
+                    Editor::appendChartPathFields(path, item);
+                    for ( const auto& [key, value] : path.items() )
+                        row[key] = projectValueToLua(lua, value);
+                }
                 objects[luaIndex++] = row;
             }
             // 回显实际请求的领域偏移，与客户端下一次翻页计算一致。

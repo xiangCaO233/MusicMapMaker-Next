@@ -299,12 +299,20 @@ end
 
 `api.chart_query` 的两种模式都可在物件起点返回 `beatPosition`。其中 `measure` 和 `beat` 从 1 开始，`beatOffset` 是实际拍内偏移。能识别为常见分拍时，还带最简分数字符串 `subdivision`，如 `"1/3"` 或 `"2/3"`。对不上时该字段为 `nil`，仍可读取 `beatOffset`。首条红线之前等无可用拍位的物件，其 `beatPosition` 为 `nil`，仍保留原始 `timeSeconds`。
 
+长条的尾点读取 `endSeconds` 和 `endBeatPosition`。折线按 `segments` 的 1 起点数组顺序读取，每段的 `beatPosition` 对应实际段首，Hold 段的 `endBeatPosition` 对应尾点。Flick 的两条轨共用该段拍位，尾轨见 `endLane`。每个端点是否有拍位单独判断。
+
 ```lua
+local function print_position(pos)
+    if pos then print(pos.measure, pos.beat, pos.subdivision or pos.beatOffset) end
+end
+
 local page = api.chart_query(0, 16)
 for _, note in ipairs(page.objects or {}) do
-    local pos = note.beatPosition
-    if pos then
-        print(pos.measure, pos.beat, pos.subdivision or pos.beatOffset)
+    print_position(note.beatPosition)
+    print_position(note.endBeatPosition)
+    for _, segment in ipairs(note.segments or {}) do
+        print_position(segment.beatPosition)
+        print_position(segment.endBeatPosition)
     end
 end
 ```

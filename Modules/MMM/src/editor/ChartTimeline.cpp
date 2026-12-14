@@ -400,7 +400,9 @@ std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
 /// @param points 已脱离会话的红线值，可按本次查询的时间顺序排序。
 /// @param fallbackBpm 调用方在读取该快照时确定的首选速度。
 /// @details 页内查找的成本取决于红线和返回物件数，无须遍历网格或前置小节。
-/// 只给 objects 中的条目定位起点；长条末端仍通过时间或时长字段描述。
+/// 长条首尾各自定位，尾点跨越红线时重新选段。折线路径按各子段的实际几何定位。
+/// @note 部分导入格式允许负时长 Hold。尾点时间可早于头部，两个端点仍分别定位。
+/// 只有端点本身无法映射时才缺省拍位。非法时间由统一定位函数拒绝。
 void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
                                       std::vector<ChartTimingPoint> points,
                                       double                        fallbackBpm)
@@ -409,15 +411,30 @@ void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
     const auto rows =
         projectChartTimeline(std::move(points), ChartTimelineKind::Bpm);
     const auto sections = measureSections(rows);
-    for ( auto& object : snapshot.m_objects )
-        // 按现有分页顺序补字段，不因拍号变化重排结果，也不限制画布外的起点。
-        object.m_beatPosition =
-            objectBeatPosition(rows, sections, fallbackBpm, object.m_time);
+    const auto beatAt   = [&](double time) {
+        return objectBeatPosition(rows, sections, fallbackBpm, time);
+    };
+    for ( auto& object : snapshot.m_objects ) {
+        // 按现有分页顺序标注，跨出可见区的尾点和子段仍在同一个对象内。
+        object.m_beatPosition = beatAt(object.m_time);
+        // 直接用保存的有符号时长，不能用播放或视野筛选得到的区间末端代替。
+        if ( object.m_type == "hold" )
+            object.m_endBeatPosition =
+                beatAt(object.m_time + object.m_duration);
+        for ( auto& segment : object.m_segments ) {
+            // 旧谱面可能存在不连续路径。段首按自身秒值定位，不能沿用上一段尾点。
+            segment.m_beatPosition = beatAt(segment.m_time);
+            // Flick 在源谱面中不占时长，横向端点使用段首时间。
+            if ( segment.m_type == NoteType::HOLD )
+                segment.m_endBeatPosition =
+                    beatAt(segment.m_time + segment.m_duration);
+        }
+    }
 }
 
 /// @brief 按接口契约省略无法识别的分数，仍提供可分析的连续偏移量。
 /// @param json 可同时用于 MCP 响应以及 Lua 普通表的中间值。
-/// @param position 可定位的物件起点，调用者在整个位置缺失时省略 beatPosition。
+/// @param position 可定位的物件端点。无法定位时由调用者省略对应字段。
 /// @details 归一化分数和连续拍内偏移同时提供。位置分析可以使用偏移保留微时序，
 /// 编辑器可以使用分数重建已知分拍。两者均不会覆盖物件的秒坐标。
 /// @note 采用与正向接口一致的分数字符串，客户端可以回填而无需拆字段。

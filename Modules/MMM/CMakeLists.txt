@@ -40,6 +40,8 @@ add_library(
   src/beatmap/BeatmapSpeedTransform.cpp
   # 时间线读取投影和输出字段由 Lua 与 MCP 共用，领域层无需编辑器依赖。
   src/editor/ChartTimeline.cpp
+  # 物件路径与端点字段采用共用编码，Lua 和 MCP 均从同一份查询快照读取。
+  src/editor/ChartRead.cpp
   # 两种自动化入口共享有理分拍坐标的参数约定。
   src/editor/ChartNoteTools.cpp
   src/note/Note.cpp
