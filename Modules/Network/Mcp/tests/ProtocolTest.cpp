@@ -174,6 +174,28 @@ bool verifyObjectBeatPositions()
     if ( chartWholeBeat(rows, { 2, 2 }) != 4 ||
          chartWholeBeat(rows, { 1, 3 }) || chartWholeBeat(rows, { 2, 4 }) )
         return false;
+    // 单独反查无需谱面物件，同一时刻应得到与物件端点查询完全一致的字段。
+    // 检查常见分拍、自由偏移、同刻红线覆盖和 BPM 曲线，避免单点入口走独立公式。
+    // 通过 JSON 对照也验证省略字段的规则，不能把缺少分数改为 null。
+    for ( const auto index : { 1, 2, 3, 4, 5 } ) {
+        const auto& object = objects[index];
+        // 从物件的原始时间查询，避免从近似网格或有理分数重建输入。
+        const auto position = resolveChartBeatPosition(
+            rows, 150, object["timeSeconds"].get<double>());
+        if ( !position || Json(*position) != object["beatPosition"] )
+            return false;
+    }
+    // 这里的首条红线在零秒。该负时刻仍有效，但在本谱面无法编号。
+    if ( resolveChartBeatPosition(rows, 150, -0.1) ) return false;
+    // 有负秒红线时，零秒前的区间也可以编号。裁掉负时间会误拒绝这个位置。
+    // 120 BPM 下经过 0.25 秒是第一拍的 1/2，和红线绝对时间的正负无关。
+    const auto leadInRows =
+        projectChartTimeline({ { -0.75, 120, TimingEffect::BPM, 4, {}, {} } },
+                             ChartTimelineKind::Bpm);
+    const auto leadIn = resolveChartBeatPosition(leadInRows, 150, -0.5);
+    if ( !leadIn || leadIn->m_measure != 1 || leadIn->m_beat != 1 ||
+         leadIn->m_beatOffset != 0.5 )
+        return false;
 
     // 无红线时使用首选 BPM。180 BPM 每拍为 1/3 秒，第二小节从 4/3 秒开始。
     // 单独验证缺省路径，避免场景中始终有红线而掩盖首选 BPM 没有生效。
@@ -182,10 +204,56 @@ bool verifyObjectBeatPositions()
     noTempo.m_objects.push_back({ .m_type = "hold", .m_time = 14.0 / 9.0 });
     annotateChartObjectBeatPositions(noTempo, {}, 180);
     const auto& fallback = noTempo.m_objects.front().m_beatPosition;
+    // 对照首选速度的回退，避免反查接口只在显式红线存在时有效。
+    const auto direct = resolveChartBeatPosition({}, 180, 14.0 / 9.0);
     // 直接查看值快照，避免只覆盖有红线时写入 JSON 的路径。
-    return fallback && fallback->m_measure == 2 && fallback->m_beat == 1 &&
-           fallback->m_numerator == 2 && fallback->m_denominator == 3;
+    return fallback && direct && fallback->m_measure == 2 &&
+           fallback->m_beat == 1 && fallback->m_numerator == 2 &&
+           fallback->m_denominator == 3 && Json(*fallback) == Json(*direct);
 }
+
+/// @brief 检查 MCP 客户端可发现两种坐标，并向共用入口原样传值。
+/// @note 夹具回显请求字段，换算由前面的时间线测试独立验证。
+/// @details 工具注册只注入拍位查询。协议定义不应要求一个已打开的可编辑谱面，
+/// 也不应要求宿主提供写入或编辑历史能力。
+/// @return 仅在发现字段与两种请求都能分派时为真。
+bool verifyResolveBeatTool()
+{
+    // 其余工具复用默认夹具以维持已发布的工具发现顺序。
+    const auto registry = MMM::Mcp::makeBeatmapToolRegistry(
+        {}, {}, {}, {}, {}, { .m_resolveBeat = [](const Json& arguments) {
+            return arguments;
+        } });
+    const auto definitions = registry.list();
+    // 工具即使无写入能力也应能单独注册。反查必须允许有符号源秒。
+    // 数值 schema 不设零下界，客户端才可传入音频原点前的谱面时间。
+    const auto& tool    = definitions.back();
+    const auto& schema  = tool["inputSchema"];
+    const auto& seconds = schema["properties"]["timeSeconds"];
+    // 只有目录键在两种方向都必填。把拍号列为必填会阻塞反查请求。
+    if ( tool["name"] != "chart_resolve_beat" ||
+         tool["annotations"]["readOnlyHint"] != true ||
+         schema["required"] != Json::array({ "projectKey" }) ||
+         seconds["type"] != "number" || seconds.contains("minimum") )
+        return false;
+    // 正反查都必须保留工程键及实际坐标，工具适配层不执行量化或整秒转换。
+    // 正查采用字符串分数，反查采用负小数，用两种 JSON 类型防止统一转换。
+    for ( const auto& arguments :
+          { Json{ { "projectKey", "3:test.osu" }, { "timeSeconds", -0.17321 } },
+            Json{ { "projectKey", "3:test.osu" },
+                  { "measure", 1 },
+                  { "beat", 2 },
+                  { "subdivision", "1/3" } } } ) {
+        const auto call =
+            request("tools/call",
+                    { { "name", tool["name"] }, { "arguments", arguments } });
+        const auto reply = MMM::Mcp::dispatch(call.dump(), registry);
+        // 比较结构化内容，客户端无需从兼容文本中恢复字段类型。
+        if ( reply["result"]["structuredContent"] != arguments ) return false;
+    }
+    return true;
+}
+
 /// @brief 跨工具和生产投影两层测试时间线，不需要启动窗口。
 /// @return 指定项目条目的真实 BPM 计算结果或效果列表。
 std::optional<MMM::Editor::ChartTimelineSnapshot> timelineFixture(
@@ -776,6 +844,8 @@ int main()
 {
     // 拍位用例使用独立注册表，避免污染下方协议分派的调用计数。
     if ( !verifyObjectBeatPositions() ) return 56;
+    // 工具发现与底层拍位换算分别报告，便于区分协议和算法问题。
+    if ( !verifyResolveBeatTool() ) return 69;
     // 有无自动化能力分别构造实例，只读 夹具中的八个发现项仍需覆盖。
     // 之后的既有测试继续验证该实例不含未注入的写任务。
     if ( const int failed = verifyStemAutomationTools() ) return failed;

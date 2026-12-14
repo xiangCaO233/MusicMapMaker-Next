@@ -33,13 +33,21 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
-| `chart_resolve_beat` | `projectKey`、`measure`、`beat`，可选 `subdivision` | 当前时间线上的 `timeSeconds` 和 `source`。可以定位尚未打开的项目谱面。 |
+| `chart_resolve_beat` | `projectKey` 必填。拍位转秒用 `measure`、`beat` 和可选的 `subdivision`；秒转拍位只传 `timeSeconds`。 | `projectKey`、`timeSeconds` 和 `source`。秒转拍位还返回 `beatPosition`。可定位尚未打开的项目谱面。 |
 | `chart_add_note` | `chartId`、`generation`、零起点玩家轨 `lane`，再选 `timeSeconds` 或 `measure`、`beat`、可选 `subdivision` | `{state: "accepted", operationId}`。每次只创建一个普通点按 Note，并建立一条可撤销记录。 |
 | `chart_note_status` | `operationId` | `pending`、`succeeded`（附实际 `timeSeconds`、`lane`）或 `failed`（附 `message`）。近期回执最多保留 64 条。 |
 
 `chartId` 和 `generation` 从已打开谱面的 `chart_context` 或 `chart_query` 获取。关闭或重载谱面后重新获取。写入时校验谱面代次和轨道，进入正常的编辑历史和协作权限检查。显式秒坐标按原值写入。拍号坐标则由执行时的红线解析，所以之前入队的 BPM 修改也会生效。本机客户端可以在 MCP 服务开启时使用写入工具。
 
 小节、拍号从 1 开始。首条有效红线是第 1 小节第 1 拍。缺少小节拍数时用 4 拍，遇到显式拍号变化时另起一小节。无红线时，以零秒和谱面首选 BPM（未设时 120）定位。分拍是当前拍内的有理偏移，`"1/16"` 表示向后偏移一拍的十六分之一，`"1/4"` 表示偏移一个十六分音符时值（四分音符为一拍时）。省略分拍即拍首。BPM 曲线使用编辑器的反解算法，跨越拍内相位重置或小节截断的旧坐标会报错。
+
+秒转拍位读取指定谱面的实际 BPM、曲线和拍号，字段与 `chart_query` 的 `beatPosition` 一致。它返回从 1 开始的 `measure`、`beat` 和连续的 `beatOffset`（单位为拍）。命中常见分拍时附带最简分数 `subdivision`，自由偏移只保留连续值。输入 `timeSeconds` 保留原值。第一条红线之前的时间不可定位。若首条红线位于零秒前，可查询从该红线开始的负时间。
+
+```json
+{"name":"chart_resolve_beat","arguments":{"projectKey":"<目录返回的键>","timeSeconds":0.17321}}
+```
+
+例如首条红线在零秒、速度为 120 BPM 时，上例的 `beatPosition` 为 `{"measure":1,"beat":1,"beatOffset":0.34642}`。
 
 ```json
 {"name":"chart_add_note","arguments":{"chartId":"<打开谱面的标识>","generation":"<打开代次>","lane":0,"timeSeconds":12.345678901234}}

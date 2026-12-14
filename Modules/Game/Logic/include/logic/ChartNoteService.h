@@ -28,7 +28,7 @@ std::optional<double> resolveChartBeatTime(
     const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm,
     const Editor::ChartBeatPosition& position);
 
-/// @brief 以项目目录键解析拍号，可读未打开谱面文件。
+/// @brief 用项目目录键选谱，支持拍位和秒坐标的双向换算。
 /// @warning 低频服务调用；Lua 通过文件线程派发。
 nlohmann::json resolveChartBeat(const nlohmann::json& args);
 

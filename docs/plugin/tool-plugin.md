@@ -360,6 +360,8 @@ end
 
 在 `on_action` 中调用 `api.chart_resolve_beat({projectKey = key, measure = 16, beat = 2, subdivision = "1/16"})`。查询提交到后台，在后续用户动作通过 `api.project_media_status()` 领取，秒时间位于 `result.timeSeconds`。拍号和分拍的规则与 [MCP 工具](../beatmap-mcp-roadmap.md#定位拍位与写入-note) 一致。
 
+用 `api.chart_resolve_beat({projectKey = key, timeSeconds = 0.17321})` 反查拍位。领取时从 `result.beatPosition` 读取从 1 开始的 `measure`、`beat` 及实际 `beatOffset`。对不上常见分拍时，`subdivision` 为 `nil`。时间早于首条红线等无法定位的情况通过 `result.error` 报告。秒坐标和拍位坐标须择一传入。
+
 普通 Note 写入在用户动作中提交，直接返回 `operationId` 或 `error`。后续动作可以用 `api.chart_note_status({operationId = id})` 查询。它返回 `pending`、`succeeded`（附 `timeSeconds` 与 `lane`）或 `failed`（附 `message`）。
 
 ```lua

@@ -141,6 +141,14 @@ std::vector<ChartTimelineRow> projectChartTimelineWithBeatPositions(
 std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
                                      const ChartBeatPosition& position);
 
+/// @brief 用已投影的 BPM 行将一个绝对秒坐标换算为实际拍位。
+/// @param rows 由 projectChartTimeline 生成的 BPM 行，包含有效红线。
+/// @param fallbackBpm 无红线时使用的、已经规范化的首选 BPM。
+/// @param time 原始谱面秒坐标，允许为负。
+/// @return 超出可编号范围时为空；其余位置按谱面时间线解释。
+std::optional<ChartObjectBeatPosition> resolveChartBeatPosition(
+    const std::vector<ChartTimelineRow>& rows, double fallbackBpm, double time);
+
 /// @brief 将同一谱面版本的时间线投影到本页物件的起点、长条尾点和折线节点。
 /// @details 只添加派生位置，保持实际时间和分页次序。调用时不应持有会话锁。
 void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
