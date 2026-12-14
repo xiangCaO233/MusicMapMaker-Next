@@ -64,6 +64,32 @@ bool verifyObjectBeatPositions()
             for ( const auto time :
                   { -0.1, 1.0 / 6, 1.0 / 3, 0.17321, 0.75, 1.25 } )
                 chart.m_objects.push_back({ .m_type = "note", .m_time = time });
+            // 起点可以无法编号，已跨入有效时间线的尾点仍应返回独立拍位。
+            chart.m_objects.push_back(
+                { .m_type = "hold", .m_time = -0.125, .m_duration = 1.375 });
+            // 部分导入格式允许一个较早的原始尾点。原时长的符号须传递给查询层。
+            chart.m_objects.push_back(
+                { .m_type = "hold", .m_time = 1.25, .m_duration = -0.5 });
+            // 旧路径中的断口故意保留，便于识别按前一段尾点推导段首的错误。
+            // 三段覆盖有时长的节点、同秒换轨，以及落在常见网格之外的最终尾点。
+            // 用已存储的段数据构造夹具，避免从编辑命令自动修好道间不连续。
+            // 折线仍作为单个查询条目传输，后面的断言单独读取它的三段。
+            chart.m_objects.push_back(
+                { .m_type     = "polyline",
+                  .m_time     = 1.0 / 6,
+                  .m_segments = { { .m_type     = MMM::NoteType::HOLD,
+                                    .m_time     = 0.125,
+                                    .m_duration = 0.625,
+                                    .m_lane     = 1,
+                                    .m_id       = "hold-segment" },
+                                  { .m_type       = MMM::NoteType::FLICK,
+                                    .m_time       = 0.75,
+                                    .m_lane       = 1,
+                                    .m_trackDelta = 1 },
+                                  { .m_type     = MMM::NoteType::HOLD,
+                                    .m_time     = 1.25,
+                                    .m_duration = 0.015,
+                                    .m_lane     = 2 } } });
             annotateChartObjectBeatPositions(chart, points, 150.0);
             // 夹具中的回退速度不同于红线，若忽略红线则会改变前两条有效分数。
             return std::optional{ std::move(chart) };
@@ -75,7 +101,7 @@ bool verifyObjectBeatPositions()
     const auto  call     = request("tools/call", { { "name", "chart_query" } });
     const auto  response = MMM::Mcp::dispatch(call.dump(), registry);
     const auto& objects  = response["result"]["structuredContent"]["objects"];
-    if ( !objects.is_array() || objects.size() != 6 ) return false;
+    if ( !objects.is_array() || objects.size() != 9 ) return false;
     // 条数是断言的一部分，无法确定拍号的负时间物件也应出现在页内。
     const auto& first   = objects[1]["beatPosition"];
     const auto& second  = objects[2]["beatPosition"];
@@ -102,6 +128,45 @@ bool verifyObjectBeatPositions()
                         { "subdivision", "0/1" } } ||
          curved["measure"] != 2 || curved["beat"] != 2 ||
          curved["subdivision"] != "1/16" )
+        return false;
+    // 长条尾部跨过拍号变化和曲线。位置应与同一秒的普通 Note 完全相等。
+    // 检查回包同时带端点秒值，使客户端可以在目标拍位缺省时继续比较时间。
+    const auto& hold = objects[6];
+    if ( hold.contains("beatPosition") || hold["endSeconds"] != 1.25 ||
+         hold["endBeatPosition"] != curved )
+        return false;
+    // 负时长的端点不是区间最大值。断言其时间倒退并且命中新红线的拍首。
+    // 同一红线时刻从正向与逆向到达时，应得到相同的绝对坐标。
+    const auto& reversedHold = objects[7];
+    if ( reversedHold["beatPosition"] != curved ||
+         reversedHold["endSeconds"] != 0.75 ||
+         reversedHold["endBeatPosition"] != reset )
+        return false;
+    const auto& polyline = objects[8];
+    const auto& segments = polyline["segments"];
+    if ( polyline["beatPosition"] != first || segments.size() != 3 )
+        return false;
+    // 第一段用独立起点而非根时间，尾点恰好落在新红线上。
+    // 段 ID 和序列顺序原样保留，返回拍位不影响这条段的编辑寻址。
+    if ( segments[0]["beatPosition"]["subdivision"] != "1/4" ||
+         segments[0]["endBeatPosition"] != reset ||
+         segments[0]["segmentId"] != "hold-segment" )
+        return false;
+    // 同秒的 Flick 复用同一拍位，同时能从轨差计算另一个端点的轨。
+    // 因为是瞬时段，其几何终点靠 endLane 表示，不能变成第二个有时长的点。
+    if ( segments[1]["beatPosition"] != reset || segments[1]["endLane"] != 2 ||
+         segments[1].contains("endBeatPosition") )
+        return false;
+    // 路径后段的首尾都在曲线上，尾点保留连续偏移而不输出近似分数。
+    // 直接使用解析积分后的预期拍内偏移，防止测试继承被测实现的取整误差。
+    // 0.515 秒内曲线平均 BPM 为 127.725，累计拍数为 1.09630625。
+    // 断言终点仍在小节内第 2 拍，使长条首尾各自重新选拍的规则得到覆盖。
+    // 与分数字段的检查分开约束偏移，能够检测只返回常见分拍的实现。
+    const auto& lastEnd = segments[2]["endBeatPosition"];
+    if ( segments[2]["beatPosition"] != curved || lastEnd["measure"] != 2 ||
+         lastEnd["beat"] != 2 || lastEnd.contains("subdivision") ||
+         !lastEnd["beatOffset"].is_number() ||
+         std::abs(lastEnd["beatOffset"].get<double>() - 0.09630625) > 1e-12 )
         return false;
     // 反向定位得到的全局拍号必须也能被正向路径寻址；截断小节剩下的拍不可访问。
     const auto rows = projectChartTimeline(points, ChartTimelineKind::Bpm);

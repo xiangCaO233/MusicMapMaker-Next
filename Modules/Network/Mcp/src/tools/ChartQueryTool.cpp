@@ -24,21 +24,6 @@ using Json = nlohmann::json;
 
 namespace
 {
-/// @brief 导出物件自身的属性，资源用 project_resources 登记的身份表示。
-/// @param row 已创建的物件或子段输出行，不改写已有几何和身份字段。
-/// @param properties 来自实时组件或磁盘文件的已授权值快照。
-/// @details 空值仍明确回传，以区分没有绑定与尚未读取该物件。
-/// 父折线的回退采样由播放引擎解析，查询仅返回各目标自己保存的绑定。
-void writeProperties(Json& row, const Editor::ChartObjectProperties& properties)
-{
-    row["annotation"]   = properties.m_annotation;
-    const auto& binding = properties.m_sampleBinding;
-    row["sampleBinding"] =
-        binding ? Json{ { "resourceId", binding->m_audioResourceId },
-                        { "volume", binding->m_volume } }
-                : Json{};
-}
-
 /// @brief 解析非负整数，不接受浮点数或将负数转为无符号值。
 /// @param args 已通过协议层对象检查的调用参数。
 /// @param name 目标属性名。
@@ -71,7 +56,8 @@ public:
               "chart_query",
               "Read a page from a project chart by projectKey, or from the "
               "focused chart. Includes object annotations and sample bindings; "
-              "reports each object's beat position where available. Visible "
+              "reports beat positions for starts, hold ends and polyline "
+              "nodes. Visible "
               "mode follows its canvas.")
         , m_reader(std::move(reader))
     {
@@ -217,46 +203,14 @@ public:
             if ( !object.m_objectId.empty() )
                 row[object.m_draft ? "draftId" : "objectId"] =
                     object.m_objectId;
-            writeProperties(row, object.m_properties);
+            Editor::appendChartObjectProperties(row, object.m_properties);
             // 异常旧谱面的轨差仍用宽整数报告，避免诊断读取本身发生溢出。
             // 独立 Flick 和折线的 Flick 投影用同一字段展示绝对尾轨。
             if ( object.m_type == "flick" )
                 row["endLane"] = static_cast<std::int64_t>(object.m_lane) +
                                  object.m_trackDelta;
-            // 根的嵌套路径与全谱中的子投影视图用途不同。
-            // 所有段按持久化顺序输出，不根据时间对同一拍的段重排。
-            if ( object.m_type == "polyline" ) {
-                auto segments = Json::array();
-                for ( const auto& segment : object.m_segments ) {
-                    // 起点字段保留真实文件坐标，便于看出旧路径的间断。
-                    Json node{ { "timeSeconds", segment.m_time },
-                               { "lane", segment.m_lane } };
-                    // Hold 的尾点以真实源秒报告；Flick
-                    // 只覆盖与根相同的轨道词汇。
-                    // 这些字段可回填编辑请求，段首仍由路径的前一段确定。
-                    if ( segment.m_type == NoteType::HOLD ) {
-                        node["type"] = "hold";
-                        node["endSeconds"] =
-                            segment.m_time + segment.m_duration;
-                    } else if ( segment.m_type == NoteType::FLICK ) {
-                        node["type"] = "flick";
-                        node["endLane"] =
-                            static_cast<std::int64_t>(segment.m_lane) +
-                            segment.m_trackDelta;
-                    } else {
-                        // 旧文件的非标准点也能读到，避免在报告中消失并掩盖断点。
-                        node["type"] = "note";
-                    }
-                    // 文件页和草稿只有几何；正式会话中的 ID 可用于更新父路径。
-                    if ( !segment.m_id.empty() )
-                        node["segmentId"] = segment.m_id;
-                    writeProperties(node, segment.m_properties);
-                    segments.push_back(std::move(node));
-                }
-                // 旧的空折线也返回显式空数组，客户端可识别它缺少可用路径。
-                // 此处不尝试生成修复建议或写入编辑历史。
-                row["segments"] = std::move(segments);
-            }
+            // 折线路径和长条尾点由领域层编码，遵循 Lua 查询的字段约定。
+            Editor::appendChartPathFields(row, object);
             objects.push_back(std::move(row));
         }
         // 转移页数组，后续打包只处理公开协议数据。

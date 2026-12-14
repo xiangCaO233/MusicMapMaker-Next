@@ -61,6 +61,18 @@ struct ChartObjectProperties {
     bool operator==(const ChartObjectProperties&) const = default;
 };
 
+/// @brief 按谱面时间线解释的物件端点，与画布吸附选项无关。
+struct ChartObjectBeatPosition {
+    std::uint64_t m_measure{};      ///< 从 1 开始的小节号。
+    std::uint32_t m_beat{};         ///< 从 1 开始的小节内拍号。
+    double        m_beatOffset{};   ///< 未量化的拍内偏移，以一拍为单位。
+    std::uint8_t  m_numerator{};    ///< 命中常见分拍时的最简分子。
+    std::uint8_t  m_denominator{};  ///< 零表示没有匹配的常见分拍。
+};
+
+/// @brief MCP 与 Lua 共用的拍位字段，未识别分数时仍保留原始偏移。
+void to_json(nlohmann::json& json, const ChartObjectBeatPosition& position);
+
 /// @brief 循序排列的折线子段，使用源秒和零起点的玩家轨。
 /// @details 保留各段的实际起点供旧谱面诊断。编辑器为每段附加稳定标识，
 /// 路径替换可凭此标识继续使用段原有的非几何属性。
@@ -79,6 +91,10 @@ struct ChartSegment {
     std::string m_id{};
     /// @brief 子段自己的属性，与父对象的属性分别保存。
     ChartObjectProperties m_properties{};
+    /// @brief 根据保存的实际段首计算，可独立于前一段的终点。
+    std::optional<ChartObjectBeatPosition> m_beatPosition{};
+    /// @brief Hold 子段尾点的派生拍位，Flick 的横向端点共用段首拍位。
+    std::optional<ChartObjectBeatPosition> m_endBeatPosition{};
     /// @brief 对路径校验仅比较几何和身份，属性各自有独立的编辑基线。
     bool operator==(const ChartSegment& other) const
     {
@@ -87,18 +103,6 @@ struct ChartSegment {
                m_trackDelta == other.m_trackDelta && m_id == other.m_id;
     }
 };
-
-/// @brief 按谱面时间线解释的物件起点，与画布吸附选项无关。
-struct ChartObjectBeatPosition {
-    std::uint64_t m_measure{};      ///< 从 1 开始的小节号。
-    std::uint32_t m_beat{};         ///< 从 1 开始的小节内拍号。
-    double        m_beatOffset{};   ///< 未量化的拍内偏移，以一拍为单位。
-    std::uint8_t  m_numerator{};    ///< 命中常见分拍时的最简分子。
-    std::uint8_t  m_denominator{};  ///< 零表示没有匹配的常见分拍。
-};
-
-/// @brief MCP 与 Lua 共用的拍位字段，未识别分数时仍保留原始偏移。
-void to_json(nlohmann::json& json, const ChartObjectBeatPosition& position);
 
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
 struct ChartObject {
@@ -124,7 +128,16 @@ struct ChartObject {
     ChartObjectProperties m_properties{};
     /// @brief 物件起点的派生拍位。无法映射到有效小节时为空。
     std::optional<ChartObjectBeatPosition> m_beatPosition{};
+    /// @brief 独立 Hold 的尾点拍位，以尾点所在的红线段独立计算。
+    std::optional<ChartObjectBeatPosition> m_endBeatPosition{};
 };
+
+/// @brief 写入对象自身的批注和采样绑定，段属性与根对象口径一致。
+void appendChartObjectProperties(nlohmann::json&              row,
+                                 const ChartObjectProperties& properties);
+
+/// @brief 补充长条尾点或折线路径的几何与拍位，供 MCP 和 Lua 共用。
+void appendChartPathFields(nlohmann::json& row, const ChartObject& object);
 
 /// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。
 struct ChartTimeRange {

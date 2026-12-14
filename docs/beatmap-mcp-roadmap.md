@@ -382,9 +382,13 @@ Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin
 ```
 
 - `measure` 和 `beat` 从 1 开始，编号与 `chart_resolve_beat` 一致。拍位使用红线、拍号和 BPM 曲线，画布分拍、吸附、绿线、Jump、HS 和 Stop 都不参与计算。无红线时使用谱面首选 BPM，零秒作为第一拍。
-- `beatOffset` 是实际拍内偏移，以一拍为单位，范围为 `[0, 1)`。`timeSeconds` 仍是物件的原始秒值。长条、折线的拍位表示起点，每条作为独立物件返回的折线子节点也有自己的起点。
+- `beatOffset` 是实际拍内偏移，以一拍为单位，范围为 `[0, 1)`。`timeSeconds` 是物件的原始秒值。
 - `subdivision` 只在偏移落到常见分拍的容差内时提供，采用最简分数，拍首为 `"0/1"`。候选分母为 1 至 24、32、48 和 64，容差为百万分之一拍。原先写在 `1/3` 或 `2/3` 的物件切到四分后仍返回原有拍位。未匹配时省略 `subdivision`，直接用 `beatOffset` 或 `timeSeconds`。
-- 位于首条红线之前等无法用正向小节编号表示的物件保留 `timeSeconds`，省略 `beatPosition`。
+- 在首条红线前等无法编号的位置，省略该端点的拍位字段，保留对应的秒值。首尾分别定位，起点无拍位时，尾点仍可有拍位。
+
+长条的 `beatPosition` 对应头部，`endBeatPosition` 对应 `endSeconds` 所在的尾部。两端各按该时刻的红线、拍号和 BPM 曲线计算。谱面格式存有负时长时，尾点可以早于头部。
+
+折线根的 `beatPosition` 对应路径起点，`segments` 按谱面保存顺序列出完整路径。每段的 `beatPosition` 对应实际段首。Hold 段还带 `endSeconds` 和可用的 `endBeatPosition`。Flick 的起轨和尾轨发生在同一时刻，共用该段的 `beatPosition`，可用 `lane` 和 `endLane` 区分。可见查询返回的折线也带完整路径，包括跨出可见区的节点。
 
 ### 查询当前画布可见区域
 
