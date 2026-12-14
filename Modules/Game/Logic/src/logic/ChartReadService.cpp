@@ -416,7 +416,8 @@ std::optional<Editor::ChartTimelineSnapshot> readOpenTimeline(
     }
     // 公开值与实际 ECS 的生命周期分离，后台服务可以独立排序与计算拍号。
     // 此处不再访问任何会话字段，计算耗时不会延长持锁区。
-    snapshot.m_rows = Editor::projectChartTimeline(std::move(points), kind);
+    snapshot.m_rows = Editor::projectChartTimelineWithBeatPositions(
+        std::move(points), kind, snapshot.m_fallbackBpm);
     return snapshot;
 }
 /// @brief 从实时会话复制未保存的设置及自动采样，资源解析留到锁外。

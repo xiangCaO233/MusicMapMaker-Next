@@ -1,5 +1,6 @@
 #include "mmm/editor/ChartTimeline.h"
 
+#include "mmm/editor/ChartBeatLocation.h"
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ChartRead.h"
 #include "mmm/metadata/TimingMetadata.h"
@@ -190,15 +191,15 @@ void identifySubdivision(ChartObjectBeatPosition& position)
     }
 }
 
-/// @brief 在时间与小节两个索引上定位起点，不随用户切换显示网格而变化。
+/// @brief 在时间与小节两个索引上定位时刻，不随用户切换显示网格而变化。
 /// @param rows 同次快照的有序 BPM 段，曲线的采样密度不参与测量。
-/// @param sections 同一组 BPM 段派生的小节编号，由本次请求的每个物件借用。
+/// @param sections 同一组 BPM 段派生的小节编号，由本次请求的各时刻共享。
 /// @param fallbackBpm 没有红线时使用已经规范化的谱面首选速度。
-/// @param time 音符保存的源时间，单位为秒。
+/// @param time 物件端点或时间线事件的源时间，单位为秒。
 /// @details 段内才计算拍内偏移，避免先把小数加到很大的全局拍号再相减。
-/// 位于红线前的物件保留时间字段，不构造与正向接口不兼容的零或负小节。
-/// @return 起点位于编号范围外，或时刻不足以解释为有效拍位时为空。
-std::optional<ChartObjectBeatPosition> objectBeatPosition(
+/// 首条红线之前不构造与正向接口不兼容的零或负小节。
+/// @return 时刻位于编号范围外，或不足以解释为有效拍位时为空。
+std::optional<ChartObjectBeatPosition> beatPositionAt(
     const std::vector<ChartTimelineRow>& rows,
     const std::vector<MeasureSection>& sections, double fallbackBpm,
     double time)
@@ -363,6 +364,42 @@ std::vector<ChartTimelineRow> projectChartTimeline(
     return rows;
 }
 
+/// @brief 在一次时间线读取中用同版红线为输出行生成实际拍位。
+/// @param points 真实时间点的副本，红线需要包含重合点和原始曲线。
+/// @param kind 决定返回的数据行，效果的位移和冻结不参与拍位映射。
+/// @param fallbackBpm 无红线时从零秒起算的节拍速度，已由读取端规范化。
+/// @return 顺序与原投影相同的查询结果，无法编号的点继续提供秒坐标。
+std::vector<ChartTimelineRow> projectChartTimelineWithBeatPositions(
+    std::vector<ChartTimingPoint> points, ChartTimelineKind kind,
+    double fallbackBpm)
+{
+    std::vector<ChartTimingPoint> bpmPoints;
+    if ( kind == ChartTimelineKind::Effects ) {
+        // 普通红线会在效果投影中被滤除，先保留用于节拍映射的锚点。
+        // 保持同类点的输入顺序，便于在双方结果中解释同一时刻的红线覆盖关系。
+        std::copy_if(points.begin(),
+                     points.end(),
+                     std::back_inserter(bpmPoints),
+                     [](const ChartTimingPoint& point) {
+                         return point.m_effect == TimingEffect::BPM;
+                     });
+    }
+    auto rows = projectChartTimeline(std::move(points), kind);
+    // 无输出时不必计算小节索引和红线之间的曲线积分。
+    if ( rows.empty() ) return rows;
+
+    // 红线查询直接复用投影结果。定位只读段的时间和拍号，与写入的派生拍位无关。
+    const auto effectTempo =
+        projectChartTimeline(std::move(bpmPoints), ChartTimelineKind::Bpm);
+    const auto& bpmRows  = kind == ChartTimelineKind::Bpm ? rows : effectTempo;
+    const auto  sections = measureSections(bpmRows);
+    // 效果查询与物件查询复用左闭右开的规则，时间相等时在新段内定位。
+    for ( auto& row : rows )
+        row.m_beatPosition =
+            beatPositionAt(bpmRows, sections, fallbackBpm, row.m_point.m_time);
+    return rows;
+}
+
 /// @brief 查找小节所处的拍号段，并验证它未越过截断边界。
 /// @param rows 已投影的红线，拍号边界与物件的反向查询共用。
 /// @param position 包含小节与拍号的定位请求；这里不消费 subdivision。
@@ -412,7 +449,7 @@ void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
         projectChartTimeline(std::move(points), ChartTimelineKind::Bpm);
     const auto sections = measureSections(rows);
     const auto beatAt   = [&](double time) {
-        return objectBeatPosition(rows, sections, fallbackBpm, time);
+        return beatPositionAt(rows, sections, fallbackBpm, time);
     };
     for ( auto& object : snapshot.m_objects ) {
         // 按现有分页顺序标注，跨出可见区的尾点和子段仍在同一个对象内。
@@ -434,9 +471,10 @@ void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
 
 /// @brief 按接口契约省略无法识别的分数，仍提供可分析的连续偏移量。
 /// @param json 可同时用于 MCP 响应以及 Lua 普通表的中间值。
-/// @param position 可定位的物件端点。无法定位时由调用者省略对应字段。
+/// @param position
+/// 可定位的物件端点或时间线事件。无法定位时由调用者省略对应字段。
 /// @details 归一化分数和连续拍内偏移同时提供。位置分析可以使用偏移保留微时序，
-/// 编辑器可以使用分数重建已知分拍。两者均不会覆盖物件的秒坐标。
+/// 编辑器可以使用分数重建已知分拍。两者均不会覆盖源时间。
 /// @note 采用与正向接口一致的分数字符串，客户端可以回填而无需拆字段。
 void to_json(nlohmann::json& json, const ChartObjectBeatPosition& position)
 {
@@ -501,6 +539,9 @@ void to_json(nlohmann::json& json, const ChartTimelineSnapshot& snapshot)
         auto value = chartTimingPointJson(point, osuOnly);
         // 预览冻结的是实际点，只有完整红线查询计算相邻段的衔接。
         if ( row.m_tempo ) appendTempo(value, *row.m_tempo);
+        // 首条红线之前等不可定位的事件继续保留原始秒坐标。
+        // 由外部协议统一解释缺字段，Lua 客户端读取时等同于 nil。
+        if ( row.m_beatPosition ) value["beatPosition"] = *row.m_beatPosition;
         points.push_back(std::move(value));
     }
     // 结果自带用户选择的键，即使随后切换焦点也不会改变返回的谱面归属。
