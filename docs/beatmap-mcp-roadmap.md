@@ -373,6 +373,19 @@ HTTP 请求正文最大为 1 MiB（1,048,576 字节），首部另计。该预�
 
 Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin.md#读取项目谱面)。
 
+### 读取物件的拍位
+
+在 `all` 和 `visible` 两种模式下，每条可定位的 `objects` 项都有 `beatPosition`，表示该物件的起点。拍位和物件时间取自同一次谱面读取，包括未保存的红线。关闭的谱面以保存文件为准。
+
+```json
+{"timeSeconds": 0.16666666666666666, "beatPosition": {"measure": 1, "beat": 1, "beatOffset": 0.3333333333333333, "subdivision": "1/3"}}
+```
+
+- `measure` 和 `beat` 从 1 开始，编号与 `chart_resolve_beat` 一致。拍位使用红线、拍号和 BPM 曲线，画布分拍、吸附、绿线、Jump、HS 和 Stop 都不参与计算。无红线时使用谱面首选 BPM，零秒作为第一拍。
+- `beatOffset` 是实际拍内偏移，以一拍为单位，范围为 `[0, 1)`。`timeSeconds` 仍是物件的原始秒值。长条、折线的拍位表示起点，每条作为独立物件返回的折线子节点也有自己的起点。
+- `subdivision` 只在偏移落到常见分拍的容差内时提供，采用最简分数，拍首为 `"0/1"`。候选分母为 1 至 24、32、48 和 64，容差为百万分之一拍。原先写在 `1/3` 或 `2/3` 的物件切到四分后仍返回原有拍位。未匹配时省略 `subdivision`，直接用 `beatOffset` 或 `timeSeconds`。
+- 位于首条红线之前等无法用正向小节编号表示的物件保留 `timeSeconds`，省略 `beatPosition`。
+
 ### 查询当前画布可见区域
 
 ```json

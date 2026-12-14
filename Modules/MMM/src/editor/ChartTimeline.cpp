@@ -1,5 +1,7 @@
 #include "mmm/editor/ChartTimeline.h"
 
+#include "mmm/editor/ChartNoteTools.h"
+#include "mmm/editor/ChartRead.h"
 #include "mmm/metadata/TimingMetadata.h"
 #include "mmm/timing/BpmNormalization.h"
 #include "mmm/timing/Timing.h"
@@ -10,6 +12,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -42,6 +47,8 @@ std::optional<int> osuTimingNumber(const TimingMetadata& metadata,
 /// @param point 已归一化的 BPM 红线，可能带有有效的连续曲线。
 /// @param elapsed 到下一条红线的秒数，连续曲线可提前结束。
 /// @return 未取整拍数，用于计算相对相位和段长。
+/// @note 反向拍位也用此积分求物件到红线的相对拍数。累积整拍编号由
+/// connectTempo 决定，不能把相邻段的浮点拍数直接相加作为全谱编号。
 double beatSpan(const ChartTimingPoint& point, double elapsed)
 {
     // 曲线积分包括曲线之后的常量尾段，分段计数不受导出采样密度影响。
@@ -116,6 +123,129 @@ void connectTempo(ChartTimelineRow& previous, ChartTimelineRow& current)
     next.m_transition       = transitionName(speedChanged, offBeat);
 }
 
+/// @brief 正反向共用的拍号锚点。相同拍号的红线不重开小节。
+/// @details 段首拍与段首小节都是单调递增的，可以从任一坐标安排二分查找。
+/// 红线的相位重置负责推进全局拍号，拍号锚点决定如何把这些拍分到小节。
+struct MeasureSection {
+    double m_firstBeat{ 1 };        ///< 当前小节段首拍的全局编号。
+    double m_firstMeasure{ 1 };     ///< 此次拍号变化所在小节。
+    int    m_beatsPerMeasure{ 4 };  ///< 此段生效的每小节拍数。
+};
+
+/// @brief 从有序 BPM 行建立稀疏小节索引，只记录拍号变化。
+/// @param rows BPM 投影结果，已经按时间排序并补齐每条红线的全局编号。
+/// @return 至少含一个锚点，即使没有可用红线也能按默认四拍编号。
+/// @note 每个锚点起效到下一锚点之前，截短小节的剩余拍号没有时间坐标。
+/// @details 截短的小节仍计入，重合红线中只有生效的一条能改变拍号。
+std::vector<MeasureSection> measureSections(
+    const std::vector<ChartTimelineRow>& rows)
+{
+    std::vector<MeasureSection> sections(1);
+    for ( const auto& row : rows ) {
+        const auto& point    = row.m_point;
+        const auto& tempo    = *row.m_tempo;
+        const auto& previous = sections.back();
+        if ( !point.m_beatsPerMeasure ||
+             *point.m_beatsPerMeasure == previous.m_beatsPerMeasure ||
+             (tempo.m_endTime && *tempo.m_endTime <= point.m_time) )
+            continue;
+        // 新拍号从新小节起算。ceil 同时处理旧段完整与截断的小节。
+        const auto firstBeat = tempo.m_firstBeat;
+        const auto measures  = std::ceil((firstBeat - previous.m_firstBeat) /
+                                         previous.m_beatsPerMeasure);
+        if ( measures == 0 ) {
+            // 第一条生效红线给出非默认拍号时，覆盖第 1 小节的默认锚点。
+            sections.back().m_beatsPerMeasure = *point.m_beatsPerMeasure;
+        } else {
+            sections.push_back({ firstBeat,
+                                 previous.m_firstMeasure + measures,
+                                 *point.m_beatsPerMeasure });
+        }
+    }
+    return sections;
+}
+
+/// @brief 只标注实际命中常见网格的分数，按最小分母优先识别。
+/// @param position 已具有连续拍内偏移的结果，以额外字段承载识别结果。
+/// @note 分母顺序与任何设备的网格设置无关，重复的有理数总得到相同字符串。
+/// @details BPM 与曲线运算的误差允许在百万分之一拍内匹配；
+/// 未命中时拍内偏移仍照原值返回，不替物件选择一个最近网格。
+void identifySubdivision(ChartObjectBeatPosition& position)
+{
+    constexpr double TOLERANCE = 1e-6;
+    // 先检查编辑器常见组合的 1–24 细分，再检查较密的常用细分。
+    for ( const int denominator :
+          { 1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 32, 48, 64 } ) {
+        const double scaled    = position.m_beatOffset * denominator;
+        const double numerator = std::round(scaled);
+        // 拍尾不能表述为当前拍的 1/1，拍首以唯一的 0/1 表示。
+        // 在乘分母后的域比较时同比放大容差，各候选对应同一拍数精度。
+        if ( numerator >= denominator ||
+             std::abs(scaled - numerator) > TOLERANCE * denominator )
+            continue;
+        position.m_numerator   = static_cast<std::uint8_t>(numerator);
+        position.m_denominator = static_cast<std::uint8_t>(denominator);
+        return;
+    }
+}
+
+/// @brief 在时间与小节两个索引上定位起点，不随用户切换显示网格而变化。
+/// @param rows 同次快照的有序 BPM 段，曲线的采样密度不参与测量。
+/// @param sections 同一组 BPM 段派生的小节编号，由本次请求的每个物件借用。
+/// @param fallbackBpm 没有红线时使用已经规范化的谱面首选速度。
+/// @param time 音符保存的源时间，单位为秒。
+/// @details 段内才计算拍内偏移，避免先把小数加到很大的全局拍号再相减。
+/// 位于红线前的物件保留时间字段，不构造与正向接口不兼容的零或负小节。
+/// @return 起点位于编号范围外，或时刻不足以解释为有效拍位时为空。
+std::optional<ChartObjectBeatPosition> objectBeatPosition(
+    const std::vector<ChartTimelineRow>& rows,
+    const std::vector<MeasureSection>& sections, double fallbackBpm,
+    double time)
+{
+    if ( !std::isfinite(time) ) return std::nullopt;
+    const auto next = std::upper_bound(
+        rows.begin(), rows.end(), time, [](double value, const auto& row) {
+            return value < row.m_point.m_time;
+        });
+    // 左闭右开：同秒红线取最后一条。没有红线时，零秒是第一拍。
+    // 选中的红线拥有起点，它前面的长短拍已由投影中的 firstBeat 计数。
+    if ( rows.empty() ? time < 0 : next == rows.begin() ) return std::nullopt;
+    const auto*  row   = rows.empty() ? nullptr : &*std::prev(next);
+    const double first = row ? row->m_tempo->m_firstBeat : 1.0;
+    double local = row ? beatSpan(row->m_point, time - row->m_point.m_time)
+                       : time * fallbackBpm / 60.0;
+    if ( !std::isfinite(local) || local < 0 ) return std::nullopt;
+    const double integer = std::round(local);
+    // 整拍附近只清理浮点往返误差。旧段的尾部不得提前跨入下一条红线。
+    const auto last = row ? row->m_tempo->m_lastBeat : std::nullopt;
+    if ( local < integer && integer - local <= 1e-9 &&
+         (!last || first + integer <= *last) )
+        local = integer;
+    const double localWhole = std::floor(local);
+    const double whole      = first + localWhole;
+    // 红线编号可能容忍极短的重叠；无法用旧段拍号往返的位置保留原始秒值。
+    // 限制在双精度能逐一表示整数的范围内，Lua 与 JSON 使用相同编号。
+    // 小节用全局整拍定位，余数给出小节内拍号；原小数仍在对应拍内。
+    // 整数编号在此才转为无符号类型，整数余数避免小节尾部的浮点误判。
+    if ( (last && whole > *last) || whole >= 0x1p53 ) return std::nullopt;
+    const auto& section = *std::prev(std::upper_bound(
+        sections.begin(),
+        sections.end(),
+        whole,
+        [](double beat, const auto& item) { return beat < item.m_firstBeat; }));
+    const auto  elapsed =
+        static_cast<std::uint64_t>(whole - section.m_firstBeat);
+    const auto meter = static_cast<std::uint64_t>(section.m_beatsPerMeasure);
+    ChartObjectBeatPosition position{
+        static_cast<std::uint64_t>(section.m_firstMeasure) + elapsed / meter,
+        static_cast<std::uint32_t>(elapsed % meter) + 1,
+        local - localWhole
+    };
+    identifySubdivision(position);
+    return position;
+}
+
 /// @brief 序列化派生节奏信息，只有存在右端或前驱时才生成相应字段。
 /// @param json 已有事件类别和时间的结果行。
 /// @param tempo 当前段的有效范围及前驱关系。
@@ -126,6 +256,7 @@ void appendTempo(nlohmann::json& json, const ChartTempoSegment& tempo)
     json["transition"]        = tempo.m_transition;
     // 编号和时间采用不同边界表示：编号是包含式的，时间右端不含。
     // 末段持续到后续谱面内容，不能用最后一个音符杜撰下一条红线。
+    // 左段若包含短拍，该拍仍占一个编号；秒数的右边界不会因为编号取整而提前。
     if ( tempo.m_endTime ) json["endTimeSeconds"] = *tempo.m_endTime;
     if ( tempo.m_beatSpan ) json["beatSpan"] = *tempo.m_beatSpan;
     if ( tempo.m_lastBeat ) json["lastBeat"] = *tempo.m_lastBeat;
@@ -181,6 +312,7 @@ std::vector<ChartTimelineRow> projectChartTimeline(
 {
     // 类型先固定，再判断原始点可否进入相应结果。
     const bool tempo = kind == ChartTimelineKind::Bpm;
+    // effects 允许独立事件与红线的派生效果混排，不为这些投影分配拍号。
     // 排序前排除不可定位事件，确保比较器始终面对可排序的时间。
     std::erase_if(points, [tempo](const auto& point) {
         const bool red = point.m_effect == TimingEffect::BPM;
@@ -190,7 +322,9 @@ std::vector<ChartTimelineRow> projectChartTimeline(
                (!red && !std::isfinite(point.m_value)) || (tempo && !red);
     });
     // 同刻先应用红线，再应用同一时间的独立特效，与编辑器滚动缓存顺序一致。
-    // 同类点保持模型或 ECS 的遍历次序，每条已写红线仍可单独读取。
+    // 反向拍位基于这个排序结果。同刻的多个 BPM
+    // 行都正常投影，但只选取最后一条生效行。 同类点保持模型或 ECS
+    // 的遍历次序，每条已写红线仍可单独读取。
     std::stable_sort(
         points.begin(), points.end(), [](const auto& a, const auto& b) {
             if ( a.m_time != b.m_time ) return a.m_time < b.m_time;
@@ -227,6 +361,74 @@ std::vector<ChartTimelineRow> projectChartTimeline(
         rows.push_back(std::move(row));
     }
     return rows;
+}
+
+/// @brief 查找小节所处的拍号段，并验证它未越过截断边界。
+/// @param rows 已投影的红线，拍号边界与物件的反向查询共用。
+/// @param position 包含小节与拍号的定位请求；这里不消费 subdivision。
+/// @return 可由红线解释的全局整拍号，无红线仍支持零秒起算的默认拍号。
+/// @note 下一个锚点既是新拍号的起始位置，同时也是旧小节编号的上界。
+/// 起点拍号仍在红线侧约束，定位任意分拍的时间由后续曲线反解负责。
+std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
+                                     const ChartBeatPosition& position)
+{
+    const auto sections = measureSections(rows);
+    const auto next =
+        std::upper_bound(sections.begin(),
+                         sections.end(),
+                         static_cast<double>(position.m_measure),
+                         [](double measure, const auto& section) {
+                             return measure < section.m_firstMeasure;
+                         });
+    if ( next == sections.begin() || position.m_beat == 0 ) return std::nullopt;
+    const auto& section = *std::prev(next);
+    if ( position.m_beat >
+         static_cast<std::uint32_t>(section.m_beatsPerMeasure) )
+        return std::nullopt;
+    const double whole = section.m_firstBeat +
+                         (position.m_measure - section.m_firstMeasure) *
+                             section.m_beatsPerMeasure +
+                         position.m_beat - 1;
+    // 截短小节缺失的拍不能借用新小节的时间坐标。
+    if ( next != sections.end() && whole >= next->m_firstBeat )
+        return std::nullopt;
+    return whole;
+}
+
+/// @brief 每页建立一次红线和拍号索引，逐项标注时不重算段落积分。
+/// @param snapshot 仅修改各返回项的拍位，时间、时长和轨道保留各自原值。
+/// @param points 已脱离会话的红线值，可按本次查询的时间顺序排序。
+/// @param fallbackBpm 调用方在读取该快照时确定的首选速度。
+/// @details 页内查找的成本取决于红线和返回物件数，无须遍历网格或前置小节。
+/// 只给 objects 中的条目定位起点；长条末端仍通过时间或时长字段描述。
+void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
+                                      std::vector<ChartTimingPoint> points,
+                                      double                        fallbackBpm)
+{
+    if ( snapshot.m_objects.empty() ) return;
+    const auto rows =
+        projectChartTimeline(std::move(points), ChartTimelineKind::Bpm);
+    const auto sections = measureSections(rows);
+    for ( auto& object : snapshot.m_objects )
+        // 按现有分页顺序补字段，不因拍号变化重排结果，也不限制画布外的起点。
+        object.m_beatPosition =
+            objectBeatPosition(rows, sections, fallbackBpm, object.m_time);
+}
+
+/// @brief 按接口契约省略无法识别的分数，仍提供可分析的连续偏移量。
+/// @param json 可同时用于 MCP 响应以及 Lua 普通表的中间值。
+/// @param position 可定位的物件起点，调用者在整个位置缺失时省略 beatPosition。
+/// @details 归一化分数和连续拍内偏移同时提供。位置分析可以使用偏移保留微时序，
+/// 编辑器可以使用分数重建已知分拍。两者均不会覆盖物件的秒坐标。
+/// @note 采用与正向接口一致的分数字符串，客户端可以回填而无需拆字段。
+void to_json(nlohmann::json& json, const ChartObjectBeatPosition& position)
+{
+    json = { { "measure", position.m_measure },
+             { "beat", position.m_beat },
+             { "beatOffset", position.m_beatOffset } };
+    if ( position.m_denominator )
+        json["subdivision"] = std::to_string(position.m_numerator) + "/" +
+                              std::to_string(position.m_denominator);
 }
 
 /// @brief 拼接会话代次与实体版本。读写接口都按此次打开的谱面解释。

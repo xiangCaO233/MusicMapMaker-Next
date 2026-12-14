@@ -295,6 +295,22 @@ end
 
 外部客户端使用[同一套项目谱面字段](../beatmap-mcp-roadmap.md#项目谱面只读工具)。
 
+### 读取物件的拍位
+
+`api.chart_query` 的两种模式都可在物件起点返回 `beatPosition`。其中 `measure` 和 `beat` 从 1 开始，`beatOffset` 是实际拍内偏移。能识别为常见分拍时，还带最简分数字符串 `subdivision`，如 `"1/3"` 或 `"2/3"`。对不上时该字段为 `nil`，仍可读取 `beatOffset`。首条红线之前等无可用拍位的物件，其 `beatPosition` 为 `nil`，仍保留原始 `timeSeconds`。
+
+```lua
+local page = api.chart_query(0, 16)
+for _, note in ipairs(page.objects or {}) do
+    local pos = note.beatPosition
+    if pos then
+        print(pos.measure, pos.beat, pos.subdivision or pos.beatOffset)
+    end
+end
+```
+
+分数识别、BPM 曲线、换拍号和空红线处理均与 [MCP 物件拍位](../beatmap-mcp-roadmap.md#读取物件的拍位)一致，独立于画布上的分拍和吸附设置。
+
 ### 查询当前画布可见区域
 
 ```lua

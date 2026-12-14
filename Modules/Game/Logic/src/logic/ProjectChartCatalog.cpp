@@ -2,6 +2,7 @@
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
 #include "mmm/editor/ChartNoteTools.h"
+#include "mmm/editor/ChartTimeline.h"
 
 #include "config/Utf8Path.h"
 #include "logic/BeatmapSession.h"
@@ -276,6 +277,31 @@ std::optional<Snapshot> readSelectedChart(std::string_view projectKey,
     return result;
 }
 
+/// @brief 从一次文件读取中复制时间线定义，拍位与时间线接口共用。
+/// @param map 已通过工程目录校验的谱面，文件时间单位为毫秒。
+/// @param kind 只查 BPM 时跳过效果事件，拍位不受滚动效果影响。
+/// @return 保留文件自身的时间线顺序，由领域层稳定排序。
+/// @details 同刻红线要按原始顺序交接，否则同一文件打开前后的有效拍号可能不同。
+std::vector<Editor::ChartTimingPoint> fileChartPoints(
+    const BeatMap& map, Editor::ChartTimelineKind kind)
+{
+    std::vector<Editor::ChartTimingPoint> points;
+    points.reserve(map.m_timings.size());
+    for ( const auto& timing : map.m_timings ) {
+        if ( kind == Editor::ChartTimelineKind::Bpm &&
+             timing.m_timingEffect != TimingEffect::BPM )
+            continue;
+        // 保留原始插值定义；仅时间戳从文件毫秒换成查询秒。
+        points.push_back(
+            Editor::makeChartTimingPoint(timing.m_timestamp / 1000.0,
+                                         timing.m_timingEffectParameter,
+                                         timing.m_timingEffect,
+                                         timing.m_metadata,
+                                         timing.m_interpolation));
+    }
+    return points;
+}
+
 /// @brief 读取关闭谱面的指定物件页，不创建画布。
 /// @param map 已校验来源、只在此函数期间借用的文件模型。
 /// @param offset 查询页起点。
@@ -344,6 +370,14 @@ Editor::ChartSnapshot readFileObjects(const BeatMap& map, std::size_t offset,
         }
         result.m_objects.push_back(std::move(object));
     }
+    // 使用同一份已解析文件，避免在文件变化时将新红线与旧物件混用。
+    // 文件分页已经完成，空页无需扫描时间线，非空页只计算返回的物件。
+    // 回退速度也从这次读入的模型取得，不借用当前焦点谱面的首选 BPM。
+    if ( !result.m_objects.empty() )
+        Editor::annotateChartObjectBeatPositions(
+            result,
+            fileChartPoints(map, Editor::ChartTimelineKind::Bpm),
+            Editor::chartBeatFallbackBpm(map.m_baseMapMetadata.preference_bpm));
     return result;
 }
 }  // namespace
@@ -391,26 +425,8 @@ std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
             // 空红线的文件和实时谱面使用同一首选 BPM 回退规则。
             snapshot.m_fallbackBpm = Editor::chartBeatFallbackBpm(
                 map.m_baseMapMetadata.preference_bpm);
-            // 拷贝最小点定义，既不为旧文件创建会话，也不生成虚拟采样。
-            std::vector<Editor::ChartTimingPoint> points;
-            // 预留真实事件上界，BPM 模式可在复制前跳过效果点。
-            points.reserve(map.m_timings.size());
-            // 模型时间戳为毫秒，效果值与曲线长度则沿用编辑器原单位。
-            for ( const auto& timing : map.m_timings ) {
-                if ( kind == Editor::ChartTimelineKind::Bpm &&
-                     timing.m_timingEffect != TimingEffect::BPM )
-                    continue;
-                // 同一条曲线定义在文件里只产生一个领域点。
-                points.push_back(
-                    Editor::makeChartTimingPoint(timing.m_timestamp / 1000.0,
-                                                 timing.m_timingEffectParameter,
-                                                 timing.m_timingEffect,
-                                                 timing.m_metadata,
-                                                 timing.m_interpolation));
-            }
-            // 内存和文件路径在投影处合并，两者共享拍号与过渡规则。
             snapshot.m_rows =
-                Editor::projectChartTimeline(std::move(points), kind);
+                Editor::projectChartTimeline(fileChartPoints(map, kind), kind);
             return snapshot;
         });
 }

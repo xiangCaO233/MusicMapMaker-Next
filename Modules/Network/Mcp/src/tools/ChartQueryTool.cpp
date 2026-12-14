@@ -71,7 +71,8 @@ public:
               "chart_query",
               "Read a page from a project chart by projectKey, or from the "
               "focused chart. Includes object annotations and sample bindings; "
-              "visible mode follows its canvas.")
+              "reports each object's beat position where available. Visible "
+              "mode follows its canvas.")
         , m_reader(std::move(reader))
     {
     }
@@ -208,6 +209,10 @@ public:
                               { "lane", object.m_lane },
                               { "subNote", object.m_subNote },
                               { "draft", object.m_draft } });
+            // 拍位从同次红线快照投影，实际秒值仍可用于精确编辑。
+            // 缺少拍位时省略字段，各入口继续按原值报告不可编号的物件。
+            if ( object.m_beatPosition )
+                row["beatPosition"] = *object.m_beatPosition;
             // 只有活会话中的可编辑根物件提供稳定标识。
             if ( !object.m_objectId.empty() )
                 row[object.m_draft ? "draftId" : "objectId"] =

@@ -3,6 +3,8 @@
 #include "mmm/note/NoteType.h"
 #include "mmm/sample/AudioSample.h"
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -86,6 +88,18 @@ struct ChartSegment {
     }
 };
 
+/// @brief 按谱面时间线解释的物件起点，与画布吸附选项无关。
+struct ChartObjectBeatPosition {
+    std::uint64_t m_measure{};      ///< 从 1 开始的小节号。
+    std::uint32_t m_beat{};         ///< 从 1 开始的小节内拍号。
+    double        m_beatOffset{};   ///< 未量化的拍内偏移，以一拍为单位。
+    std::uint8_t  m_numerator{};    ///< 命中常见分拍时的最简分子。
+    std::uint8_t  m_denominator{};  ///< 零表示没有匹配的常见分拍。
+};
+
+/// @brief MCP 与 Lua 共用的拍位字段，未识别分数时仍保留原始偏移。
+void to_json(nlohmann::json& json, const ChartObjectBeatPosition& position);
+
 /// @brief 从逻辑注册表复制的单个物件，时间单位为秒。
 struct ChartObject {
     /// @brief 对外稳定的类型名。
@@ -108,6 +122,8 @@ struct ChartObject {
     std::vector<ChartSegment> m_segments{};
     /// @brief 此物件自身的批注与采样绑定。
     ChartObjectProperties m_properties{};
+    /// @brief 物件起点的派生拍位。无法映射到有效小节时为空。
+    std::optional<ChartObjectBeatPosition> m_beatPosition{};
 };
 
 /// @brief 画布可见时间的闭区间，秒单位且起点不大于终点。
