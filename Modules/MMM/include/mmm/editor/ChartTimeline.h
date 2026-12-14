@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mmm/editor/ChartBeatLocation.h"
 #include "mmm/timing/TimingEffect.h"
 #include "mmm/timing/TimingInterpolation.h"
 
@@ -84,6 +85,8 @@ struct ChartTimelineRow {
     ChartTimingPoint m_point;
     /// @brief 红线的节奏范围；效果查询中为空。
     std::optional<ChartTempoSegment> m_tempo;
+    /// @brief 时间线查询中的实际拍位；无法定位或仅投影时间点时为空。
+    std::optional<ChartObjectBeatPosition> m_beatPosition{};
 };
 
 /// @brief 指定谱面的单次时间线观察结果。
@@ -123,6 +126,15 @@ nlohmann::json chartTimingPointJson(const ChartTimingPoint& point,
 /// @details 只为实际红线计算相位；末段无下一条红线，结束字段省略。
 std::vector<ChartTimelineRow> projectChartTimeline(
     std::vector<ChartTimingPoint> points, ChartTimelineKind kind);
+
+/// @brief 投影所选类别的事件并查询其实际拍位。
+/// @param points 同一版谱面的时间点；效果查询也必须传入全部红线。
+/// @param kind 输出的时间线类别。
+/// @param fallbackBpm 已规范化的首选 BPM，仅在无红线时生效。
+/// @details 仅在请求路径上执行，排序和拍位计算均应在会话锁外进行。
+std::vector<ChartTimelineRow> projectChartTimelineWithBeatPositions(
+    std::vector<ChartTimingPoint> points, ChartTimelineKind kind,
+    double fallbackBpm);
 
 /// @brief 将小节坐标转为红线投影中的全局整拍，沿用时间查询的截断规则。
 /// @param rows 由 projectChartTimeline 生成的 BPM 行。

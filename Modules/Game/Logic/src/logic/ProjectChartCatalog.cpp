@@ -425,8 +425,8 @@ std::optional<Editor::ChartTimelineSnapshot> readProjectTimeline(
             // 空红线的文件和实时谱面使用同一首选 BPM 回退规则。
             snapshot.m_fallbackBpm = Editor::chartBeatFallbackBpm(
                 map.m_baseMapMetadata.preference_bpm);
-            snapshot.m_rows =
-                Editor::projectChartTimeline(fileChartPoints(map, kind), kind);
+            snapshot.m_rows = Editor::projectChartTimelineWithBeatPositions(
+                fileChartPoints(map, kind), kind, snapshot.m_fallbackBpm);
             return snapshot;
         });
 }

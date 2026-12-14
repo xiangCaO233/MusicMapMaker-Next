@@ -337,6 +337,8 @@ state.status = string.format("%.3f–%.3f 秒 · %d 个物件",
 
 `api.chart_timeline(projectKey, kind)` 在 `on_action` 中使用。两个参数都是必填字符串。先调用 `api.project_charts()` 获取键，再选择 `"bpm"`（红线和节拍衔接）或 `"effects"`（绿线、Jump、HS、Stop 及附带效果）。返回表的 `points` 是 1 起点数组，包含该类全部已写事件。打开的谱面读取未保存的编辑，关闭的谱面读取保存文件。读取失败返回带 `error` 的表。
 
+两类结果都可以从 `point.beatPosition` 读取实际拍位。用 `measure` 和 `beat` 获取从 1 开始的小节与拍号，用 `beatOffset` 获取实际拍内偏移。自由偏移的 `subdivision` 为 `nil`。无法定位的事件（例如第一条红线之前的绿线）的 `beatPosition` 为 `nil`，仍可读取 `timeSeconds`。红线自身是新段拍首，旧段的相位偏差见 `previousBeatOffset`。
+
 ```lua
 local timeline = api.chart_timeline(chart.projectKey, "bpm")
 if timeline.error then
@@ -344,9 +346,10 @@ if timeline.error then
     return
 end
 for _, point in ipairs(timeline.points) do
-    if point.transition == "phase_reset" then
-        state.status = string.format("%.3f 秒 · 偏离上一整拍 %.4f 拍",
-                                     point.timeSeconds, point.previousBeatOffset)
+    local pos = point.beatPosition
+    if pos and point.transition == "phase_reset" then
+        state.status = string.format("第 %d 小节第 %d 拍 · 相对旧段偏移 %+.4f 拍",
+                                     pos.measure, pos.beat, point.previousBeatOffset)
     end
 end
 ```

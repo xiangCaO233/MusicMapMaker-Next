@@ -413,6 +413,10 @@ Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin
 | `bpm` | 每条红线有 `type: "bpm"`、`timeSeconds`、段首 `bpm`、段首 `beatLengthSeconds` 和 `firstBeat`。有下一条红线时附带 `endTimeSeconds`、实际累计拍数 `beatSpan`，并在段内占有拍号时返回包含式终点 `lastBeat`。有来源记录时返回每小节的拍数 `beatsPerMeasure`。 |
 | `effects` | `type` 为 `scroll`、`jump`、`hs`、`stop` 或 `osu_effect`。每项有 `timeSeconds`。Scroll 和 HS 的 `value` 是倍率，Jump 的 `value` 是用于滚动位移的等效毫秒，Stop 的 `value` 是冻结秒数。附带 osu! 特效时返回 `osuEffects` 位掩码，红线的附带效果以独立 `osu_effect` 行返回。 |
 
+两类结果的每条可定位事件都带 `beatPosition`，格式与 `chart_query` 一致。`measure` 和 `beat` 从 1 开始，`beatOffset` 是实际拍内偏移（单位为拍）。只在偏移命中常见分拍时附带最简分数 `subdivision`，例如 `"1/3"`。自由偏移保留原始 `timeSeconds` 和 `beatOffset`。位于第一条红线之前的事件省略 `beatPosition`，保留 `timeSeconds`。没有红线时，以零秒、谱面首选 BPM 和默认每小节四拍计算。
+
+红线位置按新段拍首返回 `"0/1"`。需要分析新红线是否截断旧拍时，读取该红线的 `previousBeatOffset`。同一时刻的效果点按生效的红线计算。绿线、Jump、HS、Stop 等效果的参数会改变表现，它们的拍位按原始谱面时间和 BPM 曲线计算。
+
 BPM 的时间段为左闭右开。拍号从第一条红线的 1 开始，上一段不足一拍的尾部也占一个拍号。同刻红线仍逐条返回，零长度段不占拍号。最后一段省略结束字段。有上一段时，`previousBpm` 是切换前的实际 BPM，`previousBeatOffset` 是切换点相对上一段最近整拍的有符号偏差，单位为拍（整拍容差为 0.000001 拍）。`transition` 可取：
 
 - `initial` 表示第一条红线。

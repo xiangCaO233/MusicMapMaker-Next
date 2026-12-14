@@ -204,19 +204,24 @@ std::optional<MMM::Editor::ChartTimelineSnapshot> timelineFixture(
     // 第 1 段整拍无变化；同 BPM 在 0.5 拍上重置；先在曲线中途以相同瞬时 BPM
     // 切换， 然后分别测试整拍和拍内的 BPM 变化。二秒曲线可以识别错误进度换算。
     // 故意使用乱序事件，因为工具承诺结果按时间排列。
-    auto rows =
-        projectChartTimeline({ { 3.15, 180, TimingEffect::BPM, 7, 0, {} },
-                               { 3.25, 240, TimingEffect::BPM, 7, 0, {} },
-                               { 2.75, 150, TimingEffect::BPM, 7, 0, {} },
-                               { 1.0, 120, TimingEffect::BPM, 4, 0, {} },
-                               { 0.0, 120, TimingEffect::BPM, 4, 0, {} },
-                               { 1.25, 120, TimingEffect::BPM, 4, 0, {} },
-                               { 1.75, 120, TimingEffect::BPM, 3, 0, curve },
-                               { 0.5, 2, TimingEffect::SCROLL, {}, 1, {} },
-                               { 1.10, 50, TimingEffect::JUMP, {}, {}, {} },
-                               { 1.10, 0.5, TimingEffect::HS, {}, {}, {} },
-                               { 1.30, 0.25, TimingEffect::STOP, {}, {}, {} } },
-                             kind);
+    // 绿线的 kiai 由下一条红线关闭，用于比对同一时刻在两类结果中的拍位。
+    auto rows = projectChartTimelineWithBeatPositions(
+        { { 3.15, 180, TimingEffect::BPM, 7, 0, {} },
+          { 3.25, 240, TimingEffect::BPM, 7, 0, {} },
+          { 2.75, 150, TimingEffect::BPM, 7, 0, {} },
+          { 1.0, 120, TimingEffect::BPM, 4, 0, {} },
+          { 0.0, 120, TimingEffect::BPM, 4, 0, {} },
+          { 1.25, 120, TimingEffect::BPM, 4, 0, {} },
+          { 1.75, 120, TimingEffect::BPM, 3, 0, curve },
+          { 0.5, 2, TimingEffect::SCROLL, {}, 1, {} },
+          { 1.10, 50, TimingEffect::JUMP, {}, {}, {} },
+          { 1.10, 0.5, TimingEffect::HS, {}, {}, {} },
+          { 1.30, 0.25, TimingEffect::STOP, {}, {}, {} },
+          { -0.1, 2, TimingEffect::SCROLL, {}, {}, {} },
+          { 0.17321, 0.5, TimingEffect::HS, {}, {}, {} },
+          { 2.25, 0.5, TimingEffect::HS, {}, {}, {} } },
+        kind,
+        120.0);
     // 使用项目键作为关闭谱面的 chartId，复用已公开的谱面选择规则。
     return ChartTimelineSnapshot{
         std::string(key), "Timeline fixture", std::string(key), "file", kind,
@@ -250,12 +255,21 @@ int checkTimeline(const Json&                   definitions,
     const auto& points = data["points"];
     // 派生范围不取整相位残差；开放末段保留起始拍号。
     // 从段首到下一红线的两个整拍给出精确范围；半拍重置则推进拍号。
+    // 检查红线上新旧两套相位信息，避免用一份偏移覆盖另一份。
     if ( data["source"] != "file" || points.size() != 7 ||
          points[0]["lastBeat"] != 2 || points[0]["beatSpan"] != 2.0 ||
          points[1]["transition"] != "continuous" ||
          points[2]["transition"] != "phase_reset" ||
          points[2]["previousBeatOffset"] != -0.5 ||
          points[2]["firstBeat"] != 4 ||
+         // 拍内重置的新红线位于自身的拍首，旧段偏差仍独立返回。
+         points[2]["beatPosition"] != Json{ { "measure", 1 },
+                                            { "beat", 4 },
+                                            { "beatOffset", 0.0 },
+                                            { "subdivision", "0/1" } } ||
+         // 从四拍变为三拍时重新开始小节，不能用全局拍号直接表示小节内拍号。
+         points[3]["beatPosition"]["measure"] != 2 ||
+         points[3]["beatPosition"]["beat"] != 1 ||
          points[4]["transition"] != "phase_reset" ||
          // 曲线在该时刻只完成了一半，导出密度不会改变该值。
          points[4]["previousBpm"] != 150.0 ||
@@ -275,10 +289,50 @@ int checkTimeline(const Json&                   definitions,
     // 同一偏移上的 Jump 和 HS 独立保留，按类型而非时间戳去重会丢失信息。
     const auto& effects = effectResult["result"]["structuredContent"]["points"];
     // 视效值从保存格式传入，停止时间仍以秒表示而不是继承 BPM 数值。
-    if ( effects.size() != 5 || effects[0]["type"] != "scroll" ||
-         effects[1]["type"] != "osu_effect" || effects[1]["osuEffects"] != 0 ||
-         effects[2]["type"] != "jump" || effects[3]["type"] != "hs" ||
-         effects[4]["type"] != "stop" || effects[4]["value"] != 0.25 )
+    // 先确认种类与索引，后续位置断言才能明确对应哪条事件。
+    if ( effects.size() != 8 || effects[2]["type"] != "scroll" ||
+         effects[3]["type"] != "osu_effect" || effects[3]["osuEffects"] != 0 ||
+         effects[4]["type"] != "jump" || effects[5]["type"] != "hs" ||
+         effects[6]["type"] != "stop" || effects[6]["value"] != 0.25 )
+        return 21;
+    // 首条红线之前仍保留源时间；拍内偏差不改秒值，也不冒充已知分拍。
+    // 这个偏移在常用分母的识别容差外，结果仍须保留连续拍数。
+    const auto& offGrid = effects[1]["beatPosition"];
+    if ( effects[0]["timeSeconds"] != -0.1 ||
+         effects[0].contains("beatPosition") ||
+         effects[1]["timeSeconds"] != 0.17321 ||
+         std::abs(offGrid.value("beatOffset", -1.0) - 0.34642) > 1e-12 ||
+         offGrid.contains("subdivision") )
+        return 21;
+    // 同秒派生特效与 BPM 查询共享新拍位，后续效果也使用被过滤的普通红线。
+    // 1.25 秒的红线没有附带效果，但它将 1.30 秒的 Stop 定在新拍内。
+    // Jump 和 HS 相同的拍位说明变速参数没有改变用来计算拍位的原始秒数。
+    if ( effects[2]["beatPosition"]["beat"] != 2 ||
+         effects[2]["beatPosition"]["subdivision"] != "0/1" ||
+         effects[3]["beatPosition"] != points[1]["beatPosition"] ||
+         effects[4]["beatPosition"]["subdivision"] != "1/5" ||
+         effects[5]["beatPosition"] != effects[4]["beatPosition"] ||
+         effects[6]["beatPosition"]["beat"] != 4 ||
+         effects[6]["beatPosition"]["subdivision"] != "1/10" )
+        return 21;
+    // 曲线前半秒累计 1.0625 拍；换算须使用谱面速度和当前拍号。
+    // 用有理数形式核对积分，固定段首 BPM 会在此误报为整拍。
+    const auto& curved = effects[7]["beatPosition"];
+    if ( curved["measure"] != 2 || curved["beat"] != 2 ||
+         curved["subdivision"] != "1/16" )
+        return 21;
+    // 没有显式红线时，以同谱面首选 BPM 和默认四拍从零秒开始编号。
+    // 用 180 BPM 区分实际回退值与默认速度；14/9 秒得到 4 又 2/3 拍。
+    const auto fallback = MMM::Editor::projectChartTimelineWithBeatPositions(
+        { { 14.0 / 9.0, 1, MMM::TimingEffect::SCROLL, {}, {}, {} } },
+        MMM::Editor::ChartTimelineKind::Effects,
+        180.0);
+    // 夹具仅提供一个效果点，空行或缺少位置都属于回退失败。
+    if ( fallback.size() != 1 || !fallback.front().m_beatPosition ) return 21;
+    // 复用序列化验证回退采用与红线相同的字段和分数契约。
+    const Json fallbackBeat = *fallback.front().m_beatPosition;
+    if ( fallbackBeat["measure"] != 2 || fallbackBeat["beat"] != 1 ||
+         fallbackBeat["subdivision"] != "2/3" )
         return 21;
     // 类别和目录键均为必填；错误查询不能通过默认值读取焦点。
     // 缺字段与错误类型同样走工具错误，不进入领域投影。
