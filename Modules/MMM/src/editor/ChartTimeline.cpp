@@ -432,6 +432,15 @@ std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
     return whole;
 }
 
+/// @brief 反查单个时刻时，同样按红线的半开区间和稀疏小节索引定位。
+/// @details 查询使用完整的 BPM 投影，避免把效果点或画布吸附当作节奏锚点。
+std::optional<ChartObjectBeatPosition> resolveChartBeatPosition(
+    const std::vector<ChartTimelineRow>& rows, double fallbackBpm, double time)
+{
+    // 单次定位在锁外构建小节索引；批量查询继续共享一次构建的索引。
+    return beatPositionAt(rows, measureSections(rows), fallbackBpm, time);
+}
+
 /// @brief 每页建立一次红线和拍号索引，逐项标注时不重算段落积分。
 /// @param snapshot 仅修改各返回项的拍位，时间、时长和轨道保留各自原值。
 /// @param points 已脱离会话的红线值，可按本次查询的时间顺序排序。

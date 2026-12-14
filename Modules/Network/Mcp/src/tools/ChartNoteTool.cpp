@@ -80,6 +80,14 @@ public:
         if ( m_kind == NoteToolKind::Resolve ) {
             // 目录键支持未打开项，和写入必须绑定打开代次不同。
             params["projectKey"] = key;
+            // 反查的时间属于谱面坐标。零秒之前也可能有有效红线。
+            // 查询回显源时间，schema 保留小数精度以供后续精确定位。
+            params["timeSeconds"] = {
+                { "type", "number" },
+                { "description",
+                  "Reverse lookup of the actual beatPosition. Use signed "
+                  "chart seconds without measure, beat or subdivision." }
+            };
         } else {
             // 代次使用字符串，旧的宿主句柄或时间戳不能替代这一字段。
             // 精确秒和拍号可择一，二者同时提交由域入口拒绝。
@@ -99,13 +107,12 @@ public:
 
     /// @brief 两种坐标择一，领域入口统一校验参数组合。
     /// @return 发现协议公开的固定必填字段，分拍在两种入口中都可省略。
-    /// @note 创建坐标仍需择一；配合字段描述生成请求。
+    /// @note 定位和创建的两种坐标都需择一；字段描述说明该条件。
     Json requiredParameters() const override
     {
         // 回执与提交使用不同的标识域，状态查询不读取谱面选择。
         switch ( m_kind ) {
-        case NoteToolKind::Resolve:
-            return Json::array({ "projectKey", "measure", "beat" });
+        case NoteToolKind::Resolve: return Json::array({ "projectKey" });
         case NoteToolKind::Add:
             return Json::array({ "chartId", "generation", "lane" });
         case NoteToolKind::Status: return Json::array({ "operationId" });
@@ -1024,8 +1031,10 @@ void appendChartNoteTools(std::vector<std::unique_ptr<const Tool>>& tools,
     if ( services.m_resolveBeat ) {
         tools.push_back(std::make_unique<ChartNoteTool>(
             "chart_resolve_beat",
-            "Resolve a project chart's measure, beat and optional fractional "
-            "subdivision to exact chart seconds.",
+            "Convert coordinates for a project chart. Provide measure and "
+            "beat with optional subdivision to get exact timeSeconds, or "
+            "provide only timeSeconds with projectKey to get the actual "
+            "beatPosition. Off-grid positions keep their original offset.",
             NoteToolKind::Resolve,
             services.m_resolveBeat));
     }

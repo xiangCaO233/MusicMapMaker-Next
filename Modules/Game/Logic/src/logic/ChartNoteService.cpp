@@ -11,6 +11,7 @@
 #include "logic/session/NoteAction.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/editor/ChartBeatLocation.h"
 #include "mmm/editor/ChartNoteTools.h"
 #include "mmm/editor/ChartTimeline.h"
 
@@ -217,29 +218,60 @@ struct ChartNoteJob {
     }
 };
 
-/// @brief 为可读的工程谱面定位指定拍位，不改变焦点或加载状态。
-/// @param args 工程目录键和 1 起点拍位，不读取任意宿主文件。
-/// @return 实际时间、来源及工程键，查询失败返回 error。
+/// @brief 为可读的工程谱面双向换算拍位和时间，不改变焦点或加载状态。
+/// @param args 工程目录键和一组坐标，可以传实际秒数或 1 起点拍位。
+/// @return 实际时间、来源及工程键。反查另外提供实际拍位，失败返回 error。
 /// @details 该入口既接受当前实时红线，也可解析关闭谱面；闭合来源在回包中标识。
+/// 正反查都使用一次完整的红线快照，避免读取时间与来源时跨越谱面修订。
+/// @warning 显式请求才读取谱面。Lua
+/// 在后台派发，关闭谱面的读盘不会阻塞脚本界面。
 nlohmann::json resolveChartBeat(const Json& args)
 {
     const auto key = text(args, "projectKey");
-    // 查询和写入共用解析入口，避免同一分数在两个适配器中有不同解释。
-    const auto position = Editor::parseChartBeatPosition(args);
-    if ( key.empty() || !position ||
-         args.size() != (args.contains("subdivision") ? 4 : 3) )
+
+    // 可选值标记选择的方向，零秒与负数同样能作为反查输入。
+    std::optional<double>                    time;
+    std::optional<Editor::ChartBeatPosition> position;
+    // 存在秒字段时只允许目录键和一个有限数值。额外字段可能来自另一套坐标。
+    // 正向继续用编辑入口共用的解析器，由它验证拍号和分数的范围。
+    if ( const auto seconds = args.find("timeSeconds");
+         seconds != args.end() ) {
+        if ( args.size() == 2 && seconds->is_number() ) {
+            const auto value = seconds->get<double>();
+            // 首条红线可以在零秒之前，时间的可编号范围留给谱面判断。
+            if ( std::isfinite(value) ) time = value;
+        }
+    } else if ( args.size() == (args.contains("subdivision") ? 4 : 3) ) {
+        position = Editor::parseChartBeatPosition(args);
+    }
+    // 参数错误在读取可能尚未打开的谱面之前就返回。
+    if ( key.empty() || (!time && !position) )
         return fail(
-            "Provide projectKey, measure, beat and optional subdivision n/d.");
+            "Provide projectKey and either timeSeconds or measure and beat "
+            "with optional subdivision n/d.");
     // 已打开谱面读 ECS，关闭项由既有目录查找约束到同一工程。
     const auto timeline =
         readProjectTimeline(key, Editor::ChartTimelineKind::Bpm);
     if ( !timeline ) return fail("The selected chart timeline is unavailable.");
-    // 按值接收来源，时间运算不需要继续持有编辑器的会话锁。
-    const auto time = resolveChartBeatTime(
+    // 两个方向都读同一版本的红线和首选 BPM，换算在会话锁外执行。
+    if ( time ) {
+        const auto actual = Editor::resolveChartBeatPosition(
+            timeline->m_rows, timeline->m_fallbackBpm, *time);
+        // 不可编号的时刻报错，便于调用者区分自由偏移和没有拍位。
+        if ( !actual ) return fail("Time has no beat position in this chart.");
+        // 回显请求秒值，调用者无需拿连续拍偏移重新换算以恢复原始时间。
+        return { { "projectKey", key },
+                 { "timeSeconds", *time },
+                 { "source", timeline->m_source },
+                 { "beatPosition", *actual } };
+    }
+    // 原有拍位转秒的响应只包括时间、来源及工程键。
+    // 到这里已排除缺少拍位的请求，使用解析后的有理坐标进行换算。
+    const auto resolved = resolveChartBeatTime(
         timeline->m_rows, timeline->m_fallbackBpm, *position);
-    if ( !time ) return fail("Beat position does not exist in this chart.");
+    if ( !resolved ) return fail("Beat position does not exist in this chart.");
     return { { "projectKey", key },
-             { "timeSeconds", *time },
+             { "timeSeconds", *resolved },
              { "source", timeline->m_source } };
 }
 
