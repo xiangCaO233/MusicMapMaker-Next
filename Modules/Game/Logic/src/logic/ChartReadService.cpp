@@ -1,5 +1,6 @@
 #include "logic/ChartReadService.h"
 #include "logic/ChartCreationService.h"
+#include "logic/ChartNoteService.h"
 #include "logic/ProjectMediaService.h"
 #include "logic/ecs/components/SampleComponent.h"
 
@@ -14,6 +15,7 @@
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/editor/ChartNoteTools.h"
+#include "mmm/editor/ChartTimeline.h"
 #include "mmm/note/NoteType.h"
 #include "mmm/timing/Timing.h"
 
@@ -271,28 +273,37 @@ std::optional<Editor::ChartSnapshot> captureOpenChart(std::string_view chartId,
     if ( visible ) {
         if ( !captureViewport(ctx, entry->cameraId, snapshot) )
             return std::nullopt;
-        // 候选转为普通值后立即释放会话锁，排序不妨碍编辑器更新。
-        lock.unlock();
-        pageViewport(snapshot, offset, limit);
-        return snapshot;
-    }
-
-    // 先限制起点再做差，超出末尾返回空页，极端偏移也不会溢出。
-    // 这是当前位置的读取，不将偏移映射为可长期重用的对象标识。
-    const auto begin = std::min(offset, notes.size());
-    const auto count = std::min(limit, notes.size() - begin);
-    // 页空间分配一次；上限保证持锁期间复制量有界。
-    snapshot.m_objects.reserve(count);
-    // 只访问所需区间，末端空页仍可返回与查询同代的元数据。
-    for ( std::size_t i = 0; i < count; ++i ) {
-        // 安全读取组件，已撤销实体不会作为裸句柄进入公共 API。
-        if ( const auto* note =
-                 ctx.noteRegistry.try_get<NoteComponent>(notes[begin + i]) ) {
-            // 时间取 ECS 统一秒坐标，避免使用磁盘格式的毫秒字段。
-            // 不复制注释、采样路径或可修改的 ECS 对象。
-            snapshot.m_objects.push_back(chartObject(*note));
+    } else {
+        // 先限制起点再做差，超出末尾返回空页，极端偏移也不会溢出。
+        // 这是当前位置的读取，不将偏移映射为可长期重用的对象标识。
+        const auto begin = std::min(offset, notes.size());
+        const auto count = std::min(limit, notes.size() - begin);
+        // 页空间分配一次；上限保证持锁期间复制量有界。
+        snapshot.m_objects.reserve(count);
+        // 只访问所需区间，末端空页仍可返回与查询同代的元数据。
+        for ( std::size_t i = 0; i < count; ++i ) {
+            // 安全读取组件，已撤销实体不会作为裸句柄进入公共 API。
+            if ( const auto* note = ctx.noteRegistry.try_get<NoteComponent>(
+                     notes[begin + i]) ) {
+                // 时间取 ECS 统一秒坐标，避免使用磁盘格式的毫秒字段。
+                // 属性复制为值，查询结果不持有可修改的 ECS 对象或文件句柄。
+                snapshot.m_objects.push_back(chartObject(*note));
+            }
         }
     }
+
+    // 时间线与物件来自同次加锁捕获，未保存的红线修改也会影响这次拍位。
+    // 上下文查询和空页只返回元数据，不读取红线。
+    const auto fallbackBpm =
+        Editor::chartBeatFallbackBpm(beatmap->m_baseMapMetadata.preference_bpm);
+    auto points = snapshot.m_objects.empty()
+                      ? std::vector<Editor::ChartTimingPoint>{}
+                      : captureChartTempoPoints(ctx);
+    lock.unlock();
+    // 视野先分页，排序和拍位计算均使用锁外的值快照。
+    if ( visible ) pageViewport(snapshot, offset, limit);
+    Editor::annotateChartObjectBeatPositions(
+        snapshot, std::move(points), fallbackBpm);
     // 所有字符串和条目均已脱离当前会话。调用者得到结果后可以独立编码。
     return snapshot;
 }

@@ -18,6 +18,9 @@ class TimingMetadata;
 
 namespace MMM::Editor
 {
+struct ChartBeatPosition;
+struct ChartSnapshot;
+
 /// @brief 选择输出的时间线类别；每类均保留该类的完整原始事件序列。
 enum class ChartTimelineKind {
     /// @brief 节拍红线与相邻红线的衔接信息。
@@ -120,6 +123,17 @@ nlohmann::json chartTimingPointJson(const ChartTimingPoint& point,
 /// @details 只为实际红线计算相位；末段无下一条红线，结束字段省略。
 std::vector<ChartTimelineRow> projectChartTimeline(
     std::vector<ChartTimingPoint> points, ChartTimelineKind kind);
+
+/// @brief 将小节坐标转为红线投影中的全局整拍，沿用时间查询的截断规则。
+/// @param rows 由 projectChartTimeline 生成的 BPM 行。
+std::optional<double> chartWholeBeat(const std::vector<ChartTimelineRow>& rows,
+                                     const ChartBeatPosition& position);
+
+/// @brief 将同一谱面版本的时间线投影到本页物件的起点。
+/// @details 只添加派生位置，保持实际时间和分页次序。调用时不应持有会话锁。
+void annotateChartObjectBeatPositions(ChartSnapshot&                snapshot,
+                                      std::vector<ChartTimingPoint> points,
+                                      double fallbackBpm);
 
 /// @brief 序列化公共接口形状；Lua 和 MCP 直接使用相同字段。
 void to_json(nlohmann::json& json, const ChartTimelineSnapshot& snapshot);

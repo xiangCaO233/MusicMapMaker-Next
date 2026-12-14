@@ -291,19 +291,24 @@ void bindChartReadLua(sol::table& api, sol::state& lua,
             for ( const auto& item : snapshot->m_objects ) {
                 // 草稿及子节点的标记保留，插件可在本地按正式物件过滤。
                 // 字符串类型名写入 Lua 字符串，不把底层枚举数值作为接口。
-                objects[luaIndex++] =
-                    lua.create_table_with("type",
-                                          std::string(item.m_type),
-                                          "timeSeconds",
-                                          item.m_time,
-                                          "durationSeconds",
-                                          item.m_duration,
-                                          "lane",
-                                          item.m_lane,
-                                          "subNote",
-                                          item.m_subNote,
-                                          "draft",
-                                          item.m_draft);
+                auto row = lua.create_table_with("type",
+                                                 std::string(item.m_type),
+                                                 "timeSeconds",
+                                                 item.m_time,
+                                                 "durationSeconds",
+                                                 item.m_duration,
+                                                 "lane",
+                                                 item.m_lane,
+                                                 "subNote",
+                                                 item.m_subNote,
+                                                 "draft",
+                                                 item.m_draft);
+                // 与 MCP 共用派生字段的编码，无法识别的 subdivision 在 Lua
+                // 中也缺省。
+                if ( item.m_beatPosition )
+                    row["beatPosition"] = projectValueToLua(
+                        lua, nlohmann::json(*item.m_beatPosition));
+                objects[luaIndex++] = row;
             }
             // 回显实际请求的领域偏移，与客户端下一次翻页计算一致。
             // 反馈偏移而非下一页位置，使 Lua 和 MCP 可以复用翻页公式。

@@ -104,7 +104,7 @@ std::string_view text(const Json& args, const char* field)
 }  // namespace
 
 /// @brief 将当前时间线复制为可用于查询端和写入端的统一红线输入。
-/// @warning 只在一条已出队的拍位写入命令执行时调用。
+/// @warning 只在显式读取或已出队的拍位写入命令中捕获，调用方持有会话锁。
 /// @param ctx 正由逻辑线程持有的会话上下文。
 /// @return 原始 BPM 定义的值列表，可安全排序而不重排 ECS。
 /// @note 消费时直接看当前命令序列已经应用的红线，不能借用一帧前的画布数据。
@@ -143,72 +143,33 @@ std::optional<double> resolveChartBeatTime(
     const std::vector<Editor::ChartTimelineRow>& rows, double fallbackBpm,
     const Editor::ChartBeatPosition& position)
 {
-    // 不假设所有格式都携带拍号，缺省规则只在已有数据不能确定时使用。
-    constexpr int DEFAULT_METER = 4;
-    // 用拍号范围跳过整段小节，不逐小节迭代，也不累加浮点时间。
-    double meterAnchorBeat    = 1;
-    double meterAnchorMeasure = 1;
-    int    meter              = DEFAULT_METER;
-    // 仅在查询命中被截短的小节时需要保留下一次改拍号的边界。
-    // 小节锚点和拍号锚点都用整数值推进，后者由现有投影给出。
-    std::optional<double> nextMeterBeat;
-    for ( const auto& row : rows ) {
-        const auto& segment = *row.m_tempo;
-        // 同刻较早的红线不占拍，既不能改变有效拍速，也不能重置小节。
-        if ( (segment.m_endTime && *segment.m_endTime <= row.m_point.m_time) ||
-             !row.m_point.m_beatsPerMeasure )
-            continue;
-        // 缺字段继承当前拍号。重复写同一拍号的红线只重置拍内相位。
-        // 重置相位不会凭空新增小节，因此原拍号跨普通 BPM 切换保留。
-        const auto nextMeter = *row.m_point.m_beatsPerMeasure;
-        if ( nextMeter == meter ) continue;
-        if ( segment.m_firstBeat > meterAnchorBeat ) {
-            // 小节已经写过一部分时，该小节仍占一个编号。
-            // 整小节边界不额外加一，否则下一红线所在小节会错位。
-            const double nextMeasure =
-                meterAnchorMeasure +
-                std::ceil((segment.m_firstBeat - meterAnchorBeat) / meter);
-            // 请求在切换之前时，后续拍号不会再影响它的小节起点。
-            if ( position.m_measure < nextMeasure ) {
-                nextMeterBeat = segment.m_firstBeat;
-                break;
-            }
-            meterAnchorMeasure = nextMeasure;
-        }
-        // 目标仍在改拍号处或之后，继续在新拍长规则下定位。
-        // 新锚点以这条红线的整拍开始，避免前小节残余被带入。
-        meterAnchorBeat = segment.m_firstBeat;
-        meter           = nextMeter;
-    }
-    if ( position.m_beat > static_cast<std::uint32_t>(meter) )
-        return std::nullopt;
-    // 先确认小节内部拍号，再以上一个锚点推导全局整数拍位。
-    // 在寻找段落前保留整数与分数，避免长谱高分母带来的舍入损失。
-    const double wholeBeat = meterAnchorBeat +
-                             (position.m_measure - meterAnchorMeasure) * meter +
-                             position.m_beat - 1;
+    // 与物件的反向查询共用小节索引，截断与换拍号只维护一套规则。
+    const auto wholeBeat = Editor::chartWholeBeat(rows, position);
+    // 截断小节中的空拍要提前报错，由后续段的红线接管会得到另一小节的结果。
+    if ( !wholeBeat ) return std::nullopt;
     // 这里是分数字段第一次做浮点除法，之后使用段内相对拍数换算。
     // 不先转换成整数毫秒，避免高分母或非整数 BPM 产生可见偏移。
     const double fraction =
         static_cast<double>(position.m_numerator) / position.m_denominator;
-    if ( !std::isfinite(wholeBeat) ) return std::nullopt;
     // 无红线时沿用谱面首选 BPM，零秒视为第一小节第一拍。
-    if ( rows.empty() ) return (wholeBeat - 1 + fraction) * 60.0 / fallbackBpm;
+    if ( rows.empty() ) return (*wholeBeat - 1 + fraction) * 60.0 / fallbackBpm;
     // 最后一个 firstBeat 不大于目标者包含该拍。重合红线使用最后一条。
-    const auto next = std::upper_bound(
-        rows.begin(), rows.end(), wholeBeat, [](double beat, const auto& item) {
-            return beat < item.m_tempo->m_firstBeat;
-        });
+    const auto next =
+        std::upper_bound(rows.begin(),
+                         rows.end(),
+                         *wholeBeat,
+                         [](double beat, const auto& item) {
+                             return beat < item.m_tempo->m_firstBeat;
+                         });
     if ( next == rows.begin() ) return std::nullopt;
     // 上界搜索在相同拍号后结束，选择同刻真正生效的红线。
     const auto& row = *std::prev(next);
-    // 拍号可能落在换拍号时截短的小节尾部，不能借用新拍号定义的下一小节。
-    if ( nextMeterBeat && wholeBeat >= *nextMeterBeat ) return std::nullopt;
     // 小节定位只依赖整数拍号，时间换算才读取曲线和 BPM。
     const auto& point = row.m_point;
     const auto& tempo = *row.m_tempo;
     // 与画布吸附共用曲线反解，整数差先算再加分拍，避免消去微小分拍。
-    const double localBeat = wholeBeat - tempo.m_firstBeat + fraction;
+    const double localBeat = *wholeBeat - tempo.m_firstBeat + fraction;
+    // 先取局部拍再求时间，避免全局拍号过大时丢掉高分母的拍内偏移。
     // 曲线可能在下一条红线前结束，同一编辑器反解函数负责常量尾段。
     // 速度、Jump 和 Stop 影响画布表现，不参与此处的源谱面秒坐标。
     const auto time =

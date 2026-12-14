@@ -1,15 +1,19 @@
 #include "mcp/Protocol.h"
 #include "mcp/ToolRegistry.h"
+#include "mmm/editor/ChartNoteTools.h"
+#include "mmm/editor/ChartRead.h"
 #include "mmm/editor/ChartTimeline.h"
 #include "tools/BeatmapTools.h"
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -31,6 +35,91 @@ Json request(std::string_view method, Json params = Json::object())
              { "id", "round-trip" },
              { "method", method },
              { "params", std::move(params) } };
+}
+
+/// @brief 通过真实工具响应验证非当前网格的分拍和未量化时间。
+/// @details 同一用例包含同刻红线、小节截断和曲线，防止只按段首 BPM 算拍位。
+/// @return 时间与拍位同时满足协议时为真。
+/// @note 读取回调只有值语义，不启动编辑器或模拟画布分拍字段。
+/// 所有分数通过生产投影生成，夹具不预填响应字段。
+bool verifyObjectBeatPositions()
+{
+    using namespace MMM::Editor;
+    using MMM::TimingEffect;
+    MMM::TimingInterpolation curve;
+    curve.m_duration = 2;
+    curve.m_endValue = 180;
+    // 两条 0.75 秒红线刻意使用不同拍号与 BPM，只有后一行应该用于定位。
+    // 先放它们再放零秒点，也保证反向查询不直接信任输入次序。
+    const std::vector<ChartTimingPoint> points{
+        { 0.75, 240, TimingEffect::BPM, 7, {}, {} },
+        { 0.75, 120, TimingEffect::BPM, 3, {}, curve },
+        { 0.0, 120, TimingEffect::BPM, 4, {}, {} }
+    };
+    const auto registry = MMM::Mcp::makeBeatmapToolRegistry(
+        [&](std::size_t, std::size_t, std::string_view, ChartQueryMode) {
+            ChartSnapshot chart;
+            // 请求只借用固定输入。物件和派生坐标属于该次快照。
+            // 秒值直接模拟已经写好的谱面，显示网格切为四分也不会改变这些数值。
+            for ( const auto time :
+                  { -0.1, 1.0 / 6, 1.0 / 3, 0.17321, 0.75, 1.25 } )
+                chart.m_objects.push_back({ .m_type = "note", .m_time = time });
+            annotateChartObjectBeatPositions(chart, points, 150.0);
+            // 夹具中的回退速度不同于红线，若忽略红线则会改变前两条有效分数。
+            return std::optional{ std::move(chart) };
+        },
+        {},
+        {});
+    // 通过真实工具分派访问，共用的 JSON 字段必须实际出现在 structuredContent
+    // 中。 不借用外部服务器和图形环境，便于在网络套件中运行。
+    const auto  call     = request("tools/call", { { "name", "chart_query" } });
+    const auto  response = MMM::Mcp::dispatch(call.dump(), registry);
+    const auto& objects  = response["result"]["structuredContent"]["objects"];
+    if ( !objects.is_array() || objects.size() != 6 ) return false;
+    // 条数是断言的一部分，无法确定拍号的负时间物件也应出现在页内。
+    const auto& first   = objects[1]["beatPosition"];
+    const auto& second  = objects[2]["beatPosition"];
+    const auto& offGrid = objects[3]["beatPosition"];
+    const auto& reset   = objects[4]["beatPosition"];
+    const auto& curved  = objects[5]["beatPosition"];
+    // 常见分数只补充识别结果，不能把微时序或原始秒值替换成最近格线。
+    // JSON 中无已识别分数字段时，Lua 使用同一投影也会得到缺省键。
+    // 偏移的比较容差比识别分数的容差更严，防止先吸附再回传近似值。
+    // timeSeconds 来自同一页的物件原值，可用于需要精确秒数的回写接口。
+    if ( objects[0].contains("beatPosition") || first["measure"] != 1 ||
+         first["beat"] != 1 || first["subdivision"] != "1/3" ||
+         second["subdivision"] != "2/3" || offGrid.contains("subdivision") ||
+         !offGrid["beatOffset"].is_number() ||
+         std::abs(offGrid["beatOffset"].get<double>() - 0.34642) > 1e-12 ||
+         objects[3]["timeSeconds"] != 0.17321 )
+        return false;
+    // 旧小节在第 2 拍中间结束。最后一条同刻红线以三拍号开启新小节。
+    // 边界上直接验证拍首，没有因旧段积分得到的半拍而跨进新拍的中间。
+    // 在半秒处，线性曲线积分得到 1 + 1/16 拍，常量 120 BPM 只会得到 1 拍。
+    if ( reset != Json{ { "measure", 2 },
+                        { "beat", 1 },
+                        { "beatOffset", 0 },
+                        { "subdivision", "0/1" } } ||
+         curved["measure"] != 2 || curved["beat"] != 2 ||
+         curved["subdivision"] != "1/16" )
+        return false;
+    // 反向定位得到的全局拍号必须也能被正向路径寻址；截断小节剩下的拍不可访问。
+    const auto rows = projectChartTimeline(points, ChartTimelineKind::Bpm);
+    // 用同一份红线重新构造正向索引，故意保留已被覆盖的事件供两条路径校验。
+    if ( chartWholeBeat(rows, { 2, 2 }) != 4 ||
+         chartWholeBeat(rows, { 1, 3 }) || chartWholeBeat(rows, { 2, 4 }) )
+        return false;
+
+    // 无红线时使用首选 BPM。180 BPM 每拍为 1/3 秒，第二小节从 4/3 秒开始。
+    // 单独验证缺省路径，避免场景中始终有红线而掩盖首选 BPM 没有生效。
+    // 在此基础上增加 2/3 拍即 14/9 秒，用已知结果验证无红线的起点和速度。
+    ChartSnapshot noTempo;
+    noTempo.m_objects.push_back({ .m_type = "hold", .m_time = 14.0 / 9.0 });
+    annotateChartObjectBeatPositions(noTempo, {}, 180);
+    const auto& fallback = noTempo.m_objects.front().m_beatPosition;
+    // 直接查看值快照，避免只覆盖有红线时写入 JSON 的路径。
+    return fallback && fallback->m_measure == 2 && fallback->m_beat == 1 &&
+           fallback->m_numerator == 2 && fallback->m_denominator == 3;
 }
 /// @brief 跨工具和生产投影两层测试时间线，不需要启动窗口。
 /// @return 指定项目条目的真实 BPM 计算结果或效果列表。
@@ -566,6 +655,8 @@ int verifyChartEditTools()
 /// @details 谱面来源使用计数回调。通过次数判断参数无效时不会访问会话。
 int main()
 {
+    // 拍位用例使用独立注册表，避免污染下方协议分派的调用计数。
+    if ( !verifyObjectBeatPositions() ) return 56;
     // 有无自动化能力分别构造实例，只读 夹具中的八个发现项仍需覆盖。
     // 之后的既有测试继续验证该实例不含未注入的写任务。
     if ( const int failed = verifyStemAutomationTools() ) return failed;
