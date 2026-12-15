@@ -53,7 +53,7 @@ void click(ImVec2 point, ImVec2 size, float scale)
 /// @brief 验证默认值、三个手动选择入口与窄屏可达性，不启动真实应用或音频。
 /// @return 任一点击没有传递到下载策略，或弹出选项越出视口时返回非零。
 /// @details 两个独立上下文分别模拟紧凑视口和桌面，不复用残留弹窗。
-/// 先选 R2，再选源站，最后回到自动，验证往返切换而非单向初始化。
+/// 先选 R2，再选源站和 Bassor，最后回到自动，验证往返切换而非单向初始化。
 /// 断言直接读取 Network 选项，使只有显示文本变化的假接线无法通过。
 /// 弹窗矩形必须完全落在视口内，所有选项均应能够通过点击命中。
 /// 不使用操作系统鼠标注入，运行测试不会打扰用户当前桌面。
@@ -76,8 +76,8 @@ int main()
         MMM::Network::setDownloadRoute(MMM::Network::DownloadRoute::Automatic);
         frame(size, scale);
         // 每次先稳定一帧，再用上次的真实矩形打开下拉框。
-        // 从 R2 到源站再回自动，覆盖三个选项与当前选中项的更新。
-        for ( const int index : { 1, 2, 0 } ) {
+        // 从 R2 到两个镜像再回自动，覆盖全部选项与当前选中项的更新。
+        for ( const int index : { 1, 2, 3, 0 } ) {
             const auto hit = frame(size, scale);
             click(hit, size, scale);
             frame(size, scale);
