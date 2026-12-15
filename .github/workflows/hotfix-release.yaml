@@ -240,6 +240,27 @@ jobs:
           # 无缓冲输出及时送回 Actions，进度不再等到进程结束才刷新。
           ssh "${ssh_options[@]}" -p 22 podman@xiang233.top "timeout --signal=TERM --kill-after=30s 45m /home/podman/.local/share/mmm-cdn/venv/bin/python -u '${stage}/tools/publish_assets.py' --stage '${stage}' --root /home/podman/data/caddy/web/mmm --apply"
 
+  mirror:
+    # 镜像只读取已公开的快照。独立任务允许失败后仅重跑同步与公网验收，
+    # 不重发版本，也不会让软件源发布依赖第三方节点的可用性。
+    needs: publish
+    runs-on: [self-hosted, Linux, X64, debian]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # 固定为本轮工作流的脚本，不从其他任务复用的可变工作目录执行。
+          # 只取发布辅助脚本，不检出 LFS 制品和子模块。
+          ref: ${{ inputs.source_ref }}
+          path: bassor-source
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: 同步并验证 Bassor 下载节点
+        working-directory: bassor-source
+        run: bash scripts/ci/refresh-bassor.sh
+
   packages:
     # 网页发布与软件源分成独立 job，重跑失败任务只恢复软件源，不重新创建修订。
     # 原候选由同一 run 的不可变 Artifact 提供，不能从共享构建目录重新选包。

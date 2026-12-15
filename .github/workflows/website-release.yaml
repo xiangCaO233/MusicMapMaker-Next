@@ -79,3 +79,24 @@ jobs:
           # helper 验证包名、公钥身份与不变版本，再在服务器完成索引签名。
           bash scripts/apt/publish_repository.sh \
             /home/xiang/MusicMapMaker-Next/release/linux-gcc14/musicmapmaker-next_*.deb
+
+  mirror:
+    # 镜像只读取已公开的快照。独立任务允许失败后仅重跑同步与公网验收，
+    # 不重发版本，也不会让软件源发布依赖第三方节点的可用性。
+    needs: mmm-website-release
+    runs-on: [self-hosted, Linux, X64, debian]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # 固定为本轮工作流的脚本，不从其他任务复用的可变工作目录执行。
+          # 只取发布辅助脚本，不检出 LFS 制品和子模块。
+          ref: ${{ github.sha }}
+          path: bassor-source
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: 同步并验证 Bassor 下载节点
+        working-directory: bassor-source
+        run: bash scripts/ci/refresh-bassor.sh
