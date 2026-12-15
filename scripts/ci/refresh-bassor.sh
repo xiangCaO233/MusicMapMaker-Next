@@ -25,7 +25,7 @@ ssh -F /dev/null "${ssh_opts[@]}" -o StrictHostKeyChecking=yes -o IdentitiesOnly
 # 任一失败都应使镜像步骤失败，便于单独诊断，不能回滚已公开的主站。
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-get=(curl -fsS --connect-timeout 10 --max-time 45 --retry 2)
+get=(curl -q -gfsS --connect-timeout 10 --max-time 45 --retry 2)
 names=(check/check.json assets/manifest.json)
 for i in 0 1; do
     "${get[@]}" "$base/${names[i]}?check=${hashes[i]}" -o "$tmp/$i"
@@ -33,10 +33,24 @@ for i in 0 1; do
 done
 # 热修复资源包可能在独立版本路径下，不能硬编码初版 assets.zip。
 suffix="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["url"].split("/download/",1)[1])' "$tmp/1")"
-"${get[@]}" -H 'Origin: https://mmm.xiang233.top' --range 0-1023 --max-filesize 1024 \
-    -D "$tmp/headers" "$base/$suffix" -o "$tmp/sample"
+# 未转发 Range 时服务器可能直接发送上百兆整包。超出探测上限立即中止，
+# 同时给出可定位的响应码，避免日志里只剩 curl 的大小限制错误。
+if ! code="$("${get[@]}" -H 'Origin: https://mmm.xiang233.top' --range 0-1023 --max-filesize 1024 \
+    -w '%{http_code}' -D "$tmp/headers" "$base/$suffix" -o "$tmp/sample")" || [[ "$code" != 206 ]]; then
+    echo "Bassor 分段下载失败（HTTP $code），请检查反代的 Range 转发和缓存配置。" >&2
+    exit 1
+fi
 # 忽略 Range 的整包和缺少 CORS 的部分响应都无法用于自动测速。
 grep -qi '^Content-Range: bytes 0-1023/' "$tmp/headers"
 grep -qi '^Access-Control-Allow-Origin: https://mmm\.xiang233\.top[[:space:]]*$' "$tmp/headers"
 grep -qi '^Access-Control-Expose-Headers:.*Content-Range' "$tmp/headers"
 [[ "$(wc -c < "$tmp/sample")" == 1024 ]]
+
+# 用小清单验证过期的 If-Range。若代理只转发 Range，就会错误地返回 206。
+# 复用刚验收的清单地址，完整响应必须与发布端字节相同。
+code="$("${get[@]}" --range 1-1 -H 'If-Range: "mmm-stale-version"' --max-filesize 16777216 \
+    -w '%{http_code}' "$base/${names[0]}?check=${hashes[0]}" -o "$tmp/conditional")"
+if [[ "$code" != 200 ]] || ! cmp -s "$tmp/0" "$tmp/conditional"; then
+    echo "Bassor 续传验证失败（HTTP $code），请检查反代的 If-Range 转发和清单版本。" >&2
+    exit 1
+fi

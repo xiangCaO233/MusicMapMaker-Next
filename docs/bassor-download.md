@@ -33,11 +33,14 @@ WantedBy=default.target
 ```nginx
 location ^~ /mmm-mirror-download/ {
     proxy_pass http://127.0.0.1:9188;
+    proxy_cache off;
     proxy_buffering off;
     proxy_set_header Range $http_range;
     proxy_set_header If-Range $http_if_range;
 }
 ```
+
+公网与本机应当都对 `Range: bytes=0-1023` 返回 206 和 1024 字节。若公网只返回 200 整包，检查实际生效的 location 是否继承了缓存或清空 Range、If-Range 的规则。仅有 Accept-Ranges 响应头不能证明分段下载已生效。携带失效的 If-Range 时则必须返回 200 和完整实体，防止拼接旧版本。
 
 若由现有系统 Caddy 接收完整请求，也可在该站点中配置 `reverse_proxy /mmm-mirror-download/* 127.0.0.1:9188`。两处只需配置一处。不要把整个家目录或对象缓存暴露为文档根。
 
