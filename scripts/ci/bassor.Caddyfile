@@ -1,0 +1,33 @@
+{
+	# 独立进程不争用系统 Caddy 的管理端口和证书。
+	admin off
+	auto_https off
+}
+
+http://127.0.0.1:9188 {
+	# 只服务已验收快照，缓存、同步锁和未完成的快照均不在文档根内。
+	# 上游保留公开前缀，客户端仍使用与 R2 相同的文件名和摘要参数。
+	root * /home/xiang/data/mmm/current
+	@hashed {
+		query sha256=*
+	}
+	handle /mmm-mirror-download/* {
+		# 跨站测速只允许读取公开响应，不接受凭据。
+		header {
+			Access-Control-Allow-Origin https://mmm.xiang233.top
+			Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag"
+			X-Content-Type-Options nosniff
+			Cache-Control "no-store"
+		}
+		# 浏览器跨源下载不会采纳页面的 download 属性，避免直接打开可执行文本。
+		header @hashed Content-Disposition attachment
+		route {
+			# handle 已匹配公开前缀，内部仍复用官网的 download 目录结构。
+			uri strip_prefix /mmm-mirror-download
+			rewrite * /download{path}
+			rewrite @hashed /by-sha256/{query.sha256}{path}
+			file_server
+		}
+	}
+	respond 404
+}

@@ -117,7 +117,13 @@ int fetch(int argc, char** argv)
                                               ? Route::R2
                                               : Route::Automatic));
     // 故障回退场景也映射源站到同一回环服务，不能向公网发送恢复请求。
-    if ( mode == "r2-failure" || mode == "auto-fallback" )
+    // 失败场景显式打开自动回退能力，确认手动选源仍优先于该开关。
+    // 只修改本进程会话状态，不读取真实下载镜像的可用性。
+    if ( mode == "bassor" || mode == "bassor-failure" )
+        MMM::Network::setDownloadRoute(Route::Bassor);
+    if ( mode == "r2-failure" || mode == "auto-fallback" ||
+         mode == "auto-bassor" || mode == "bassor-failure" ||
+         mode == "bassor-recovery" )
         options.m_allowOriginFallback = true;
     // 动态切换只由业务进度产生，不把 setter 放进探测的内部回调。
     // 即便一次正文很快结束，返回前的选线复核也应保证新选择得到执行。
@@ -146,7 +152,7 @@ int fetch(int argc, char** argv)
     if ( std::string_view(argv[6]) != "-" ) {
         connect = curl_slist_append(nullptr, argv[6]);
         // 源站测试继续保留各自真实主机名与 SAN，只有目的端口相同。
-        // 两个域名都有独立 TLS 主机名，夹具证书明确同时列出这两个 SAN。
+        // 所有域名都保留原来的 TLS 主机名，夹具证书覆盖三个 SAN。
         // 不能使用忽略证书主机名的方法让手动直连测试通过。
         // 目的端口来自测试服务器，原 URL 路径和查询仍由生产函数构造。
         const std::string primaryMapping(argv[6]);
@@ -154,6 +160,10 @@ int fetch(int argc, char** argv)
         const auto        originMapping =
             "mmm.xiang233.top" + primaryMapping.substr(colon);
         connect = curl_slist_append(connect, originMapping.c_str());
+        // 镜像域名单独映射到同一个 TLS 夹具。
+        // 仍由服务器核对 Host 和路径，不能只验证最终字节相同。
+        const auto mirrorMapping = "bassor.cc" + primaryMapping.substr(colon);
+        connect = curl_slist_append(connect, mirrorMapping.c_str());
         curl_easy_setopt(curl, CURLOPT_CONNECT_TO, connect);
     }
     if ( std::string_view(argv[7]) != "-" )
@@ -198,7 +208,7 @@ int main(int argc, char** argv)
     if ( argc < 2 ) return 2;
     namespace Network = MMM::Network;
     int errors        = 0;
-    // 三种会话选项有确定默认值，非法值不能流入下拉框索引。
+    // 四种会话选项有确定默认值，非法值不能流入下拉框索引。
     // setter 是 UI 与下载线程唯一的会话意图入口，测试读取同一个状态。
     // 非法枚举回退后继续正常 URL 验证，不能因防御分支留下失效状态。
     // URL 断言包含摘要查询，避免只验证主机名而丢掉发布身份。
@@ -208,11 +218,20 @@ int main(int argc, char** argv)
     Network::setDownloadRoute(Route::Origin);
     errors += !expect(Network::getDownloadRoute() == Route::Origin,
                       "manual choice must reach network layer");
+    // 最后一个有效枚举和越界值必须能被区分，防止新增选项被 setter 重置。
+    Network::setDownloadRoute(Route::Bassor);
+    errors += !expect(Network::getDownloadRoute() == Route::Bassor,
+                      "manual Bassor route must reach network layer");
     Network::setDownloadRoute(static_cast<Route>(255));
     errors += !expect(Network::getDownloadRoute() == Route::Automatic,
                       "invalid route must fall back safely");
     const std::string official =
         "https://downloads.xiang233.top/download/hotfix/app.apk?sha256=abc";
+    // 镜像使用独立入口，热修复层级和摘要不能被重写或重复拼接。
+    errors += !expect(
+        Network::downloadUrlForRoute(official, Route::Bassor) ==
+            "https://bassor.cc/mmm-mirror-download/hotfix/app.apk?sha256=abc",
+        "Bassor must retain the object path and checksum");
     // 只换官方下载主机，路径、版本和摘要身份不能随手动选源改变。
     errors += !expect(
         Network::downloadUrlForRoute(official, Route::Origin) ==
@@ -239,8 +258,11 @@ int main(int argc, char** argv)
             "https://downloads.xiang233.top/download/../private",
             "https://downloads.xiang233.top/download/%2e%2e/private",
             "https://downloads.xiang233.top/download/a\r\nX: y" } )
-        errors += !expect(!Network::isR2DownloadUrl(url),
-                          "unrelated URL must retain normal transport");
+        errors +=
+            !expect(!Network::isR2DownloadUrl(url) &&
+                        Network::downloadUrlForRoute(url, Route::Bassor) == url,
+                    "unrelated URL must retain normal transport");
+    // 非官方地址的反例还会在下方以本地文件实际下载，排除无意联网。
     const std::filesystem::path root(argv[1]);
     std::error_code             error;
     std::filesystem::create_directories(root, error);

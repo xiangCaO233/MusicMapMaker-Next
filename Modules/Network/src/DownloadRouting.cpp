@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -33,10 +34,22 @@ constexpr std::string_view PREFIX = "https://downloads.xiang233.top/download/";
 /// @warning UI 每帧只读、用户操作时写；后台回调 relaxed
 /// 读取以取消旧线路，避免跨线程长锁。
 std::atomic<DownloadRoute> selectedRoute{ DownloadRoute::Automatic };
-/// @brief 单一官方主机的进程内缓存；只有后台下载线程访问这把短临界区锁。
+/// @brief 下载候选同时携带站点和可选的 R2 地址，避免把镜像当成 R2 的 DNS 记录。
+struct Candidate {
+    /// @brief 实际请求站点，自动策略本身不作为目的地。
+    DownloadRoute m_source;
+    /// @brief 空值表示通过原有系统解析或代理访问该站点。
+    std::string m_ip;
+    /// @brief 只有站点和地址都相同才能复用同一个测速样本。
+    bool operator==(const Candidate&) const = default;
+};
+
+/// @brief 只有后台下载线程访问这把短临界区锁。
 std::mutex routeMutex;
 /// @brief 缓存不持有句柄、回调或用户网络标识，失效和慢速后重新测量。
-std::string cachedAddress;
+std::optional<Candidate> cachedRoute;
+/// @brief 手动 R2 只比较了 IP，切回自动时要把镜像重新纳入测速。
+DownloadRoute cachedMode{ DownloadRoute::Automatic };
 /// @brief 使用单调时间，不受系统时钟校正影响。
 std::chrono::steady_clock::time_point cachedUntil;
 
@@ -396,23 +409,27 @@ curl_slist* pin(CURL* handle, const std::string& ip)
 
 /**
  * @brief 短临界区只发布地址值，不跨 DNS、网络、磁盘或回调持锁。
- * @param ip 已选地址，空字符串使后续任务重新探测。
+ * @param mode 测速时的策略，避免较小的候选集合污染自动选线。
+ * @param candidate 实际站点与地址，空值使后续任务重新探测。
  * @details 缓存只存在于本进程，不记录用户 IP、SSID 或网络名称。
  * 单调时间避免系统校时延长结果寿命，五分钟后自然失效。
  * 网络失败或持续慢速会提前清除，不能把旧地址当作永久配置。
  * 锁内只复制一个短字符串，不等待 DNS、文件或其他线程的网络请求。
  */
-void remember(const std::string& ip)
+void remember(DownloadRoute mode, const std::optional<Candidate>& candidate)
 {
     std::lock_guard lock(routeMutex);
     const auto      now = std::chrono::steady_clock::now();
     // 同地址复用不能不断延长寿命，否则连续下载会永久跳过网络重新评估。
     // 清空立即使结果失效；只有新地址开启独立的五分钟有效期。
     // 仍只在短临界区内处理值，不跨文件、DNS 或网络操作持锁。
-    if ( !ip.empty() && cachedAddress == ip && now < cachedUntil ) return;
-    cachedAddress = ip;
-    cachedUntil   = ip.empty() ? std::chrono::steady_clock::time_point{}
-                               : now + std::chrono::minutes(5);
+    if ( candidate && cachedMode == mode && cachedRoute == candidate &&
+         now < cachedUntil )
+        return;
+    cachedMode  = mode;
+    cachedRoute = candidate;
+    cachedUntil = !candidate ? std::chrono::steady_clock::time_point{}
+                             : now + std::chrono::minutes(5);
 }
 
 /**
@@ -495,35 +512,62 @@ static CURLcode performDownloadAttempt(
         return CURLE_ABORTED_BY_CALLBACK;
     const bool official = isR2DownloadUrl(url);
     const bool optimize =
-        official && route != DownloadRoute::Origin && !explicitProxy();
+        official && !explicitProxy() &&
+        (route == DownloadRoute::Automatic || route == DownloadRoute::R2);
+    // 代理和 fake-IP 环境仅按主机名比较，不覆盖 DNS 或绕开代理。
+    const bool mirrors = official && route == DownloadRoute::Automatic &&
+                         options.m_allowOriginFallback;
     const auto changed = [&] {
         return official && getDownloadRoute() != route;
     };
-    const std::string selectedUrl = downloadUrlForRoute(url, route);
-    // 非官方地址沿用调用方证书、代理与协议能力，不重写到官方镜像。
-    // 缓存只记录一个候选值，不与 UI 或会话状态共用所有权。
-    // 临界区结束后才进行 DNS 和网络 I/O，不能跨整个任务持锁。
-    // 显式代理可能负责远端解析，此时不能把本地候选误认为实际目的地址。
-    // 透明 TUN 的 fake-IP 由后续整组过滤识别，失败时仍走系统原路径。
-    std::vector<std::string> candidates;
-    std::string              preferred;
-    if ( optimize ) {
+    std::vector<Candidate>   candidates;
+    std::optional<Candidate> preferred;
+    if ( optimize || mirrors ) {
         std::lock_guard lock(routeMutex);
-        if ( std::chrono::steady_clock::now() < cachedUntil &&
-             (options.m_addresses.empty() ||
-              std::find(options.m_addresses.begin(),
-                        options.m_addresses.end(),
-                        cachedAddress) != options.m_addresses.end()) )
-            preferred = cachedAddress;
+        // 手动 R2、禁用镜像和限定地址的调用不能继承自动模式选中的其他节点。
+        // 只有当前策略实际比较过的站点才可跳过测速。
+        // 读取时复制值，随后的失败清理不会让正在下载的候选失效。
+        // 过期记录由下一次成功下载替换，读取本身不延长有效期。
+        // 无法复用缓存时，后面的探测仍受本次请求的总截止时间限制。
+        if ( cachedRoute && cachedMode == route &&
+             std::chrono::steady_clock::now() < cachedUntil ) {
+            const auto& cached = *cachedRoute;
+            if ( cached.m_source == DownloadRoute::R2 ) {
+                // 代理只可复用按域名得到的结果；自定义地址列表仍须逐项匹配。
+                // 没有固定地址时，连接目标由 libcurl 按原有代理配置决定。
+                if ( (optimize || cached.m_ip.empty()) &&
+                     (options.m_addresses.empty() ||
+                      std::find(options.m_addresses.begin(),
+                                options.m_addresses.end(),
+                                cached.m_ip) != options.m_addresses.end()) )
+                    preferred = cached;
+            } else if ( mirrors ) {
+                preferred = cached;
+            }
+        }
     }
     Transfer best;
-    best.m_options  = &options;
-    double bestRate = 0;
-    if ( optimize && preferred.empty() && options.m_probeRoutes &&
-         (options.m_expectedSize == 0 ||
-          options.m_expectedSize >= PROBE_BYTES) ) {
-        candidates = addresses(options);
-        for ( const auto& ip : candidates ) {
+    best.m_options      = &options;
+    double     bestRate = 0;
+    const bool measure =
+        !preferred && options.m_probeRoutes &&
+        (options.m_expectedSize == 0 || options.m_expectedSize >= PROBE_BYTES);
+    // 先沿用 R2 的公网 IP 优选。没有可用 IP 时，自动模式仍可比较两个域名。
+    if ( optimize && measure ) {
+        for ( auto& ip : addresses(options) )
+            candidates.push_back({ DownloadRoute::R2, std::move(ip) });
+    }
+    // 小型更新器可禁用测速，依然保留自动模式的备用镜像。
+    // 手动选源不会进入该分支，必须只尝试用户选择的主机。
+    if ( mirrors ) {
+        if ( candidates.empty() )
+            candidates.push_back({ DownloadRoute::R2, {} });
+        candidates.push_back({ DownloadRoute::Bassor, {} });
+    }
+    // 只保留胜出样本。探针以字节数和实际传输时间排名，
+    // 跨域时既不复用上一站的 DNS 映射，也不向业务层累计探测进度。
+    if ( measure ) {
+        for ( const auto& candidate : candidates ) {
             if ( changed() ) return CURLE_ABORTED_BY_CALLBACK;
             if ( options.m_cancelled && options.m_cancelled() )
                 return CURLE_ABORTED_BY_CALLBACK;
@@ -548,13 +592,13 @@ static CURLcode performDownloadAttempt(
             // 探测超时也计入总截止时间，不能每换一个地址就重新计满任务超时。
             // 取消在每个探针前复核，取消后不得继续访问下一候选。
             callbacks(probe, state);
-            // 同一句柄可能刚从源站切回 R2，不能沿用上一条线路的 URL
-            // 或续传偏移。 探针必须重新从原始 R2 对象零偏移开始，排名才代表候选
-            // IP 的实际吞吐。
-            curl_easy_setopt(probe, CURLOPT_URL, url.c_str());
+            // 用户可在下载期间切换站点，克隆句柄可能带有旧的 URL 和偏移。
+            // 以清单的原始 URL 构造探针，防止在已替换的前缀上再次改写。
+            const auto probeUrl = downloadUrlForRoute(url, candidate.m_source);
+            curl_easy_setopt(probe, CURLOPT_URL, probeUrl.c_str());
             curl_easy_setopt(
                 probe, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(0));
-            auto* mapping = pin(probe, ip);
+            auto* mapping = pin(probe, candidate.m_ip);
             curl_easy_setopt(probe, CURLOPT_RANGE, "0-1048575");
             curl_easy_setopt(probe,
                              CURLOPT_TIMEOUT_MS,
@@ -579,36 +623,43 @@ static CURLcode performDownloadAttempt(
                     state.m_bytes.size() / std::max(0.001, elapsed - firstByte);
                 if ( rate > bestRate ) {
                     bestRate  = rate;
-                    preferred = ip;
+                    preferred = candidate;
                     best      = std::move(state);
                 }
                 if ( completeSmall ) break;
             }
         }
     }
-    if ( !preferred.empty() ) {
-        candidates.erase(
-            std::remove(candidates.begin(), candidates.end(), preferred),
-            candidates.end());
-        candidates.insert(candidates.begin(), preferred);
-        XINFO("Download route selected: {}", preferred);
+    // 手动选源时只加入该站点。自动模式先用测速胜者，失败后仍有系统 DNS
+    // 和源站兜底。缓存命中时也要保留其他站点，避免缓存把故障路线锁死。
+    // 同一个主机的多个 R2 地址可以分别尝试，完全相同的候选只试一次。
+    // 仅按地址去重会误删所有依赖系统解析的候选，因为它们的 IP 字段均为空。
+    const auto append = [&](Candidate target) {
+        if ( std::find(candidates.begin(), candidates.end(), target) ==
+             candidates.end() )
+            candidates.push_back(std::move(target));
+    };
+    if ( preferred ) {
+        // 首次测速保留的字节只属于获胜候选；先移除原位置再放在队首。
+        // 缓存命中时并没有探测数据，后续逻辑会按普通完整请求处理。
+        XINFO("Download route selected: {} {}",
+              static_cast<int>(preferred->m_source),
+              preferred->m_ip);
+        std::erase(candidates, *preferred);
+        candidates.insert(candidates.begin(), *preferred);
     }
-    // 默认 DNS 作为候选失败后的兼容路径；最后才使用现有官方直连镜像。
-    // 只保留胜出样本，不把各候选的正文累计成完整包副本。
-    // 有强 ETag 的部分前缀才能复用，没有身份的样本只用于排名。
-    // 完整小文件可以直接复用，但上层仍会验证原清单的 SHA256。
-    // 镜像路径保留不可变版本目录与摘要查询，不能降级成其他版本的文件。
-    // 候选列表有限，默认 DNS 或镜像失败后返回错误，不进行无限重试。
-    candidates.emplace_back();
-    const std::size_t directIndex = candidates.size();
-    // 手动 R2 必须遵守用户选源；只有自动模式允许跨源站回退。
-    if ( optimize && route == DownloadRoute::Automatic &&
-         options.m_allowOriginFallback )
-        candidates.emplace_back();
+    append(
+        { route == DownloadRoute::Automatic ? DownloadRoute::R2 : route, {} });
+    if ( mirrors ) {
+        append({ DownloadRoute::Bassor, {} });
+        append({ DownloadRoute::Origin, {} });
+    }
     std::uint64_t offset     = 0;
     std::uint64_t knownTotal = best.m_total;
     std::string   etag;
     if ( changed() ) return CURLE_ABORTED_BY_CALLBACK;
+    // 完整样本可直接交给上层验证 SHA256，部分样本必须携带强 ETag。
+    // 缺少实体标识时即使测得很快，也只采纳站点顺序，不保留前缀。
     if ( !best.m_bytes.empty() &&
          (!best.m_etag.empty() || best.m_bytes.size() == best.m_total) ) {
         if ( std::fwrite(best.m_bytes.data(), 1, best.m_bytes.size(), output) !=
@@ -620,10 +671,15 @@ static CURLcode performDownloadAttempt(
     }
     CURLcode result = CURLE_COULDNT_CONNECT;
     for ( std::size_t i = 0; i < candidates.size(); ++i ) {
-        const std::string activeUrl =
-            i == directIndex ? "https://mmm.xiang233.top/download/" +
-                                   url.substr(PREFIX.size())
-                             : selectedUrl;
+        const auto& candidate = candidates[i];
+        const auto  activeUrl = downloadUrlForRoute(url, candidate.m_source);
+        // 不同服务器的 ETag 没有共享命名空间。即使字符串碰巧相同，
+        // 也必须从零重下，不能把一个节点的残片续到另一个节点上。
+        if ( i && candidates[i - 1].m_source != candidate.m_source && offset ) {
+            if ( !restart(output) ) return CURLE_WRITE_ERROR;
+            offset = knownTotal = 0;
+            etag.clear();
+        }
         // 忽略 Range 只允许原线路重启一次，避免服务器行为异常导致重试死循环。
         for ( int attempt = 0; attempt < 2; ++attempt ) {
             if ( changed() ) return CURLE_ABORTED_BY_CALLBACK;
@@ -642,7 +698,7 @@ static CURLcode performDownloadAttempt(
             state.m_offset        = offset;
             state.m_expectedTag   = etag;
             state.m_expectedTotal = knownTotal;
-            auto* mapping         = pin(handle, candidates[i]);
+            auto* mapping         = pin(handle, candidate.m_ip);
             if ( !mapping ) return CURLE_OUT_OF_MEMORY;
             callbacks(handle, state);
             curl_slist* headers = nullptr;
@@ -659,9 +715,13 @@ static CURLcode performDownloadAttempt(
                              CURLOPT_TIMEOUT_MS,
                              static_cast<long>(std::min<std::int64_t>(
                                  remaining, std::numeric_limits<long>::max())));
+            // 仍有候选才启用慢速切换，最后一站只受用户取消和总超时约束。
+            // 手动选择时不会因为速率低而切到另一主机。
             curl_easy_setopt(handle,
                              CURLOPT_LOW_SPEED_LIMIT,
-                             optimize && i < directIndex ? 128L * 1024 : 0L);
+                             (optimize || mirrors) && i + 1 < candidates.size()
+                                 ? 128L * 1024
+                                 : 0L);
             curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, 5L);
             result = curl_easy_perform(handle);
             // 句柄由调用方在返回后销毁，不能把栈上 Transfer 地址留在其中。
@@ -694,7 +754,10 @@ static CURLcode performDownloadAttempt(
             if ( state.m_total != 0 ) knownTotal = state.m_total;
             if ( result == CURLE_OK && (options.m_expectedSize == 0 ||
                                         offset == options.m_expectedSize) ) {
-                if ( !candidates[i].empty() ) remember(candidates[i]);
+                // 小文件未测速时不应抢占后续大包的首次探测机会。
+                if ( (preferred || i > 0) &&
+                     (mirrors || !candidate.m_ip.empty()) )
+                    remember(route, candidate);
                 return result;
             }
             // curl 成功仍不能替代清单总长检查，短文件必须视为未完成。
@@ -720,7 +783,7 @@ static CURLcode performDownloadAttempt(
             if ( state.m_rejected ) continue;
             break;
         }
-        if ( optimize ) remember("");
+        if ( optimize || mirrors ) remember(route, std::nullopt);
     }
     return result;
 }
@@ -736,7 +799,8 @@ DownloadRoute getDownloadRoute()
 void setDownloadRoute(DownloadRoute route)
 {
     // 防御外部调用传入非法枚举，不让 UI 的选项下标越界。
-    if ( route != DownloadRoute::R2 && route != DownloadRoute::Origin )
+    if ( route != DownloadRoute::R2 && route != DownloadRoute::Origin &&
+         route != DownloadRoute::Bassor )
         route = DownloadRoute::Automatic;
     selectedRoute.store(route, std::memory_order_relaxed);
 }
@@ -745,6 +809,9 @@ void setDownloadRoute(DownloadRoute route)
 /// @note 摘要查询仍来自原清单，最终身份验证不因选源而改变。
 std::string downloadUrlForRoute(const std::string& url, DownloadRoute route)
 {
+    if ( route == DownloadRoute::Bassor && isR2DownloadUrl(url) )
+        return "https://bassor.cc/mmm-mirror-download/" +
+               url.substr(PREFIX.size());
     if ( route == DownloadRoute::Origin && isR2DownloadUrl(url) )
         return "https://mmm.xiang233.top/download/" + url.substr(PREFIX.size());
     return url;

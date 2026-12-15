@@ -21,7 +21,7 @@ payload = bytes(range(256)) * 8192
 expected = hashlib.sha256(payload).hexdigest()
 config = root / 'openssl.cnf'
 # 同一张自签名证书同时用作测试信任锚和服务端证书；macOS 仍要求声明 serverAuth。
-config.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=downloads.xiang233.top\n[ext]\nsubjectAltName=DNS:downloads.xiang233.top,DNS:mmm.xiang233.top\nbasicConstraints=critical,CA:TRUE\nextendedKeyUsage=serverAuth\n')
+config.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=downloads.xiang233.top\n[ext]\nsubjectAltName=DNS:downloads.xiang233.top,DNS:mmm.xiang233.top,DNS:bassor.cc\nbasicConstraints=critical,CA:TRUE\nextendedKeyUsage=serverAuth\n')
 certificate, key = root / 'ca.pem', root / 'key.pem'
 # SAN 保持真实请求主机名，不能只信任 CA 而跳过主机名验证。
 # 短期证书只服务本次构建，不引入需要长期维护的过期资源。
@@ -51,8 +51,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(request_range)
         host = self.headers.get('Host', '')
         self.server.hosts.append(host)
-        # 源站故障只施加给 R2 域名，以主机头证明手动模式没有暗中回退。
-        if self.server.mode in ['r2-failure', 'auto-fallback'] and host == 'downloads.xiang233.top':
+        # 强制首选主机故障，检查自动恢复与手动限制。镜像只接受独立挂载路径。
+        # 若错误沿用官网的 /download/，必须在真实 TLS 收到请求后立即失败。
+        failed = {
+            'auto-fallback': {'downloads.xiang233.top', 'bassor.cc'},
+            'auto-bassor': {'downloads.xiang233.top'},
+            'r2-failure': {'downloads.xiang233.top'},
+            'bassor-failure': {'bassor.cc'},
+        }.get(self.server.mode, set())
+        # 镜像测速通过后正式下载失败，另一节点即使提供相同 ETag 也需从零开始。
+        probing = request_range == 'bytes=0-1048575'
+        if self.server.mode == 'bassor-recovery':
+            failed = {'downloads.xiang233.top'} if probing else {'bassor.cc'}
+        expected_path = '/mmm-mirror-download/fixture.bin' if host == 'bassor.cc' else '/download/fixture.bin'
+        if host in failed or self.path != expected_path:
             self.send_response(503)
             self.send_header('Content-Length', '0')
             self.send_header('Connection', 'close')
@@ -63,7 +75,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if request_range:
             first, last = request_range.removeprefix('bytes=').split('-', 1)
             start, end = int(first), min(int(last), end) if last else end
-        probing = request_range == 'bytes=0-1048575'
         fault = not probing and start != 0 and not self.server.fault_used
         if fault:
             self.server.fault_used = True
@@ -109,7 +120,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 # 不同场景使用独立目标文件，不能由之前的成功输出掩盖后续失败。
 # 预期摘要在故障注入之外计算，避免客户端和夹具共同接受错误正文。
 results = []
-for mode in ['normal', 'ignore-range', 'wrong-offset', 'changed-etag', 'disconnect', 'fake-ip', 'warm-cache', 'wrong-host', 'wrong-trust', 'origin', 'r2', 'r2-failure', 'auto-fallback', 'switch-origin', 'switch-r2']:
+for mode in ['normal', 'ignore-range', 'wrong-offset', 'changed-etag', 'disconnect', 'fake-ip', 'warm-cache', 'wrong-host', 'wrong-trust', 'origin', 'r2', 'r2-failure', 'auto-fallback', 'switch-origin', 'switch-r2', 'bassor', 'auto-bassor', 'bassor-failure', 'bassor-recovery']:
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     # 客户端拒绝错误响应时会提前断开，服务端后台连接不应阻止进程退出。
     # 主监听线程仍在 finally 中关闭并 join，不能泄漏端口影响后续用例。
@@ -139,6 +150,11 @@ for mode in ['normal', 'ignore-range', 'wrong-offset', 'changed-etag', 'disconne
     try:
         process = subprocess.run(command, capture_output=True, text=True, env=env, timeout=45)
         actual = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else ''
+        if mode == 'bassor-failure':
+            # 手动镜像不可用时不应偷偷访问其他站点。
+            assert process.returncode != 0 and server.hosts == ['bassor.cc'], server.hosts
+            results.append({'mode': mode, 'valid': True, 'hosts': server.hosts})
+            continue
         if mode == 'r2-failure':
             # 自动模式可回退，但用户强制 R2 后失败就应失败，不能偷换源站。
             assert process.returncode != 0 and set(server.hosts) == {'downloads.xiang233.top'}, (process.stderr, server.hosts)
@@ -152,7 +168,16 @@ for mode in ['normal', 'ignore-range', 'wrong-offset', 'changed-etag', 'disconne
             continue
         # 返回码、完整内容及实际请求序列共同验证，不能只检查 helper 返回成功。
         assert process.returncode == 0 and actual == expected, (mode, process.stdout, process.stderr, server.requests, actual)
-        if mode == 'origin':
+        # 每次手动镜像请求都必须跳过自动测速，不向其他主机泄露请求。
+        # 热切换和回退只在专门场景中允许出现多个 Host。
+        if mode == 'bassor':
+            assert server.hosts == ['bassor.cc'] and server.requests == [''], server.hosts
+        elif mode == 'auto-bassor':
+            # 自动选中镜像时可以从同站点的探测前缀继续传输。
+            assert server.hosts[-2:] == ['bassor.cc'] * 2 and server.requests[-1] == 'bytes=1048576-', (server.hosts, server.requests)
+        elif mode == 'bassor-recovery':
+            assert server.hosts[-2:] == ['bassor.cc', 'downloads.xiang233.top'] and server.requests[-1] == '', (server.hosts, server.requests)
+        elif mode == 'origin':
             # 手动直连完全跳过 R2 探测，直接读取源站同名对象。
             assert server.requests == [''] and server.hosts == ['mmm.xiang233.top'], (server.requests, server.hosts)
         elif mode == 'switch-r2':

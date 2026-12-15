@@ -14,7 +14,8 @@ namespace MMM::Network
 enum class DownloadRoute : std::uint8_t {
     Automatic,  ///< 按速度优选，并在失败或持续慢速时回退。
     R2,         ///< 只使用 R2 下载域名。
-    Origin      ///< 使用官方服务器同路径副本。
+    Origin,     ///< 使用官方服务器同路径副本。
+    Bassor      ///< 仅使用 Bassor 节点中的已校验制品。
 };
 
 /// @brief 读取当前会话选线，不访问配置文件或网络。
@@ -41,7 +42,7 @@ struct DownloadRoutingOptions {
     std::uint64_t m_expectedSize{ 0 };      ///< 清单提供的总长；零表示未知。
     long          m_timeoutSeconds{ 600 };  ///< 包含测速和重试的整个任务超时。
     bool m_probeRoutes{ true };  ///< 小更新器可关闭主动测速，仍复用已选线路。
-    bool m_allowOriginFallback{ true };  ///< 官方同路径直连副本作为最后退路。
+    bool m_allowOriginFallback{ true };  ///< 允许自动测速和回退到两个官方镜像。
     /// @brief 可选的可信解析结果；为空时使用系统 DNS，非公网地址不参与优选。
     /// @note 用于已有解析器及验收工具；不允许通过此字段关闭证书校验。
     std::vector<std::string> m_addresses;
