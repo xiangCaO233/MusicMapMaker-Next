@@ -1253,10 +1253,11 @@ void UIManager::drawGalleryDiscussion()
 /// @brief 批注表不会直接读取账号资料或单独持有网络任务。
 /// @warning UI 热路径，只查现有视图，不创建或打开浏览器。
 bool UIManager::drawGalleryAnnotationCreator(std::int64_t post,
-                                             std::int64_t entry, float side)
+                                             std::int64_t entry, float side,
+                                             bool detail)
 {
     auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
-    return gallery && gallery->drawAnnotationCreator(post, entry, side);
+    return gallery && gallery->drawAnnotationCreator(post, entry, side, detail);
 }
 
 /// @brief 让画布和批注表复用当前展览的已授权附件纹理。

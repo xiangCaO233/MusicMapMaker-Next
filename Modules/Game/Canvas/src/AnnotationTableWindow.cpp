@@ -915,7 +915,8 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                          !sourceManager->drawGalleryAnnotationCreator(
                              m_data.galleryPostId(),
                              selected.galleryEntryId,
-                             ImGui::GetFrameHeight()) )
+                             ImGui::GetFrameHeight(),
+                             true) )
                         ImGui::TextDisabled("· %s", annotationAuthor(selected));
                     // 目标状态另起一行，避免作者较长时挤掉目标与轨道提示。
                     ImGui::Text(

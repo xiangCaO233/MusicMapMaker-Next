@@ -134,7 +134,7 @@ public:
     /// @brief 批注表复用展览的公开署名组件及头像缓存。
     /// @warning 可见行路径，只查当前展览的快照；数据未就绪时返回假。
     bool drawGalleryAnnotationCreator(std::int64_t post, std::int64_t entry,
-                                      float side);
+                                      float side, bool detail = false);
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();
