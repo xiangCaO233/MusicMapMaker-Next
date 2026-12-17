@@ -236,6 +236,8 @@ struct Post {
     std::int64_t m_comments = 0;
     /// @brief 时间批注数量。
     std::int64_t m_annotations = 0;
+    /// @brief 当前账号在这篇展览的静默选择。旧服务和访客不提供此字段。
+    std::optional<int> m_muteMask;
     /// @brief 服务端根据当前登录状态返回的拥有者标记。
     bool m_own = false;
     /// @brief 匿名时客户端也不展示任何返回作者文本。
@@ -392,6 +394,18 @@ Asset readAsset(const Json& value)
              flag(value, "anonymousProjection") };
 }
 
+/// @brief 只接受服务声明的三个通知位，缺省时继续兼容不支持静默的服务。
+/// @return 空值与明确开启全部通知的零不同；不能让旧服务的访客操作空偏好。
+std::optional<int> readMuteMask(const Json& value)
+{
+    // 先在原始数值类型上检查范围，禁止无符号大整数窄化后伪装成合法位。
+    const auto mask = value.find("muteMask");
+    if ( mask == value.end() || !mask->is_number_integer() || *mask < 0 ||
+         *mask > 7 )
+        return std::nullopt;
+    return mask->get<int>();
+}
+
 /// @brief 将帖子结果转换成界面持有的有限快照。
 /// @param value 展览目录的一行，或详情响应中的 post 对象。
 /// @return 拥有纯文本、可见权限位、资源清单的值类型。
@@ -423,6 +437,7 @@ Post readPost(const Json& value)
     post.m_activity    = displayTime(integer(value, "updatedAt"));
     post.m_comments    = integer(value, "comments");
     post.m_annotations = integer(value, "annotations");
+    post.m_muteMask    = readMuteMask(value);
     // 目录本身只需要摘要与封面 ID。详情的完整清单不能从目录猜测或补写。
     if ( const auto assets = value.find("assets");
          assets != value.end() && assets->is_array() ) {
@@ -868,7 +883,9 @@ enum class GalleryAction {
     OpenExhibition,
     /// @brief 修改本人已有评论或批注。
     EditEntry,
-    /// @brief 获取本人评论的一页点赞来源。
+    /// @brief 修改本人在本次展览中的通知类别，不改动展览内容或讨论游标。
+    Mute,
+    /// @brief 获取本人评论或批注的一页点赞来源。
     Likers
 };
 
@@ -1669,6 +1686,13 @@ public:
             if ( !acceptEntries(result.m_response) )
                 m_error = "invalid_response";
             break;
+        case GalleryAction::Mute:
+            // 只显示服务端已持久化的值。错误或旧版本响应不能被解释为取消静默。
+            if ( const auto mask = readMuteMask(result.m_response) )
+                m_post.m_muteMask = mask;
+            else
+                m_error = "invalid_response";
+            break;
         case GalleryAction::Likers:
             // 弹层只持有当前一页，翻页不需要保留之前浏览过的头像。
             m_likers.clear();
@@ -1866,8 +1890,11 @@ public:
     void syncIdentity(bool signedIn)
     {
         if ( signedIn == m_signedIn ) return;
-        m_signedIn = signedIn;
+        m_signedIn   = signedIn;
+        m_reloadMute = signedIn && m_activeExhibition != 0;
         // 未发出的选择不能借用下一个登录者的令牌，已发出的任务只持有旧会话。
+        // 错误也属于登录会话，不能带到下一位创作者的批注表。
+        m_failedAnnotation = 0;
         m_reactions.clear();
         m_reactionJob    = {};
         m_reactionFailed = false;
@@ -2023,6 +2050,8 @@ public:
     }
 
     /// @brief 在项目控制器确认打开后启用讨论，关闭画布后返回目录。
+    /// @note 消息分两步导航，先等目标项目就绪，再由讨论区或批注表消费。
+    /// 同一谱面中的批注编号与主楼游标不可互换，零主楼不会发起翻页。
     /// @warning 只读取活动项目 ID 的发布值，不等文件或网络线程。
     /// @param id 正在编辑器画布内浏览的展览编号，零也可能表示切换中的短空档。
     /// @details 清理项目级查询与草稿的边界是项目确认事件，而不是列表中的点击。
@@ -2031,6 +2060,7 @@ public:
         if ( id != m_activeExhibition ) {
             const bool projectHandoff = m_waitingExhibition;
             m_activeExhibition        = id;
+            m_failedAnnotation        = 0;
             m_reactionFailed          = false;
             m_annotationRefresh       = {};
             m_entryRefresh            = {};
@@ -2065,11 +2095,25 @@ public:
         pollCanvasAnnotations(id);
         // 显式分页或写入优先消费，后台讨论快照不能抢占该次状态转换。
         if ( m_job.valid() ) return;
+        // 访客在展览中登录后，之前的投影已失效。只为这次身份切换补取详情，
+        // 不让没有新静默字段的旧服务进入连续重试，也不重新发起项目切换。
+        if ( std::exchange(m_reloadMute, false) && m_signedIn &&
+             m_post.m_id == 0 ) {
+            m_wantsOpen = false;
+            requestDetail();
+            return;
+        }
         if ( m_messageJump && m_messageJump->m_post == id ) {
             // 读到项目实际就绪之后才消费消息目标。请求指定主楼和评论前一 ID，
             // 故即使目标不在最早一页，也能从第一条结果定位精确楼层。
             const auto target = *m_messageJump;
             m_messageJump.reset();
+            // 批注与评论共享条目编号，但批注没有讨论主楼。
+            // 让表格等待匹配的逻辑快照，不向评论接口发送伪造的楼层游标。
+            if ( target.m_thread == 0 ) {
+                m_manager->revealGalleryAnnotation(id, target.m_entry);
+                return;
+            }
             m_discussionRoot.emplace().m_id = target.m_thread;
             m_entries.clear();
             m_entryRevision.reset();
@@ -3392,6 +3436,11 @@ public:
         if ( FeedbackButton(enter) ) {
             prepareExhibition();
         }
+        if ( m_signedIn && m_post.m_muteMask ) {
+            discussionSameLineIfFits(discussionButtonWidth(
+                TR_CACHE("ui.gallery.notifications").data()));
+            drawNotificationSettings();
+        }
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
         // 当前清单给出可直接保存的原始文件名，预览选项只关联谱面文件自身。
         ImGui::SeparatorText(label(zh, "展览资产", "Exhibition assets"));
@@ -3556,6 +3605,41 @@ public:
         return layout;
     }
 
+    /// @brief 每篇展览单独管理评论、批注和点赞提醒。
+    /// @pre 已取得当前展览详情，访客不显示设置入口。
+    /// @note 静默只影响未来的消息，讨论和批注列表仍要展示完整内容。
+    /// @details 用与帖子详情绑定的偏好构建下一次完整写入。弹层内保留上次
+    /// 已确认的值，写入完成后才允许继续修改，避免连续选项相互覆盖。
+    /// @warning 只在用户点击时向异步队列交付写入，不为通知选项单独轮询。
+    void drawNotificationSettings()
+    {
+        if ( !m_signedIn || m_post.m_id != m_postId || !m_post.m_muteMask )
+            return;
+        // 同一个按钮可用于帖子详情和讨论侧栏。弹窗 ID 由所在窗口隔离。
+        if ( discussionButton(TR_CACHE("ui.gallery.notifications").data()) )
+            FeedbackOpenPopup("GalleryMute");
+        if ( !ImGui::BeginPopup("GalleryMute") ) return;
+        ImGui::TextDisabled("%s", TR_CACHE("ui.gallery.mute").data());
+        // 该值只来自当前账号的详情或写入确认，不能用作者身份推断。
+        const auto mask = *m_post.m_muteMask;
+        // 逐项显示静默状态。取消勾选只恢复此后的消息，不回补旧互动。
+        const auto option = [&](int bit, const char* text) {
+            bool muted = (mask & bit) != 0;
+            if ( FeedbackCheckbox(text, &muted) )
+                send(GalleryAction::Mute,
+                     { { "type", "gallery_set_mute" },
+                       { "id", m_postId },
+                       { "muteMask", mask ^ bit } },
+                     true);
+        };
+        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
+        option(1, TR_CACHE("ui.gallery.mute_comments").data());
+        option(2, TR_CACHE("ui.gallery.mute_annotations").data());
+        option(4, TR_CACHE("ui.gallery.mute_likes").data());
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+
     /// @brief 将展览楼层限制在上方滚动区，将当前输入固定到侧栏底部。
     /// @warning 每帧只绘制已取得的楼层，提交和刷新都在后台执行。
     /// @param zh 仅切换控件文案，远端正文不会进入格式串或修改 ImGui 控件的 ID。
@@ -3576,6 +3660,11 @@ public:
                 leaveDiscussionThread();
             ImGui::EndDisabled();
         }
+        // 旧服务没有通知设置，不能单独提交 SameLine 影响下一段错误文案。
+        if ( m_discussionRoot && m_signedIn && m_post.m_muteMask )
+            discussionSameLineIfFits(discussionButtonWidth(
+                TR_CACHE("ui.gallery.notifications").data()));
+        drawNotificationSettings();
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
         if ( m_reactionFailed )
@@ -3947,6 +4036,29 @@ public:
             m_reactions.erase(it);
         // 用户可能已经切换到另一张谱面。旧帖仍能写完，但不能清除新帖的查询。
         if ( result.m_post != m_postId ) return;
+        // 画布与详情共用批注快照，但投票不改变批注文本、署名和锚点。
+        // 本地确认只替换交互字段，不必向逻辑线程重复发送整份表格。
+        // 批注和评论的条目编号全局唯一。批注按编号分页，因此只需二分查找。
+        // 同步时把旧请求从接收槽取下，避免晚到的旧票数覆盖用户刚刚确认的操作。
+        auto annotation = std::ranges::lower_bound(
+            m_annotations, result.m_entry, {}, &Entry::m_id);
+        if ( annotation != m_annotations.end() &&
+             annotation->m_id == result.m_entry ) {
+            m_annotationRefresh = {};
+            // 保留上一次修订，下一轮仍能检测到投票期间其他人的批注变动。
+            m_nextMarkerPoll = 0.0;
+            if ( result.m_likes < 0 ) {
+                // 可能只有回执丢失，复用下次版本检查决定是否重新读取批注。
+                if ( !newer ) m_failedAnnotation = result.m_entry;
+            } else {
+                // 后续同步成功后，其他楼层的错误仍需保留。
+                if ( m_failedAnnotation == result.m_entry )
+                    m_failedAnnotation = 0;
+                annotation->m_likes    = result.m_likes;
+                annotation->m_reaction = result.m_value;
+            }
+            return;
+        }
         // 静默读取可能早于本轮写入，不能让晚到的旧页覆盖已确认的票数。
         // 不改变滚动锚点、楼层游标或草稿，下一次定时刷新仍按正常周期执行。
         m_entryRefresh = {};
@@ -4034,9 +4146,11 @@ public:
     /// @brief 绘制单条评论的反应按钮以及本人评论的点赞名单入口。
     /// @param entry 最近一次读页或写回确认的楼层，不保存本地未确认状态。
     /// @param zh 决定点赞名单及其分页操作的语言。
+    /// @param annotation 批注表的详情只展示赞和本人可见的点赞名单。
     /// @details 在服务端快照上只叠加本人的一票，刷新与回执都不会重复加减。
     /// @warning 每帧只格式化固定长按钮标签，列表查询由点击触发。
-    void drawEntryReactions(const Entry& entry, bool zh)
+    void drawEntryReactions(const Entry& entry, bool zh,
+                            bool annotation = false)
     {
         // 只查找，不为可见但未操作的评论分配记录。翻页返回时沿用同一份选择。
         const auto key = std::pair{ m_postId, entry.m_id };
@@ -4081,7 +4195,11 @@ public:
                 if ( !pending.m_sending &&
                      pending.m_target == entry.m_reaction )
                     m_reactions.erase(key);
-                m_reactionFailed = false;
+                // 评论与批注可分别在独立窗口中提交，不互相清空失败状态。
+                if ( !annotation )
+                    m_reactionFailed = false;
+                else if ( entry.m_id == m_failedAnnotation )
+                    m_failedAnnotation = 0;
                 // 每次点击立即生效，只推迟网络发送。跨楼层的连点也复用一次握手。
                 m_sendReactionsAt = std::chrono::steady_clock::now() +
                                     std::chrono::milliseconds{ 400 };
@@ -4092,11 +4210,13 @@ public:
              likes,
              1,
              { 0.24F, 0.57F, 1.0F, 1.0F });
-        vote(ICON_MMM_THUMBS_DOWN,
-             "GalleryDislike",
-             projected(entry.m_dislikes, -1),
-             -1,
-             { 1.0F, 0.30F, 0.34F, 1.0F });
+        // 批注仅支持点赞和取消。展示、快速连点和点赞名单沿用评论路径。
+        if ( !annotation )
+            vote(ICON_MMM_THUMBS_DOWN,
+                 "GalleryDislike",
+                 projected(entry.m_dislikes, -1),
+                 -1,
+                 { 1.0F, 0.30F, 0.34F, 1.0F });
         if ( !m_signedIn || !entry.m_own ) return;
 
         const auto* more = label(zh, "查看点赞", "View likes");
@@ -4551,6 +4671,8 @@ public:
     std::future<std::vector<Network::GalleryReaction>> m_reactionJob;
     /// @brief 当前讨论区存在未能确认的操作，下次点击或离开时清除。
     bool m_reactionFailed = false;
+    /// @brief 批注表独立于讨论区，失败提示只跟随最近写入失败的那条批注。
+    std::int64_t m_failedAnnotation = 0;
     std::future<DecodedImage>
         /// @brief 单个并行封面解码，和业务请求独立。
         m_coverJob;
@@ -4736,6 +4858,8 @@ public:
     /// @brief 账号变化时放弃正在完成的旧业务结果。
     // 已有登录会话改变后，完成帧必须丢弃带旧 owner 位的结果。
     bool m_refreshIdentity = false;
+    /// @brief 访客登录时只补取一次当前帖子中属于本人账号的偏好。
+    bool m_reloadMute = false;
     /// @brief 等待中心停靠节点可用。
     // 在首帧有稳定节点前不会强制浮动客户端窗口重定位。
     bool m_dock = true;
@@ -4796,7 +4920,7 @@ void GalleryView::open()
 void GalleryView::openComment(std::int64_t post, std::int64_t thread,
                               std::int64_t entry)
 {
-    if ( post <= 0 || thread <= 0 || entry <= 0 ) return;
+    if ( post <= 0 || thread < 0 || entry <= 0 ) return;
     m_isOpen                       = true;
     m_impl->m_dock                 = true;
     m_impl->m_focusFrames          = 3;
@@ -4967,9 +5091,13 @@ void GalleryView::drawDiscussion()
 }
 
 /// @brief 按帖与条目联合身份读取最近一次成功同步的公开批注署名。
+/// @param detail 只有可变高度的详情区域允许展开点赞和名单。
+/// @details 同一份条目同时用于署名与反应，避免异步刷新时把点赞发给相邻行。
+/// 未公开的署名仍可被点赞，反应请求只传递展览与条目标识。
+/// 旧服务没有反应字段时，读者仍可正常浏览作者和正文。
 /// @warning 可见单元格路径；缓存查询不扫描整个批注集。
 bool GalleryView::drawAnnotationCreator(std::int64_t post, std::int64_t entryId,
-                                        float side)
+                                        float side, bool detail)
 {
     // 批注表可能仍显示上一谱面，先核对展览编号再查找条目。
     if ( post <= 0 || post != m_impl->m_activeExhibition || entryId <= 0 )
@@ -4988,6 +5116,17 @@ bool GalleryView::drawAnnotationCreator(std::int64_t post, std::int64_t entryId,
     ImGui::PushID(entry->m_key.c_str());
     m_impl->drawCreatorBadge(
         post, entryId, entry->m_creatorId, entry->m_avatarDigest, author, side);
+    // 列表和详情可同时绘制同一作者。只在详情提交交互组件，
+    // 避免长列表行高变化，也避免两个控件同时操作一份未确认的反应。
+    if ( detail && entry->m_reactionsAvailable ) {
+        m_impl->drawEntryReactions(*entry, chinese(), true);
+        if ( m_impl->m_failedAnnotation == entryId )
+            ImGui::TextWrapped(
+                "%s",
+                label(chinese(),
+                      "点赞同步失败，请重试。",
+                      "Could not sync likes. Please try again."));
+    }
     ImGui::PopID();
     return true;
 }

@@ -109,11 +109,16 @@ public:
     /// @brief 在最近绘制的消息入口右上角叠加未读数。
     /// @warning 只写绘制列表，不新增命中区，也不影响按钮布局。
     void drawGalleryUnreadBadge();
-    /// @brief 从已确认的消息地址打开具体评论。
+    /// @brief 由消息导航至评论；主楼为零时改为定位展览批注。
     void openGalleryComment(std::int64_t post, std::int64_t root,
                             std::int64_t entry);
     /// @brief 在目标展览实际加载后切到讨论，移动端同时打开资源抽屉。
     void revealGalleryDiscussion();
+    /// @brief 目标展览已打开，通知批注表在快照就绪后定位到指定条目。
+    void revealGalleryAnnotation(std::int64_t post, std::int64_t entry);
+    /// @brief 只允许同一展览的批注表领取一次导航目标。
+    /// @warning 仅在表格刷新时调用，不读取逻辑线程数据。
+    [[nodiscard]] std::int64_t takeGalleryAnnotationTarget(std::int64_t post);
     /// @brief 公共辅助列表复用创作者的头像与姓名按钮。
     /// @warning 只绘制公开投影；没有图像时由资源线程按可见区域加载。
     void drawPublicCreatorIdentity(const std::string& creatorId,
@@ -134,7 +139,7 @@ public:
     /// @brief 批注表复用展览的公开署名组件及头像缓存。
     /// @warning 可见行路径，只查当前展览的快照；数据未就绪时返回假。
     bool drawGalleryAnnotationCreator(std::int64_t post, std::int64_t entry,
-                                      float side);
+                                      float side, bool detail = false);
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();

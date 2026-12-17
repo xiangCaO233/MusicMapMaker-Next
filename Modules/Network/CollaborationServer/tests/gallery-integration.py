@@ -500,33 +500,159 @@ def verify_comment_thread(port, alice, bob, post, root, reply, annotation):
     return nested["id"]
 
 
+def verify_post_activity_and_mute(port, post, owner, other):
+    """验证主评论、批注通知以及按帖子保存的静默偏好。"""
+    # 发布者还应收到他人新主评论；主评论没有引用目标楼层，也不重复通知。
+    # 按来源条目编号匹配，避免同时存在已读回复时依赖查询结果的排列顺序。
+    top_level = rpc(port, "gallery_add_comment", other, id=post,
+                    body="展览主评论", anonymous=True)
+    notices = rpc(port, "gallery_notifications", owner,
+                  kind="reply")["notifications"]
+    top_notice = next(item for item in notices
+                      if item["entryId"] == top_level["id"])
+    # 主评论自身就是导航目标。收到匿名评论时只能显示匿名身份，
+    # 不应借用帖子作者的姓名，更不能把发信账号的真实名字透传到消息页。
+    assert top_notice["threadRootId"] == top_level["id"]
+    assert {"author", "creatorId", "avatarDigest"}.isdisjoint(top_notice)
+    assert top_notice["entryKind"] == "comment" and top_notice["postActivity"]
+    assert "targetBody" not in top_notice and "targetImages" not in top_notice
+    assert rpc(port, "gallery_read_notifications", owner, kind="reply",
+               throughId=top_notice["id"])["read"]
+
+    # 帖主可以分别静默评论、批注和点赞。掩码只影响之后产生的通知。
+    # 先从帖子详情读取服务端持久值，再重复写入相同掩码，覆盖读写幂等性。
+    assert rpc(port, "gallery_get", owner, id=post)["post"]["muteMask"] == 0
+    assert rpc(port, "gallery_set_mute", owner, id=post, muteMask=2)["muteMask"] == 2
+    assert rpc(port, "gallery_set_mute", owner, id=post, muteMask=2)["muteMask"] == 2
+    assert rpc(port, "gallery_get", owner, id=post)["post"]["muteMask"] == 2
+    # 非法掩码不能覆盖已有偏好，尤其不能将未知高位截断成零而取消静默。
+    for invalid in (-1, 8, 1.5):
+        assert rpc(port, "gallery_set_mute", owner, id=post,
+                   muteMask=invalid)["error"] == "invalid_mute"
+    before_muted = {item["id"] for item in rpc(
+        port, "gallery_notifications", owner, kind="reply")["notifications"]}
+    # 比较完整通知编号集合而非未读数，因为静默前的消息可能仍保留在历史中。
+    assert rpc(port, "gallery_add_annotation", other, id=post, body="静默批注",
+               timeMs=4321.5, anonymous=True)["id"]
+    after_muted = rpc(port, "gallery_notifications", owner,
+                      kind="reply")["notifications"]
+    assert {item["id"] for item in after_muted} == before_muted
+    # 解除批注静默后，发布者活动通知应包含批注类型和谱面时间点。
+    # 批注定位使用谱面毫秒值，匿名展示不能省略时间，也不能暴露目标评论字段。
+    assert rpc(port, "gallery_set_mute", owner, id=post, muteMask=0)["muteMask"] == 0
+    annotation = rpc(port, "gallery_add_annotation", other, id=post,
+                     body="有提示的批注", timeMs=9876.25, anonymous=True)
+    activity = rpc(port, "gallery_notifications", owner,
+                   kind="reply")["notifications"]
+    notice = next(item for item in activity if item["entryId"] == annotation["id"])
+    assert notice["entryKind"] == "annotation" and notice["postActivity"]
+    assert notice["timeMs"] == 9876.25 and notice["seen"] is False
+    assert "targetBody" not in notice and "targetImages" not in notice
+    # 模拟收到列表后在另一连接继续评论并点赞。读旧页时必须保留新消息，
+    # 即使点赞的编号也在确认范围内，跨分类的未读标志仍各自独立。
+    root = rpc(port, "gallery_add_comment", owner, id=post, body="新楼层", anonymous=False)
+    assert rpc(port, "gallery_set_reaction", other, id=post,
+               entryId=root["id"], reaction=1)["likes"] == 1
+    newer = rpc(port, "gallery_add_comment", other, id=post,
+                parentId=root["id"], body="第二次回复", anonymous=False)
+    assert rpc(port, "gallery_read_notifications", owner, kind="reply",
+               throughId=notice["id"])["read"]
+    claim = rpc(port, "gallery_claim_notifications", owner)
+    # 收件人同时是展览发布者和被回复人。这里应只有一次回复提醒，
+    # 即使批量已读请求晚到，重复产生的通知也不能被旧编号掩盖。
+    assert claim["unreadReplies"] == 1 and claim["unreadLikes"] == 1
+    rows = rpc(port, "gallery_notifications", owner, kind="reply")["notifications"]
+    # 两条回复在同一秒内发出时也要能区分，逐条比对可排除读错对象。
+    # 只验证总数会遗漏误读新回复、保留旧批注这一对相反的错误。
+    assert [row["entryId"] for row in rows if not row["seen"]] == [newer["id"]]
+    assert rpc(port, "gallery_read_notifications", owner, kind="reply",
+               throughId=max(row["id"] for row in rows))["read"]
+    claim = rpc(port, "gallery_claim_notifications", owner)
+    assert claim["unreadReplies"] == 0 and claim["unreadLikes"] == 1
+
+    # 静默评论和赞时，仍可发言、点赞和查看原消息。直接回复和主评论
+    # 走不同的通知触发器，两条路径都需要遵守收件人对这个展览的设置。
+    assert rpc(port, "gallery_set_mute", owner, id=post, muteMask=5)["muteMask"] == 5
+    # 同一帖子对两个账号返回各自的设置。只使用帖子编号缓存详情时，
+    # 第二个账号可能错误继承发布者的静默，后续写入就会覆盖原偏好。
+    assert rpc(port, "gallery_get", other, id=post)["post"]["muteMask"] == 0
+    assert rpc(port, "gallery_add_comment", other, id=post, body="静默主楼", anonymous=False)["id"]
+    assert rpc(port, "gallery_add_comment", other, id=post,
+               parentId=root["id"], body="静默回复", anonymous=False)["id"]
+    # 必须换一条未获过赞的批注，重复给旧楼层点赞会被幂等逻辑吞掉，
+    # 即便静默判断失效也不会产生新的通知，导致错误通过。
+    point = rpc(port, "gallery_add_annotation", owner, id=post, body="保留点赞",
+                timeMs=500, anonymous=False)
+    assert rpc(port, "gallery_set_reaction", other, id=post,
+               entryId=point["id"], reaction=1)["likes"] == 1
+    claim = rpc(port, "gallery_claim_notifications", owner)
+    assert claim["unreadReplies"] == 0 and claim["unreadLikes"] == 1
+    likes = rpc(port, "gallery_notifications", owner, kind="like")["notifications"]
+    # 静默之前的赞仍应可读；取消旧提醒再创建新提醒也会得到相同总数。
+    assert [row["entryId"] for row in likes if not row["seen"]] == [root["id"]]
+    assert rpc(port, "gallery_read_notifications", owner, kind="like",
+               throughId=max(row["id"] for row in likes))["read"]
+    assert rpc(port, "gallery_claim_notifications", owner)["unread"] == 0
+
+
 def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     """覆盖持久回复通知、单值反应、取消和消息权限。"""
+    # 此处 owner 是展览发布者，other 是参与者；切换角色才能区分帖子活动
+    # 与直接回复通知，也能查出静默配置误用为全局或按用户而非按帖子保存。
     # 回复记录属于接收者，定位的是实际回复及其主楼，不是帖子的第一页。
     replies = rpc(port, "gallery_notifications", owner, kind="reply")["notifications"]
-    incoming = replies[0]
+    incoming = next(item for item in replies if item["entryId"] == reply)
     assert incoming["postId"] == post and incoming["entryId"] == reply
     assert incoming["threadRootId"] == comment and not incoming["seen"]
     assert incoming["author"] == "GalleryBob"
+    assert incoming["entryKind"] == "comment" and not incoming["postActivity"]
     # 无图消息保留原来的响应字段，旧客户端仍能直接读取正文。
     assert "images" not in incoming and "targetImages" not in incoming
     assert rpc(port, "gallery_notifications", other, kind="reply")["notifications"] == []
     assert rpc(port, "gallery_read_notification", other,
                notificationId=incoming["id"])["seen"] is False
-    assert rpc(port, "gallery_claim_notifications", owner)["delivered"] == 1
+    claimed = rpc(port, "gallery_claim_notifications", owner)
+    assert claimed["delivered"] == 2
+    assert claimed["unreadReplies"] == 2 and claimed["unreadLikes"] == 0
     # 第二台连接只看到相同的未读数，不再收到提醒。
     repeated = rpc(port, "gallery_claim_notifications", owner)
-    assert repeated["delivered"] == 0 and repeated["unread"] == 1
-    assert rpc(port, "gallery_read_notification", owner,
-               notificationId=incoming["id"])["seen"]
-    assert rpc(port, "gallery_notifications", owner, kind="reply")["notifications"][0]["seen"]
-    assert rpc(port, "gallery_claim_notifications", owner)["unread"] == 0
+    assert repeated["delivered"] == 0 and repeated["unread"] == 2
+    assert repeated["unreadReplies"] == 2 and repeated["unreadLikes"] == 0
+    # 同一帖子活动还包含批注提醒。逐条确认后才断言该分类已全部读完。
+    for item in rpc(port, "gallery_notifications", owner,
+                    kind="reply")["notifications"]:
+        assert rpc(port, "gallery_read_notification", owner,
+                   notificationId=item["id"])["seen"]
+    assert all(item["seen"] for item in rpc(
+        port, "gallery_notifications", owner, kind="reply")["notifications"])
+    assert rpc(port, "gallery_claim_notifications", owner)["unreadReplies"] == 0
 
-    # 单票接口既不能作用于批注，也不能借另一帖的条目编号跨帖写入。
+    # 单票接口仅允许对有效的评论和批注点赞，不能借另一帖的编号写入。
+    # 这里由 Alice 给 Bob 的批注点赞，随后会以 Bob 的收件箱校验类别和撤销。
     assert rpc(port, "gallery_set_reaction", id=post, entryId=comment,
                reaction=1)["error"] == "unauthorized"
-    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=note,
-               reaction=1)["error"] == "not_found"
+    # 批注和评论共享点赞接口，但讨论串只接受评论作为父条目。
+    # 在提交前返回业务错误，不能依赖数据库写入失败来拒绝非法楼层。
+    assert rpc(port, "gallery_add_comment", owner, id=post, parentId=note,
+               body="无效的回复目标", anonymous=False)["error"] == "invalid_parent"
+    annotation_like = lambda value: rpc(
+        port, "gallery_set_reaction", owner, id=post, entryId=note,
+        reaction=value)
+    # 重放同一请求模拟成功回执丢失。先验证计数，再查收件箱，
+    # 分别防止重复累加和仅在消息表重复写入两类问题。
+    assert annotation_like(1)["likes"] == 1
+    assert annotation_like(1)["likes"] == 1
+    # 批注只支持点赞和撤销；非法点踩不能影响已经存在的赞。
+    assert annotation_like(-1)["error"] == "invalid_reaction"
+    annotation_likes = rpc(port, "gallery_notifications", other,
+                           kind="like")["notifications"]
+    assert len(annotation_likes) == 1 and annotation_likes[0]["entryId"] == note
+    # 客户端用条目类别区分讨论串和批注表；时间点只是辅助信息，
+    # 同时出现的多条批注依赖上面的 entryId 才能唯一定位。
+    assert annotation_likes[0]["entryKind"] == "annotation"
+    assert annotation_likes[0]["timeMs"] is not None
+    assert rpc(port, "gallery_claim_notifications", other)["delivered"] == 1
+    assert annotation_like(0)["likes"] == 0
     assert rpc(port, "gallery_set_reaction", other, id=post + 1, entryId=comment,
                reaction=1)["error"] == "not_found"
     reaction = lambda value: rpc(port, "gallery_set_reaction", other, id=post,
@@ -776,7 +902,9 @@ def run(executable, probe, directory, backend_port):
     with sqlite3.connect(directory / "gallery.db") as db:
         db.executescript("""
             DROP TRIGGER gallery_notify_reply;
+            DROP TRIGGER gallery_notify_post_activity;
             DROP TABLE gallery_notification;
+            DROP TABLE gallery_mute;
             DROP TABLE gallery_reaction;
             DROP TABLE gallery_comment_image;
             DROP TRIGGER gallery_entry_insert_thread;
@@ -877,9 +1005,16 @@ def run(executable, probe, directory, backend_port):
         # 用独立访客请求读图，防止带作者令牌的特例掩盖公开头像查询异常。
         assert rpc(port, "gallery_entry_avatar", id=post_id,
                    entryId=reply)["avatarLength"] == len(updated_avatar)
+        # 在旧版数据库升级后再设置偏好，避免重建静默表时清掉测试数据。
+        assert rpc(port, "gallery_set_mute", alice, id=post_id,
+                   muteMask=5)["muteMask"] == 5
         # 对帖子和评论使用另一位作者，验证两种表的匿名更新都接受原来的署名。
         assert rpc(port, "change_username", alice, route="mmm-account",
                    username="gallery-alice-renamed")["username"] == "gallery-alice-renamed"
+        # 静默偏好跟随稳定账号 ID，在创作者改名后继续保留。
+        assert rpc(port, "gallery_get", alice, id=post_id)["post"]["muteMask"] == 5
+        assert rpc(port, "gallery_set_mute", alice, id=post_id,
+                   muteMask=0)["muteMask"] == 0
         assert rpc(port, "gallery_get", alice, id=post_id)["post"]["own"]
         # 主帖匿名更新也须匹配旧署名，只读取 own 标志不能覆盖写入条件。
         assert rpc(port, "gallery_set_anonymous", alice, id=post_id, target="post",
@@ -951,10 +1086,12 @@ def run(executable, probe, directory, backend_port):
     # 切回旧版时尚未写入任何图片，已有楼层和修订仍由前文建立的两代进程持有。
     # 下一次打开只在真实 v4 元数据布局上创建附表，不能重新运行会覆盖历史的迁移。
     with sqlite3.connect(directory / "gallery.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         db.executescript("""
+            DROP TRIGGER gallery_notify_post_activity;
             DROP TRIGGER gallery_notify_reply;
             DROP TABLE gallery_notification;
+            DROP TABLE gallery_mute;
             DROP TABLE gallery_reaction;
             DROP TABLE gallery_comment_image;
             PRAGMA user_version=4;
@@ -1026,6 +1163,9 @@ def run(executable, probe, directory, backend_port):
         mine = rpc(port, "gallery_entries", replacement, id=post_id, kind="comment",
                    rootsOnly=True, filter="mine")["entries"]
         assert [row["floor"] for row in mine][-4:] == [row["floor"] for row in roots[-8::2]]
+        # 这组操作会新增主楼，放在楼层分页校验之后以免改变既有边界。
+        # 此时原参与者已删除，需使用复用其数字编号的新账号及有效会话。
+        verify_post_activity_and_mute(port, post_id, alice, replacement)
 
 
 if __name__ == "__main__":

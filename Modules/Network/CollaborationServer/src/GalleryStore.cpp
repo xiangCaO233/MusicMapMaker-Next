@@ -63,7 +63,9 @@ struct Actor {
 /// @brief SQLite 展览库文件类型 MMMG，用于防止误将账户库作为展览库使用。
 constexpr int APPLICATION_ID = 0x4D4D4D47;
 /// @brief 当前展览库模式版本，评论互动和消息事件与展览共同提交。
-constexpr int SCHEMA_VERSION = 6;
+constexpr int SCHEMA_VERSION = 7;
+/// @brief 此版本已有回复与点赞表，后续迁移保留已读和交付状态。
+constexpr int INTERACTION_SCHEMA_VERSION = 6;
 /// @brief 该版本已保存评论及批注附件，不需重复创建图片表。
 constexpr int COMMENT_IMAGE_SCHEMA_VERSION = 5;
 /// @brief 该版本已安装回复串字段、索引和计数触发器，无需重新回填。
@@ -268,7 +270,7 @@ CREATE TABLE gallery_comment_image (
 /// @par 回复与点赞的来源
 /// 回复触发器只引用新楼层和直接父层。插入楼层时图片表尚未写入，
 /// 在这里复制附件会漏掉刚提交的图片，且不能反映后续的正文修改。
-/// 即便回复串按主楼聚合，消息仍归直接父层作者，不额外通知主楼作者。
+/// 此处保留版本六的直接回复语义，版本七继续增加展览发布者的活动通知。
 /// 点赞没有新楼层，来源和目标相同，唯一键中的操作者用于区分不同的赞。
 /// 同一楼层的回复和点赞可以同时存在，取消点赞只删除对应种类的记录。
 /// @par 分页与清理
@@ -312,6 +314,87 @@ BEGIN
     SELECT 'reply',p.account_id,p.author,p.id,NEW.id,'',NEW.created_at
     FROM gallery_entry p
     WHERE p.id=NEW.parent_id AND p.account_id<>NEW.account_id;
+END;
+)sql";
+
+/// @brief 扩展展览动态消息并保存当前用户对每帖的分类静默设置。
+/// @details 旧记录完整复制，来源和目标楼层仍由外键约束，不回放历史活动。
+/// 收件身份加入唯一键，使被回复者与发布者能够同时收到同一动态。
+/// 同一发布者也是被回复者时只保留直接回复，不产生双份提醒。
+/// @note 活动通知的目标取来源自身；post_activity 区分是否有引用正文。
+/// 静默使用账户编号和已核验署名，防止删除账户后重用编号继承设置。
+/// 帖子删除时静默记录与消息均级联清理，不依赖客户端主动退订。
+/// 三个位分别对应评论、批注和赞，只在产生新消息时检查。
+/// 保留 sqlite_sequence 的删除高水位，防止迁移后新消息复用已撤销通知编号。
+/// 直接回复的收件人与展览发布者以账户编号去重，历史改名不产生两条通知。
+/// 读取资格仍核验收件署名，编号被另一账户复用时不开放旧记录。
+/// 迁移使用普通 INSERT 保留原始主键，任一冲突都回滚整批升级。
+/// 新表索引继续区分未读与未交付，周期提醒不需要扫描历史已读消息。
+/// 静默索引的主键以帖子开头，写入触发器按已知帖和接收者做常量次点查。
+/// 评论和批注均在插入事务内产生消息，客户端不会看见孤立或提前通知。
+/// 同一通知可以包含后来更新的正文，读取时仍通过条目匿名状态过滤身份。
+/// 已读、已交付和历史消息不会因修改静默设置而重新投递或消失。
+constexpr char ACTIVITY_NOTIFICATION_SCHEMA[] = R"sql(
+DROP TRIGGER gallery_notify_reply;
+DROP INDEX gallery_notification_inbox;
+DROP INDEX gallery_notification_unread;
+DROP INDEX gallery_notification_undelivered;
+ALTER TABLE gallery_notification RENAME TO gallery_notification_v6;
+CREATE TABLE gallery_notification (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK(kind IN ('reply','like')),
+    recipient_id INTEGER NOT NULL,
+    recipient_author TEXT NOT NULL,
+    recipient_entry INTEGER NOT NULL REFERENCES gallery_entry(id) ON DELETE CASCADE,
+    source_entry INTEGER NOT NULL REFERENCES gallery_entry(id) ON DELETE CASCADE,
+    actor_creator TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0,1)),
+    delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)),
+    post_activity INTEGER NOT NULL DEFAULT 0 CHECK(post_activity IN (0,1)),
+    UNIQUE(kind,source_entry,actor_creator,recipient_id,recipient_author)
+);
+INSERT INTO gallery_notification(id,kind,recipient_id,recipient_author,
+    recipient_entry,source_entry,actor_creator,created_at,seen,delivered)
+SELECT id,kind,recipient_id,recipient_author,recipient_entry,source_entry,
+    actor_creator,created_at,seen,delivered FROM gallery_notification_v6;
+UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence
+    WHERE name='gallery_notification_v6'),0)) WHERE name='gallery_notification';
+DROP TABLE gallery_notification_v6;
+CREATE INDEX gallery_notification_inbox ON gallery_notification(recipient_id,kind,id);
+CREATE INDEX gallery_notification_unread ON gallery_notification(recipient_id,id) WHERE seen=0;
+CREATE INDEX gallery_notification_undelivered ON gallery_notification(recipient_id,id)
+    WHERE delivered=0 AND seen=0;
+CREATE TABLE gallery_mute (
+    post_id INTEGER NOT NULL REFERENCES gallery_post(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    mask INTEGER NOT NULL CHECK(mask BETWEEN 1 AND 7),
+    PRIMARY KEY(post_id,account_id,author)
+) WITHOUT ROWID;
+CREATE TRIGGER gallery_notify_reply AFTER INSERT ON gallery_entry
+WHEN NEW.kind='comment' AND NEW.parent_id IS NOT NULL
+BEGIN
+    INSERT INTO gallery_notification(kind,recipient_id,recipient_author,
+        recipient_entry,source_entry,actor_creator,created_at)
+    SELECT 'reply',p.account_id,p.author,p.id,NEW.id,'',NEW.created_at
+    FROM gallery_entry p
+    WHERE p.id=NEW.parent_id AND p.account_id<>NEW.account_id
+      AND NOT EXISTS(SELECT 1 FROM gallery_mute m WHERE m.post_id=NEW.post_id
+          AND m.account_id=p.account_id AND m.author=p.author AND (m.mask & 1)<>0);
+END;
+CREATE TRIGGER gallery_notify_post_activity AFTER INSERT ON gallery_entry
+BEGIN
+    INSERT OR IGNORE INTO gallery_notification(kind,recipient_id,recipient_author,
+        recipient_entry,source_entry,actor_creator,created_at,post_activity)
+    SELECT 'reply',p.account_id,p.author,NEW.id,NEW.id,'',NEW.created_at,1
+    FROM gallery_post p
+    WHERE p.id=NEW.post_id AND p.account_id<>NEW.account_id
+      AND NOT EXISTS(SELECT 1 FROM gallery_entry target WHERE target.id=NEW.parent_id
+          AND target.account_id=p.account_id)
+      AND NOT EXISTS(SELECT 1 FROM gallery_mute m WHERE m.post_id=p.id
+          AND m.account_id=p.account_id AND m.author=p.author
+          AND (m.mask & CASE WHEN NEW.kind='annotation' THEN 2 ELSE 1 END)<>0);
 END;
 )sql";
 
@@ -1086,15 +1169,18 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
     Transaction txn(db);
     if ( !txn.started() ) return error("storage_error");
 
-    // 仅评论可互动。匿名只影响展示，不影响接收方是原评论作者。
+    // 评论与批注使用同一反应边。匿名只影响展示，消息仍归原作者。
     Statement target(db,
-                     "SELECT account_id,author FROM gallery_entry "
-                     "WHERE id=? AND post_id=? AND kind='comment'");
+                     "SELECT account_id,author,kind FROM gallery_entry "
+                     "WHERE id=? AND post_id=?");
     if ( !target.bind(entry, post) ) return error("storage_error");
     const auto targetStatus = target.step();
     if ( targetStatus != SQLITE_ROW )
         return error(targetStatus == SQLITE_DONE ? "not_found"
                                                  : "storage_error");
+    // 批注提供肯定反馈；保留评论既有的点踩能力，不对批注开放该操作。
+    if ( target.text(2) == "annotation" && desired == -1 )
+        return error("invalid_reaction");
     const auto recipient = target.number(0);
     const auto author    = target.text(1);
 
@@ -1113,12 +1199,26 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
          write.step() != SQLITE_DONE )
         return error("storage_error");
     // 必须紧跟写入读取影响行数，后面的通知和修订更新会覆盖这个连接状态。
+    // 评论和批注共同推进 entry_revision，客户端可以使用同一轻量轮询入口。
+    // 仅反应真正变化时递增，重发绝对值不会让其他用户重复刷新批注表。
     // 重试相同动作应返回最新计数，同时保留通知的原编号及其阅读进度。
     const bool changed = sqlite3_changes(db) != 0;
     if ( changed ) {
         // 点赞产生一条未读记录。取消或改成点踩删除对应项，包括已读历史，
         // 因为失效的赞不再出现在接收方的消息列表中。
-        const bool notify = desired == 1 && !actor.owns(recipient, author);
+        // 静默只抑制新建的赞消息，取消反应仍清理旧记录。
+        Statement muted(db,
+                        "SELECT 1 FROM gallery_mute WHERE post_id=? "
+                        "AND account_id=? AND author=? AND (mask & 4)<>0");
+        if ( !muted.bind(post, recipient, author) )
+            return error("storage_error");
+        // 读取失败不能当成未静默继续发通知，整项反应应回滚。
+        // 只有明确未命中才允许新增，已存在的消息仍由撤销流程处理。
+        const auto muteStatus = muted.step();
+        if ( muteStatus != SQLITE_ROW && muteStatus != SQLITE_DONE )
+            return error("storage_error");
+        const bool notify = desired == 1 && !actor.owns(recipient, author) &&
+                            muteStatus == SQLITE_DONE;
         Statement  notification(
             db,
             notify ? "INSERT INTO gallery_notification(kind,recipient_id,"
@@ -1154,7 +1254,7 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
     return result;
 }
 
-/// @brief 只有评论作者能展开赞的来源。访客及其他账户只能查看数量。
+/// @brief 只有评论或批注作者能展开赞的来源。访客及其他账户只能查看数量。
 /// @details 以随机账户键为字节游标，不受改名影响。结果不包含点踩用户。
 /// @param db 展览库连接，提供评论作者和反应关系，不保存当前昵称。
 /// @param request 指定被赞楼层以及上页末尾的公开键。
@@ -1174,7 +1274,7 @@ Json listLikers(sqlite3* db, const Json& request, std::int64_t post,
 
     Statement owner(db,
                     "SELECT account_id,author FROM gallery_entry "
-                    "WHERE id=? AND post_id=? AND kind='comment'");
+                    "WHERE id=? AND post_id=?");
     if ( !owner.bind(entry, post) ) return error("storage_error");
     const auto status = owner.step();
     if ( status != SQLITE_ROW && status != SQLITE_DONE )
@@ -1231,7 +1331,8 @@ Json listNotifications(sqlite3* db, const Json& request, Actor actor)
     constexpr auto SQL = R"sql(
 SELECT n.id,n.kind,n.created_at,n.seen,s.post_id,s.id,coalesce(s.thread_root_id,s.id),
        p.title,substr(s.body,1,240),substr(t.body,1,240),
-       CASE WHEN n.kind='like' THEN n.actor_creator ELSE '' END,t.id
+       CASE WHEN n.kind='like' THEN n.actor_creator ELSE '' END,t.id,
+       s.kind,n.post_activity,s.time_ms
 FROM gallery_notification n
 JOIN gallery_entry s ON s.id=n.source_entry
 JOIN gallery_entry t ON t.id=n.recipient_entry AND t.post_id=s.post_id
@@ -1273,15 +1374,23 @@ ORDER BY n.id DESC LIMIT 17
                          { "title", query.text(7) },
                          { "body", query.text(8) },
                          { "targetBody", query.text(9) },
-                         { "creatorId", query.text(10) } });
+                         { "creatorId", query.text(10) },
+                         { "entryKind", query.text(12) },
+                         { "postActivity", query.number(13) != 0 } });
         // 对回复，来源是回复者的新楼层，目标是收件人被直接回复的楼层。
         // 主楼只用于导航。拿它代替目标会把嵌套回复的图片张冠李戴。
+        // 新字段由服务器从来源条目推导，客户端不能指定活动类型或目标。
+        // 旧客户端可忽略新增字段，继续以原帖和条目编号导航。
         auto& message = rows.back();
+        // 发布者动态没有“被回复正文”，批注导航按原时间点定位。
+        if ( query.number(13) != 0 ) message.erase("targetBody");
+        if ( query.text(12) == "annotation" )
+            message["timeMs"] = query.nullableTime(14);
         if ( !projectEntryImages(images, query.number(5), message) )
             return error("storage_error");
         // 点赞指向同一条评论，客户端只需一份 images。无图时沿用旧协议。
         // 即使摘要文字为空也要查询附件，纯图片评论仍是有效消息。
-        if ( kind == "reply" &&
+        if ( kind == "reply" && query.number(13) == 0 &&
              !projectEntryImages(
                  images, query.number(11), message, false, "targetImages") )
             return error("storage_error");
@@ -1313,13 +1422,22 @@ Json claimNotifications(sqlite3* db, Actor actor)
     const auto delivered = sqlite3_changes(db);
     Statement  count(
         db,
-        "SELECT count(*) FROM gallery_notification WHERE recipient_id=? "
+        "SELECT count(*),count(*) FILTER(WHERE kind='reply'),"
+        "count(*) FILTER(WHERE kind='like') FROM gallery_notification WHERE "
+        "recipient_id=? "
         "AND recipient_author IN (SELECT value FROM json_each(?)) AND seen=0");
     if ( !count.bind(actor.m_id, names) || count.step() != SQLITE_ROW )
         return error("storage_error");
-    const auto unread = count.number(0);
+    // 分类数量与总数来自同一条聚合语句，界面蓝点不会跨快照相互矛盾。
+    // 已交付但未读的消息继续计数，避免弹窗消费状态意外清掉分类标记。
+    const auto unread  = count.number(0);
+    const auto replies = count.number(1);
+    const auto likes   = count.number(2);
     if ( !count.reset() || !txn.commit() ) return error("storage_error");
-    return { { "delivered", delivered }, { "unread", unread } };
+    return { { "delivered", delivered },
+             { "unread", unread },
+             { "unreadReplies", replies },
+             { "unreadLikes", likes } };
 }
 
 /// @brief 确认一条消息已读，只接受会话确实有权访问的接收记录。
@@ -1343,6 +1461,97 @@ Json readNotification(sqlite3* db, const Json& request, Actor actor)
          update.step() != SQLITE_DONE )
         return error("storage_error");
     return { { "seen", sqlite3_changes(db) != 0 } };
+}
+
+/// @brief 分类确认实际已呈现的通知范围，避免把刷新后才出现的消息一并清掉。
+/// @param db 当前请求独占的数据库连接。
+/// @param request kind 为 reply 或 like，throughId 为已呈现的最大通知编号。
+/// @param actor 认证收件身份，不能从请求指定其他收件人。
+/// @return 成功返回 read，即使范围内记录已经已读也可安全重试。
+/// @note 零水位表示空页，不可把零解释为“清除未来所有消息”。
+Json readNotifications(sqlite3* db, const Json& request, Actor actor)
+{
+    const auto kind = textField(request, "kind");
+    if ( kind != "reply" && kind != "like" ) return error("invalid_kind");
+    const auto through = numberField(request, "throughId");
+    if ( !through ) return error("invalid_id");
+    // 本接口不依赖条目是否仍存在，已撤销的赞和已删除内容不会被重新创建。
+    // 重试相同范围是幂等操作，断线后可继续提交尚未确认的类别水位。
+    // 只清理服务器已返回范围，分页水位和类别均参与约束。
+    // 跳过已读历史行，反复进入同一区域时无需重写整份历史和索引。
+    Statement update(
+        db,
+        "UPDATE gallery_notification SET seen=1,delivered=1 "
+        "WHERE recipient_id=? AND recipient_author IN "
+        "(SELECT value FROM json_each(?)) AND seen=0 AND kind=? AND id<=?");
+    if ( !update.bind(actor.m_id, actor.nameSet(), kind, *through) ||
+         update.step() != SQLITE_DONE )
+        return error("storage_error");
+    return { { "read", true } };
+}
+
+/// @brief 读取账号对当前帖的分类静默，访客无持久偏好。
+/// @param db 当前后台线程的展览库。
+/// @param id 由详情查询验证存在的帖子。
+/// @param actor 用已核验历史署名确认偏好归属。
+/// @return 三位静默掩码；无记录时为零，查询失败返回空值。
+std::optional<std::int64_t> readMute(sqlite3* db, std::int64_t id, Actor actor)
+{
+    Statement query(db,
+                    "SELECT coalesce(max(mask),0) FROM gallery_mute "
+                    "WHERE post_id=? AND account_id=? AND author IN "
+                    "(SELECT value FROM json_each(?))");
+    if ( !query.bind(id, actor.m_id, actor.nameSet()) ||
+         query.step() != SQLITE_ROW )
+        return std::nullopt;
+    // 每个历史署名保存相同掩码，聚合仅用于兼容没有任何记录的零结果。
+    // 不从访客公开投影推断该设置，也不对其他人的偏好提供查询入口。
+    return query.number(0);
+}
+
+/// @brief 原子保存评论、批注和赞三种静默开关，不改变已存在的消息。
+/// @param db 独占写连接，使用短事务保存所有历史署名的同一偏好。
+/// @param request 仅接受 0 到 7 的整数 muteMask。
+/// @param id 已由客户端指定的展览编号，数据库再次验证其存在。
+/// @param actor 认证账户；客户端不能指定设置归属。
+/// @return 已保存的 muteMask，零表示全部接收。
+Json setMute(sqlite3* db, const Json& request, std::int64_t id, Actor actor)
+{
+    const auto mask = request.find("muteMask");
+    if ( id <= 0 ) return error("invalid_id");
+    if ( mask == request.end() || !mask->is_number_integer() || *mask < 0 ||
+         *mask > 7 )
+        return error("invalid_mute");
+    // 删除旧偏好和重建当前别名集合须属于一次事务，失败时保留原设置。
+    // 外键继续约束展览存在性，不能对猜测的帖子编号制造孤立设置。
+    Transaction txn(db);
+    if ( !txn.started() ) return error("storage_error");
+    Statement post(db, "SELECT 1 FROM gallery_post WHERE id=?");
+    if ( !post.bind(id) ) return error("storage_error");
+    const auto status = post.step();
+    if ( status != SQLITE_ROW )
+        return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+    // 所有旧名写入同一偏好，触发器才能用历史帖子或楼层署名命中设置。
+    Statement clear(db,
+                    "DELETE FROM gallery_mute WHERE post_id=? AND account_id=? "
+                    "AND author IN (SELECT value FROM json_each(?))");
+    if ( !clear.bind(id, actor.m_id, actor.nameSet()) ||
+         clear.step() != SQLITE_DONE )
+        return error("storage_error");
+    // 全部接收用无记录表示，避免为浏览过的每帖永久保留零值行。
+    // 写入所有验证过的名称后，旧帖子和新回复均命中同一份账号偏好。
+    if ( *mask != 0 ) {
+        Statement write(
+            db,
+            "INSERT INTO gallery_mute(post_id,account_id,author,mask) "
+            "SELECT ?,?,value,? FROM json_each(?)");
+        if ( !write.bind(
+                 id, actor.m_id, mask->get<std::int64_t>(), actor.nameSet()) ||
+             write.step() != SQLITE_DONE )
+            return error("storage_error");
+    }
+    if ( !txn.commit() ) return error("storage_error");
+    return { { "muteMask", *mask } };
 }
 
 /// @brief 分页读楼层或批注，作者过滤使用已认证用户自己的账户编号和规范名。
@@ -1393,9 +1602,9 @@ Json listEntries(sqlite3* db, const Json& request, std::int64_t id,
 
     // 每页只准备一次语句。评论和批注使用相同的全局条目编号与附件查询。
     Statement images(db, ENTRY_IMAGES_SQL);
-    // 批注没有互动字段。只对讨论准备查询，并与正文共用当前读事务。
+    // 评论和批注都带反应状态，与正文共享读快照，避免计数和本人选择不一致。
     std::optional<Statement> reactions;
-    if ( comment ) reactions.emplace(db, REACTION_COUNTS);
+    reactions.emplace(db, REACTION_COUNTS);
 
     // 条目编号在展览间共享，回复和批注也会占号。楼层只看本帖主评论的发布顺序。
     // 普通首屏从一开始累加；翻页、通知直达和串详情仅在首个主楼校准一次。
@@ -1623,13 +1832,14 @@ Json publish(sqlite3* db, const Json& request, std::int64_t user,
 /// @param user 已验证的实际作者身份。
 /// @param username 作者在发表时的规范名字。
 /// @param now 服务端 UTC 秒，与谱面内部时间轴独立。
+/// @param names 账户库确认的历史署名，改名后发表时继承本帖静默设置。
 /// @return 新楼层或批注 ID，或者后续可本地化的错误。
 /// @details 允许匿名与实名的回复处于同一串。对任意层的回复均归入主楼，
 /// 同时保留用户实际选中的直接引用，用于显示被回复内容或跳到原楼层。
 /// 根归属由服务端同帖数据算出，不采信客户端提供的根编号。
 Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
               std::int64_t id, std::int64_t user, std::string_view username,
-              std::int64_t now)
+              std::int64_t now, std::span<const std::string> names)
 {
     const bool comment = kind == "comment";
     const auto images  = request.find("images");
@@ -1663,6 +1873,20 @@ Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
     if ( !transaction.started() ) return error("storage_error");
     const auto revision = checkEntryRevision(db, request, id);
     if ( !revision ) return revision.error();
+    // 新署名第一次在此帖发表时，把经账号库核验的旧名偏好复制到新名。
+    // 只查询当前帖和当前账号，不扫描所有展览，也不接受请求正文中的别名。
+    // 发表和偏好扩充属于同一事务，新条目的收件检查立即使用完整别名集合。
+    Statement inherit(
+        db,
+        "INSERT OR IGNORE INTO gallery_mute(post_id,account_id,author,mask) "
+        "SELECT post_id,account_id,?,mask FROM gallery_mute WHERE post_id=? "
+        "AND account_id=? AND author IN (SELECT value FROM json_each(?)) LIMIT "
+        "1");
+    // 已有当前名时保持原设置，没有旧记录时不创建默认零值行。
+    // 编号复用但无相同历史名的账户不会继承已删除用户的设置。
+    if ( !inherit.bind(username, id, user, Json(names).dump()) ||
+         inherit.step() != SQLITE_DONE )
+        return error("storage_error");
     // 先更新确定存在的帖子。后续任意校验或插入失败都会回滚这次计数。
     // 评论与批注分别维护展示数量，但它们读写同一个同步基线。
     Statement update(db,
@@ -1899,7 +2123,7 @@ bool prepareSchema(sqlite3* db)
     const bool fresh = application == 0 && version == 0;
     if ( !fresh &&
          (application != APPLICATION_ID || version < DIGEST_SCHEMA_VERSION ||
-          version > COMMENT_IMAGE_SCHEMA_VERSION) )
+          version > INTERACTION_SCHEMA_VERSION) )
         return false;
 
     Transaction transaction(db);
@@ -1945,8 +2169,14 @@ bool prepareSchema(sqlite3* db)
     if ( version < COMMENT_IMAGE_SCHEMA_VERSION &&
          !execute(db, COMMENT_IMAGE_SCHEMA) )
         return false;
-    return execute(db, INTERACTION_SCHEMA) && execute(db, identity.c_str()) &&
-           transaction.commit();
+    if ( version < INTERACTION_SCHEMA_VERSION &&
+         !execute(db, INTERACTION_SCHEMA) )
+        return false;
+    // 所有旧版本先升级到互动表，再执行唯一一次通知表重建。
+    // 中断或 SQL 失败由事务析构回滚，原模式版本不提前推进。
+    // 新触发器只作用于以后插入的条目，不向用户补发过去全部展览活动。
+    return execute(db, ACTIVITY_NOTIFICATION_SCHEMA) &&
+           execute(db, identity.c_str()) && transaction.commit();
 }
 }  // namespace
 
@@ -2049,8 +2279,16 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
     }
     if ( action == "gallery_get" || action == "gallery_entries" ) {
         if ( id == 0 ) return error("invalid_id");
-        return action == "gallery_get" ? readPost(db, id, actor)
-                                       : listEntries(db, request, id, actor);
+        if ( action == "gallery_entries" )
+            return listEntries(db, request, id, actor);
+        auto response = readPost(db, id, actor);
+        if ( actor.authenticated() && !response.contains("error") ) {
+            // 偏好只发给本人，不加入公共列表或匿名身份投影。
+            const auto mask = readMute(db, id, actor);
+            if ( !mask ) return error("storage_error");
+            response["post"]["muteMask"] = *mask;
+        }
+        return response;
     }
 
     // 认证后端冻结署名快照，不读取请求的 username、owner 或 author 字段。
@@ -2059,11 +2297,14 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
         if ( actor.m_creatorId.empty() ) return error("unauthorized");
         return setReaction(db, request, id, actor, now);
     }
+    if ( action == "gallery_set_mute" ) return setMute(db, request, id, actor);
     if ( action == "gallery_likers" ) return listLikers(db, request, id, actor);
     if ( action == "gallery_notifications" )
         return listNotifications(db, request, actor);
     if ( action == "gallery_claim_notifications" )
         return claimNotifications(db, actor);
+    if ( action == "gallery_read_notifications" )
+        return readNotifications(db, request, actor);
     if ( action == "gallery_read_notification" )
         return readNotification(db, request, actor);
     if ( action == "gallery_publish" || action == "gallery_add_comment" ||
@@ -2077,7 +2318,7 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
         // 评论和批注共享署名与事务模型，具体位置字段由各自的类型确定。
         const auto kind =
             action == "gallery_add_comment" ? "comment" : "annotation";
-        return addEntry(db, request, kind, id, user, username, now);
+        return addEntry(db, request, kind, id, user, username, now, names);
     }
     if ( action == "gallery_edit_entry" ) {
         if ( id == 0 ) return error("invalid_id");

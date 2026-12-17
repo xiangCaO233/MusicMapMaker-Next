@@ -232,7 +232,9 @@ public:
                     manager->drawGalleryAnnotationCreator(
                         data.galleryPostId(),
                         row.galleryEntryId,
-                        ImGui::GetFrameHeight());
+                        // 详情区可换行显示点赞，列表行仍保持裁剪器约定的固定高度。
+                        ImGui::GetFrameHeight(),
+                        true);
                 if ( row.targetMissing )
                     ImGui::TextWrapped(
                         "%s", TR("ui.annotation.target_missing").data());

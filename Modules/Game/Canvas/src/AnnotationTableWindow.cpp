@@ -69,6 +69,19 @@ const char* annotationAuthor(const AnnotationTableRow& row)
                                   : TR("ui.annotation.unknown_author").data();
 }
 
+/// @brief 消息跳转、表格双击与跳转按钮使用相同的播放时间基准。
+/// @param row 当前表格快照中的批注，时间戳在逻辑命令入队前转换完毕。
+/// @warning 只在用户主动定位时发一条命令，不从渲染线程修改会话时钟。
+void seekToAnnotation(const AnnotationTableRow& row)
+{
+    // 视觉偏移由客户端本地设置决定，不能取自作者环境或网络中的预览文案。
+    const float offset = Config::AppConfig::instance()
+                             .getVisualConfig()
+                             .getEffectiveVisualOffset();
+    Event::EventBus::instance().publish(
+        Event::LogicCommandEvent(Logic::CmdSeek{ row.timestamp - offset }));
+}
+
 /// @brief 将界面序号转换为导出格式，避免未知序号进入写文件逻辑。
 /// @param index 下拉框的零基序号。
 /// @return 对应的导出格式，越界时回退纯文本。
@@ -216,7 +229,8 @@ void AnnotationTableWindow::resetData()
 {
     m_presentation->reset();
     m_data.reset();
-    m_dataStatus = AnnotationTableDataStatus::Close;
+    m_dataStatus  = AnnotationTableDataStatus::Close;
+    m_targetEntry = m_targetPost = 0;
     m_selectedRow.reset();
 }
 
@@ -385,7 +399,6 @@ void AnnotationTableWindow::renderExportFileDialog(float dpiScale)
 /// 可见表格行，但会话加锁刷新受固定间隔与版本号共同限制。
 void AnnotationTableWindow::update(UI::UIManager* sourceManager)
 {
-    (void)sourceManager;
     // UIManager 仍会更新已注册但隐藏的视图。这里尽早返回，既避免构造
     // ImGui 窗口，也确保关闭期间不持有任何活动项目的数据副本。
     if ( !isWindowOpen() ) {
@@ -396,7 +409,11 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
         return;
     }
 
-    const double now = ImGui::GetTime();
+    // 普通选择保留滚动位置。只有消息中心发出的定位同时影响播放时间和表格视口。
+    // 触屏视图也使用下方选中的详情，但没有桌面表格的列滚动逻辑。
+    // 定位只影响命中后的第一帧，不能在正常浏览时持续拉回选中行。
+    bool         revealRow = false;
+    const double now       = ImGui::GetTime();
     // GetTime 单调递增且与系统墙钟无关，修改系统时间不会造成刷新长期停滞。
     if ( now >= m_nextDataRefreshTime ) {
         // 在刷新前复制稳定 ID，而不是保留行引用；refresh 可能交换整个容器。
@@ -418,6 +435,46 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
         }
         // Pending 保留旧选择；只有行容器真正替换后才需要按 ID 重定位。
         if ( refreshResult.rowsChanged ) restoreSelection(selectedId);
+        if ( sourceManager &&
+             m_dataStatus == AnnotationTableDataStatus::Ready ) {
+            const auto post = m_data.galleryPostId();
+            // 展览切换可能经历没有有效快照的短暂阶段。仅在就绪后核对归属，
+            // 防止旧表格第一次 Pending 就丢弃了刚刚点开的消息。
+            if ( post != m_targetPost ) m_targetEntry = 0;
+            const auto requested =
+                sourceManager->takeGalleryAnnotationTarget(post);
+            if ( requested > 0 ) {
+                m_targetPost  = post;
+                m_targetEntry = requested;
+                // 请求只消费一次。如果服务器迟到，后续刷新不反复抢回键盘焦点。
+                m_shouldFocusWindow = true;
+            }
+            // 打开表格、远端批注到达和逻辑快照发布不在同一帧。
+            // 等待期间只随数据变动重查；同一时间可能有多条批注，不能靠时间匹配。
+            // 旧快照已经匹配的行不依赖下一次刷新，重开同帖也能立即定位。
+            // 只在有导航意图时搜索；渲染可见行的路径不会遍历全表。
+            if ( m_targetEntry && (requested || refreshResult.rowsChanged) ) {
+                const auto matches = [this](const auto& row) {
+                    return row.galleryEntryId == m_targetEntry;
+                };
+                // 只有筛选挡住目标时才恢复全量列表，否则保留“只看自己”。
+                if ( m_data.ownOnly() &&
+                     std::ranges::none_of(m_data.rows(), matches) )
+                    m_data.setOwnOnly(false);
+                // 切换筛选会更新显示集合，此后必须重新借用行和索引。
+                // 未命中时保留原选择，绝不能用第一行替代消息所指的批注。
+                const auto& all    = m_data.rows();
+                const auto  target = std::ranges::find_if(all, matches);
+                if ( target != all.end() ) {
+                    m_selectedRow =
+                        static_cast<std::size_t>(target - all.begin());
+                    // 在发布命令前清除目标，避免下一次修订刷新时重复跳转。
+                    m_targetEntry = 0;
+                    revealRow     = true;
+                    seekToAnnotation(*target);
+                }
+            }
+        }
     }
 
     // 辅助窗口直接遵循编辑器外观设置，所有像素量在此统一乘 DPI，避免
@@ -659,6 +716,12 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                     // rows 在整段绘制期间不变，因此 clipper
                     // 的总数与索引始终一致。
                     clipper.Begin(static_cast<int>(rows.size()));
+                    // 消息目标可能远离当前视口。仅额外提交这一行，保留长表裁剪。
+                    // 用户可在上方重置筛选，重新检查索引后才交给裁剪器。
+                    if ( revealRow && m_selectedRow &&
+                         *m_selectedRow < rows.size() )
+                        clipper.IncludeItemByIndex(
+                            static_cast<int>(*m_selectedRow));
                     while ( clipper.Step() ) {
                         // DisplayStart/DisplayEnd
                         // 已由当前滚动位置裁剪，循环中不得 再对全量 rows
@@ -689,6 +752,9 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                                     ImGuiSelectableFlags_SpanAllColumns |
                                         ImGuiSelectableFlags_AllowOverlap,
                                     ImVec2(0.0F, ImGui::GetFrameHeight()));
+                            // 以整行选择控件作为锚点，列内按钮的宽高不会影响对齐。
+                            if ( revealRow && selected )
+                                ImGui::SetScrollHereY(0.5F);
                             // AllowOverlap
                             // 允许同一行的操作按钮独立响应；只有点击
                             // 非按钮区域时 Selectable 才承担整行选择。
@@ -702,21 +768,8 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                                 m_selectedRow = index;
                             }
 
-                            // 单击仅选择供阅读，双击与“跳转”按钮共享同一定位逻辑。
-                            // 视觉偏移在发命令时读取，确保运行时配置变更立即生效。
-                            const auto seekToRow = [&row]() {
-                                const float visualOffset =
-                                    Config::AppConfig::instance()
-                                        .getVisualConfig()
-                                        .getEffectiveVisualOffset();
-                                Event::EventBus::instance().publish(
-                                    // Seek
-                                    // 进入逻辑命令队列，由会话线程统一修改时间；
-                                    // UI 不直接触碰播放时钟或画布相机。
-                                    Event::LogicCommandEvent(Logic::CmdSeek{
-                                        row.timestamp - visualOffset }));
-                            };
-                            if ( rowDoubleClicked ) seekToRow();
+                            // 单击只改变详情，显式双击才移动时间轴。
+                            if ( rowDoubleClicked ) seekToAnnotation(row);
                             // 跳转不会自动关闭窗口，用户可以连续核对多条批注位置。
 
                             // 时间文本由批注表自己的 Timing
@@ -833,7 +886,7 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                                      jumpLabel.c_str(),
                                      ImVec2(rowActionWidth,
                                             ImGui::GetFrameHeight())) ) {
-                                seekToRow();
+                                seekToAnnotation(row);
                             }
                             if ( !hasSecondAction ) continue;
                             ImGui::SameLine();
@@ -915,7 +968,8 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                          !sourceManager->drawGalleryAnnotationCreator(
                              m_data.galleryPostId(),
                              selected.galleryEntryId,
-                             ImGui::GetFrameHeight()) )
+                             ImGui::GetFrameHeight(),
+                             true) )
                         ImGui::TextDisabled("· %s", annotationAuthor(selected));
                     // 目标状态另起一行，避免作者较长时挤掉目标与轨道提示。
                     ImGui::Text(

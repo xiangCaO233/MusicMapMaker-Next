@@ -216,6 +216,10 @@ struct UIManager::Impl {
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
     /// @brief 画布选点打开当前展览侧栏表单的订阅。
     Event::SubscriptionID m_galleryAnnotationSubId{ 0 };
+    /// @brief 导航只跨 UI 视图传递稳定标识，不保存会随翻页失效的行指针。
+    std::int64_t m_annotationPost = 0;
+    /// @brief 批注表收到同帖快照后取走，后一次点击可覆盖未消费的目标。
+    std::int64_t m_annotationEntry = 0;
 };
 
 
@@ -1189,6 +1193,26 @@ void UIManager::revealGalleryDiscussion()
     m_impl->m_workspace.m_workspacePresentation->revealResources();
 }
 
+/// @brief 只在展览项目交接完成后打开批注表，避免旧项目误消费新请求。
+void UIManager::revealGalleryAnnotation(std::int64_t post, std::int64_t entry)
+{
+    auto* table = getAuxiliaryWindowView(ANNOTATION_TABLE_VIEW_NAME);
+    if ( !table ) return;
+    m_impl->m_annotationPost  = post;
+    m_impl->m_annotationEntry = entry;
+    // 已聚焦时 activateWindow 会切换为关闭，因此始终显式打开。
+    // 收到目标后由表格自己设置焦点，不依赖上一帧的可见性。
+    table->setWindowOpen(true);
+}
+
+/// @brief 仅在表格数据对应这次导航的展览时转交批注标识。
+/// @warning UI 线程内的一次性交接，不等待远端刷新。
+std::int64_t UIManager::takeGalleryAnnotationTarget(std::int64_t post)
+{
+    if ( post <= 0 || post != m_impl->m_annotationPost ) return 0;
+    return std::exchange(m_impl->m_annotationEntry, 0);
+}
+
 /// @brief 公共列表统一采用点击头像或姓名打开详情的动作。
 /// @warning 首次创建头像宿主后，可见帧只提交控件和可见资源请求。
 void UIManager::drawPublicCreatorIdentity(const std::string& creatorId,
@@ -1253,10 +1277,11 @@ void UIManager::drawGalleryDiscussion()
 /// @brief 批注表不会直接读取账号资料或单独持有网络任务。
 /// @warning UI 热路径，只查现有视图，不创建或打开浏览器。
 bool UIManager::drawGalleryAnnotationCreator(std::int64_t post,
-                                             std::int64_t entry, float side)
+                                             std::int64_t entry, float side,
+                                             bool detail)
 {
     auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME);
-    return gallery && gallery->drawAnnotationCreator(post, entry, side);
+    return gallery && gallery->drawAnnotationCreator(post, entry, side, detail);
 }
 
 /// @brief 让画布和批注表复用当前展览的已授权附件纹理。
