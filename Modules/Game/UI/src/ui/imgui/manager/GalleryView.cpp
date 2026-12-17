@@ -236,6 +236,8 @@ struct Post {
     std::int64_t m_comments = 0;
     /// @brief 时间批注数量。
     std::int64_t m_annotations = 0;
+    /// @brief 当前账号在这篇展览的静默选择。旧服务和访客不提供此字段。
+    std::optional<int> m_muteMask;
     /// @brief 服务端根据当前登录状态返回的拥有者标记。
     bool m_own = false;
     /// @brief 匿名时客户端也不展示任何返回作者文本。
@@ -392,6 +394,18 @@ Asset readAsset(const Json& value)
              flag(value, "anonymousProjection") };
 }
 
+/// @brief 只接受服务声明的三个通知位，缺省时继续兼容不支持静默的服务。
+/// @return 空值与明确开启全部通知的零不同；不能让旧服务的访客操作空偏好。
+std::optional<int> readMuteMask(const Json& value)
+{
+    // 先在原始数值类型上检查范围，禁止无符号大整数窄化后伪装成合法位。
+    const auto mask = value.find("muteMask");
+    if ( mask == value.end() || !mask->is_number_integer() || *mask < 0 ||
+         *mask > 7 )
+        return std::nullopt;
+    return mask->get<int>();
+}
+
 /// @brief 将帖子结果转换成界面持有的有限快照。
 /// @param value 展览目录的一行，或详情响应中的 post 对象。
 /// @return 拥有纯文本、可见权限位、资源清单的值类型。
@@ -423,6 +437,7 @@ Post readPost(const Json& value)
     post.m_activity    = displayTime(integer(value, "updatedAt"));
     post.m_comments    = integer(value, "comments");
     post.m_annotations = integer(value, "annotations");
+    post.m_muteMask    = readMuteMask(value);
     // 目录本身只需要摘要与封面 ID。详情的完整清单不能从目录猜测或补写。
     if ( const auto assets = value.find("assets");
          assets != value.end() && assets->is_array() ) {
@@ -868,7 +883,9 @@ enum class GalleryAction {
     OpenExhibition,
     /// @brief 修改本人已有评论或批注。
     EditEntry,
-    /// @brief 获取本人评论的一页点赞来源。
+    /// @brief 修改本人在本次展览中的通知类别，不改动展览内容或讨论游标。
+    Mute,
+    /// @brief 获取本人评论或批注的一页点赞来源。
     Likers
 };
 
@@ -1669,6 +1686,13 @@ public:
             if ( !acceptEntries(result.m_response) )
                 m_error = "invalid_response";
             break;
+        case GalleryAction::Mute:
+            // 只显示服务端已持久化的值。错误或旧版本响应不能被解释为取消静默。
+            if ( const auto mask = readMuteMask(result.m_response) )
+                m_post.m_muteMask = mask;
+            else
+                m_error = "invalid_response";
+            break;
         case GalleryAction::Likers:
             // 弹层只持有当前一页，翻页不需要保留之前浏览过的头像。
             m_likers.clear();
@@ -1866,7 +1890,8 @@ public:
     void syncIdentity(bool signedIn)
     {
         if ( signedIn == m_signedIn ) return;
-        m_signedIn = signedIn;
+        m_signedIn   = signedIn;
+        m_reloadMute = signedIn && m_activeExhibition != 0;
         // 未发出的选择不能借用下一个登录者的令牌，已发出的任务只持有旧会话。
         m_reactions.clear();
         m_reactionJob    = {};
@@ -2065,6 +2090,14 @@ public:
         pollCanvasAnnotations(id);
         // 显式分页或写入优先消费，后台讨论快照不能抢占该次状态转换。
         if ( m_job.valid() ) return;
+        // 访客在展览中登录后，之前的投影已失效。只为这次身份切换补取详情，
+        // 不让没有新静默字段的旧服务进入连续重试，也不重新发起项目切换。
+        if ( std::exchange(m_reloadMute, false) && m_signedIn &&
+             m_post.m_id == 0 ) {
+            m_wantsOpen = false;
+            requestDetail();
+            return;
+        }
         if ( m_messageJump && m_messageJump->m_post == id ) {
             // 读到项目实际就绪之后才消费消息目标。请求指定主楼和评论前一 ID，
             // 故即使目标不在最早一页，也能从第一条结果定位精确楼层。
@@ -3392,6 +3425,11 @@ public:
         if ( FeedbackButton(enter) ) {
             prepareExhibition();
         }
+        if ( m_signedIn && m_post.m_muteMask ) {
+            discussionSameLineIfFits(discussionButtonWidth(
+                TR_CACHE("ui.gallery.notifications").data()));
+            drawNotificationSettings();
+        }
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
         // 当前清单给出可直接保存的原始文件名，预览选项只关联谱面文件自身。
         ImGui::SeparatorText(label(zh, "展览资产", "Exhibition assets"));
@@ -3556,6 +3594,41 @@ public:
         return layout;
     }
 
+    /// @brief 每篇展览单独管理评论、批注和点赞提醒。
+    /// @pre 已取得当前展览详情，访客不显示设置入口。
+    /// @note 静默只影响未来的消息，讨论和批注列表仍要展示完整内容。
+    /// @details 用与帖子详情绑定的偏好构建下一次完整写入。弹层内保留上次
+    /// 已确认的值，写入完成后才允许继续修改，避免连续选项相互覆盖。
+    /// @warning 只在用户点击时向异步队列交付写入，不为通知选项单独轮询。
+    void drawNotificationSettings()
+    {
+        if ( !m_signedIn || m_post.m_id != m_postId || !m_post.m_muteMask )
+            return;
+        // 同一个按钮可用于帖子详情和讨论侧栏。弹窗 ID 由所在窗口隔离。
+        if ( discussionButton(TR_CACHE("ui.gallery.notifications").data()) )
+            FeedbackOpenPopup("GalleryMute");
+        if ( !ImGui::BeginPopup("GalleryMute") ) return;
+        ImGui::TextDisabled("%s", TR_CACHE("ui.gallery.mute").data());
+        // 该值只来自当前账号的详情或写入确认，不能用作者身份推断。
+        const auto mask = *m_post.m_muteMask;
+        // 逐项显示静默状态。取消勾选只恢复此后的消息，不回补旧互动。
+        const auto option = [&](int bit, const char* text) {
+            bool muted = (mask & bit) != 0;
+            if ( FeedbackCheckbox(text, &muted) )
+                send(GalleryAction::Mute,
+                     { { "type", "gallery_set_mute" },
+                       { "id", m_postId },
+                       { "muteMask", mask ^ bit } },
+                     true);
+        };
+        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
+        option(1, TR_CACHE("ui.gallery.mute_comments").data());
+        option(2, TR_CACHE("ui.gallery.mute_annotations").data());
+        option(4, TR_CACHE("ui.gallery.mute_likes").data());
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+
     /// @brief 将展览楼层限制在上方滚动区，将当前输入固定到侧栏底部。
     /// @warning 每帧只绘制已取得的楼层，提交和刷新都在后台执行。
     /// @param zh 仅切换控件文案，远端正文不会进入格式串或修改 ImGui 控件的 ID。
@@ -3576,6 +3649,11 @@ public:
                 leaveDiscussionThread();
             ImGui::EndDisabled();
         }
+        // 旧服务没有通知设置，不能单独提交 SameLine 影响下一段错误文案。
+        if ( m_discussionRoot && m_signedIn && m_post.m_muteMask )
+            discussionSameLineIfFits(discussionButtonWidth(
+                TR_CACHE("ui.gallery.notifications").data()));
+        drawNotificationSettings();
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
         if ( m_reactionFailed )
@@ -4736,6 +4814,8 @@ public:
     /// @brief 账号变化时放弃正在完成的旧业务结果。
     // 已有登录会话改变后，完成帧必须丢弃带旧 owner 位的结果。
     bool m_refreshIdentity = false;
+    /// @brief 访客登录时只补取一次当前帖子中属于本人账号的偏好。
+    bool m_reloadMute = false;
     /// @brief 等待中心停靠节点可用。
     // 在首帧有稳定节点前不会强制浮动客户端窗口重定位。
     bool m_dock = true;
