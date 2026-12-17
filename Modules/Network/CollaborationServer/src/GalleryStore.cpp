@@ -1904,7 +1904,7 @@ Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
         // 对已有子回复，借助已保存的根编号，一次点查即可归并。
         Statement check(db,
                         "SELECT coalesce(thread_root_id,id) FROM gallery_entry "
-                        "WHERE id=? AND post_id=?");
+                        "WHERE id=? AND post_id=? AND kind='comment'");
         if ( !check.bind(*parent, id) ) return error("storage_error");
         const int status = check.step();
         if ( status != SQLITE_ROW )

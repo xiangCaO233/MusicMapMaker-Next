@@ -631,6 +631,10 @@ def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     # 这里由 Alice 给 Bob 的批注点赞，随后会以 Bob 的收件箱校验类别和撤销。
     assert rpc(port, "gallery_set_reaction", id=post, entryId=comment,
                reaction=1)["error"] == "unauthorized"
+    # 批注和评论共享点赞接口，但讨论串只接受评论作为父条目。
+    # 在提交前返回业务错误，不能依赖数据库写入失败来拒绝非法楼层。
+    assert rpc(port, "gallery_add_comment", owner, id=post, parentId=note,
+               body="无效的回复目标", anonymous=False)["error"] == "invalid_parent"
     annotation_like = lambda value: rpc(
         port, "gallery_set_reaction", owner, id=post, entryId=note,
         reaction=value)
