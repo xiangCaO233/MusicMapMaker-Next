@@ -478,17 +478,18 @@ void drawInboxHeading(float width, float em)
     draw->AddText({ left + icon + gap, top }, color, title.data(), end);
 }
 
-/// @brief 绘制消息分类的整行命中区，圆点与标签共用主题前景。
+/// @brief 绘制消息分类的整行命中区，文字强调选中态，圆点只标识未读。
 /// @param id 固定交互标识，语言切换不改变按钮身份。
 /// @param label 本地化分类名称。
 /// @param icon 顶栏放不下最长分类时传入语义图标，其余情况传空。
 /// @param selected 分类是否处于选中状态。
+/// @param unread 是否有未读消息，蓝点与选中态分开绘制。
 /// @param wide 宽屏使用左对齐的列表，窄屏使用居中的双列导航。
 /// @param width 此行或此列分得的完整宽度。
 /// @return 只在激活未选中的分类时返回真。
 /// @warning 每帧固定两项，禁止在此查询消息或缓存皮肤资源。
 bool drawCategory(const char* id, const char* label, const char* icon,
-                  bool selected, bool wide, float width)
+                  bool selected, bool unread, bool wide, float width)
 {
     const float em     = ImGui::GetFontSize();
     const float height = em * 2.35F;
@@ -503,9 +504,8 @@ bool drawCategory(const char* id, const char* label, const char* icon,
     const auto color = selected ? ImGui::GetColorU32(ImGuiCol_TextLink)
                                 : ImGui::GetColorU32(ImGuiCol_Text, 0.76F);
     if ( wide ) {
-        // 不同长度的分类左边缘对齐。圆点只标识导航项，不表示是否已读。
-        draw->AddCircleFilled(
-            { origin.x + em * 1.45F, center }, em * 0.19F, color);
+        // 分类标签预留固定缩进。已读后只隐藏圆点，不让文字横向移动。
+        // 不额外画选中圆点，以免主题链接色与未读标记看起来完全相同。
         draw->AddText(
             { origin.x + em * 2.35F, center - em * 0.5F }, color, label);
     } else {
@@ -517,6 +517,15 @@ bool drawCategory(const char* id, const char* label, const char* icon,
                       caption);
         // 图标模式下，悬浮说明仍使用完整本地化名称。
         if ( icon && ImGui::IsItemHovered() ) ImGui::SetTooltip("%s", label);
+    }
+    // 宽屏使用标签前的缩进，窄屏使用右上角；图标与文字共用同一命中区。
+    // 保持已读和未读时的字体测量一致，避免临界宽度在两种布局间抖动。
+    if ( unread ) {
+        const ImVec2 mark = wide ? ImVec2{ origin.x + em * 1.45F, center }
+                                 : ImVec2{ origin.x + width - em * 0.55F,
+                                           origin.y + em * 0.55F };
+        draw->AddCircleFilled(
+            mark, em * 0.22F, ImGui::GetColorU32(ImGuiCol_TextLink));
     }
     // 重复选择当前分类不应丢失用户所在的分页。
     return clicked && !selected;
@@ -563,6 +572,12 @@ struct Delivery {
     Json m_contacts;
     /// @brief 最近一次成功查询的全分类未读数。
     std::int64_t m_unread = 0;
+    /// @brief 服务端分别统计两类未读，不能从当前分页推算。
+    std::int64_t m_unreadReplies = 0, m_unreadLikes = 0;
+    /// @brief 已读确认更新版本，使较早的在途计数失效。
+    /// @details 两个网络连接可能乱序回执。版本只在回执锁内读取和修改，
+    /// 已过期计数不能让已清除的蓝点重新出现，也不抑制下一轮服务器查询。
+    std::uint64_t m_revision = 0;
     /// @brief 合并后台期间新送达的消息，恢复焦点只提醒一次。
     bool m_pending = false;
 };
@@ -653,10 +668,11 @@ void scheduleReminders(std::stop_token stop, ice::ThreadPool& pool,
             continue;
         }
         // 只清除这一轮消费的刷新意图。等待响应时收到的已读仍会触发校准。
-        state->m_refresh = false;
-        state->m_busy    = true;
+        state->m_refresh    = false;
+        state->m_busy       = true;
+        const auto revision = state->m_revision;
         lock.unlock();
-        (void)pool.enqueue([state, session, stop] {
+        (void)pool.enqueue([state, session, stop, revision] {
             // 线程池繁忙时，尚未开始的旧任务不再消耗服务端的一次性送达标记。
             if ( stop.stop_requested() ) return;
             const auto response = Network::requestGallery(
@@ -667,9 +683,15 @@ void scheduleReminders(std::stop_token stop, ice::ThreadPool& pool,
             const bool delivered = number(response, "delivered") > 0;
             {
                 std::lock_guard guard(state->m_mutex);
+                // 过期计数可以丢弃，一次性送达信号仍须留给下一轮真实计数校准。
+                // 否则阅读期间新到的另一分区消息会失去中央提醒。
+                state->m_pending = state->m_pending || delivered;
                 // 查询失败保留上次结果。其它设备读完或撤赞后清除过期提示。
-                if ( response.contains("unread") ) {
-                    state->m_unread = unread;
+                if ( response.contains("unread") &&
+                     state->m_revision == revision ) {
+                    state->m_unread        = unread;
+                    state->m_unreadReplies = number(response, "unreadReplies");
+                    state->m_unreadLikes   = number(response, "unreadLikes");
                     // 渲染暂停期间下一次响应的 delivered 可能已经归零。
                     // 保留前次交付，避免首次恢复渲染时只看到未读角标。
                     state->m_pending =
@@ -702,6 +724,16 @@ public:
         std::int64_t m_cursor;
     };
 
+    /// @brief 阅读回执带上派发分类，切换页面后仍只确认原分类的边界。
+    struct Read {
+        /// @brief 服务端成功状态，不从 HTTP 或连接成功推测落库结果。
+        Json m_result;
+        /// @brief 确认时冻结的消息分区。
+        bool m_replies;
+        /// @brief 批量确认边界，单条兼容请求使用零。
+        std::int64_t m_through;
+    };
+
     /// @brief 登录后只启动一个计时器，标签开关不影响其生命周期。
     /// @warning 仅登录边沿分配共享回执。后台请求可能跨越注销，不能借用视图。
     void start(UIManager& manager)
@@ -730,7 +762,9 @@ public:
         {
             std::unique_lock lock(m_delivery->m_mutex, std::try_to_lock);
             if ( !lock ) return;
-            m_unread = m_delivery->m_unread;
+            m_unread        = m_delivery->m_unread;
+            m_unreadReplies = m_delivery->m_unreadReplies;
+            m_unreadLikes   = m_delivery->m_unreadLikes;
             // 窗口失焦时仍更新角标。服务器不会再次发出这次送达信号。
             if ( !m_unread )
                 m_showReminder = false;
@@ -786,6 +820,11 @@ public:
             if ( samePage && result.m_page.contains("notifications") ) {
                 // 列表和翻页入口必须来自同一次响应，避免中间有消息被撤销后跳页。
                 m_items = readMessages(result.m_page);
+                // 阅读写入与列表读取使用不同连接，列表快照可能早于已读回执。
+                // 以本次登录已确认的边界补齐快照，不能恢复刚消失的未读文字。
+                const auto confirmed = m_replies ? m_readReplies : m_readLikes;
+                for ( auto& item : m_items )
+                    if ( item.m_id <= confirmed ) item.m_seen = true;
                 m_next  = number(result.m_page, "nextCursor");
                 m_error = false;
             } else if ( samePage && result.m_page.contains("error") ) {
@@ -797,10 +836,23 @@ public:
                                    std::future_status::ready ) {
             // 已读请求与全局刷新可能交错，不能在本地对旧总数简单减一。
             // 无论确认是否成功，都重新以服务端状态为准。
-            (void)m_read.get();
+            // 读取本区的过程中，另一区可能刚收到消息；总数不能跟着本区一起归零。
+            const auto read = m_read.get();
+            if ( read.m_through > 0 && read.m_result.contains("read") &&
+                 read.m_result["read"] == true ) {
+                // 只前移确认边界。查询期间新产生的通知编号更大，留待下一轮显示。
+                auto& confirmed = read.m_replies ? m_readReplies : m_readLikes;
+                confirmed       = std::max(confirmed, read.m_through);
+                // 限频只服务于失败重试。刚读完又收到新消息时不必等待旧期限。
+                m_nextReadAt = 0.0;
+                if ( read.m_replies == m_replies )
+                    for ( auto& item : m_items )
+                        if ( item.m_id <= confirmed ) item.m_seen = true;
+            }
             if ( m_delivery ) {
                 {
                     std::lock_guard guard(m_delivery->m_mutex);
+                    ++m_delivery->m_revision;
                     m_delivery->m_refresh = true;
                 }
                 // 请求在途时只置位，等其完成后再校准，避免较旧的响应覆盖新计数。
@@ -811,6 +863,40 @@ public:
         }
     }
 
+    /// @brief 当前分区的最新消息已经显示时，按已取得的编号边界确认整个分区。
+    /// @param manager 仅在派发时借用当前登录会话。
+    /// @details 不使用服务器最新编号，以免把查询后才收到的新消息也标成已读。
+    /// 确认失败按协议轮询间隔重试，旧分类回执不能清除新分类的提示。
+    /// @warning 每帧只检查内存状态；网络和数据库写入在文件线程池中执行。
+    void readSection(UIManager& manager)
+    {
+        if ( m_cursor || m_freshPage || m_read.valid() || m_items.empty() ||
+             ImGui::GetTime() < m_nextReadAt )
+            return;
+        const auto confirmed = m_replies ? m_readReplies : m_readLikes;
+        const auto through   = m_items.front().m_id;
+        // 只用当前登录会话看到的首页编号确认。用户翻到历史页时不确认新消息，
+        // 也不能按最新时间戳替代编号，否则同一秒内的新回复可能被意外清空。
+        if ( through <= confirmed ) return;
+        const auto session = manager.creatorGallerySession();
+        auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !pool || !session || session->m_token.empty() ) return;
+        // 串行确认本次登录的阅读写入。网络断开时不在每帧重新创建失败任务。
+        // 只保存一个在途确认，切换分区会等待它结束，随后立即检查新分区。
+        // 此处不清除蓝点，服务器成功回执后会主动重取各分区真实计数。
+        m_nextReadAt = ImGui::GetTime() + 4.0;
+        m_read =
+            pool->enqueue([session = *session, replies = m_replies, through] {
+                return Read{ Network::requestGallery(
+                                 session,
+                                 { { "type", "gallery_read_notifications" },
+                                   { "kind", replies ? "reply" : "like" },
+                                   { "throughId", through } }),
+                             replies,
+                             through };
+            });
+    }
+
     /// @brief 将消息确认和导航分开，由收到的楼层编号打开实际展览。
     /// @param manager 提供会话和展览评论定位入口。
     /// @param message 当前页中被点击的行，仅在本次同步调用中借用。
@@ -818,16 +904,20 @@ public:
     void follow(UIManager& manager, const Message& message)
     {
         // 已读消息仍可反复打开，无需重复提交写操作。
-        if ( !message.m_seen ) {
+        if ( !message.m_seen && !m_read.valid() ) {
             const auto session = manager.creatorGallerySession();
             auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
             if ( pool && session && !session->m_token.empty() ) {
                 // 下一个刷新可能替换整页，后台确认只需拷贝通知编号。
-                m_read = pool->enqueue([session = *session, id = message.m_id] {
-                    return Network::requestGallery(
-                        session,
-                        { { "type", "gallery_read_notification" },
-                          { "notificationId", id } });
+                m_read = pool->enqueue([session = *session,
+                                        id      = message.m_id,
+                                        replies = m_replies] {
+                    return Read{ Network::requestGallery(
+                                     session,
+                                     { { "type", "gallery_read_notification" },
+                                       { "notificationId", id } }),
+                                 replies,
+                                 0 };
                 });
             }
         }
@@ -852,6 +942,8 @@ public:
         m_read    = {};
         // 游标与未读数同样具有账号归属，不能只清空可见文字。
         m_unread = m_cursor = m_next = 0;
+        m_unreadReplies = m_unreadLikes = m_readReplies = m_readLikes = 0;
+        m_nextReadAt                                                  = 0.0;
         m_items.clear();
         m_refreshAt = 0.0;
         m_error     = false;
@@ -875,6 +967,14 @@ public:
     std::int64_t m_next = 0;
     /// @brief 经服务器确认的全分类未读总数。
     std::int64_t m_unread = 0;
+    /// @brief 两个分区的服务端未读数，只在提醒回执到达时替换。
+    std::int64_t m_unreadReplies = 0, m_unreadLikes = 0;
+    /// @brief 本次登录已经成功确认的分页边界，避免可见帧重复写数据库。
+    /// @details 两类通知共享全局编号，但各自确认与展示，不能共用一个水位。
+    /// 新消息编号大于已读水位，所以保持窗口打开时仍会读取并确认新活动。
+    std::int64_t m_readReplies = 0, m_readLikes = 0;
+    /// @brief 阅读请求失败后的非阻塞重试时间。
+    double m_nextReadAt = 0.0;
     /// @brief 标签打开后尚待设置的停靠与焦点。
     bool m_focus = false;
     /// @brief 分类或游标切换后清空正文，但仍接收已认领的提醒回执。
@@ -886,7 +986,7 @@ public:
     /// @brief 批量读取不占用发帖传输队列。
     std::future<Refresh> m_request;
     /// @brief 当前一次显式阅读确认，网络结果只触发下一次刷新。
-    std::future<Json> m_read;
+    std::future<Read> m_read;
 };
 
 /// @brief 标签初始隐藏，后台轮询要等用户登录才开始。
@@ -907,6 +1007,10 @@ void GalleryInboxView::open()
     // 入口可能从其他停靠页触发，聚焦操作推迟到消息窗口自己的 Begin 前。
     m_isOpen = m_impl->m_focus = true;
     m_impl->m_refreshAt        = 0.0;
+    // 回到最新页后才能用本次读取的上界确认整个分区，历史页保留正常分页语义。
+    m_impl->m_cursor = m_impl->m_next = 0;
+    m_impl->m_freshPage               = true;
+    m_impl->m_nextReadAt              = 0.0;
 }
 
 /// @brief 好友标签与全局角标共用该回执，不再各自请求关系表。
@@ -979,6 +1083,9 @@ void GalleryInboxView::update(UIManager* manager)
         ImGui::Begin(TR_CACHE("ui.inbox.window").data(), &m_isOpen);
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     if ( visible && m_isOpen ) {
+        // 只有实际处于前台的分区才代表阅读，遮挡标签不消耗未读消息。
+        if ( ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) )
+            m_impl->readSection(*manager);
         // 打开标签只加载正文，不改变账号提醒的同步节奏。
         const auto now = ImGui::GetTime();
         if ( !m_impl->m_request.valid() && now >= m_impl->m_refreshAt ) {
@@ -1020,6 +1127,7 @@ void GalleryInboxView::update(UIManager* manager)
                              replies,
                              compact ? ICON_MMM_COMMENT : nullptr,
                              showingReplies,
+                             m_impl->m_unreadReplies > 0,
                              wide,
                              first);
             if ( !wide ) ImGui::SameLine();
@@ -1028,6 +1136,7 @@ void GalleryInboxView::update(UIManager* manager)
                              likes,
                              compact ? ICON_MMM_THUMBS_UP : nullptr,
                              !showingReplies,
+                             m_impl->m_unreadLikes > 0,
                              wide,
                              wide ? width : std::max(1.0F, width - first));
             Utils::UIThemeUtils::popTransparentButtonStyles();
@@ -1038,6 +1147,7 @@ void GalleryInboxView::update(UIManager* manager)
                 m_impl->m_replies = toReplies;
                 m_impl->m_cursor = m_impl->m_next = 0;
                 m_impl->m_freshPage               = true;
+                m_impl->m_nextReadAt              = 0.0;
             }
         }
         if ( wide ) {
