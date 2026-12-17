@@ -228,6 +228,8 @@ struct Post {
     std::string m_avatarDigest;
     /// @brief 非空时允许下载封面与缓存纹理。
     std::string m_cover;
+    /// @brief 由帖子投影确认的封面内容键。旧服务留空并继续按编号查询资产。
+    std::string m_coverDigest;
     /// @brief 按本机时区格式化的最后活动时间。
     std::string m_activity;
     /// @brief 讨论回复数量。
@@ -413,7 +415,11 @@ Post readPost(const Json& value)
         if ( digest.size() == 64 ) post.m_avatarDigest = std::move(digest);
     }
     // 覆盖缺失的封面或统计为默认空值，便于同一 DTO 处理目录与详情。
-    post.m_cover       = str(value, "coverId");
+    post.m_cover = str(value, "coverId");
+    if ( !post.m_cover.empty() ) {
+        const auto digest = str(value, "coverDigest");
+        if ( digest.size() == 64 ) post.m_coverDigest = digest;
+    }
     post.m_activity    = displayTime(integer(value, "updatedAt"));
     post.m_comments    = integer(value, "comments");
     post.m_annotations = integer(value, "annotations");
@@ -580,18 +586,29 @@ MarkdownImagePixels staticMedia(CoverPixels pixels)
 /// @brief 从同一个持久资产缓存还原封面或正文缩略图。
 /// @param session 已取得的公开读取入口，背景请求不依赖账号权限。
 /// @param id 服务端已发表的对象 ID，其分类前缀区分正文附件。
+/// @param digest 仅由帖子公开投影提供，旧服务和正文引用留空并按对象清单验证。
+/// @note 缓存未命中时使用同一摘要约束后续下载，保证一次任务只对应一个版本。
 /// @param outputSide 调用方选择的缩略图尺寸，动画还受独立的帧预算约束。
 /// @return 可直接上传的 RGBA 图集，未找到或解码失败时为空。
 /// @details GalleryClient 校验对象的长度与摘要，并按用户配置限制持久缓存。
 /// 临时文件只存在于本次调用，渲染阶段不会访问原缓存路径。
 /// @warning 只在文件线程读取缓存及准备像素，图像已下载后仍须校验尺寸。
 MarkdownImagePixels readCover(const GallerySession& session,
-                              std::string_view id, int outputSide)
+                              std::string_view id, int outputSide,
+                              std::string_view digest)
 {
+    // 本页投影已经确认可见性和版本。直接从已验证的公开对象解码，
+    // 避免热启动为每张封面握手、查询清单、创建临时目录和复制原图。
+    if ( !digest.empty() ) {
+        const auto cached = Network::readCachedGalleryCover(digest);
+        if ( !cached.empty() )
+            return staticMedia(decodeGalleryImage(cached, 8192, outputSide));
+    }
     TemporaryGalleryDirectory directory;
     if ( directory.path().empty() ) return {};
     const auto path = directory.path() / "cover.bin";
-    if ( !flag(Network::downloadGalleryAsset(session, id, path), "downloaded") )
+    if ( !flag(Network::downloadGalleryAsset(session, id, path, {}, {}, digest),
+               "downloaded") )
         return {};
     // 同一缩图解码路径也服务于公开头像，两者各自采用入口的尺寸限制。
     // 这里交付的是工作线程所有的像素，Vulkan 资源尚未创建。
@@ -2413,19 +2430,22 @@ public:
     };
 
     /// @brief 只为当前页中已提交到 ImGui 的封面或评论图片启动工作。
-    /// @param id 已公开的资产 ID，也作为本窗口纹理缓存键。
+    /// @param id 已公开的资产 ID。旧服务和正文附件继续以它作为纹理键。
+    /// @param digest 新版目录随帖子提供的摘要，可跨帖共用同一张封面。
     /// @param outputSide 此用途的预览最长边。
     /// 资产 ID 标识不可变的文件，不用单独下载一份大图。
     /// 颜色像素不附带会话令牌，短暂断线后仍按已有占位回退规则处理。
     /// @details 请求不携带账号令牌。封面位图缓存没有管理权限或作者数据。
     /// 后台下载只保留划定的一个任务，降低展开大列表时的连接与解码开销。
     /// @warning 每帧普通路径只查缓存。最多一个在途解码，远端失败不会高频重试。
-    void queueCover(const std::string& id, int outputSide = 320)
+    void queueCover(const std::string& id, int outputSide,
+                    const std::string& digest = {})
     {
         // 同一个封面同一时间只有一条解码路径，避免快速切换页面时重复占用网络。
         // 已完成而尚未上传的像素同样占用该资源槽，以保留原来的关联键。
         if ( id.empty() || m_coverJob.valid() || m_pendingCover ) return;
-        const auto previous = m_textures.find(id);
+        const auto& key      = digest.empty() ? id : digest;
+        const auto  previous = m_textures.find(key);
         if ( previous != m_textures.end() ) {
             if ( previous->second.m_texture ||
                  ImGui::GetTime() < previous->second.m_retryAt )
@@ -2440,11 +2460,13 @@ public:
         // 始终使用公共封面下载。目录刷新或登出不会让旧封面泄露持有者资料。
         snapshot->m_token.clear();
         m_imageIsAvatar = false;
-        m_coverId       = id;
-        m_coverJob =
-            pool->enqueue([id, outputSide, snapshot = std::move(*snapshot)] {
+        m_coverId       = key;
+        m_coverJob      = pool->enqueue(
+            [id, digest, outputSide, snapshot = std::move(*snapshot)] {
                 // 封面的资产键在列表里已知，无需通过账号索引重新解析。
-                return DecodedImage{ readCover(snapshot, id, outputSide), {} };
+                return DecodedImage{
+                    readCover(snapshot, id, outputSide, digest), {}
+                };
             });
     }
 
@@ -2494,6 +2516,7 @@ public:
                     // 空摘要查询不会从纹理表删除任何对象，下方地址继续有效。
                     if ( refresh )
                         queueCreatorAvatar(post, entry, digest, creatorId);
+                    image->second.m_used = ++m_imageUse;
                     return &image->second;
                 }
                 // 上传或分配失败的空槽按自己的时钟退避，避免连续重试。
@@ -2502,7 +2525,9 @@ public:
             }
         }
         // 下载槽忙时保持占位，后续可见帧重试。不可见的项目不保留排队任务。
-        queueCreatorAvatar(post, entry, digest, creatorId);
+        // 好友头像的纹理淘汰不代表版本过期。有效期内继续传入已知摘要，
+        // 在磁盘层复用同一版本；只有过期后才重新请求账号投影。
+        queueCreatorAvatar(post, entry, refresh ? digest : *key, creatorId);
         return nullptr;
     }
 
@@ -2583,7 +2608,10 @@ public:
             return { .failed = true };
         const auto image = m_textures.find(*reference);
         if ( image != m_textures.end() ) {
-            if ( image->second.m_texture ) return image->second.frame();
+            if ( image->second.m_texture ) {
+                image->second.m_used = ++m_imageUse;
+                return image->second.frame();
+            }
             // 失败与首次排队分别显示。退避到期仍可按原规则重新下载。
             if ( ImGui::GetTime() < image->second.m_retryAt )
                 return { .failed = true };
@@ -2650,6 +2678,9 @@ public:
     /// 成功时缓存预先解析好的 ImTextureID，绘制普通帧只读取可见纹理。
     /// 图集大小随帧数变化，因此还要独立统计显存总字节数。
     /// 图集虽可容纳多帧，缩略图只显示该时刻对应的帧范围。
+    /// @details 访问顺序在显示时更新。只有上传发生容量竞争时才查找淘汰目标，
+    /// 避免滚动和绘制普通帧维护有序容器。头像和图集各自限制槽数，
+    /// 其中头像受解码尺寸硬限制，正文图集还受实际总字节数约束。
     /// @warning 只在窗口纹理准备阶段执行。每满一批封面后，清理 Vulkan
     /// 纹理前等待 GPU 空闲，普通无待传封面帧不会进入此路径。
     void upload(vk::PhysicalDevice& physicalDevice, vk::Device& logicalDevice,
@@ -2662,16 +2693,36 @@ public:
         auto& textures = m_imageIsAvatar ? m_avatarTextures : m_textures;
         // 只有容量耗尽且已有新的封面结果时才清理旧资源。不能在普通绘制仍
         // 引用 ImTextureID 时回收 Vulkan 描述符。
+        // 图集解码器的全局预算可能高于展览预算。超大图也要经过失败退避，
+        // 不能每帧反复调度同一份无法上传的动图。
+        if ( !m_imageIsAvatar && pixels.pixels.size() > GALLERY_TEXTURE_BYTES )
+            pixels.pixels.clear();
         const auto bytes = pixels.pixels.size();
-        if ( textures.size() >= COVER_CACHE_LIMIT ||
-             (!m_imageIsAvatar &&
-              m_textureBytes + bytes > GALLERY_TEXTURE_BYTES) ) {
-            (void)logicalDevice.waitIdle();
-            textures.clear();
-            // 版本索引仅保存字符串，不会留下失效的描述符或纹理观察指针。
-            // 无需同步清空它，否则无头像账号的退避时间也会被重置。
-            // 头像缓存有独立的槽位，回收头像不影响原封面和动图的字节计量。
-            if ( !m_imageIsAvatar ) m_textureBytes = 0;
+        // 仅在上传阶段按需回收最久未显示的项。满额后整批清空会导致
+        // 仍在屏幕上的头像和封面也重新排队，并且滚动越过边界时反复闪烁。
+        // 槽位耗尽时一次留出少量空位，避免长列表连续上传每张都同步设备。
+        // 字节超额单独计算，较大的动态图集可能需要腾出更多槽位。
+        const auto limit  = textures.size() >= COVER_CACHE_LIMIT
+                                ? COVER_CACHE_LIMIT - 4U
+                                : COVER_CACHE_LIMIT;
+        bool       waited = false;
+        while ( textures.size() >= limit ||
+                (!m_imageIsAvatar &&
+                 m_textureBytes + bytes > GALLERY_TEXTURE_BYTES) ) {
+            const auto oldest =
+                std::min_element(textures.begin(),
+                                 textures.end(),
+                                 [](const auto& a, const auto& b) {
+                                     return a.second.m_used < b.second.m_used;
+                                 });
+            if ( oldest == textures.end() ) break;
+            // 一次上传只在确实销毁有效描述符时等待一次，失败占位不触发设备等待。
+            if ( oldest->second.m_texture && !waited ) {
+                (void)logicalDevice.waitIdle();
+                waited = true;
+            }
+            if ( !m_imageIsAvatar ) m_textureBytes -= oldest->second.m_bytes;
+            textures.erase(oldest);
         }
         if ( pixels.pixels.empty() ) {
             // 请求失败时保留同尺寸占位，短暂断线恢复后再低频补取。
@@ -2697,6 +2748,8 @@ public:
         }
         // 渲染列表只需要已登记的 ImTextureID，窗口普通帧不触发描述符创建。
         Texture uploaded;
+        uploaded.m_used    = ++m_imageUse;
+        uploaded.m_bytes   = bytes;
         uploaded.m_id      = texture->getImTextureID();
         uploaded.m_texture = std::move(texture);
         // 图集物理宽高与单帧比例无关，只按实际帧大小布置网格。
@@ -2711,28 +2764,34 @@ public:
     }
 
     /// @brief 绘制方形封面位置。保持原宽高比，缺省或失败都采用安静占位。
-    /// @param id 封面资产 ID，可以为空以显示无封面的普通帖子。
+    /// @param post 当前可见帖子的封面版本和下载编号，空引用保留普通占位。
     /// @param size 当前表格或正文中的保留方形像素大小。
     /// @details 正常图像采用内接矩形，保持作者选择的图片比例。
     /// 确认区域可见后才排队，翻过的滚动区不会因图片读取发起额外调用。
     /// @warning 每帧只提交 ImGui 图像，缺失可见资源低频启动后台请求。
-    void cover(const std::string& id, float size)
+    void cover(const Post& post, float size)
     {
-        // 直接解析已注册的显示标识。无纹理的记录不进行 GPU 查询。
-        const auto image = m_textures.find(id);
+        // 离屏行只占位，不刷新它在缓存中的使用次序。
+        if ( post.m_cover.empty() || !ImGui::IsRectVisible({ size, size }) ) {
+            ImGui::Dummy({ size, size });
+            return;
+        }
+        const auto image = m_textures.find(
+            post.m_coverDigest.empty() ? post.m_cover : post.m_coverDigest);
         if ( image != m_textures.end() && image->second.m_texture ) {
             // 封面始终完整展示。宽高比例仅影响独立方格内的边距。
             // 先画到窗口的裁剪列表，再以 Dummy 分配与其他主题行相同的占位。
-            const auto&  item = image->second;
-            const float  w    = size * std::min(1.0F, item.m_aspect);
-            const float  h    = size * std::min(1.0F, 1.0F / item.m_aspect);
-            const auto   pos  = ImGui::GetCursorScreenPos();
+            image->second.m_used = ++m_imageUse;
+            const auto&  item    = image->second;
+            const float  w       = size * std::min(1.0F, item.m_aspect);
+            const float  h       = size * std::min(1.0F, 1.0F / item.m_aspect);
+            const auto   pos     = ImGui::GetCursorScreenPos();
             const ImVec2 upper{ pos.x + (size - w) * 0.5F,
                                 pos.y + (size - h) * 0.5F };
             ImGui::GetWindowDrawList()->AddImage(
                 item.m_id, upper, { upper.x + w, upper.y + h });
-        } else if ( !id.empty() && ImGui::IsRectVisible({ size, size }) ) {
-            queueCover(id);
+        } else {
+            queueCover(post.m_cover, 320, post.m_coverDigest);
         }
         // 无封面时保留合适的行宽，列表下方的数据列不会移动到标题左边。
         ImGui::Dummy({ size, size });
@@ -2959,8 +3018,7 @@ public:
                 if ( ImGui::TableSetColumnIndex(stacked ? 0 : 1) ) {
                     ImGui::BeginGroup();
                     // 单列有图时仍保留原封面预览，缺图不在标题上方留空。
-                    if ( stacked && !post.m_cover.empty() )
-                        cover(post.m_cover, thumb);
+                    if ( stacked && !post.m_cover.empty() ) cover(post, thumb);
                     wrapped(post.m_title);
                     const char* author =
                         post.m_anonymous || post.m_author.empty()
@@ -3054,7 +3112,7 @@ public:
                 if ( !stacked && ImGui::TableSetColumnIndex(0) ) {
                     // 以方形占位而非原图高度对齐，横向封面不会改变相邻栏的基线。
                     centerCell(thumb);
-                    cover(post.m_cover, thumb);
+                    cover(post, thumb);
                 }
                 if ( wide && ImGui::TableSetColumnIndex(2) ) {
                     centerCell(ImGui::GetTextLineHeight());
@@ -3298,7 +3356,7 @@ public:
         if ( !m_post.m_cover.empty() ) {
             const float imageSize =
                 std::min(width, ImGui::GetFrameHeight() * 4.25F);
-            cover(m_post.m_cover, imageSize);
+            cover(m_post, imageSize);
             if ( width >= imageSize + ImGui::GetStyle().ItemSpacing.x +
                               ImGui::GetFontSize() * 9.0F )
                 ImGui::SameLine();
@@ -4135,10 +4193,11 @@ public:
                 m_openCommentImagePreview = true;
             }
             ImGui::SetItemTooltip("%s", label(zh, "查看图片", "View image"));
-            const auto&  image = texture->second;
-            const auto   frame = image.frame();
-            const float  w     = tile * std::min(1.0F, image.m_aspect);
-            const float  h     = tile * std::min(1.0F, 1.0F / image.m_aspect);
+            texture->second.m_used = ++m_imageUse;
+            const auto&  image     = texture->second;
+            const auto   frame     = image.frame();
+            const float  w         = tile * std::min(1.0F, image.m_aspect);
+            const float  h = tile * std::min(1.0F, 1.0F / image.m_aspect);
             const ImVec2 pos{ start.x + (tile - w) * 0.5F,
                               start.y + (tile - h) * 0.5F };
             ImGui::GetWindowDrawList()->AddImageRounded(
@@ -4177,6 +4236,7 @@ public:
                 const auto texture = m_textures.find(m_commentImagePreview);
                 if ( texture != m_textures.end() &&
                      texture->second.m_texture ) {
+                    texture->second.m_used = ++m_imageUse;
                     // 预览不强制放大到当前窗口宽度，窄屏上优先将全部图像放进可见区域。
                     // 用原宽高比计算统一缩放，横屏与纵屏都能看到完整图片。
                     // 位图沿用同一有界预览，不在主渲染线程再次下载或申请 GPU
@@ -4431,6 +4491,10 @@ public:
     /// @details 只从渲染资源准备阶段填入。
     /// 任意绘制中使用的纹理由窗口保持有效，注销由 UIManager 处理 GPU 安全销毁。
     struct Texture {
+        /// @brief 最近一次实际展示的序号，零为从未显示的失败占位。
+        std::uint64_t m_used = 0;
+        /// @brief 回收时归还的实际图集字节数，不能用单帧尺寸代替。
+        std::size_t m_bytes = 0;
         std::unique_ptr<Graphic::VKTexture>
             /// @brief GPU 生命周期由视图拥有。
             m_texture;
@@ -4506,12 +4570,15 @@ public:
     /// @brief 由界面线程维护，空头像也按账号独立退避，后台任务不访问此表。
     std::unordered_map<std::string, AvatarVersion> m_avatarVersions;
     std::unordered_map<std::string, Texture>
-        /// @brief 有界、按远端对象键组织。
+        /// @brief 封面使用已验证的摘要，正文图片和旧目录使用不可变对象编号。
+        /// @details 摘要与带类型前缀的对象编号长度不同，不会在同一表中撞键。
         m_textures;
     /// @brief 实名楼层头像按公开内容摘要复用，匿名楼层不访问此缓存。
     std::unordered_map<std::string, Texture> m_avatarTextures;
     /// @brief 普通封面和动态正文图片的已上传字节数；头像另受固定尺寸限制。
     std::size_t m_textureBytes = 0;
+    /// @brief 纹理准备与界面绘制顺序访问，用递增序号避免每帧维护排序容器。
+    std::uint64_t m_imageUse = 0;
     /// @brief 当前批注快照中服务端实际发布的键，禁止正文任意指定下载地址。
     /// 关闭展览会使清单先失效，延迟加载的纹理不能跑到其他展览。
     /// 使用可透明比较的集合，渲染只查 UTF-8 视图，无需复制附件 ID。
@@ -4695,6 +4762,8 @@ GalleryView::GalleryView()
     , m_impl(std::make_unique<Impl>())
 {
     // 消息列表也会惰性创建头像宿主，不因此弹开展览窗口。
+    // 宿主保留到 UIManager 清理纹理加载器；窗口关闭时仍须单独取消业务传输，
+    // 避免保留图片的同时继续执行用户已放弃的上传或工程切换。
     m_isOpen = false;
 }
 
@@ -4748,8 +4817,7 @@ void GalleryView::drawPublicCreatorIdentity(UIManager&         manager,
                                             const std::string& digest,
                                             const char* author, float side)
 {
-    m_sharedAvatarHost = true;
-    m_impl->m_manager  = &manager;
+    m_impl->m_manager = &manager;
     m_impl->drawCreatorBadge(0, 0, creatorId, digest, author, side);
 }
 
@@ -4761,8 +4829,7 @@ void GalleryView::drawPublicCommentImages(UIManager& manager,
                                           const std::vector<std::string>& ids)
 {
     // 展览标签未打开时也要推进纹理上传和图片弹窗，复用公开头像宿主。
-    m_sharedAvatarHost = true;
-    m_impl->m_manager  = &manager;
+    m_impl->m_manager = &manager;
     m_impl->drawCommentImages(ids, chinese());
 }
 

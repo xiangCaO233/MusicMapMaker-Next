@@ -1,5 +1,6 @@
 #include "network/EditorActivityClient.h"
 
+#include "GalleryAssetCache.h"
 #include "GalleryTransport.h"
 
 #include "network/CurlHandle.h"
@@ -384,7 +385,7 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
     if ( length == reply.end() ) return reply;
     const auto* digest = textField(reply, "avatarDigest");
     if ( !length->is_number_unsigned() || *length > MAX_AVATAR_BYTES ||
-         !digest || digest->size() != 64 )
+         !digest || !Internal::validGalleryDigest(*digest) )
         return { { "error", "invalid_response" } };
 
     const auto total     = length->get<std::size_t>();
@@ -395,25 +396,48 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
     const auto* identity =
         textField(request, publicProfile ? "creatorId" : "token");
     // 初始资料也遵守块边界。预先限制长度后再给字符串预留空间。
-    if ( !identity || assembled.size() != std::min(AVATAR_CHUNK_BYTES, total) )
+    const bool deferred =
+        reply.contains("avatarDeferred") && reply["avatarDeferred"] == true;
+    if ( !identity || (publicProfile && reply["creatorId"] != *identity) ||
+         (deferred ? (!assembled.empty() || total == 0)
+                   : assembled.size() != std::min(AVATAR_CHUNK_BYTES, total)) )
         return { { "error", "invalid_response" } };
+    // 延迟标志只表示未发送正文，不能传播给依赖完整头像的上层。
+    // 服务器已移除头像时长度为零，不应回查任何旧版本或发起续页。
+    // 只复用服务端此次确认的头像，不缓存资料、会话信息或统计数字。
+    // 旧端点已发送首片时也能省去续传，首片不一致则不能拼接两个版本。
+    reply.erase("avatarDeferred");
+    if ( total == 0 ) return reply;
+    auto cached = Internal::readAvatarCache(*digest);
+    if ( cached.size() == total && cached.starts_with(assembled) ) {
+        assembled = std::move(cached);
+        return reply;
+    }
     // 只延长 JSON 内的字符串，不替换整个资料对象，也不使摘要指针失效。
     assembled.reserve(total);
     while ( assembled.size() < total ) {
         // 每次续段沿用原身份，不能根据首帧显示名改查另一账户。
-        const auto response = socket.exchange(
-            { { "type", publicProfile ? "public_creator" : "get_avatar" },
-              { publicProfile ? "creatorId" : "token", *identity },
-              { "offset", assembled.size() },
-              { "avatarDigest", *digest } },
-            MAX_PROFILE_MESSAGE_BYTES);
+        // 公开入口首片只接受无偏移请求，不再携带年度统计和延迟加载参数。
+        // 私人入口则允许 get_avatar 从零起读。两种路径均重新核对版本与长度。
+        Json part = { { "type",
+                        publicProfile ? "public_creator" : "get_avatar" },
+                      { publicProfile ? "creatorId" : "token", *identity } };
+        const bool firstPublic = publicProfile && assembled.empty();
+        if ( !firstPublic ) {
+            part["offset"]       = assembled.size();
+            part["avatarDigest"] = *digest;
+        }
+        const auto response =
+            socket.exchange(std::move(part), MAX_PROFILE_MESSAGE_BYTES);
         if ( response.contains("error") ) return response;
         const auto* next       = textField(response, "avatarBase64");
         const auto* nextDigest = textField(response, "avatarDigest");
         const auto  nextLength = response.find("avatarLength");
         // 因摘要变化收到错误时立即终止。空片或多于剩余容量的片也不能推进。
         // 固定分片跨度同时约束往返次数，避免极小分片耗尽整个时限。
-        if ( !next || !nextDigest || *digest != *nextDigest ||
+        if ( (firstPublic && (!response.contains("creatorId") ||
+                              response["creatorId"] != *identity)) ||
+             !next || !nextDigest || *digest != *nextDigest ||
              nextLength == response.end() ||
              !nextLength->is_number_unsigned() || *nextLength != total ||
              next->size() !=
@@ -421,6 +445,10 @@ Json completeAvatar(AccountConnection& socket, const Json& request, Json reply)
             return { { "error", "invalid_response" } };
         assembled += *next;
     }
+    // 首片应答可能带有完整年度活动和用户名，写入缓存时只交付头像编码。
+    // 全部收齐才验证并发布，坏摘要不能污染另一个创作者的同名缓存。
+    if ( !Internal::verifyAndCacheAvatar(*digest, assembled) )
+        return { { "error", "invalid_response" } };
     return reply;
 }
 /// @brief 取得完整好友快照，同一连接内逐页读取，响应全部校验成功才替换界面。
@@ -485,6 +513,8 @@ nlohmann::json requestEditorActivity(std::string_view host, std::uint16_t port,
     if ( !profile )
         return connection.exchange(std::move(request),
                                    MAX_STANDARD_MESSAGE_BYTES);
+    // 服务端支持时只返回头像摘要。旧服务会忽略额外字段并正常发送首片。
+    if ( !upload ) request["deferAvatar"] = true;
     // 上传成功的应答和资料查询使用同样的头像组装协议。
     auto reply = upload
                      ? sendAvatar(connection, request, *avatar)

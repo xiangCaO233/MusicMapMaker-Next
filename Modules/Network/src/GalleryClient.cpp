@@ -45,17 +45,12 @@ constexpr auto BACKGROUND_TRANSFER_TIMEOUT = std::chrono::minutes(12);
 constexpr std::size_t MAX_AVATAR_PNG    = 120U * 1024U;
 constexpr std::size_t MAX_AVATAR_BASE64 = (MAX_AVATAR_PNG + 2U) / 3U * 4U;
 
-/// @brief 摘要来自可见投影。整个编码和摘要一致后才解码部分图像。
-/// @return 有效 PNG 载荷的原始字节，校验失败不保留任何前缀。
-std::vector<unsigned char> verifiedAvatar(std::string_view encoded,
-                                          std::string_view digest)
+/// @brief 仅接受已通过缓存层或分片协议校验的完整头像编码。
+/// @return 有效 PNG 载荷的原始字节，解码失败不保留任何前缀。
+std::vector<unsigned char> decodeAvatar(std::string_view encoded)
 {
     if ( encoded.empty() || encoded.size() > MAX_AVATAR_BASE64 ) return {};
     const auto* input = reinterpret_cast<const unsigned char*>(encoded.data());
-    Internal::GalleryAssetDigest hash;
-    // 网络返回的摘要也不能替代本地校验，确保缓存键对应实际接收的内容。
-    if ( !hash.update(input, encoded.size()) || !hash.matches(digest) )
-        return {};
     std::vector<unsigned char> png(MAX_AVATAR_PNG);
     std::size_t                decoded = 0;
     if ( mbedtls_base64_decode(
@@ -189,6 +184,10 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
     // 零保留给帖子发布者。实际目标的实名公开状态由服务器对每片确认。
     if ( postId <= 0 || entryId < 0 || !Internal::validGalleryDigest(digest) )
         return {};
+    // 只按本页明确公开的摘要读取，不保存帖子与创作者的对应关系。
+    // 同一头像出现在多个帖子或楼层时，磁盘只保留一份已验证的编码。
+    if ( auto cached = Internal::readAvatarCache(digest); !cached.empty() )
+        return decodeAvatar(cached);
     // 接收上限与账号 PNG 的上传约定一致，缓冲不随服务端声明任意增长。
     // 续页按 Base64 字节定位，与二进制 PNG 的长度和像素数量均无关。
     constexpr std::size_t SLICE = 8U * 1024U;
@@ -233,7 +232,9 @@ std::vector<unsigned char> readGalleryEntryAvatar(const GallerySession& session,
     // 握手、网络和协议失败都保留空结果，调用方继续绘制等尺寸占位。
     if ( complete != true ) return {};
 
-    return verifiedAvatar(encoded, digest);
+    // 只有本轮所有片段都取得后才发布。取消、换图和半途匿名都不会留下部分对象。
+    if ( !Internal::verifyAndCacheAvatar(digest, encoded) ) return {};
+    return decodeAvatar(encoded);
 }
 
 /// @brief 针对独立公开身份读取头像，复用账户传输的分片实现。
@@ -251,10 +252,23 @@ std::vector<unsigned char> readPublicCreatorAvatar(
     // 仅显式请求解析版本时才允许省略摘要。旧调用方传错或缺失版本时仍拒绝。
     // 输出先复位，所有早退分支都不能把上次的图像版本留给下一个账号。
     if ( resolvedDigest ) resolvedDigest->clear();
-    if ( creatorId.empty() ||
+    // 只有协议规定的公开标识才能参与摘要命中，拒绝昵称和匿名占位文字。
+    // 未知身份不能仅凭一个曾经使用的摘要绕过账户端点的参数检查。
+    if ( creatorId.size() != 32 ||
+         creatorId.find_first_not_of("0123456789abcdef") !=
+             std::string_view::npos ||
          (digest.empty() ? !resolvedDigest
                          : !Internal::validGalleryDigest(digest)) )
         return {};
+    // 没有摘要的好友行仍须确认现版本，防止把旧头像当作当前账号的资料。
+    if ( !digest.empty() ) {
+        if ( auto cached = Internal::readAvatarCache(digest);
+             !cached.empty() ) {
+            auto bytes = decodeAvatar(cached);
+            if ( resolvedDigest && !bytes.empty() ) *resolvedDigest = digest;
+            return bytes;
+        }
+    }
     // 不复制设备登录令牌。这类署名本来就是用户选择展示的公开头像。
     const auto reply = requestEditorActivity(
         session.m_host,
@@ -271,7 +285,13 @@ std::vector<unsigned char> readPublicCreatorAvatar(
 
     // 摘要覆盖拼接完成的 Base64 字符串，不能对 PNG 字节重新计算后比较。
     // 空头像也可能带有合法的空串摘要，不为它建立可复用的纹理键。
-    auto bytes = verifiedAvatar(field(reply, "avatarBase64"), version);
+    // 账户传输层在交付完整分片前已验证摘要。缺长度的旧应答仍须独立校验。
+    // 已验证的版本可直接复用，避免另一次打开并重写同一个文件。
+    const auto encoded = field(reply, "avatarBase64");
+    if ( !reply.contains("avatarLength") &&
+         !Internal::verifyAndCacheAvatar(version, encoded) )
+        return {};
+    auto bytes = decodeAvatar(encoded);
     if ( resolvedDigest && !bytes.empty() ) *resolvedDigest = version;
     return bytes;
 }
@@ -469,7 +489,8 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
                                     std::string_view             assetId,
                                     const std::filesystem::path& destination,
                                     const GalleryAssetProgress&  progress,
-                                    std::stop_token              stop)
+                                    std::stop_token              stop,
+                                    std::string_view             expectedDigest)
 {
     return Internal::withGallerySocket(
         session,
@@ -486,9 +507,12 @@ nlohmann::json downloadGalleryAsset(const GallerySession&        session,
             const auto size   = number(*asset, "size");
             const auto digest = field(*asset, "sha256");
             // 无效摘要不能被解释为本机路径；预期长度也须落在客户端约束内。
-            if ( !size || *size == 0 || *size > MAX_TRANSFER_BYTES ||
-                 field(*asset, "id") != assetId ||
-                 !Internal::validGalleryDigest(digest) )
+            if (
+                !size || *size == 0 || *size > MAX_TRANSFER_BYTES ||
+                field(*asset, "id") != assetId ||
+                // 未命中后仍要核对清单，不能把另一版本的像素放到当前封面的纹理键下。
+                (!expectedDigest.empty() && digest != expectedDigest) ||
+                !Internal::validGalleryDigest(digest) )
                 return { { "error", "invalid_response" } };
             // 匿名副本的持久对象必须认证加密，命中仍按明文 SHA-256 核对。
             const auto encrypted = asset->find("encryptedCache");

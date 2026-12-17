@@ -229,6 +229,8 @@ class Service:
             # 会话传给探针 stdin，命令行不携带凭据。
             subprocess.run([self.probe, "EditorActivityClientProbe", str(self.port),
                             str(self.root / "certificate.pem"), description],
+                           # 头像缓存只在同一夹具内共享，不接触用户的配置目录。
+                           env=dict(os.environ, MMM_CONFIG_ROOT=str(self.root / "client-config")),
                            input=json.dumps(fields), text=True, check=True, timeout=25)
 
 
@@ -537,6 +539,15 @@ def run_passwords(service):
     if service.probe:
         service.native_request("avatar", type="set_avatar", token=auth["token"],
                                avatarBase64=native_avatar)
+        # 私人资料读取可以省略整张图，保留用户名和当前头像摘要。
+        header = service.request("profile", token=auth["token"], deferAvatar=True)
+        assert header["avatarDeferred"] and header["avatarBase64"] == ""
+        assert header["avatarLength"] == len(native_avatar)
+        service.native_request("avatar", type="profile", token=auth["token"],
+                               expectedAvatarBase64=native_avatar)
+        # 人工移除缓存，客户端应能从偏移零重新取回并交付资料。
+        cache = service.root / "client-config/mmm/gallery-cache/objects-v1"
+        (cache / ("avatar-" + header["avatarDigest"])).unlink()
         service.native_request("avatar", type="profile", token=auth["token"],
                                expectedAvatarBase64=native_avatar)
     # 原生客户端使用另一条已认证连接替换同一个账户的完整头像。
