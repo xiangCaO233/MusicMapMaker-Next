@@ -29,6 +29,7 @@ public:
     /// @brief 返回用户能关闭的展览窗口的实际状态。
     [[nodiscard]] bool windowVisible() const { return m_isOpen; }
     /// @brief 从消息定位帖子内的具体楼层，项目切换仍使用既有确认流程。
+    /// @param thread 评论的主楼编号；零专用于打开批注表。
     void openComment(std::int64_t post, std::int64_t thread,
                      std::int64_t entry);
     /// @brief 绘制来自消息、点赞或好友表的公开姓名与头像。

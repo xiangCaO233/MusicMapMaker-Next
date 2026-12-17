@@ -216,6 +216,10 @@ struct UIManager::Impl {
     Event::SubscriptionID m_nativeWindowFocusSubId{ 0 };
     /// @brief 画布选点打开当前展览侧栏表单的订阅。
     Event::SubscriptionID m_galleryAnnotationSubId{ 0 };
+    /// @brief 导航只跨 UI 视图传递稳定标识，不保存会随翻页失效的行指针。
+    std::int64_t m_annotationPost = 0;
+    /// @brief 批注表收到同帖快照后取走，后一次点击可覆盖未消费的目标。
+    std::int64_t m_annotationEntry = 0;
 };
 
 
@@ -1187,6 +1191,26 @@ void UIManager::revealGalleryDiscussion()
     if ( auto* layout = getView<FloatingManagerUI>("SideBarManager") )
         layout->restoreSubViewState(GALLERY_DISCUSSION_SUB_VIEW_ID, true);
     m_impl->m_workspace.m_workspacePresentation->revealResources();
+}
+
+/// @brief 只在展览项目交接完成后打开批注表，避免旧项目误消费新请求。
+void UIManager::revealGalleryAnnotation(std::int64_t post, std::int64_t entry)
+{
+    auto* table = getAuxiliaryWindowView(ANNOTATION_TABLE_VIEW_NAME);
+    if ( !table ) return;
+    m_impl->m_annotationPost  = post;
+    m_impl->m_annotationEntry = entry;
+    // 已聚焦时 activateWindow 会切换为关闭，因此始终显式打开。
+    // 收到目标后由表格自己设置焦点，不依赖上一帧的可见性。
+    table->setWindowOpen(true);
+}
+
+/// @brief 仅在表格数据对应这次导航的展览时转交批注标识。
+/// @warning UI 线程内的一次性交接，不等待远端刷新。
+std::int64_t UIManager::takeGalleryAnnotationTarget(std::int64_t post)
+{
+    if ( post <= 0 || post != m_impl->m_annotationPost ) return 0;
+    return std::exchange(m_impl->m_annotationEntry, 0);
 }
 
 /// @brief 公共列表统一采用点击头像或姓名打开详情的动作。

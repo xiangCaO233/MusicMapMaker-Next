@@ -2050,6 +2050,8 @@ public:
     }
 
     /// @brief 在项目控制器确认打开后启用讨论，关闭画布后返回目录。
+    /// @note 消息分两步导航，先等目标项目就绪，再由讨论区或批注表消费。
+    /// 同一谱面中的批注编号与主楼游标不可互换，零主楼不会发起翻页。
     /// @warning 只读取活动项目 ID 的发布值，不等文件或网络线程。
     /// @param id 正在编辑器画布内浏览的展览编号，零也可能表示切换中的短空档。
     /// @details 清理项目级查询与草稿的边界是项目确认事件，而不是列表中的点击。
@@ -2106,6 +2108,12 @@ public:
             // 故即使目标不在最早一页，也能从第一条结果定位精确楼层。
             const auto target = *m_messageJump;
             m_messageJump.reset();
+            // 批注与评论共享条目编号，但批注没有讨论主楼。
+            // 让表格等待匹配的逻辑快照，不向评论接口发送伪造的楼层游标。
+            if ( target.m_thread == 0 ) {
+                m_manager->revealGalleryAnnotation(id, target.m_entry);
+                return;
+            }
             m_discussionRoot.emplace().m_id = target.m_thread;
             m_entries.clear();
             m_entryRevision.reset();
@@ -4912,7 +4920,7 @@ void GalleryView::open()
 void GalleryView::openComment(std::int64_t post, std::int64_t thread,
                               std::int64_t entry)
 {
-    if ( post <= 0 || thread <= 0 || entry <= 0 ) return;
+    if ( post <= 0 || thread < 0 || entry <= 0 ) return;
     m_isOpen                       = true;
     m_impl->m_dock                 = true;
     m_impl->m_focusFrames          = 3;

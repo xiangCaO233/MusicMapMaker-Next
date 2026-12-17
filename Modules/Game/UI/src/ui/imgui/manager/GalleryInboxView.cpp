@@ -134,6 +134,12 @@ struct Message {
     std::vector<std::string> m_targetImages;
     /// @brief 按本地时区格式化的交互时间。
     std::string m_date;
+    /// @brief 批注导航不进入评论回复串。
+    bool m_annotation = false;
+    /// @brief 展览作者收到的新活动没有被回复的原评论。
+    /// @details 主评论、批注与直接回复都由服务端明确区分，
+    /// 纯图片正文同样可能为空，不能用正文长度推测消息类型。
+    bool m_postActivity = false;
 };
 
 /// @brief 将消息列表转成界面快照，并跳过缺少导航身份的畸形行。
@@ -153,26 +159,33 @@ std::vector<Message> readMessages(const Json& response)
         const auto post  = number(row, "postId");
         const auto root  = number(row, "threadRootId");
         const auto entry = number(row, "entryId");
-        // 已读与跳转由同一个点击发起，两者的目标都必须完整。
-        if ( !id || !post || !root || !entry ) continue;
+        // 最新页的首行也是分类已读上界，不能让无效记录抢占这个位置。
+        // 正常响应按通知编号降序，时间戳相同也由服务器确定稳定次序。
+        // 批注没有讨论串主楼，导航只要求帖子与条目完整。
+        // 老服务省略类型时仍按原有评论协议处理，不改变其可点击入口。
+        const bool annotation = text(row, "entryKind") == "annotation";
+        if ( !id || !post || (!root && !annotation) || !entry ) continue;
         // 只接受明确的已读标记，提醒送达不代表用户看过内容。
         const auto seen = row.find("seen");
         // 字符串键和本地时间仅在接收页面时生成，后续绘制直接复用。
-        result.push_back({ std::to_string(id),
-                           id,
-                           post,
-                           root,
-                           entry,
-                           seen != row.end() && *seen == true,
-                           text(row, "author"),
-                           text(row, "creatorId"),
-                           text(row, "avatarDigest"),
-                           text(row, "title"),
-                           text(row, "body"),
-                           text(row, "targetBody"),
-                           readCommentImageIds(row),
-                           readCommentImageIds(row, "targetImages"),
-                           date(number(row, "createdAt")) });
+        result.push_back(
+            { std::to_string(id),
+              id,
+              post,
+              root,
+              entry,
+              seen != row.end() && *seen == true,
+              text(row, "author"),
+              text(row, "creatorId"),
+              text(row, "avatarDigest"),
+              text(row, "title"),
+              text(row, "body"),
+              text(row, "targetBody"),
+              readCommentImageIds(row),
+              readCommentImageIds(row, "targetImages"),
+              date(number(row, "createdAt")),
+              annotation,
+              row.contains("postActivity") && row["postActivity"] == true });
     }
     return result;
 }
@@ -295,10 +308,14 @@ bool drawMessageSource(const std::string& title)
 /// @warning 每帧使用当前语言测量。窄栏回退到图标时不创建临时标签。
 bool drawMessageFooter(const Message& item)
 {
-    const auto* caption = item.m_seen ? TR_CACHE("ui.inbox.open").data()
-                                      : TR_CACHE("ui.inbox.open_unread").data();
-    const auto& style   = ImGui::GetStyle();
-    const float space   = ImGui::GetContentRegionAvail().x;
+    const auto* caption =
+        item.m_annotation
+            ? (item.m_seen ? TR_CACHE("ui.inbox.open_annotation").data()
+                           : TR_CACHE("ui.inbox.open_annotation_unread").data())
+            : (item.m_seen ? TR_CACHE("ui.inbox.open").data()
+                           : TR_CACHE("ui.inbox.open_unread").data());
+    const auto& style = ImGui::GetStyle();
+    const float space = ImGui::GetContentRegionAvail().x;
     // 透明按钮与时间属于同一行，缩小左右内边距，换行后仍与正文对齐。
     const float pad     = ImGui::GetFontSize() * 0.15F;
     const bool  compact = ImGui::CalcTextSize(caption).x + 2.0F * pad > space;
@@ -387,19 +404,26 @@ bool drawMessage(UIManager& manager, const Message& item, bool replies)
         ImGui::TableNextColumn();
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                             ImVec2{ gap, em * 0.55F });
-        drawSender(manager,
-                   item,
-                   author,
-                   replies ? TR_CACHE("ui.inbox.replied").data()
-                           : TR_CACHE("ui.inbox.liked").data());
+        drawSender(
+            manager,
+            item,
+            author,
+            replies
+                ? (item.m_annotation     ? TR_CACHE("ui.inbox.annotated").data()
+                   : item.m_postActivity ? TR_CACHE("ui.inbox.commented").data()
+                                         : TR_CACHE("ui.inbox.replied").data())
+                : (item.m_annotation
+                       ? TR_CACHE("ui.inbox.liked_annotation").data()
+                       : TR_CACHE("ui.inbox.liked").data()));
         // 回复的正文来自对方，引用的是自己的评论。点赞没有新正文，只列一次原文。
         if ( replies ) {
             Graphic::drawEmojiText(item.m_body);
             // 图片按钮只打开放大预览，不会触发已读请求或跳转到展览。
             if ( !item.m_images.empty() )
                 manager.drawGalleryCommentImages(item.m_images);
-            drawOriginalComment(
-                manager, item.m_target, item.m_targetImages, em);
+            if ( !item.m_postActivity )
+                drawOriginalComment(
+                    manager, item.m_target, item.m_targetImages, em);
         } else {
             // 点赞没有额外的回复内容，避免在署名下和引用内重复绘制同一组图。
             drawOriginalComment(manager, item.m_body, item.m_images, em);
@@ -809,8 +833,9 @@ public:
         }
         // 即使确认队列不可用，也不阻止跳转。主楼用于加载讨论串，
         // 实际条目用于定位其中的回复，两者在子楼时并不相同。
-        manager.openGalleryComment(
-            message.m_post, message.m_root, message.m_entry);
+        manager.openGalleryComment(message.m_post,
+                                   message.m_annotation ? 0 : message.m_root,
+                                   message.m_entry);
     }
 
     /// @brief 账号切换后丢弃旧权限下的结果、提醒状态与列表。

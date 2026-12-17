@@ -6,6 +6,7 @@
 #include "ui/IUIView.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -72,6 +73,10 @@ private:
 
     /// @brief 批注表自己的可见状态，不与 Timeline 共享。
     bool m_isWindowOpen{ false };
+    /// @brief 只在消息导航后等待一次对应批注，跨快照保留稳定 ID。
+    std::int64_t m_targetEntry = 0;
+    /// @brief 切换展览时丢弃未满足的定位，防止旧目标影响新表。
+    std::int64_t m_targetPost = 0;
 
     /// @brief 当前数据可用状态。
     AnnotationTableDataStatus m_dataStatus{ AnnotationTableDataStatus::Close };
