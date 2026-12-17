@@ -22,8 +22,10 @@ public:
     ~GalleryView() override;
     /// @brief 请求中心停靠并激活已有展览标签。
     void open();
-    /// @brief 公共列表复用头像时，关闭展览标签不注销其纹理宿主。
-    bool isOpen() const override { return m_isOpen || m_sharedAvatarHost; }
+    /// @brief 首次使用后一直保留有界纹理宿主，关闭标签只停止目录绘制和刷新。
+    /// @note 与消息、好友等入口的打开次序无关，标签可见性由 windowVisible
+    /// 查询。
+    bool isOpen() const override { return true; }
     /// @brief 返回用户能关闭的展览窗口的实际状态。
     [[nodiscard]] bool windowVisible() const { return m_isOpen; }
     /// @brief 从消息定位帖子内的具体楼层，项目切换仍使用既有确认流程。
@@ -69,8 +71,6 @@ public:
     void* getActualInstance() override { return this; }
 
 private:
-    /// @brief 独立公共列表使用了纹理缓存，宿主与标签的显隐分开。
-    bool m_sharedAvatarHost = false;
     class Impl;
     /// @brief 将窗口状态、网络响应和图像实现留在私有编译单元。
     std::unique_ptr<Impl> m_impl;

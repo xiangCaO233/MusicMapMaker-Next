@@ -3,6 +3,7 @@
 #include "config/AppPaths.h"
 #include "config/StagedFile.h"
 #include "config/Utf8Path.h"
+#include "network/GalleryClient.h"
 
 #include <mbedtls/entropy.h>
 #include <mbedtls/gcm.h>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -32,6 +34,10 @@ namespace Fs = std::filesystem;
 /// 一次原子重命名把计入额度的临时文件变成正式对象，不会同时占两份空间。
 /// 密钥和锁只保存固定大小的配置状态，容量算法不会把它们误认作可淘汰资产。
 constexpr std::uint64_t CACHE_LIMIT = 512U * 1024U * 1024U;
+/// @brief 协议中头像摘要覆盖编码文本，使用独立文件名前缀隔离普通二进制资产。
+constexpr std::string_view AVATAR_PREFIX = "avatar-";
+/// @brief 与账号协议的 Base64 上限一致，读本机文件也不信任其声明大小。
+constexpr std::size_t AVATAR_LIMIT = 160U * 1024U;
 
 /// @brief 加密对象按固定分块认证，后台线程只需要少量固定缓冲。
 constexpr std::size_t CACHE_BLOCK_BYTES = 32U * 1024U;
@@ -322,8 +328,12 @@ bool reserveCacheSpace(const Fs::path& directory, std::uint64_t needed)
     std::vector<CacheObject>     candidates;
     std::uint64_t                bytes = 0;
     while ( item != end && !error ) {
-        // 此目录只允许十六进制对象名计入持久缓存。锁文件不包含资产数据。
-        if ( validGalleryDigest(Config::pathToUtf8(item->path().filename())) &&
+        // 两类对象共同参与淘汰。仅识别严格格式的文件名，不触及锁或密钥。
+        const auto       name = Config::pathToUtf8(item->path().filename());
+        std::string_view key(name);
+        if ( key.starts_with(AVATAR_PREFIX) )
+            key.remove_prefix(AVATAR_PREFIX.size());
+        if ( validGalleryDigest(key) &&
              Fs::is_regular_file(item->symlink_status(error)) && !error ) {
             const auto size = item->file_size(error);
             if ( error ||
@@ -446,6 +456,45 @@ bool readGalleryCache(const GalleryAssetManifest& manifest,
     return true;
 }
 
+/// @brief 将一个已知大小的对象写入共享缓存，统一处理空间预留和发布。
+/// @param name 仅由内部构造，必须为经过验证的摘要或带固定头像前缀的摘要。
+/// @param size 预留文件的物理载荷长度。密文包含头部和每块的认证标签。
+/// @param write 在持有排他锁期间同步调用，失败时不能留下可读取的前缀。
+/// @details 两类写入共享一个暂存名和一把进程间锁，因此崩溃后只需回收一个文件。
+/// 校验和淘汰只能在同一锁区间执行，否则两个写者可能同时用掉剩余额度。
+/// @warning 仅后台文件任务调用，无法取得写资格时不等待。
+template<class Write>
+void publishObject(const std::string& name, std::uint64_t size, Write write)
+{
+    if ( size > CACHE_LIMIT ) return;
+    const auto      directory = cacheDirectory();
+    std::error_code error;
+    Fs::create_directories(directory, error);
+    if ( error ) return;
+    // 所有维护任务争用同一个稳定 OS 锁。缓存不争抢网络连接的生命周期。
+    const GalleryCacheLease lease(directory / ".writer");
+    if ( !lease.acquired() ) return;
+    const auto target = directory / name;
+    const auto staged = directory / ".incoming";
+    // 中断时最多留下这一个临时文件。预留下一次空间前先清理它和损坏的旧对象。
+    Fs::remove(staged, error);
+    if ( error ) return;
+    // 当前写入只在读取缓存失败时发生，按内容路径替换本次坏副本。
+    // 其他成功的副本和临时预览资源不在此分支的清理范围。
+    // 若目标是旧的普通缓存，先删除它以免同时留下两种存储形式。
+    Fs::remove(target, error);
+    if ( error || !reserveCacheSpace(directory, size) ) return;
+
+    // 回调只负责写入和验证正文。对象发布前先检查流关闭时的延迟错误。
+    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+    const bool    complete = output && write(directory, output);
+    output.close();
+    // close 失败时不执行 rename，防止将缓冲中未落盘的尾块标为有效对象。
+    // 摘要校验失败的部分密文也须删除，下一次请求仍由下载路径恢复。
+    if ( complete && output ) Fs::rename(staged, target, error);
+    if ( !complete || !output || error ) Fs::remove(staged, error);
+}
+
 /// @brief 把已完成的用户目标另存入有容量限制的专用缓存。
 /// @param manifest 刚下载的已发表对象元数据，固定长度用于预留。
 /// @param source 调用方已提交且可读取的本机文件。
@@ -462,40 +511,101 @@ void storeGalleryCache(const GalleryAssetManifest& manifest,
     // 先算入认证标签与文件首部，避免临近上限时忽略加密文件的额外空间。
     const auto size = manifest.m_encrypted ? encryptedCacheSize(manifest.m_size)
                                            : manifest.m_size;
-    if ( size > CACHE_LIMIT ) return;
-    const auto      directory = cacheDirectory();
-    std::error_code error;
-    Fs::create_directories(directory, error);
-    if ( error ) return;
-    // 所有维护任务争用同一个稳定 OS 锁。缓存不争抢网络连接的生命周期。
-    const GalleryCacheLease lease(directory / ".writer");
-    if ( !lease.acquired() ) return;
-    const auto target = directory / manifest.m_sha256;
-    const auto staged = directory / ".incoming";
-    // 中断时最多留下这一个临时文件。预留下一次空间前先清理它和损坏的旧对象。
-    Fs::remove(staged, error);
-    if ( error ) return;
-    // 当前写入只在读取缓存失败时发生，按内容路径替换本次坏副本。
-    // 其他成功的副本和临时预览资源不在此分支的清理范围。
-    // 若目标是旧的普通缓存，先删除它以免同时留下两种存储形式。
-    Fs::remove(target, error);
-    if ( error || !reserveCacheSpace(directory, size) ) return;
+    publishObject(manifest.m_sha256,
+                  size,
+                  [&](const Fs::path& directory, std::ostream& output) {
+                      // 从下载交付到缓存写入之间，外部程序可能已修改文件。
+                      // 重新校验实际进入缓存的字节；匿名稿只允许进入加密分支。
+                      if ( !manifest.m_encrypted )
+                          return copyVerified(source, output, manifest);
+                      CacheKey key;
+                      // 密钥读写受相同写锁保护。密钥不可用时放弃插入，禁止改存明文。
+                      return readOrCreateKey(directory, key, true) &&
+                             copyEncrypted(source, output, manifest, key, true);
+                  });
+}
 
-    CacheKey key;
-    // 密钥无法安全恢复或生成时跳过缓存，调用方已下载的资源仍然可用。
-    if ( manifest.m_encrypted && !readOrCreateKey(directory, key, true) )
-        return;
-    // 未提交对象永远不会被读缓存路径命中。替换时同卷 rename 无需额外磁盘副本。
-    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
-    // 用户文件可能已被外部改动，写入缓存前仍使用输出内容计算 SHA-256。
-    const auto complete =
-        output && (manifest.m_encrypted
-                       ? copyEncrypted(source, output, manifest, key, true)
-                       : copyVerified(source, output, manifest));
-    output.close();
-    // close 失败时不执行 rename，防止将缓冲中未落盘的尾块标为有效对象。
-    // 摘要校验失败的部分密文也须删除，下一次请求仍由下载路径恢复。
-    if ( complete && output ) Fs::rename(staged, target, error);
-    if ( !complete || !output || error ) Fs::remove(staged, error);
+/// @brief 直接读取有界图片，绕开下载到临时目录再重新打开的中间步骤。
+/// @tparam Buffer 连续字节容器。头像输出编码字符串，封面直接交付图像解码缓冲。
+/// @param prefix 调用点固定的命名空间，不能从协议字段传入。
+/// @param digest 本次响应中允许显示的图像版本，不查询历史姓名或帖主。
+/// @param limit 单个预览文件的上限，独立于整个目录的淘汰额度。
+/// @return 空缓冲视为未命中，调用者可以重新下载，禁止交付部分像素。
+/// @details 只对公开头像或封面使用。文件大小限制在分配前检查，全部字节
+/// 经过摘要验证之后才能交付给解码器，匿名谱面的密文不会匹配明文摘要。
+/// @warning 后台线程在共享锁下只做一次顺序读取，不与写入和淘汰交错。
+template<class Buffer>
+Buffer readImage(std::string_view prefix, std::string_view digest,
+                 std::size_t limit)
+{
+    if ( !validGalleryDigest(digest) ) return {};
+    const auto directory = cacheDirectory();
+    const auto source = directory / (std::string(prefix) + std::string(digest));
+    std::error_code error;
+    if ( !Fs::is_regular_file(Fs::symlink_status(source, error)) || error )
+        return {};
+    const GalleryCacheLease lease(directory / ".writer", false);
+    if ( !lease.acquired() ) return {};
+    // 路径存在只是快速筛查，取得共享锁之后再读取大小。
+    // 这样在竞争淘汰或另一进程修复同一对象时不会沿用旧长度。
+    const auto size = Fs::file_size(source, error);
+    if ( error || size == 0 || size > limit ) return {};
+
+    // 不允许短读、尾随数据或同长度损坏触发命中，失败时不刷新淘汰时间。
+    Buffer             bytes(static_cast<std::size_t>(size), 0);
+    std::ifstream      input(source, std::ios::binary);
+    GalleryAssetDigest hash;
+    if ( !input.read(reinterpret_cast<char*>(bytes.data()),
+                     static_cast<std::streamsize>(size)) ||
+         input.peek() != std::char_traits<char>::eof() || input.bad() ||
+         !hash.update(reinterpret_cast<const unsigned char*>(bytes.data()),
+                      bytes.size()) ||
+         !hash.matches(digest) )
+        return {};
+    // 与普通资产导出沿用相同的访问时间口径。只读文件系统仍可提供命中。
+    Fs::last_write_time(source, Fs::file_time_type::clock::now(), error);
+    return bytes;
+}
+
+/// @brief 跨展览、好友和资料页共享经验证的头像内容，版本由可见快照给出。
+std::string readAvatarCache(std::string_view digest)
+{
+    return readImage<std::string>(AVATAR_PREFIX, digest, AVATAR_LIMIT);
+}
+
+/// @brief 区分协议内容错误和本机缓存不可用，后者允许继续显示本次结果。
+/// @param digest 资料首帧或可见楼层声明的版本，不能从图片文件名推断。
+/// @param encoded 完整的 Base64 载荷。空头像表示删除，不产生零长度对象。
+/// @return 仅当长度和内容匹配时为真，不用落盘状态代替协议校验。
+/// @note 摘要覆盖编码文本，解码再编码会丢掉客户端需要校验的原始表示。
+/// @warning 文件线程调用。排他锁与大文件缓存共用，无法立即取得时放弃写入。
+bool verifyAndCacheAvatar(std::string_view digest, std::string_view encoded)
+{
+    GalleryAssetDigest hash;
+    if ( encoded.empty() || encoded.size() > AVATAR_LIMIT ||
+         encoded.size() % 4 ||
+         !hash.update(reinterpret_cast<const unsigned char*>(encoded.data()),
+                      encoded.size()) ||
+         !hash.matches(digest) )
+        return false;
+
+    // 分片已在调用者的不可变缓冲内拼好，直接写入共享暂存流。
+    // 资格竞争或磁盘错误只影响下次命中，不能使本次头像退回默认图。
+    publishObject(
+        std::string(AVATAR_PREFIX) + std::string(digest),
+        encoded.size(),
+        [encoded](const Fs::path&, std::ostream& output) {
+            return static_cast<bool>(output.write(
+                encoded.data(), static_cast<std::streamsize>(encoded.size())));
+        });
+    return true;
 }
 }  // namespace MMM::Network::Internal
+
+/// @brief 封面和旧帖单图背景直接复用已校验的资产文件，单张最多读取 16 MiB。
+std::vector<unsigned char> MMM::Network::readCachedGalleryCover(
+    std::string_view digest)
+{
+    return Internal::readImage<std::vector<unsigned char>>(
+        {}, digest, 16U * 1024U * 1024U);
+}

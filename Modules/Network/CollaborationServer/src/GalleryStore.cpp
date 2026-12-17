@@ -770,9 +770,12 @@ const std::string PUBLIC_ASSET_LOOKUP_SQL =
 /// @details 列表和详情共享同一段投影。仅扫描当前帖受上限约束的普通资源，
 /// 不把隐藏的谱面原件、音轨或多个可能的图片中的任意一张标记为封面。
 /// 超过客户端图像解码上限的资源仍保留在附件清单，不触发封面请求。
-/// @pre 外层查询的 p 是帖子行，c 是通过部分唯一索引命中的显式封面。
+/// @pre 外层查询的 p 是帖子行。用最终选中的同一行同时投影编号和摘要，
+/// 保证旧帖单背景图与显式封面使用同一种内容键，不需要按帖子逐次请求清单。
 constexpr char POST_COVER_SQL[] = R"sql(
-COALESCE(c.id, (
+ FROM gallery_post p
+ LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover'
+ LEFT JOIN gallery_asset preview ON preview.id=COALESCE(c.id, (
     SELECT CASE WHEN count(*) = 1 AND min(a.size) <= 16777216
         THEN min(a.id) END
     FROM gallery_asset a
@@ -802,7 +805,11 @@ Json postRow(const Statement& row, Actor viewer)
                      { "annotations", row.number(8) } };
     // 无封面的展览没有对象引用，客户端可直接选用默认占位图。
     const auto cover = row.text(9);
-    if ( !cover.empty() ) post["coverId"] = cover;
+    if ( !cover.empty() ) {
+        // 不额外公开其他附件的信息，只有选为可见封面的资产参与预览。
+        post["coverId"]     = cover;
+        post["coverDigest"] = row.text(10);
+    }
     return post;
 }
 
@@ -820,11 +827,8 @@ Json listPosts(sqlite3* db, const Json& request, Actor viewer)
         std::string(
             "SELECT "
             "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
-            "p.updated_at,p.comments,p.annotations,") +
-        POST_COVER_SQL +
-        " FROM gallery_post p "
-        "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
-        "WHERE p.id<? ORDER BY p.id DESC LIMIT ?";
+            "p.updated_at,p.comments,p.annotations,preview.id,preview.sha256") +
+        POST_COVER_SQL + "WHERE p.id<? ORDER BY p.id DESC LIMIT ?";
     Statement select(db, query.c_str());
     // 首屏也使用索引范围；插入新帖不会产生 OFFSET 分页带来的重复行。
     const auto before =
@@ -856,16 +860,14 @@ Json listPosts(sqlite3* db, const Json& request, Actor viewer)
 /// @return 详情含全部有界资源名和对象 ID，可用下一步的资源接口读取对应正文。
 Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
 {
-    // 正文列仍位于封面投影之后，与列表共享前十列的解释顺序。
+    // 正文列仍位于封面投影之后，与列表共享前十一列的解释顺序。
     const auto query =
         std::string(
             "SELECT "
             "p.id,p.title,p.author,p.account_id,p.anonymous,p.created_at,"
-            "p.updated_at,p.comments,p.annotations,") +
-        POST_COVER_SQL +
-        ",p.body FROM gallery_post p "
-        "LEFT JOIN gallery_asset c ON c.post_id=p.id AND c.kind='cover' "
-        "WHERE p.id=?";
+            "p.updated_at,p.comments,p.annotations,preview.id,preview.sha256,p."
+            "body") +
+        POST_COVER_SQL + "WHERE p.id=?";
     Statement select(db, query.c_str());
     if ( !select.bind(id) ) return error("storage_error");
     const int status = select.step();
@@ -873,7 +875,7 @@ Json readPost(sqlite3* db, std::int64_t id, Actor viewer)
         return error(status == SQLITE_DONE ? "not_found" : "storage_error");
     // 列表和详情通过同一字段构造方式，匿名状态不能由旧实体字段覆盖。
     auto post    = postRow(select, viewer);
-    post["body"] = select.text(10);
+    post["body"] = select.text(11);
 
     // 在首条查询仍有当前行时读取附件，两个查询共享当前连接的读取快照。
     // 文件名和原谱摘要也可用于识别作者，隐藏行必须从 SQL 结果中排除。

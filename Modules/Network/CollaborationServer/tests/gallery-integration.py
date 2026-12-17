@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -180,6 +181,56 @@ def native_file(probe, port, action, path, kind_or_id, token=""):
     else:
         assert outcome.returncode == 0, (action, outcome.returncode, outcome.stdout[:400])
     return json.loads(outcome.stdout)
+
+
+def verify_image_cache(probe, port, directory, post, entry, creator, avatar, cover, image):
+    """跨进程、跨入口读取同一份图片，断网命中与损坏回源分开验证。"""
+    # 所有探针进程只共享文件。服务器的对象后端在本机目录与 HTTP 两种模式下
+    # 都执行以下断言，确认客户端缓存与服务端的实际存储路径无关。
+    cache = directory / "client-config/mmm/gallery-cache/objects-v1"
+    output = directory / "preview.png"
+    digest = hashlib.sha256(avatar.encode("ascii")).hexdigest()
+    png = base64.b64decode(avatar)
+    ids = json.dumps([post, entry])
+    # 清空输出后用另一个进程读取，排除误用上次交付文件或进程内状态。
+    assert native_file(probe, port, "entry-avatar", output, digest, ids)["size"] == len(png)
+    assert output.read_bytes() == png
+    output.unlink()
+    # 绑定但不监听的本机端口保证不能发出成功的资料请求。
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1", 0))
+        closed = offline.getsockname()[1]
+        assert native_file(probe, closed, "creator-avatar", output, digest, creator) == {
+            "size": len(png), "digest": digest}
+        assert output.read_bytes() == png
+        # 即使已存在正确的本机内容，非法公开身份也不能直接取得图像。
+        assert native_file(probe, closed, "creator-avatar", output, digest, "-")["size"] == 0
+        # 匿名投影缺少摘要，即使磁盘有原图也不能凭楼层取回。
+        assert native_file(probe, closed, "entry-avatar", output, "", ids)["size"] == 0
+        # 同长度篡改不能误命中，恢复网络后用公开资料首段重新确认版本。
+        item = cache / ("avatar-" + digest)
+        item.write_bytes(b"!" + item.read_bytes()[1:])
+        assert native_file(probe, closed, "entry-avatar", output, digest, ids)["size"] == 0
+        assert native_file(probe, port, "creator-avatar", output, "", creator)["digest"] == digest
+        assert item.read_text("ascii") == avatar
+        assert native_file(probe, closed, "entry-avatar", output, digest, ids)["size"] == len(png)
+
+        # 正常下载和列表封面共享原始对象，不在预览路径复制出第二份缓存。
+        assert native_file(probe, port, "download", output, cover["id"])["downloaded"]
+        output.unlink()
+        # 伪造的过期投影必须在下载前被拒绝，即便真实对象已经在磁盘上。
+        # 用另一份合法摘要检查版本绑定，不以格式错误代替版本不匹配。
+        assert native_file(probe, port, "stale-cover", output, cover["id"], digest)["rejected"]
+        assert not output.exists()
+        key = cover["sha256"]
+        assert native_file(probe, closed, "cached-cover", output, key)["size"] == len(image)
+        assert output.read_bytes() == image
+        # 验证失败不应发布任何内容。先检查纯缓存读取，再独立触发下载修复，
+        # 避免第二次网络取回的正确图片掩盖第一次校验未生效。
+        (cache / key).write_bytes(b"!" + image[1:])
+        assert native_file(probe, closed, "cached-cover", output, key)["size"] == 0
+        assert not native_file(probe, port, "download", output, cover["id"]).get("cached")
+        assert (cache / key).read_bytes() == image
 
 
 def verify_comment_images(port, probe, directory, owner, other, post, png):
@@ -580,6 +631,7 @@ def run(executable, probe, directory, backend_port):
         listed = rpc(port, "gallery_list")["posts"][0]
         assert listed["id"] == post_id
         assert listed["coverId"] == public["coverId"] == legacy_cover["id"]
+        assert listed["coverDigest"] == public["coverDigest"] == legacy_cover["sha256"]
         # 匿名态只返回匿名稿。就算知道原谱对象键，也不能查询到摘要或读取分片。
         details = {asset["id"]: asset for asset in public["assets"]}
         assert chart["id"] not in details
@@ -654,8 +706,20 @@ def run(executable, probe, directory, backend_port):
                        offset=8192, avatarDigest=creator["avatarDigest"])
             assert page["avatarBase64"] == bob_avatar[8192:16384]
             assert "username" not in page
+        # 支持延期取图的资料首帧仍带当前身份和统计，绝不夹带图片正文。
+        header = rpc(port, "public_creator", route="mmm-account", creatorId=creator_id,
+                     deferAvatar=True, includeActivity=True)
+        assert header["avatarDeferred"] and header["avatarBase64"] == ""
+        assert header["avatarDigest"] == creator["avatarDigest"] and "days" in header
+        verify_image_cache(probe, port, directory, post_id, reply, creator_id,
+                           bob_avatar, legacy_cover, legacy_cover_path.read_bytes())
         verify_public_avatar(port, directory, bob, post_id, reply, note,
                              bob_avatar, updated_avatar)
+        # 替换头像后的无版本请求必须先确认新摘要，不能沿用账号上一次的图。
+        changed = directory / "changed.png"
+        refreshed = native_file(probe, port, "creator-avatar", changed, "", creator_id)
+        assert refreshed["digest"] == hashlib.sha256(updated_avatar.encode("ascii")).hexdigest()
+        assert changed.read_bytes() == base64.b64decode(updated_avatar)
         nested = verify_comment_thread(port, alice, bob, post_id, comment, reply, note)
         # 本人过滤依据服务端作者关系，匿名批注仍可从作者自己的列表找回。
         # 小数毫秒的位置须原样往返，不可在数据库的 INTEGER 列上截断。

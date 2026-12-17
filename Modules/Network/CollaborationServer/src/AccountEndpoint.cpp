@@ -296,18 +296,30 @@ nlohmann::json avatarPage(std::string_view avatar, std::size_t offset,
              { "avatarDigest", hash } };
 }
 
+/// @brief 支持缓存的资料读取先返回版本，缺图时才需要传输首片。
+/// @details 保留旧客户端与上传回执的首片契约。显式标志区分延迟加载和删除头像。
+nlohmann::json avatarHeader(std::string_view avatar, std::string_view hash,
+                            bool defer)
+{
+    if ( !defer || avatar.empty() ) return avatarPage(avatar, 0, hash);
+    return { { "avatarBase64", "" },
+             { "avatarLength", avatar.size() },
+             { "avatarDigest", hash },
+             { "avatarDeferred", true } };
+}
+
 /// @brief 组装可公开给会话所有者的个人资料字段，不返回密码或权限内部信息。
 /// @param profile 从认证账户主键读取的个人资料。
 /// @return 独立 JSON 值，存储层对象销毁后仍可交给网络队列。
 /// @details 该结果面向资料所有者，包含绑定邮箱与头像布局。
 /// 公开入口必须独立组装字段，不能先创建这份结果再逐个删除敏感项。
 /// 否则以后增加的账号属性会自动进入公开响应。
-nlohmann::json profileResponse(const AccountProfile& profile)
+nlohmann::json profileResponse(const AccountProfile& profile, bool defer)
 {
     const auto hash = digest(profile.m_avatarBase64);
     if ( hash.empty() ) return error("service_unavailable");
     // 第一页附带身份字段，后续头像分片只返回组成头像所需的数据。
-    auto result        = avatarPage(profile.m_avatarBase64, 0, hash);
+    auto result        = avatarHeader(profile.m_avatarBase64, hash, defer);
     result["username"] = profile.m_username;
     result["email"]    = profile.m_email;
     // 固定名仅出现在账户认证响应，公开展览页仍读取发布时的署名快照。
@@ -791,7 +803,13 @@ private:
         // 先按已认证主键读一次快照，摘要和分片必须从同一个读取结果产生。
         const auto value = m_store.profile(user);
         if ( !value ) return error("storage_error");
-        if ( !continuation ) return profileResponse(*value);
+        if ( !continuation ) {
+            // 只有资料读取可省略图像，上传回执仍使用原有分块格式。
+            return profileResponse(*value,
+                                   field(input, "type") == "profile" &&
+                                       input.contains("deferAvatar") &&
+                                       input["deferAvatar"] == true);
+        }
         const auto offset =
             nonnegative(input.value("offset", nlohmann::json{}));
         const auto supplied = field(input, "avatarDigest");
@@ -857,7 +875,10 @@ private:
         }
 
         // 用户名只出现在首段，头像不可用时仍能显示公开身份。
-        auto result         = avatarPage(value->m_avatarBase64, 0, hash);
+        auto result = avatarHeader(
+            value->m_avatarBase64,
+            hash,
+            input.contains("deferAvatar") && input["deferAvatar"] == true);
         result["creatorId"] = id;
         result["username"]  = value->m_username;
         // 关注列表与展览里的头像共用此路由，不能为每个缩略图查询年度记录。

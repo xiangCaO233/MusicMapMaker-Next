@@ -60,6 +60,14 @@ private:
 /// @brief 验证摘要可作为不透明缓存键。拒绝分隔符、大小写混合或特殊路径。
 [[nodiscard]] bool validGalleryDigest(std::string_view digest);
 
+/// @brief 仅缓存与公开投影一致的 Base64 字节，与一般资产共用磁盘上限。
+/// @warning 仅限后台任务。缺失、损坏和锁竞争都返回空串，由调用方回源。
+[[nodiscard]] std::string readAvatarCache(std::string_view digest);
+/// @brief 核对完整编码的摘要后落盘，不保存用户名、账号标识或认证字段。
+/// @return 摘要有效即成功，缓存写入失败不能影响已收到的头像。
+[[nodiscard]] bool verifyAndCacheAvatar(std::string_view digest,
+                                        std::string_view encoded);
+
 /// @brief 校验缓存对象并导出到本地目标。返回假时目标文件保持原状。
 /// @warning 由文件工作线程调用，命中时只访问本机文件。
 [[nodiscard]] bool readGalleryCache(const GalleryAssetManifest&  manifest,

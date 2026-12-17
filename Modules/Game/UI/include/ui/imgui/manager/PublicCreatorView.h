@@ -17,6 +17,9 @@ public:
     /// @brief 释放公开头像，已派发的后台工作不持有视图。
     ~PublicCreatorView() override;
 
+    /// @brief 关闭标签后保留最后一张已确认的公开头像，显示状态仍由 m_isOpen
+    /// 控制。
+    bool isOpen() const override { return true; }
     /// @brief 打开指定的创作者。再次点击同一身份时聚焦并复用正在读取的内容。
     /// @param creatorId 由服务端签发的公开标识。
     /// @param displayName 来源页面的署名，仅在等待规范资料时使用。

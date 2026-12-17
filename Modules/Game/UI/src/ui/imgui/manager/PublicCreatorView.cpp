@@ -53,12 +53,29 @@ public:
         m_failed = creator == response.end() || *creator != m_creatorId ||
                    name == response.end() || !name->is_string() ||
                    image == response.end() || !image->is_string();
-        if ( m_failed ) return;
+        // 服务端可能已经撤回公开资料。失败页不能把上一次的图片当成本次结果。
+        if ( m_failed ) {
+            clearAvatar();
+            return;
+        }
         // 来源署名可能来自改名前的评论，详情使用响应中的当前名称。
         // 刷新详情不会改写原发布记录或该位置的历史署名。
         m_displayName = name->get<std::string>();
         // 长用户名按文本绘制，标题使用稳定 ID，不把远端名称解释成 ImGui 后缀。
-        (void)m_avatar.receive(image->get_ref<const std::string&>());
+        // 资料每次打开都刷新，只有头像版本变化才重解码、替换纹理。
+        // 移除头像和旧版无摘要应答必须显式处理，不能默认复用上一张。
+        const auto  version = response.find("avatarDigest");
+        const auto& bytes   = image->get_ref<const std::string&>();
+        const auto  digest =
+            version != response.end() && version->is_string() && !bytes.empty()
+                ? version->get<std::string>()
+                : std::string{};
+        if ( digest.empty() || digest != m_avatarDigest ) {
+            if ( m_avatar.receive(bytes) )
+                m_avatarDigest = digest;
+            else
+                clearAvatar();
+        }
         // 旧服务有公开头像却没有统计。保留身份和关系，缺失值不能画成零活动。
         // 历史累计与活动日序是同一份快照。
         // 只要一项缺失就不混用残缺的统计和旧账号的数字。
@@ -105,6 +122,14 @@ public:
     std::string m_creatorId;
     /// @brief 服务返回后切换成账号当前规范名，保留用户输入的大小写。
     std::string m_displayName;
+    /// @brief 身份变化时同时撤回版本和像素，避免切换标签时短暂显示别人的头像。
+    void clearAvatar()
+    {
+        m_avatarDigest.clear();
+        (void)m_avatar.receive({});
+    }
+    /// @brief 只为当前公开身份持有一个图像版本，不作为资料查询的授权条件。
+    std::string m_avatarDigest;
     /// @brief 公开 PNG，复用创作者头像的安全解码及纹理生命周期。
     EditorAccountAvatar m_avatar;
     /// @brief 来自文件池的普通任务句柄，放弃结果不阻塞 UI。
@@ -140,7 +165,8 @@ void PublicCreatorView::open(UIManager& manager, std::string_view creatorId,
     if ( creatorId.empty() ) return;
     // 同一作者重复点击只聚焦。关闭后重新打开会请求最新头像和用户名。
     // 出错时使用同一入口复用端点检查、请求重置及标签焦点。
-    const bool unchanged = m_isOpen && m_impl->m_creatorId == creatorId;
+    const bool sameCreator = m_impl->m_creatorId == creatorId;
+    const bool unchanged   = m_isOpen && sameCreator;
     m_isOpen = m_impl->m_dock = m_impl->m_focus = true;
     if ( unchanged && !m_impl->m_failed ) return;
 
@@ -156,7 +182,9 @@ void PublicCreatorView::open(UIManager& manager, std::string_view creatorId,
     m_impl->m_calendar = {};
     m_impl->m_lifetime.clear();
     // 请求切换期间采用占位图，不能把上一个作者的图像显示给新名字。
-    (void)m_impl->m_avatar.receive({});
+    // 同一创作者重新打开时沿用上一帧已验证的纹理，网络只刷新可变资料。
+    // 须保留版本号用于处理远端换图，避免把旧头像错误地锁定到该账号。
+    if ( !sameCreator ) m_impl->clearAvatar();
 
     const auto session = manager.creatorGallerySession();
     auto*      pool    = Runtime::AppThreadPool::instance().getFileThreadPool();

@@ -75,7 +75,8 @@ struct GalleryReaction {
 /// @param postId 帖子身份，根据服务端公开投影获取。
 /// @param entryId 非匿名条目身份，传零读取发布者。每片都重新检查可见性。
 /// @param digest 分页快照所给出的完整编码摘要，用于交叉检查续传。
-/// @return 已经验证、解码的 PNG 字节；头像变更、隐藏或请求失败时返回空。
+/// @return 按当前可见摘要复用已验证的头像，未命中才向服务端读取分片。
+/// @pre 匿名或已撤回图像的行不得提供曾经可见的旧摘要。
 /// @warning 仅后台调用；一次头像复用同一个连接和固定总时限。
 [[nodiscard]] std::vector<unsigned char> readGalleryEntryAvatar(
     const GallerySession& session, std::int64_t postId, std::int64_t entryId,
@@ -102,7 +103,14 @@ struct GalleryReaction {
     std::string_view kind, const GalleryAssetProgress& progress = {},
     std::stop_token stop = {});
 
+/// @brief 仅按本页公开的封面摘要读取已验证的压缩图像，不触发网络请求。
+/// @return 无摘要、损坏或超出预览预算时返回空，调用方仍可走普通资产下载。
+/// @warning 仅限后台解码线程，不能用于读取匿名谱面变体。
+[[nodiscard]] std::vector<unsigned char> readCachedGalleryCover(
+    std::string_view digest);
+
 /// @brief 将已发布的资源下载至用户选择的目的地。
+/// @param expectedDigest 封面等已知版本的预览须与目录快照一致，普通下载留空。
 /// @param stop 有取消来源的交互传输在连接成功后由用户决定何时终止。
 /// @param progress 可选进度通知，缓存命中与网络读取可区分。
 /// @return 成功返回 {downloaded:true}；失败不替换已有文件。
@@ -110,5 +118,6 @@ struct GalleryReaction {
 [[nodiscard]] nlohmann::json downloadGalleryAsset(
     const GallerySession& session, std::string_view assetId,
     const std::filesystem::path& destination,
-    const GalleryAssetProgress& progress = {}, std::stop_token stop = {});
+    const GalleryAssetProgress& progress = {}, std::stop_token stop = {},
+    std::string_view expectedDigest = {});
 }  // namespace MMM::Network
