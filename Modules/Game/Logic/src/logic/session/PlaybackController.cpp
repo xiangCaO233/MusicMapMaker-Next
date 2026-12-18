@@ -840,15 +840,19 @@ void PlaybackController::handleCommand(const CmdScroll& cmd)
         return;
     }
 
+    // 实际时间滚动取代曲终后的重启位置；仅修饰键调整不会消费这个标记。
     m_ctx.restartPlaybackAfterFinishPending = false;
 
-    // 实际时间滚动取代曲终后的重启位置；仅修饰键调整不会消费这个标记。
-    bool isShiftAccelerated = cmd.isShiftDown;
-    if ( isShiftAccelerated && m_ctx.brushState.isActive &&
-         m_ctx.lastConfig.settings.disableScrollAccelerationWhileDrawing ) {
-        // 绘制期间 Shift 可能承担形状约束，按偏好避免同时放大滚动步长。
-        isShiftAccelerated = false;
-    }
+    // 经典画笔靠 Shift 延伸长条，默认屏蔽同时触发的滚动加速。
+    // 纯鼠标画笔按跨分拍的拖动决定形状，Shift 可独立用于滚轮。
+    // 只读本笔锁存的策略，不按当前物件类型判断：首次滚动前仍可能是单键。
+    const bool blockBrushAcceleration =
+        m_ctx.brushState.isActive &&
+        m_ctx.lastConfig.settings.disableScrollAccelerationWhileDrawing &&
+        !(m_ctx.brushState.m_requireSnappedHoldDrag &&
+          SessionUtils::isMainCanvasCameraId(cmd.cameraId));
+    // 仅解除主画布的冲突限制，步长、反向滚动和自由滚动倍率仍由原路径决定。
+    const bool isShiftAccelerated = cmd.isShiftDown && !blockBrushAcceleration;
 
     double targetTime   = m_ctx.currentTime;
     double visualOffset = m_ctx.lastConfig.visual.getEffectiveVisualOffset();
