@@ -62,7 +62,6 @@
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
-#include "ui/utils/AnnotationTextInput.h"
 #include "ui/utils/CanvasContentVisibility.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -5523,7 +5522,11 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
         // 文本区最多占输入安全高度的三成，为作者、提示和确认行保留空间。
         // 两行下限保证光标与换行可见，较长内容仍由输入框自身纵向滚动。
         // 普通辅助窗几何不参与临时 IME 限制，键盘收起不改变其保存尺寸。
-        const bool submitWithEnter = UI::annotationTextInput(
+        // 预览只增高输入安全区内的内容，确认按钮仍由外层弹窗布局负责。
+        // 图片预检与键盘焦点独立，编辑同一条记录时正文缓冲不随图片替换。
+        // 保存前必须再次检查 pending，避免把尚未处理完的附件静默丢弃。
+        const bool submitWithEnter = m_annotationEditor.images.input(
+            m_annotationManager,
             "##BeatmapAnnotationMarkdown",
             m_annotationEditor.content.data(),
             m_annotationEditor.content.size(),
@@ -5537,19 +5540,12 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                                    UI::workspaceTextInputWindowArea().m_size.y *
                                        .3f))
                     : 220.0f),
+            true,
             submitWithShiftEnter,
             !touchText);
-        // 手机 Enter 保留为换行，输入变化与焦点离开不能隐式保存。
-        // 活动正文用自身真实矩形定位，不借用随后保存按钮的 LastItem。
-        // 只调整滚动位置，不改变批注草稿或保存许可。
-        UI::keepMobileInputItemVisible();
         inputBody.end();
-
-        // 附件通过原生选择器后台预检。仅含图片也可提交，草稿在等待时不可部分保存。
-        // 附件按钮位于文字安全区之后，触屏键盘焦点继续归属当前输入。
-        // 取消图片或整个批注都不会写模型，只有明确提交才进入历史动作。
-        // 保存时一次性冻结普通正文与附件，第三方只会看到完整批注操作。
-        m_annotationEditor.images.render();
+        // 无正文的纯图批注同样有效，删除最后一张图时重新要求填写正文。
+        // 已有记录沿用原作者，因此只有新建时才需要新的署名。
         const bool canSave = !m_annotationEditor.images.pending() &&
                              (m_annotationEditor.content.front() != '\0' ||
                               m_annotationEditor.images.hasImage()) &&

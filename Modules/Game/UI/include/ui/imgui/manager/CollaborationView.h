@@ -28,6 +28,7 @@ class VKTexture;
 namespace MMM::UI
 {
 class CollaborationChatAuthors;
+struct ClipboardImage;
 /// @brief 左侧栏中的协作房间创建、加入和成员管理视图。
 class CollaborationView final : public ISubView
 {
@@ -49,7 +50,7 @@ public:
     /// @brief 推进等待本机关闭完成的访客加入流程，侧栏隐藏时也继续检查。
     /// @warning UI 每帧零等待，只在前置条件满足时提交一次连接。
     void advancePendingGuestJoin(UIManager* sourceManager);
-    /// @brief 侧栏隐藏时也更新已收到的聊天作者资料。
+    /// @brief 侧栏隐藏时也更新聊天作者资料并同步房间代次。
     /// @warning 每帧仅推进已有缓存，不阻塞窗口。
     void updateChatAuthors(UIManager& sourceManager);
 
@@ -86,13 +87,15 @@ private:
     /// @warning UI 热路径：仅遍历房间层最多保留的 200 条内存消息；发送操作
     /// 只投递一条小型可靠消息，不执行文件系统访问或网络等待。
     void drawChatSection(UIManager& sourceManager);
-    /// @brief 以系统或内置选择器选择聊天附件。
-    void openChatImagePicker();
-    /// @brief 在聊天侧栏关闭前推进跨帧的内置文件对话框。
-    /// @warning UI 热路径；仅打开时绘制，完成后把读取交给文件池。
-    void renderChatImagePicker();
-    /// @brief 在文件线程读取并预检用户选择的文件。
-    void loadChatImage(const std::filesystem::path& path);
+    /// @brief 替换本房间的附件草稿，并在后台读取最新粘贴的图片。
+    /// @warning 仅用户粘贴时入队，不同步读取或解码图片。
+    void pasteChatImage(ClipboardImage image);
+    /// @brief 清除草稿并取消接收其后台任务结果，保留正文。
+    void clearChatImageDraft();
+    /// @brief 在正文上方绘制可移除的图片预览或粘贴状态。
+    /// @param height 输入框中预留的缩略图高度。
+    /// @warning UI 热路径；只绘制已准备好的图集，不创建或释放纹理。
+    void drawChatImageDraft(float height);
     /// @brief 非阻塞消费后台解码结果，并隔离当前房间的媒体状态。
     /// @warning UI 热路径；不等待后台任务、不操作 GPU。
     void pollChatImages();

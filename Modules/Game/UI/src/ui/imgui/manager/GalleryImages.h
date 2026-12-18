@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -31,6 +32,9 @@ inline constexpr std::uintmax_t COVER_FILE_LIMIT = 16 * 1024 * 1024;
 /// @details 上传端重新编码图像，落盘后仍要检查压缩结果的完整大小。
 inline constexpr std::size_t MAX_COMMENT_IMAGES = 4;
 
+/// @brief 单张评论图片的压缩字节上限，同样约束源图与重编码结果。
+inline constexpr std::size_t COMMENT_IMAGE_FILE_LIMIT = 8U * 1024U * 1024U;
+
 /// @brief 限制单张评论预览的显存占用，放大预览与列表共享该缩图。
 inline constexpr int COMMENT_IMAGE_PREVIEW_SIDE = 640;
 
@@ -46,13 +50,21 @@ struct CoverPixels {
     int m_height = 0;
 };
 
-/// @brief 发送前由编辑器独占的文件选择，路径和名称都不进入线上评论。
+/// @brief 预检过的附件，预览与上传都使用同一份重编码结果。
 struct CommentImageDraft {
-    /// @brief 用户明确授权读取的源图像路径。
-    std::filesystem::path m_source;
-    /// @brief 文件对话框返回后预计算的名称，渲染时不访问文件系统。
-    std::string m_caption;
+    /// @brief 后台根据净化后内容计算的缓存键。
+    std::string m_key;
+    /// @brief 不含源文件元数据的 PNG 或 GIF；不保存源文件名和路径。
+    std::vector<unsigned char> m_bytes;
 };
+
+/// @brief 提交时共享只读附件，允许原草稿在传输失败后重试。
+using CommentImageDraftPtr = std::shared_ptr<const CommentImageDraft>;
+
+/// @brief 从内存预检并净化静态图或 GIF，失败时返回空指针。
+/// @warning 在后台调用，图片解码及内容摘要都不进入渲染线程。
+[[nodiscard]] CommentImageDraftPtr prepareCommentImage(
+    std::span<const unsigned char> source);
 
 /// @brief 在后台读取大小有界的本地图像文件。
 /// @param path 由系统选择器授权或由已发布资产下载到的临时文件。
@@ -70,14 +82,14 @@ struct CommentImageDraft {
     std::span<const unsigned char> source, int maxDimension = 8192,
     int outputSide = 320);
 
-/// @brief 预检、重编码并上传当前评论已经选中的文件。
+/// @brief 暂存并上传当前评论中已经通过预检的图片。
 /// @param session 冻结的账号和展览服务入口。
 /// @param drafts 由主线程保存、提交任务独享的图片列表。
 /// @param temporaryRoot 保存已验证中间文件的独占目录，由调用方回收。
 /// @return 成功返回已确认的图片资产数组，失败返回错误对象。
-/// @warning 含解码、磁盘 I/O 及网络访问，只在文件线程调用。
+/// @warning 含磁盘 I/O 及网络访问，只在文件线程调用。
 [[nodiscard]] nlohmann::json uploadCommentImages(
-    const Network::GallerySession&     session,
-    std::span<const CommentImageDraft> drafts,
-    const std::filesystem::path&       temporaryRoot);
+    const Network::GallerySession&        session,
+    std::span<const CommentImageDraftPtr> drafts,
+    const std::filesystem::path&          temporaryRoot);
 }  // namespace MMM::UI

@@ -7,12 +7,10 @@
 #include "config/VisualConfig.h"
 #include "config/skin/translation/Translation.h"
 #include "event/logic/LogicCommandEvent.h"
-#include "graphic/imguivk/EmojiText.h"
 #include "presentation/AnnotationTablePresentation.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
-#include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -79,7 +77,7 @@ public:
         if ( !touchLayout() ) {
             // 方案切换时仍结束本窗口的旧模态栈，不能留下不可操作的遮罩。
             reset();
-            editor(data);
+            editor(data, manager);
             return false;
         }
         // rows 由窗口低频刷新并持有，下面所有引用止于本帧绘制。
@@ -265,7 +263,7 @@ public:
         // 同一缓存实例在这里再验证稳定 ID 与原正文，旧索引不能直接用于保存。
         // 正常返回表明已完成列表与详情呈现，外层不会重复绘制桌面八列表格。
         // 导出工具仍由外层共用，不在此复制另一份文件选择或编码实现。
-        editor(data);
+        editor(data, manager);
         return true;
     }
 
@@ -341,7 +339,7 @@ private:
     }
     /// @brief 确认前复核实例、稳定 ID、源正文及许可，协作改写不能被旧副本覆盖。
     /// @warning 每帧只检查已缓存批注；发布命令仅在明确按钮边沿。
-    void editor(const AnnotationTableData& data)
+    void editor(const AnnotationTableData& data, UI::UIManager* manager)
     {
         // 模态 ID 固定且属于当前父窗口，切换语言不改变其内部身份。
         // 只在 request 边沿调用 OpenPopup，普通关闭之后不会自动重开。
@@ -388,20 +386,21 @@ private:
                     ImGui::TextWrapped(
                         "%s", TR("ui.mobile.annotation.changed").data());
                 // 不使用 Enter 即保存，移动输入法的换行与确认按钮职责明确。
-                UI::EditorActivity::editControl(
-                    Graphic::emojiInputTextMultiline(
-                        "##Content",
-                        m_text.data(),
-                        m_text.size(),
-                        { -1,
-                          std::max(ImGui::GetFrameHeight() * 2,
-                                   std::min(area.m_size.y * .3f,
-                                            ImGui::GetFontSize() * 10)) }));
                 // 收起键盘只改变高度，正文 ID 与草稿保持；提交仍需明确按钮。
-                // 只让活动正文保持可见，保存与取消继续固定在父窗。
-                UI::keepMobileInputItemVisible();
-                // 系统选择器或预检尚未结束时，不能提交仍残缺的草稿。
-                m_images.render();
+                // 冲突发生后不再接受新附件，保留原草稿供用户查看。
+                // 缩略图位于安全滚动区，保存与取消始终留在父窗口。
+                m_images.input(
+                    manager,
+                    "##Content",
+                    m_text.data(),
+                    m_text.size(),
+                    { -1,
+                      std::max(ImGui::GetFrameHeight() * 2,
+                               std::min(area.m_size.y * .3f,
+                                        ImGui::GetFontSize() * 10)) },
+                    data.writable() && !conflict,
+                    false,
+                    false);
                 inputBody.end();
                 ImGui::BeginDisabled(!data.writable() || conflict ||
                                      m_images.pending() ||

@@ -177,6 +177,7 @@ add_library(
   src/ui/imgui/menu/MainMenuNavigationController.cpp
   src/ui/imgui/menu/MainMenuRegistry.cpp
   # 本机批注附件只解码有界内嵌数据，并由 UIManager 统一接管纹理回收。
+  src/ui/imgui/clipboard/ClipboardImage.cpp
   src/ui/imgui/markdown/AnnotationImageCache.cpp
   src/ui/imgui/markdown/MarkdownRenderer.cpp
   src/ui/imgui/markdown/MarkdownImageCache.cpp
@@ -421,6 +422,45 @@ endif()
 target_link_libraries(UI PRIVATE NetworkCollaboration luajit::luajit 3rd_sol2
                                  3rd_nlohmann_json)
 
+# 输入框只在粘贴时访问系统剪贴板。各后端保留原始 GIF 和单图文件， 平台依赖均为私有，不能将原生窗口或剪贴板头传播给画布和网络模块。 Windows
+# 从全局内存取得有界快照，DIB 转码统一推迟到文件线程。
+if(WIN32)
+  target_sources(UI PRIVATE src/ui/imgui/clipboard/ClipboardImageWin32.cpp)
+  # 全局内存释放仍由系统所有，应用仅打开并复制剪贴板。
+  target_link_libraries(UI PRIVATE user32)
+elseif(APPLE)
+  # Apple 原生对象只在系统读取阶段存活；后台仅传递已复制的图像字节。 UIKit 在下方与移动选择器统一链接，桌面不引入触控接口。
+  target_sources(UI PRIVATE src/ui/imgui/clipboard/ClipboardImageApple.mm)
+  set_source_files_properties(src/ui/imgui/clipboard/ClipboardImageApple.mm
+                              PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  # 系统快照中的 TIFF 等编码由 ImageIO 解码，避免阻塞输入框绘制。
+  target_link_libraries(
+    UI PRIVATE "-framework ImageIO" "-framework CoreGraphics"
+               "-framework Foundation")
+  if(NOT IOS)
+    # NSPasteboard 仅属于桌面应用，iOS 改从 UIPasteboard 读取。
+    target_link_libraries(UI PRIVATE "-framework AppKit")
+  endif()
+elseif(ANDROID)
+  # Android 图片通常是授权的 content URI，保持与桌面文件路径分离。
+  target_sources(UI PRIVATE src/ui/imgui/clipboard/ClipboardImageAndroid.cpp)
+else()
+  # 使用桌面文件选择器已经依赖的 GTK 3；不要求额外安装剪贴板命令行工具。
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(MMM_CLIPBOARD_GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
+  target_sources(UI PRIVATE src/ui/imgui/clipboard/ClipboardImageGtk.cpp)
+  target_link_libraries(UI PRIVATE PkgConfig::MMM_CLIPBOARD_GTK)
+  # X11 下 GLFW 自己保管文本选择区，不能在 GTK 循环中等待同一线程响应。
+  find_package(X11 QUIET)
+  # 读取连接分配的资源编号范围，避免向可能已经销毁的外部窗口发送请求。 纯 Wayland 环境只使用 GTK 传递图像，不强制引入 Xlib。
+  if(TARGET X11::X11_xcb AND TARGET X11::xcb)
+    set_source_files_properties(
+      src/ui/imgui/clipboard/ClipboardImageGtk.cpp
+      PROPERTIES COMPILE_DEFINITIONS MMM_CLIPBOARD_X11)
+    target_link_libraries(UI PRIVATE X11::X11 X11::X11_xcb X11::xcb)
+  endif()
+endif()
+
 # 逐行压缩长截图的 PNG 数据，复用项目的 miniz 依赖。
 target_link_libraries(UI PRIVATE 3rd_miniz)
 
@@ -544,6 +584,12 @@ mmm_add_test_executable(UI DownloadRouteSelectorTest
 target_link_libraries(DownloadRouteSelectorTest PRIVATE UI Network 3rd_imgui)
 mmm_register_test_case(NAME DownloadRouteSelectorTest COMMAND
                        DownloadRouteSelectorTest)
+
+# 剪贴板测试复用产品的位图转换和 GIF 解码。默认只检查内存数据， 不读取或覆盖运行测试的机器上真实的系统剪贴板。 仅在隔离桌面显式指定
+# --native-* 参数时才驱动实际的输入框粘贴。
+mmm_add_test_executable(UI ClipboardImageTest tests/ClipboardImageTest.cpp)
+target_link_libraries(ClipboardImageTest PRIVATE UI)
+mmm_register_test_case(NAME ClipboardImageTest COMMAND ClipboardImageTest)
 
 # 更新图片测试默认离线，覆盖相对地址、非法协议和多帧 GIF 解码。 链接 UI 以复用正式 Markdown 图片缓存实现及其资源边界。
 mmm_add_test_executable(UI MarkdownImageCacheTest

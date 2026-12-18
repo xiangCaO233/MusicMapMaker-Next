@@ -24,7 +24,9 @@
 #include "runtime/AppThreadPool.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
+#include "ui/imgui/ClipboardImage.h"
 #include "ui/imgui/DockNodeIds.h"
+#include "ui/imgui/MessageInputFrame.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 #include "ui/project/ProjectOpenProgressState.h"
 #include "ui/utils/NativeFileDialog.h"
@@ -821,8 +823,12 @@ const char* errorMessage(std::string_view error, bool zh)
             "Choose a readable PNG or JPEG up to 8 MiB for the cover.");
     if ( error == "invalid_image" )
         return label(zh,
-                     "请选择可读取且不超过 8 MiB 的 PNG、JPEG 或 GIF。",
-                     "Choose a readable PNG, JPEG or GIF up to 8 MiB.");
+                     "请粘贴可读取且不超过 8 MiB 的 PNG、JPEG 或 GIF。",
+                     "Paste a readable PNG, JPEG or GIF up to 8 MiB.");
+    if ( error == "image_limit" )
+        return label(zh,
+                     "每条最多粘贴 4 张图片。",
+                     "You can paste up to 4 images per post.");
     if ( error == "invalid_images" || error == "asset_not_ready" )
         return label(zh,
                      "附件尚未准备好，草稿已保留，可以重试。",
@@ -922,6 +928,50 @@ enum class Attachment {
     Resource
 };
 
+/// @brief 一次粘贴占据一个附件槽，直到失败或用户主动移除。
+/// @details 每项 future 只属于创建它的草稿；工作线程从不借用草稿地址。
+struct GalleryImageSlot {
+    /// @brief 仅用于移除按钮的 ImGui ID，删除其他槽时不随下标改变。
+    int m_id = 0;
+    /// @brief 由文件线程完成的剪贴板预检，退出草稿时可直接丢弃。
+    std::future<CommentImageDraftPtr> m_future;
+    /// @brief 预检完成的只读数据，渲染只借用，发送时才复制所有权。
+    CommentImageDraftPtr m_image;
+};
+
+/// @brief 一个新评论、回复或批注独占的附件状态。
+/// @details 切换楼层时可整体搬移主评论状态，异步结果随同原草稿保存。
+/// 连接中的上传持有独立的只读数据引用。草稿移除时不会访问后台任务的内部缓冲。
+struct GalleryImageDrafts {
+    /// @brief 按粘贴顺序排列，包括尚未完成预检的槽。
+    std::vector<GalleryImageSlot> m_slots;
+    /// @brief 粘贴错误保持在当前草稿，新的粘贴或取消会清除。
+    const char* m_error = nullptr;
+    /// @brief 生成当前草稿的控件 ID；仅在接纳附件时递增。
+    int m_nextSlot = 0;
+
+    /// @brief 有预检尚未读取时暂缓发送，避免漏掉刚粘贴的附件。
+    /// @warning 每帧只检查最多四个 future 的有效位，不等待预检。
+    bool pending() const
+    {
+        return std::ranges::any_of(m_slots, [](const GalleryImageSlot& slot) {
+            return slot.m_future.valid();
+        });
+    }
+
+    /// @brief 在点击发送时保存独立的附件所有权，传输失败仍能使用原草稿。
+    /// @pre 已读取所有预检结果。
+    /// @warning 仅提交时分配有界列表，预览不复制所有权或编码字节。
+    std::vector<CommentImageDraftPtr> snapshot() const
+    {
+        // UI 在发送前逐项消费 future。这里按界面次序冻结只读引用。
+        std::vector<CommentImageDraftPtr> images;
+        images.reserve(m_slots.size());
+        for ( const auto& slot : m_slots ) images.push_back(slot.m_image);
+        return images;
+    }
+};
+
 /// @brief 画布和独立批注表共用的展览批注编辑草稿。
 /// @details 单独拥有正文和修订基线。讨论侧栏已有的回复或编辑草稿不会因此变化。
 struct GalleryAnnotationDraft {
@@ -938,8 +988,8 @@ struct GalleryAnnotationDraft {
     std::optional<std::int64_t> m_revision;
     /// @brief 单条待提交正文的 UTF-8 缓冲和末尾零字节。
     std::array<char, 8193> m_body{};
-    /// @brief 新批注的附件草稿，路径只在发表任务中使用。
-    std::vector<CommentImageDraft> m_images;
+    /// @brief 新批注的附件草稿，关闭弹窗后自动放弃未消费的预检结果。
+    GalleryImageDrafts m_images;
     /// @brief 已发表批注的附件仍在服务端关联，允许将正文编辑为空。
     bool m_hasPublishedImages = false;
     /// @brief 新批注使用的展示选项，既有批注由服务端确认后更新它。
@@ -1380,16 +1430,17 @@ public:
         m_entries.clear();
         m_discussionRoot.reset();
         m_topLevelMessage.fill(0);
-        m_topLevelCommentImages.clear();
-        m_commentImages.clear();
-        m_jumpThread  = 0;
-        m_entryCursor = 0;
-        m_entryNext   = 0;
+        m_topLevelCommentImages = {};
+        m_commentImages         = {};
+        m_jumpThread            = 0;
+        m_entryCursor           = 0;
+        m_entryNext             = 0;
         m_entryRevision.reset();
         m_editEntry   = 0;
         m_jumpEntry   = 0;
         m_replyTarget = 0;
         m_message.fill(0);
+        ++m_messageInputId;
         m_anonymous = false;
         m_top       = true;
         requestDetail();
@@ -1428,6 +1479,7 @@ public:
     /// @warning 所有网络读写交给工作线程，最多尝试三次版本比较。
     void sendEntryMutation(GalleryAction action, Json request)
     {
+        if ( m_job.valid() ) return;
         // 动作而不是当前可见窗体决定提交类别，两个表单可以同时保有草稿。
         // 已完成的批注不能刷新、清空或跳转评论列表，反向操作也遵循同一约束。
         const bool annotation = action == GalleryAction::Annotate ||
@@ -1450,11 +1502,12 @@ public:
                 : (editing ? m_editRevision : m_entryRevision);
         const auto edited =
             editing ? (annotation ? m_annotationDraft->m_id : m_editEntry) : 0;
-        // 只复制这次提交自己的附件。批注编辑和匿名切换继续引用线上原附件。
-        std::vector<CommentImageDraft> images;
-        if ( action == GalleryAction::Discuss ) images = m_commentImages;
+        // 仅交付当前草稿的只读附件。编辑与匿名切换沿用已发表图片。
+        std::vector<CommentImageDraftPtr> images;
+        if ( action == GalleryAction::Discuss )
+            images = m_commentImages.snapshot();
         if ( action == GalleryAction::Annotate && !editing )
-            images = m_annotationDraft->m_images;
+            images = m_annotationDraft->m_images.snapshot();
         enqueue(
             action,
             [snapshot = std::move(*snapshot),
@@ -1532,7 +1585,9 @@ public:
                 return JobResult{ { { "error", "revision_conflict" } } };
             });
         // 线程池不可用时将错误放回相应输入区。批注仍保持可见，便于用户重试。
-        if ( annotation && !m_job.valid() )
+        if ( m_job.valid() )
+            m_mutationPost = id;
+        else if ( annotation )
             m_annotationError = std::exchange(m_error, {});
     }
 
@@ -1581,7 +1636,7 @@ public:
                                 { "id", m_postId },
                                 { "entryId", m_editEntry },
                                 { "kind", "comment" },
-                                { "body", m_message.data() } });
+                                { "body", m_editMessage.data() } });
             return;
         }
         Json request = { { "type", "gallery_add_comment" },
@@ -1622,7 +1677,7 @@ public:
     /// 切换帐号不会撤销已经提交的发帖，而只丢弃旧响应并重新加载公开投影。
     /// 不假定错误响应一定含详情对象。未知类型可显示为固定的协议失败。
     /// @warning 窗口可见时每帧以零等待检查，不轮询服务器或等待后台。
-    void poll()
+    void poll(std::int64_t exhibition)
     {
         if ( !m_job.valid() || m_job.wait_for(std::chrono::seconds{ 0 }) !=
                                    std::future_status::ready )
@@ -1635,8 +1690,11 @@ public:
         const bool cancelled = m_transferProgress &&
                                m_transferProgress->stopToken().stop_requested();
         m_transferProgress.reset();
-        if ( m_refreshIdentity || cancelled ) {
-            // 账号切换期间不可用旧响应更新界面。已提交的操作仍由原服务器处理。
+        const auto mutationPost = std::exchange(m_mutationPost, 0);
+        if ( m_refreshIdentity || cancelled ||
+             (mutationPost != 0 && mutationPost != exhibition) ) {
+            // 登录身份或者实际画布变更后，旧响应不能清空当前编辑框。
+            // 项目切换来自逻辑侧，发生在 UI 导航按钮之外。
             m_refreshIdentity = false;
             return;
         }
@@ -1756,12 +1814,14 @@ public:
             m_nextMarkerPoll    = 0.0;
             break;
         case GalleryAction::Discuss:
-        // 服务确认成功才丢弃草稿。断网、授权失败和冲突继续展示原输入。
-        case GalleryAction::EditEntry:
+            // 服务确认成功才丢弃草稿。编辑已有楼层不消费待发表正文或附件。
             m_message.fill(0);
-            m_commentImages.clear();
-            m_editEntry   = 0;
-            m_replyTarget = 0;
+            m_commentImages = {};
+            m_replyTarget   = 0;
+            ++m_messageInputId;
+            [[fallthrough]];
+        case GalleryAction::EditEntry:
+            m_editEntry = 0;
             // 直接定位到本次刚刚发表的条目。旧讨论超过一页时也能确认写入。
             m_jumpEntry = integer(result.m_response, "id");
             // 已显示的页能容纳新楼层时保留上下文。只有还有后页且新楼层在页外，
@@ -1918,14 +1978,15 @@ public:
         m_likersNext.clear();
         m_discussionRoot.reset();
         m_topLevelMessage.fill(0);
-        m_topLevelCommentImages.clear();
-        m_commentImages.clear();
+        m_topLevelCommentImages = {};
+        m_commentImages         = {};
         // 放大的图片地址来自原讨论；重新登录会从服务端取新的可见条目。
         m_commentImagePreview.clear();
         m_jumpThread  = 0;
         m_entryCursor = 0;
         m_entryNext   = 0;
         m_message.fill(0);
+        ++m_messageInputId;
         m_replyTarget = 0;
         m_entryRevision.reset();
         m_editEntry = 0;
@@ -2082,8 +2143,13 @@ public:
                     m_postId = 0;
                     m_top    = true;
                     m_discussionRoot.reset();
-                    m_commentImages.clear();
-                    m_topLevelCommentImages.clear();
+                    m_commentImages         = {};
+                    m_topLevelCommentImages = {};
+                    m_message.fill(0);
+                    m_topLevelMessage.fill(0);
+                    m_editEntry   = 0;
+                    m_replyTarget = 0;
+                    ++m_messageInputId;
                     m_jumpThread = 0;
                 }
             } else if ( id == m_postId ) {
@@ -2220,20 +2286,32 @@ public:
                                  ? std::clamp(draft.m_timeMs, 0.0, MAX_TIME_MS)
                                  : 0.0;
         }
-        // 键盘焦点只在首次打开时切到正文，校验失败后不会把位置输入的光标抢走。
-        if ( opening && writable ) ImGui::SetKeyboardFocusHere();
-        Graphic::emojiInputTextMultiline(
-            "##GalleryAnnotationBody",
-            draft.m_body.data(),
-            draft.m_body.size(),
-            { width, ImGui::GetTextLineHeightWithSpacing() * 5.0F });
+        pollImagePastes(draft.m_images);
+        const float imageSide =
+            imageDraftSide(width, draft.m_images.m_slots.size());
+        const float textHeight = ImGui::GetTextLineHeightWithSpacing() * 5.0F;
+        {
+            // 背景跨越左上预览和下方的文本控件，粘贴不会创建新的焦点目标。
+            const MessageInputFrame frame(
+                width, textHeight + imageDraftHeight(imageSide));
+            drawImageDrafts(draft.m_images, imageSide, zh);
+            // 只在首次打开时聚焦正文，焦点请求须排在缩略图和移除按钮之后。
+            if ( opening && writable ) ImGui::SetKeyboardFocusHere();
+            // 现有批注只允许修改正文和时间，源附件仍由服务端保留。
+            // 新批注允许直接粘贴，位置输入与其他弹窗继续读取普通剪贴板。
+            ImagePasteScope paste(writable && draft.m_id == 0 &&
+                                  !m_job.valid());
+            Graphic::emojiInputTextMultiline("##GalleryAnnotationBody",
+                                             draft.m_body.data(),
+                                             draft.m_body.size(),
+                                             { width, textHeight });
+            if ( auto image = paste.take() )
+                enqueueImagePaste(draft.m_images, std::move(*image));
+        }
         // 新附图跟随这条批注提交，讨论草稿和已发表图片的引用不会被收回。
         if ( draft.m_id == 0 ) {
-            drawImageDrafts(draft.m_images, zh);
             FeedbackCheckbox(label(zh, "匿名", "Anonymous"),
                              &draft.m_anonymous);
-            ImGui::SameLine();
-            drawImagePicker(draft.m_images.size(), true, zh);
         } else if ( FeedbackButton(draft.m_anonymous
                                        ? label(zh, "改为公开", "Show name")
                                        : label(zh, "改为匿名", "Hide name")) ) {
@@ -2243,16 +2321,25 @@ public:
         // 讨论提交和批注提交共用网络队列，错误始终回到发起操作的输入区。
         if ( !m_annotationError.empty() )
             wrapped(errorMessage(m_annotationError, zh));
+        if ( draft.m_images.m_error )
+            wrapped(errorMessage(draft.m_images.m_error, zh));
         // 等待确认期间不允许取消后再发同一操作。上传失败后重新启用按钮并保留正文。
         ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
-        ImGui::BeginDisabled(!writable || (draft.m_body.front() == 0 &&
-                                           draft.m_images.empty() &&
-                                           !draft.m_hasPublishedImages));
-        if ( FeedbackButton(label(zh, "保存批注", "Save annotation")) )
-            submitAnnotation();
-        ImGui::EndDisabled();
+        const float actionsStart = ImGui::GetCursorPosX();
+        const bool  cancel       = FeedbackButton(label(zh, "取消", "Cancel"));
+        const char* save         = label(zh, "保存批注", "Save annotation");
         ImGui::SameLine();
-        if ( FeedbackButton(label(zh, "取消", "Cancel")) ) {
+        // 自动调整大小的弹窗与正文右侧对齐，同时给左侧的取消按钮留足空间。
+        ImGui::SetCursorPosX(
+            std::max(ImGui::GetCursorPosX(),
+                     actionsStart + width - discussionButtonWidth(save)));
+        ImGui::BeginDisabled(!writable || draft.m_images.pending() ||
+                             (draft.m_body.front() == 0 &&
+                              draft.m_images.m_slots.empty() &&
+                              !draft.m_hasPublishedImages));
+        if ( FeedbackButton(save) ) submitAnnotation();
+        ImGui::EndDisabled();
+        if ( cancel ) {
             // 手工取消只丢弃这一条本地草稿，画布与独立表格当前数据保留。
             m_annotationDraft.reset();
             ImGui::CloseCurrentPopup();
@@ -2353,104 +2440,103 @@ public:
             });
     }
 
-    /// @brief 为当前讨论或新批注选择本地附件，读取推迟到确认后。
-    /// @param annotation 为真时更新批注弹窗自己的草稿与错误状态。
-    /// @details 回调只写入原草稿。移动端文件授权返回较晚，期间换帖不能跨用。
-    /// @warning 用户点击时调用，文件内容由独立工作线程预检与编码。
-    /// @note 未打开的编辑表单不会被系统对话框的回调隐式创建。
-    void chooseEntryImage(bool annotation)
+    /// @brief 为接收粘贴的草稿登记一个有界后台预检任务。
+    /// @details 先占一个槽，连续粘贴的完成顺序不会改变最终附件顺序。
+    /// @warning 只在原生输入控件接到图片后调用；不读取文件或解码。
+    static void enqueueImagePaste(GalleryImageDrafts& drafts,
+                                  ClipboardImage      image)
     {
-        static constexpr nfdu8filteritem_t IMAGES{ "Images",
-                                                   "png,jpg,jpeg,gif" };
-        const auto                         post = m_postId;
-        const auto root = m_discussionRoot ? m_discussionRoot->m_id : 0;
-        m_dialogPending = true;
-        PlayPopupOpenFeedback();
-        NativeFileDialog::openFileAsync(
-            &IMAGES,
-            1,
-            nullptr,
-            [this,
-             post,
-             root,
-             annotation,
-             alive = std::weak_ptr<const int>(m_dialogLifetime)](
-                nfdresult_t status, const std::string& selected) {
-                if ( alive.expired() ) return;
-                m_dialogPending = false;
-                if ( !m_signedIn || post != m_activeExhibition ) return;
-                // 讨论翻页和批注弹窗相互独立，不把两者的附件混合。
-                if ( annotation
-                         ? (!m_annotationDraft || m_annotationDraft->m_id != 0)
-                         : (root != (m_discussionRoot ? m_discussionRoot->m_id
-                                                      : 0) ||
-                            m_editEntry != 0) )
-                    return;
-                // 对话框错误回到发起它的表单，主动取消不清空已有选择。
-                auto& error = annotation ? m_annotationError : m_error;
-                if ( status == NFD_ERROR ) error = "file_dialog";
-                if ( status != NFD_OKAY || selected.empty() ) return;
-                auto& images =
-                    annotation ? m_annotationDraft->m_images : m_commentImages;
-                auto path = Config::utf8ToPath(selected);
-                // 同一路径只占一个稿件槽，本地文件名不会进入附件清单。
-                if ( images.size() >= MAX_COMMENT_IMAGES ||
-                     std::ranges::find(
-                         images, path, &CommentImageDraft::m_source) !=
-                         images.end() )
-                    return;
-                auto name = Config::pathToUtf8(path.filename());
-                images.push_back({ std::move(path), std::move(name) });
-                error.clear();
-            });
+        // 未完成的槽也计入四张上限，否则并发粘贴可能绕过单条限制。
+        if ( drafts.m_slots.size() >= MAX_COMMENT_IMAGES ) {
+            drafts.m_error = "image_limit";
+            return;
+        }
+        auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
+        if ( !pool ) {
+            drafts.m_error = "worker_unavailable";
+            return;
+        }
+        // 工作线程只持有这次原生快照。关闭草稿、换帖或删除该槽无需等待。
+        auto future = pool->enqueue([input = std::move(image)]() mutable {
+            auto source = std::move(input).read(COMMENT_IMAGE_FILE_LIMIT);
+            return prepareCommentImage(source);
+        });
+        if ( !future.valid() ) {
+            // 线程池在关停时可拒绝请求，不添加永远无法完成的占位。
+            drafts.m_error = "worker_unavailable";
+            return;
+        }
+        drafts.m_slots.push_back(
+            { drafts.m_nextSlot++, std::move(future), {} });
+        drafts.m_error = nullptr;
     }
 
-    /// @brief 草稿内列出已选文件，可以在上传前单项移除。
-    /// @param images 调用方独占的稿件列表；移除后立即退出本轮遍历。
-    /// @param zh 当前界面语言，显示文本不进入上传或文件校验。
-    /// @warning 仅查看或修改当前窗口的有界草稿，不检查磁盘。
-    /// @note 草稿只持有路径，退出窗口不会遗留任何图像像素或服务器对象。
-    void drawImageDrafts(std::vector<CommentImageDraft>& images, bool zh)
+    /// @brief 消费已经完成的剪贴板预检并回收失败的槽。
+    /// @warning 每帧遍历最多四个槽，只有 ready 时才读取结果。
+    static void pollImagePastes(GalleryImageDrafts& drafts)
     {
-        for ( std::size_t i = 0; i < images.size(); ++i ) {
-            // 移除只影响当前草稿，尚未提交的文件没有线上对象可撤销。
-            // 固定一行给文件名，过长名称由栏宽裁剪。
-            ImGui::PushID(static_cast<int>(i));
-            const bool remove = FeedbackButton(label(zh, "移除", "Remove"));
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(images[i].m_caption.c_str());
+        std::erase_if(drafts.m_slots, [&drafts](GalleryImageSlot& slot) {
+            // 已经拥有数据的槽没有 future。尚未就绪的槽保留位置，下帧再查。
+            if ( !slot.m_future.valid() ||
+                 slot.m_future.wait_for(std::chrono::seconds{ 0 }) !=
+                     std::future_status::ready )
+                return false;
+            slot.m_image = slot.m_future.get();
+            if ( slot.m_image ) return false;
+            // 失败不会影响其他预览或正文。释放该槽供后续有效的粘贴使用。
+            drafts.m_error = "invalid_image";
+            return true;
+        });
+    }
+
+    /// @brief 按附件数和有效栏宽测量同一预览行中的每张方形画布。
+    /// @warning 每帧只用字体度量和本地草稿计数，不访问图像内容。
+    static float imageDraftSide(float width, std::size_t count)
+    {
+        if ( count == 0 ) return 0.0F;
+        const auto gap = ImGui::GetStyle().ItemSpacing.x;
+        // 单行伸缩给下方发送按钮留出空间，宽屏也限制缩略图的最大边长。
+        const auto tiles = static_cast<float>(count);
+        return std::clamp((width - gap * (tiles - 1.0F)) / tiles,
+                          1.0F,
+                          ImGui::GetFontSize() * 5.0F);
+    }
+
+    /// @brief 输入区增加一行预览时，预留缩略图和到正文的间距。
+    /// @details 讨论列表测量和共同背景使用此高度，避免贴图后盖住底部按钮。
+    /// @warning 仅计算正边长和当前样式，草稿没有附件时不增加高度。
+    static float imageDraftHeight(float side)
+    {
+        return side > 0.0F ? side + ImGui::GetStyle().ItemSpacing.y : 0.0F;
+    }
+
+    /// @brief 预览排列在输入框左上方，各自的移除按钮覆盖对应的右上角。
+    /// @warning 每帧只借用已预检字节，使用共享缓存显示动画，不等待纹理。
+    void drawImageDrafts(GalleryImageDrafts& drafts, float side, bool zh)
+    {
+        // 附件占位和缩略图都复用相同的画布，由调用方按其容器宽度传入边长。
+        for ( auto it = drafts.m_slots.begin(); it != drafts.m_slots.end();
+              ++it ) {
+            if ( it != drafts.m_slots.begin() ) ImGui::SameLine();
+            ImGui::PushID(it->m_id);
+            if ( const auto* image = it->m_image.get() )
+                drawClipboardPreview(
+                    m_manager, image->m_key, image->m_bytes, side, side);
+            else
+                // 空预览保留缩略图空间，让解码耗时不改变按钮位置。
+                drawClipboardPreview(m_manager, {}, {}, side, side);
+
+            // 覆盖控件直接使用上一项矩形，缩略图始终决定该行的高度。
+            const bool remove =
+                removePreviewButton(label(zh, "移除图片", "Remove image"));
             ImGui::PopID();
             if ( remove ) {
-                images.erase(images.begin() + static_cast<std::ptrdiff_t>(i));
+                // 不触碰已发表附件。即使预检仍在后台，这个槽也不会再被写入。
+                drafts.m_slots.erase(it);
+                drafts.m_error = nullptr;
                 break;
             }
         }
-    }
-
-    /// @brief 为图片选择按钮提供绘制和测量共用的标签。
-    /// @param zh 当前界面语言。
-    /// @warning 每帧只返回静态文案。
-    static const char* imagePickerLabel(bool zh)
-    {
-        return label(zh, "添加图片", "Add image");
-    }
-
-    /// @brief 在批注和讨论使用相同的图片选择入口及容量提示。
-    /// @param count 当前稿件里已有的图片数量，已发表附件不占此草稿容量。
-    /// @param annotation 对话框完成后接收文件的表单种类。
-    /// @warning 每帧只绘制按钮，文件对话框由明确点击触发。
-    /// @note 同一个窗口只允许一次在途选择，防止回调覆盖另一个稿件的编辑状态。
-    void drawImagePicker(std::size_t count, bool annotation, bool zh)
-    {
-        ImGui::BeginDisabled(m_dialogPending || count >= MAX_COMMENT_IMAGES);
-        if ( FeedbackButton(imagePickerLabel(zh)) )
-            chooseEntryImage(annotation);
-        ImGui::EndDisabled();
-        ImGui::SetItemTooltip("%s",
-                              label(zh,
-                                    "PNG、JPEG 或 GIF，最多 4 张",
-                                    "PNG, JPEG or GIF, up to 4 images"));
     }
 
     /// @brief 单个图像任务的交付物，随 future 一起移交给界面线程。
@@ -3468,12 +3554,10 @@ public:
         m_discussionRoot->m_previews.clear();
         m_discussionCursor = m_entryCursor;
         // 退出后恢复未发送的顶层评论。已有评论的编辑草稿属于当前行，不带入回复框。
-        if ( m_editEntry == 0 ) {
-            m_topLevelMessage       = m_message;
-            m_topLevelCommentImages = std::move(m_commentImages);
-        }
+        m_topLevelMessage       = m_message;
+        m_topLevelCommentImages = std::exchange(m_commentImages, {});
         m_message.fill(0);
-        m_commentImages.clear();
+        ++m_messageInputId;
         m_editEntry    = 0;
         m_replyTarget  = reply ? id : 0;
         m_focusMessage = reply;
@@ -3497,8 +3581,8 @@ public:
         m_message = m_topLevelMessage;
         m_topLevelMessage.fill(0);
         // 顶层正文和附件以同一次进入为准，回复中选过的图片不能迁回根草稿。
-        m_commentImages = std::move(m_topLevelCommentImages);
-        m_topLevelCommentImages.clear();
+        m_commentImages = std::exchange(m_topLevelCommentImages, {});
+        ++m_messageInputId;
         m_editEntry    = 0;
         m_replyTarget  = 0;
         m_focusMessage = false;
@@ -3511,6 +3595,26 @@ public:
         requestEntries(m_discussionCursor);
     }
 
+    /// @brief 选择楼层串内的直接回复对象，并断开旧对象的草稿附件。
+    /// @details 取消对子回复的引用后，输入区恢复为回复根评论。
+    /// @pre 当前在楼层串内。
+    /// @warning 只在用户主动改选或取消时丢弃旧稿，不等待未结束的预检。
+    void changeReplyTarget(std::int64_t target)
+    {
+        const auto root        = m_discussionRoot->m_id;
+        const auto priorParent = m_replyTarget > 0 ? m_replyTarget : root;
+        const auto newParent   = target > 0 ? target : root;
+        // 根楼层的显式回复与默认回复发到同一条目，可以沿用同一草稿。
+        if ( priorParent != newParent ) {
+            // 原槽的 future 没有当前草稿的回调，晚完成时结果仍留在旧共享状态。
+            m_message.fill(0);
+            m_commentImages = {};
+            ++m_messageInputId;
+        }
+        m_replyTarget = target;
+        m_editEntry   = 0;
+    }
+
     /// @brief 本帧底部评论表单的行分配，绘制与列表高度预留共用。
     /// @details 表单保持停在下方，楼层列表吸收宽度变化所带来的额外行高。
     /// 仅保存临时布局，不写入草稿或窗口配置。
@@ -3521,12 +3625,12 @@ public:
         const char* m_cancelLabel = nullptr;
         /// @brief 新评论和保存修改采用不同文案，按实际文案测量。
         const char* m_submitLabel = nullptr;
-        /// @brief 匿名复选框和附件按钮可以共占第一行。
-        bool m_inlinePicker = false;
-        /// @brief 发送可延续同一行，否则独占一个满宽的按钮行。
+        /// @brief 发送可与匿名复选框同排，否则使用独立一行。
         bool m_inlineSubmit = false;
         /// @brief 取消按钮与当前状态可以共占一行。
         bool m_inlineCancel = false;
+        /// @brief 预览区按当前栏宽和附件数计算的缩略图边长。
+        float m_imageSide = 0.0F;
         /// @brief 状态、附件及换行操作占用的垂直空间。
         float m_extraHeight = 0.0F;
     };
@@ -3554,24 +3658,23 @@ public:
             const float anonymous =
                 ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
                 ImGui::CalcTextSize(label(zh, "匿名", "Anonymous")).x;
-            const float firstRow  = anonymous + style.ItemSpacing.x +
-                                    discussionButtonWidth(imagePickerLabel(zh));
-            layout.m_inlinePicker = firstRow <= width;
             layout.m_inlineSubmit =
-                layout.m_inlinePicker &&
-                firstRow + style.ItemSpacing.x +
-                        discussionButtonWidth(layout.m_submitLabel) <=
-                    width;
-            // 原表单已预留一行操作。放不下的附件与发送分别追加一行。
-            // 优先让匿名和附件同排。发送若换行就使用整行，便于在窄栏点击。
-            if ( !layout.m_inlinePicker ) layout.m_extraHeight += row;
+                anonymous + style.ItemSpacing.x +
+                    discussionButtonWidth(layout.m_submitLabel) <=
+                width;
+            // 原表单已预留一行操作。放不下时让发送按钮独占一行。
             if ( !layout.m_inlineSubmit ) layout.m_extraHeight += row;
+            layout.m_imageSide =
+                imageDraftSide(width, m_commentImages.m_slots.size());
+            // 缩略图加入正文的共同背景，移除入口在图内，不会另占一行。
+            layout.m_extraHeight += imageDraftHeight(layout.m_imageSide);
         }
-        // 已选择的文件各占一个移除按钮行，网络上传尚未开始也须预留。
-        layout.m_extraHeight +=
-            row * static_cast<float>(m_commentImages.size());
 
-        if ( m_replyTarget > 0 ) {
+        if ( editing ) {
+            const std::string_view status = label(zh, "正在编辑", "Editing");
+            std::copy(status.begin(), status.end(), layout.m_status.begin());
+            layout.m_cancelLabel = label(zh, "取消编辑", "Cancel edit");
+        } else if ( m_replyTarget > 0 ) {
             // 正整数楼层编号和两种短标签均远小于此栈缓冲，尾字节保留零终止。
             fmt::format_to_n(layout.m_status.data(),
                              layout.m_status.size() - 1,
@@ -3579,10 +3682,6 @@ public:
                              label(zh, "正在回复", "Replying to"),
                              m_replyTarget);
             layout.m_cancelLabel = label(zh, "取消回复", "Cancel reply");
-        } else if ( editing ) {
-            const std::string_view status = label(zh, "正在编辑", "Editing");
-            std::copy(status.begin(), status.end(), layout.m_status.begin());
-            layout.m_cancelLabel = label(zh, "取消编辑", "Cancel edit");
         }
         if ( layout.m_cancelLabel ) {
             // 超宽状态文本先折行，取消按钮由下一行完整承载。
@@ -3672,9 +3771,12 @@ public:
                           "赞踩同步失败，请重试。",
                           "Could not sync votes. Please try again."));
         if ( m_job.valid() && m_action == GalleryAction::Discuss &&
-             !m_commentImages.empty() )
+             !m_commentImages.m_slots.empty() )
             ImGui::TextDisabled("%s",
                                 label(zh, "正在发送图片…", "Sending images…"));
+        pollImagePastes(m_commentImages);
+        if ( m_editEntry == 0 && m_commentImages.m_error )
+            wrapped(errorMessage(m_commentImages.m_error, zh));
 
         // 预留表单在当前宽度下需要的所有操作行。
         // 页脚高度取自当前字体度量，在高 DPI、窄侧栏与移动抽屉中保持同一基线。
@@ -3718,12 +3820,11 @@ public:
         m_editHasImages    = !entry.m_imageIds.empty();
         m_editRevision     = m_entryRevision;
         m_editOriginalBody = entry.m_body;
-        m_replyTarget      = 0;
-        m_commentImages.clear();
-        m_message.fill(0);
+        m_editMessage.fill(0);
         std::copy_n(entry.m_body.data(),
-                    std::min(entry.m_body.size(), m_message.size() - 1),
-                    m_message.data());
+                    std::min(entry.m_body.size(), m_editMessage.size() - 1),
+                    m_editMessage.data());
+        ++m_messageInputId;
         m_focusMessage = true;
     }
 
@@ -3971,11 +4072,7 @@ public:
                     m_replyOnEnter        = true;
                 } else {
                     // 在串内切换回复对象不会开启新层，仍用同一输入框。
-                    if ( m_editEntry != 0 ) {
-                        m_editEntry = 0;
-                        m_message.fill(0);
-                    }
-                    m_replyTarget  = entry.m_id;
+                    changeReplyTarget(entry.m_id);
                     m_focusMessage = true;
                 }
             }
@@ -4530,13 +4627,13 @@ public:
 
     /// @brief 写入区根据讨论列表和楼层串两种状态决定提交目标。
     /// @details 串内没有显式选中对象时，回复默认附到可见的根评论。
-    /// 清除正在回复的指示只放弃子回复引用，不把内容转为新的主评论。
+    /// 编辑使用独立正文缓冲，关闭后恢复当前未发表的讨论草稿。
     /// @param zh 是否使用简体中文评论和批注表单。
     /// @param layout 测量阶段给出的操作行分配，与列表留出的高度对应。
     /// @details 访客可读全部公开内容，亮起的发帖入口须有创作者账号。
     /// 采用稳定控件 ID 和定长输入缓冲，支持多行短文并限制发布上限。
     /// UTF-8 剪贴板保留原始表情字符，正文仍按字节上限提交。
-    /// 录入、文件选择和上传处于同一个草稿状态，上传期间固定输入。
+    /// 录入、图片粘贴和上传处于同一个草稿状态，上传期间固定输入。
     /// 回复目标不依赖作者公开状态，可以匿名回复同一条已发布楼层。
     /// @warning 每帧只处理内存缓冲，发布请求完整交由后台任务。
     void drawCommentForm(bool zh, const DiscussionComposerLayout& layout)
@@ -4550,7 +4647,8 @@ public:
                       "including anonymous posts."));
             return;
         }
-        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
+        const bool busy = m_job.valid() || m_dialogPending;
+        ImGui::BeginDisabled(busy);
         const bool editing = m_editEntry > 0;
         if ( layout.m_cancelLabel ) {
             // 同行时调整文字基线以对齐按钮。独占行直接按文本高度排版。
@@ -4560,49 +4658,65 @@ public:
             ImGui::PopTextWrapPos();
             if ( layout.m_inlineCancel ) ImGui::SameLine();
             if ( FeedbackButton(layout.m_cancelLabel) ) {
-                // 放弃回复引用时保留草稿；放弃编辑时丢弃旧条目的临时副本。
-                m_replyTarget = 0;
-                if ( editing ) {
+                // 已发表评论的临时副本与未发布草稿各自拥有正文，不做内容迁移。
+                if ( editing )
                     m_editEntry = 0;
-                    m_message.fill(0);
-                }
+                else
+                    changeReplyTarget(0);
+                // 本帧的标题和页脚仍按旧状态测量，由下一帧绘制恢复的草稿。
+                ImGui::EndDisabled();
+                return;
             }
         }
         ImGui::SeparatorText(m_discussionRoot
                                  ? label(zh, "回复评论", "Reply to comment")
                                  : label(zh, "发表评论", "Post a comment"));
-        // 用户主动回复时才聚焦，无论编辑者是否已打开其他普通文本框。
-        if ( m_focusMessage ) {
-            // 只在明确点击回复时定位表单，也能在长帖中跨过剩余楼层。
-            ImGui::SetKeyboardFocusHere();
-            m_focusMessage = false;
+        auto&       message = editing ? m_editMessage : m_message;
+        const float width   = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+        const float textHeight = ImGui::GetTextLineHeightWithSpacing() * 4.0F;
+        {
+            // 缩略图和文本框共用输入区背景。使用页脚测量得到的边长，
+            // 本次粘贴只登记槽，下一帧再扩大背景以保持画布和滚动区一致。
+            // 文字保持独立的多行滚动空间，继续输入时无需越过缩略图。
+            const MessageInputFrame frame(
+                width, textHeight + imageDraftHeight(layout.m_imageSide));
+            if ( !editing )
+                drawImageDrafts(m_commentImages, layout.m_imageSide, zh);
+            // ID 跟随稿件，增删预览不会改动文本框的 ID 或重新设置键盘焦点。
+            ImGui::PushID(m_messageInputId);
+            if ( std::exchange(m_focusMessage, false) )
+                ImGui::SetKeyboardFocusHere();
+            ImagePasteScope paste(!busy && !editing);
+            Graphic::emojiInputTextMultiline(
+                editing ? "##GalleryEditMessage" : "##GalleryMessage",
+                message.data(),
+                message.size(),
+                { width, textHeight });
+            // 取走快照后立即恢复原生剪贴板，让后续控件不会共用此次粘贴。
+            if ( auto image = paste.take() )
+                enqueueImagePaste(m_commentImages, std::move(*image));
+            ImGui::PopID();
         }
-        Graphic::emojiInputTextMultiline(
-            "##GalleryMessage",
-            m_message.data(),
-            m_message.size(),
-            { -1, ImGui::GetTextLineHeightWithSpacing() * 4.0F });
-        // 预览文件名占用的行已预留在固定页脚，下方发送按钮不会随历史滚动。
-        drawImageDrafts(m_commentImages, zh);
         // 勾选值只作用于这一条待提交内容，既有条目使用各自独立的切换入口。
         // 编辑默认保留旧可见性，避免只想改正文时无意公开匿名身份。
         if ( !editing ) {
             FeedbackCheckbox(label(zh, "匿名", "Anonymous"), &m_anonymous);
-            if ( layout.m_inlinePicker ) ImGui::SameLine();
-            drawImagePicker(m_commentImages.size(), false, zh);
             if ( layout.m_inlineSubmit ) ImGui::SameLine();
         }
         // 已发表的图片会随正文编辑保留，因此图片评论不要求正文非空。
         // 正文是内容是否非空的一个条件，附件则只从受限列表或已确认条目取得。
         // 编辑只读已发表的附件标记，不能把另一份尚未发送的草稿附在旧条目上。
         const bool hasImages =
-            editing ? m_editHasImages : !m_commentImages.empty();
-        ImGui::BeginDisabled(!m_message.front() && !hasImages);
-        // 独占一行时铺满侧栏，使窄屏下的发送区仍容易点击。
-        const ImVec2 submitSize{ !editing && !layout.m_inlineSubmit ? -1.0F
-                                                                    : 0.0F,
-                                 0.0F };
-        if ( FeedbackButton(layout.m_submitLabel, submitSize) ) submitMessage();
+            editing ? m_editHasImages : !m_commentImages.m_slots.empty();
+        ImGui::BeginDisabled((!message.front() && !hasImages) ||
+                             (!editing && m_commentImages.pending()));
+        // 右对齐同一操作，窄栏换行时也仍落在输入区右下角。
+        const float submitWidth = discussionButtonWidth(layout.m_submitLabel);
+        // 以当前光标处的剩余宽度为准，同行的匿名选项不会被发送按钮覆盖。
+        ImGui::SetCursorPosX(
+            ImGui::GetCursorPosX() +
+            std::max(0.0F, ImGui::GetContentRegionAvail().x - submitWidth));
+        if ( FeedbackButton(layout.m_submitLabel) ) submitMessage();
         ImGui::EndDisabled();
         ImGui::EndDisabled();
     }
@@ -4733,10 +4847,9 @@ public:
     /// @brief 进入楼层时暂存的未发送顶层评论。
     /// 切换帖子或登录身份会清理该缓冲，避免把内容带到其他展览。
     std::array<char, 8193> m_topLevelMessage{};
-    /// @brief 同一顶层草稿暂存的附件选择，返回列表时随正文恢复。
-    /// 进入楼层只搬移本地选择，不会提前触发网络上传。
-    /// 不经网络下载。切换帖子、登出以及关闭展览后不能跨会话复用。
-    std::vector<CommentImageDraft> m_topLevelCommentImages;
+    /// @brief 进入楼层后暂存的主评论附件，返回列表时随其正文恢复。
+    /// 正在进行的预检也随主评论草稿暂存，不会进入楼层回复。
+    GalleryImageDrafts m_topLevelCommentImages;
     /// @brief 从行按钮发起的待处理楼层导航，零表示无切换请求。
     /// 在滚动子窗口结束后消费，行内迭代器不会被点击操作提前撤销。
     std::int64_t m_jumpThread = 0;
@@ -4760,11 +4873,13 @@ public:
     /// @brief 主列表或当前楼层输入缓冲。
     /// 批注弹窗持有单独草稿，两个发送入口不会重用同一份内容。
     std::array<char, 8193> m_message{};
-    /// @brief 当前评论正在编辑的图片选择；错误时不会清空。
-    /// 与文字和当前回复目标共用一次发表确认，失败保留所有选择。
-    /// 编辑已经发表的条目时此列表为空，旧图片由服务端保持。
-    /// 只在确认发布后交给后台打开文件，渲染访问缓存的文件名。
-    std::vector<CommentImageDraft> m_commentImages;
+    /// @brief 正在修改的已发表评论正文，取消时不覆盖待发表的草稿。
+    std::array<char, 8193> m_editMessage{};
+    /// @brief 为新稿件或编辑目标分配控件 ID，避免沿用上一条的光标状态。
+    int m_messageInputId = 0;
+    /// @brief 当前待发表讨论的附件状态。发送失败时保留，可以重试。
+    /// 编辑已经发表的条目时不展示也不消费这份待发表的附件草稿。
+    GalleryImageDrafts m_commentImages;
     /// @brief 编辑现有评论时是否已附有图片，保留图片意味着允许删除全部正文。
     bool m_editHasImages = false;
     /// @brief 正在展开的公开评论图片，用资产 ID 关联有界纹理缓存。
@@ -4790,6 +4905,8 @@ public:
     /// @brief 即使详情加载中仍可用的选中帖子。
     // 独立于详情对象，详情加载失败后仍可用这个 ID 重试。
     std::int64_t m_postId = 0;
+    /// @brief 在途讨论或批注变更所属的帖子，工作区切换后不能回写旧展览状态。
+    std::int64_t m_mutationPost = 0;
     /// @brief 控制器已打开的展览标识，零表示目录状态。
     std::int64_t m_activeExhibition = 0;
     /// @brief 首次进入时等待取得资源清单后自动下载。
@@ -4969,13 +5086,13 @@ void GalleryView::update(UIManager* sourceManager)
     m_impl->m_manager = sourceManager;
     // 路由根提供会话状态，视图不读取设备私钥、邮件或磁盘持久化数据。
     const bool signedIn = sourceManager->isCreatorSignedIn();
+    const auto exhibition =
+        Logic::EditorEngine::instance().currentGalleryPostId();
     m_impl->syncIdentity(signedIn);
-    m_impl->poll();
+    m_impl->poll(exhibition);
     // 即使切走讨论页也要处理最后一次点击，不能依赖按钮再次进入绘制范围。
     m_impl->pollReactions();
     m_impl->pollCover();
-    const auto exhibition =
-        Logic::EditorEngine::instance().currentGalleryPostId();
     if ( !m_impl->m_job.valid() && m_impl->m_requestedMessageJump &&
          !sourceManager->isProjectTransitionInProgress() ) {
         // 旧帖请求已经消费且没有项目转场。只先登记目标，再走该帖的普通打开流程。
