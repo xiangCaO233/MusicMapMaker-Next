@@ -6,6 +6,7 @@
 #    include "audio/StemPlaybackStorage.h"
 #    include "config/AppPaths.h"
 #    include "config/Utf8Path.h"
+#    include "logic/GalleryAccess.h"
 #    include "logic/ProjectController.h"
 #    include "logic/ProjectMediaService.h"
 #    include "logic/ProjectUiState.h"
@@ -112,7 +113,10 @@ std::string sourcePath(std::string_view key)
     // 保持目录与代次属于同一次已发布快照；只借用不可变的登记项。
     // 旧工程的键不能被重新解释为当前工程中碰巧同名的文件。
     const auto project = Logic::ProjectController::instance().uiSnapshot();
-    if ( !project || !project->m_details || key.empty() ) return {};
+    // 固定快照后再次确认来源权限，防止后台开始时已经切入同名资源的展览。
+    if ( !project || !project->m_details || key.empty() ||
+         !Logic::currentGalleryAccess().canPersist() )
+        return {};
     return Config::pathToUtf8(Logic::resolveProjectMainAudio(*project, key));
 }
 
@@ -313,6 +317,9 @@ Editor::ProjectMediaResult readStemModels(const Json&)
 /// @warning 调用本身会读取音源属性并投递文件任务；长作业使用单独的执行槽。
 Editor::ProjectMediaResult startStemAutomation(const Json& args)
 {
+    // 排队前和后台重新解析时分别验证当前项目，展览音轨不能用于分离。
+    if ( !Logic::currentGalleryAccess().canPersist() )
+        return errorResult("Gallery projects only support audio playback.");
     // 内置目录定义可以部署的模型白名单。UI 导入的自定义模型不接受远端路径输入。
     const auto id   = stringField(args, "modelId");
     const auto item = std::ranges::find_if(

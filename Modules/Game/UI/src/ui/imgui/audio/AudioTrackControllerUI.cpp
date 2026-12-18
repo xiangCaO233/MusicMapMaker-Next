@@ -13,6 +13,7 @@
 #include "config/skin/SkinConfig.h"
 #include "imgui.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "mmm/project/AudioResource.h"
 #include "mmm/project/AudioTrackType.h"
 #include "mmm/project/Project.h"
@@ -303,7 +304,9 @@ void AudioTrackControllerUI::update(UIManager* sourceManager)
         // 输入只取已绑定的项目资源，文件选择器与皮肤音效池均不参与。
         // 路径只在本帧借用。子面板负责在变化时缓存来源，并在提交时对工作线程复制。
         // 该区域与参数草稿互不关联，点击分离不会触发项目设置保存。
-        if ( mainAudio && m_isOpen ) {
+        // 展览只保留播放控制；切到本地对比标签也不改变主音轨的来源权限。
+        if ( mainAudio && m_isOpen &&
+             Logic::currentGalleryAccess().canPersist() ) {
             if ( !m_stemSeparation )
                 m_stemSeparation = createStemSeparationPanel();
             m_stemSeparation->render(
