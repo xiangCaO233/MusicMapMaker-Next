@@ -3292,7 +3292,9 @@ public:
                                  m_draft.m_title.size());
         ImGui::TextUnformatted(
             label(zh, "谱面介绍（可选）", "Chart description (optional)"));
-        ImGui::InputTextMultiline(
+        // 输入法提交的补充平面字符和剪贴板文本都要保留原始 UTF-8。
+        // 与评论使用同一多行控件，避免将替代字符写进待发布的介绍。
+        Graphic::emojiInputTextMultiline(
             "##GalleryBodyText",
             m_draft.m_body.data(),
             m_draft.m_body.size(),
@@ -3511,7 +3513,8 @@ public:
         // 正文从服务读取并按纯文本输出，不渲染外部图片链接或执行项目插件。
         if ( !m_post.m_body.empty() ) {
             ImGui::Spacing();
-            wrapped(m_post.m_body);
+            // 详情和编辑时共用表情字形，窄栏换行时保留完整的表情占位。
+            Graphic::drawEmojiText(m_post.m_body);
         }
 
         // 传输期间保留按钮原位，由顶部进度信息承接准备、下载和项目切换。

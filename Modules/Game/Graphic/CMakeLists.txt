@@ -105,6 +105,12 @@ if(WIN32)
                          Win32DragAreaLifetimeTest)
 endif()
 
+# 表情输入经过 ImGui 的原始事件队列与文本回调，在纯内存上下文验证光标和选区。 测试不访问桌面剪贴板，也不要求宿主机提供彩色表情字体或 Vulkan
+# 设备。
+mmm_add_test_executable(Graphic EmojiTextInputTest tests/EmojiTextInputTest.cpp)
+target_link_libraries(EmojiTextInputTest PRIVATE Graphic 3rd_imgui)
+mmm_register_test_case(NAME EmojiTextInputTest COMMAND EmojiTextInputTest)
+
 # 主题插件测试覆盖 Lua 解析、内置主题继承以及重载时清除旧实例。 mmm_add_test_executable
 # 统一测试二进制位置并注入隔离配置根，避免测试读取或保存 用户的个人配置。
 #

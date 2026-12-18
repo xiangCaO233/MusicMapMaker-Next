@@ -360,10 +360,16 @@ int applyEmojiInput(ImGuiInputTextCallbackData* data)
          data->EventFlag == ImGuiInputTextFlags_CallbackResize )
         return forwardCallback(edit, *data);
 
-    // 替换选区时可利用即将释放的字节，但需始终预留 NUL 空间。
-    const auto begin = std::min(data->SelectionStart, data->SelectionEnd);
+    // 普通输入或方向键移动后，折叠的选区端点可能仍停留在上次选择的位置。
+    // 无选区时必须使用当前光标，否则在中文后输入表情可能插入到句首。
+    const bool replacing = data->HasSelection();
+    const auto begin = replacing
+                           ? std::min(data->SelectionStart, data->SelectionEnd)
+                           : data->CursorPos;
+    // 反向拖选也从字节偏移较小的一端替换，只回收实际选中的容量。
     const auto selected =
-        std::max(data->SelectionStart, data->SelectionEnd) - begin;
+        replacing ? std::max(data->SelectionStart, data->SelectionEnd) - begin
+                  : 0;
     const auto remaining =
         // 在转入无符号容量前将负数归零，防止异常状态导致分配过量。
         std::max(0, data->BufSize - 1 - data->BufTextLen + selected);
