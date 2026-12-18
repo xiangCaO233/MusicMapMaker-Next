@@ -148,6 +148,29 @@ public final class MainActivity extends SDLActivity {
         return documents;
     }
 
+    /** 只在用户主动粘贴时获取单图 URI，文本和 HTML 继续交给 SDL。 */
+    public byte[] clipboardImageUri() {
+        android.content.ClipboardManager manager =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        android.content.ClipData clip = manager == null ? null : manager.getPrimaryClip();
+        // 剪贴板不能用普通字符串或 file URI 诱导编辑器读取本机文件。
+        // 保留内容提供者给出的原始 URI，读取失败时不降级为粘贴路径文本。
+        if (clip == null || clip.getItemCount() != 1
+                || !clip.getDescription().hasMimeType("image/*")) return null;
+        Uri uri = clip.getItemAt(0).getUri();
+        if (uri == null || !"content".equals(uri.getScheme())) return new byte[0];
+        return uri.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** 后台线程按原始授权读取。描述符所有权转给原生端，不假定数据可定位。 */
+    public int openClipboardImage(byte[] encoded) throws java.io.FileNotFoundException {
+        Uri uri = Uri.parse(new String(encoded, StandardCharsets.UTF_8));
+        if (!"content".equals(uri.getScheme())) return -1;
+        // 不用 Bitmap 解码，避免系统替换 GIF 的后续帧。权限失效由 JNI 边界处理。
+        android.os.ParcelFileDescriptor file = getContentResolver().openFileDescriptor(uri, "r");
+        return file == null ? -1 : file.detachFd();
+    }
+
     /** 原生线程只投递选择请求，系统交互由 Java UI 线程处理。 */
     public boolean beginDocumentSelection(int kind, byte[] name) {
         String filename = new String(name, StandardCharsets.UTF_8);
