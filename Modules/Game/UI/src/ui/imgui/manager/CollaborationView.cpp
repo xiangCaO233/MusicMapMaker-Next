@@ -25,6 +25,8 @@
 #include "network/collaboration/CollaborationTypes.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
+#include "ui/imgui/ClipboardImage.h"
+#include "ui/imgui/MessageInputFrame.h"
 #include "ui/imgui/manager/CollaborationEntryPolicy.h"
 #include "ui/imgui/manager/CollaborationLogWindow.h"
 #include "ui/imgui/manager/CollaborationRoomCoverImage.h"
@@ -720,7 +722,6 @@ void CollaborationView::onUpdate(LayoutContext&, UIManager* sourceManager)
         drawActiveRoom(sourceManager);
         // drawActiveRoom 可能处理断开按钮，因此聊天前复查。
         if ( m_room->isActive() ) drawChatSection(*sourceManager);
-        renderChatImagePicker();
         drawLogSection(sourceManager);
         // 活动房间路径也恢复正文换行栈，不能泄漏到其他管理器窗口。
         if ( touch ) ImGui::PopTextWrapPos();
@@ -759,6 +760,7 @@ bool CollaborationView::needsTextureReload() const
            !m_roomCoverTextureRemovals.empty() ||
            m_chatImages->m_resetTextures ||
            m_chatImages->m_pendingPixels.has_value() ||
+           m_chatImages->needsDraftTextureReload() ||
            (!m_chatImages->m_textures.empty() &&
             m_chatImages->m_textures.begin()->first <
                 m_chatImages->m_firstSequence);
@@ -2211,6 +2213,7 @@ void CollaborationView::drawActiveRoom(UIManager* sourceManager)
 }
 
 /// @brief 绘制协作聊天历史、输入框和发送反馈。
+/// @param sourceManager 提供已验证的作者资料并关联成功发送的消息。
 ///
 /// 历史区固定约八行高度，新 sequence 出现时自动滚到底部。输入缓冲容量在编译期
 /// 校验为协议最大字节数加终止符；Enter
@@ -2220,6 +2223,9 @@ void CollaborationView::drawActiveRoom(UIManager* sourceManager)
 /// 为联机时长时使用进入房间后的相对时间。sequence 用于行 ID 和自动滚动判断。
 /// 时间选择保存在本机 EditorSettings，不向协作房间广播；旧配置沿用北京默认值。
 /// 接收时刻来自本机墙钟，远端发送者时钟和网络传输时间均不参与计算。
+/// 草稿可包含正文和一张图片。输入框收到图片时启动后台校验，继续编辑同一份正文。
+/// 缩略图占据输入框的上方，内容增高时保持原来的输入 ID 和编辑历史。
+/// 发送按钮在共享输入区域外布局，避免透明样式影响按钮的正常边框。
 ///
 /// 发送结果不是 Accepted 时保留输入缓冲并显示错误；无论成功失败都请求下一帧重新
 /// 聚焦输入框，使连续聊天和修正重试都不需要再次点击。
@@ -2321,73 +2327,72 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
     }
     ImGui::EndChild();
 
-    // 按钮宽度包含本地化标签和统一内边距，输入框只占剩余空间。
-    const auto  sendLabel  = TR("ui.collaboration.chat.send");
-    const auto  imageLabel = TR("ui.collaboration.chat.image_select");
-    const auto& style      = ImGui::GetStyle();
+    // 缩略图与正文共享背景；按钮独占下一行并贴右，不会压缩正文输入宽度。
+    const auto  sendLabel = TR("ui.collaboration.chat.send");
+    const auto& style     = ImGui::GetStyle();
     const float sendButtonWidth =
         ImGui::CalcTextSize(sendLabel.data()).x + style.FramePadding.x * 2.0F;
-    const float imageButtonWidth =
-        ImGui::CalcTextSize(imageLabel.data()).x + style.FramePadding.x * 2.0F;
-    // 下限保证极窄的侧栏依旧保有可操作的 ImGui 输入控件，
-    // 使用相同边距计算后，附图和发送也不会引入额外的空白列。
-    const float inputWidth =
-        std::max(1.0F,
-                 ImGui::GetContentRegionAvail().x - sendButtonWidth -
-                     imageButtonWidth - style.ItemSpacing.x * 2.0F);
-    // 未分配本地 PeerId 时房间尚不能发送消息。
+    // 统一使用当前列宽计算背景和正文输入，正值保证 ImGui 不会解释为右侧偏移。
+    const float inputWidth = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+    const bool  hasPreview = chat.m_draftLoading || !chat.m_draftImage.empty();
+    const float previewHeight = ImGui::GetTextLineHeightWithSpacing() * 5.5F;
+    // 未分配本地 PeerId 时既不能发送，也不能消费剪贴板图像。
     const bool canSend = m_room->localPeerId() != 0;
-    // 预检期间保留输入文本，只限制重复选择和发送，避免附件尚未准备好
-    // 时把单纯文字提前发出。下方提交仍要复查本帧按钮带来的新状态。
-    const bool preparingImage = chat.m_pickerPending || chat.m_draftJob.valid();
     ImGui::BeginDisabled(!canSend);
-    ImGui::SetNextItemWidth(inputWidth);
-    // 发送发生在输入框绘制后，因此延迟到下一帧请求焦点。
-    if ( m_shouldFocusChatInput && canSend ) {
-        ImGui::SetKeyboardFocusHere();
-        m_shouldFocusChatInput = false;
+    bool enterPressed = false;
+    bool imagePasted  = false;
+    {
+        // 读取与上传期间保留同样的上方区域。粘贴后的布局在下一帧展开，
+        // 正文控件继续使用同一个 ID、选区和撤销历史，不需要重新聚焦。
+        const float height =
+            ImGui::GetFrameHeight() +
+            (hasPreview
+                 ? style.FramePadding.y + previewHeight + style.ItemSpacing.y
+                 : 0.0F);
+        MessageInputFrame frame(inputWidth, height);
+        if ( hasPreview ) drawChatImageDraft(previewHeight);
+
+        // 房间切换时让 ImGui 放弃旧控件维护的编辑缓冲，包括选区和未提交正文。
+        ImGui::PushID(static_cast<int>(chat.m_roomGeneration & 0x7FFFFFFFU));
+        ImGui::SetNextItemWidth(inputWidth);
+        if ( m_shouldFocusChatInput && canSend ) {
+            // 发送请求来自下一行，等到重新提交输入控件时再转移焦点。
+            // 移除请求来自上方缩略图，本帧即可让焦点返回正文。
+            ImGui::SetKeyboardFocusHere();
+            m_shouldFocusChatInput = false;
+        }
+        // 只有该文本控件实际请求粘贴时才接收图片。普通文本及 Emoji
+        // 沿用现有逻辑。
+        ImagePasteScope paste(canSend);
+        enterPressed = Graphic::emojiInputTextWithHint(
+            "##CollaborationChatInput",
+            TR("ui.collaboration.chat.hint").data(),
+            m_chatInput.data(),
+            m_chatInput.size(),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        // 立即结束临时拦截，避免后面的控件沿用本次剪贴板回调。
+        auto image = paste.take();
+        ImGui::PopID();
+        // 同帧粘贴优先于提交，避免预检未完成就只发送正文。
+        imagePasted = image.has_value();
+        if ( image ) pasteChatImage(std::move(*image));
     }
-    // 单行包装器保留 IME 或粘贴带来的 Unicode 标量，保留 Enter 提交语义。
-    // 原始 UTF-8 交给协议校验，按长度分配时不会转成 16 位字形索引。
-    const bool enterPressed =
-        Graphic::emojiInputTextWithHint("##CollaborationChatInput",
-                                        TR("ui.collaboration.chat.hint").data(),
-                                        m_chatInput.data(),
-                                        m_chatInput.size(),
-                                        ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
+
+    const bool preparingImage = chat.m_draftLoading || imagePasted;
+    // 与 Enter 使用同一提交条件，避免图片在按钮发件和快捷键发件间表现不同。
+    // 文本本身一直可编辑，也可在等候时继续粘贴以替换待处理的图片。
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                         std::max(0.0F, inputWidth - sendButtonWidth));
     ImGui::BeginDisabled(preparingImage);
-    if ( FeedbackButton(imageLabel.data(), ImVec2(imageButtonWidth, 0.0F)) )
-        openChatImagePicker();
-    ImGui::SameLine();
     const bool buttonPressed =
         FeedbackButton(sendLabel.data(), ImVec2(sendButtonWidth, 0.0F));
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 
-    // 文件确认结果独立于消息输入：取消草稿或解码失败不清空已有正文。
-    if ( !chat.m_draftImage.empty() ) {
-        // 草稿名称只显示在本机，网络只传校验后的图片字节。
-        ImGui::PushID("CollaborationChatImageDraft");
-        if ( FeedbackSmallButton(ICON_MMM_CLOSE) ) {
-            chat.m_draftImage.clear();
-            chat.m_draftName.clear();
-        }
-        ImGui::SameLine();
-        ImGui::TextUnformatted(chat.m_draftName.c_str());
-        ImGui::PopID();
-    }
-    if ( chat.m_draftJob.valid() )
-        ImGui::TextDisabled("%s",
-                            TR("ui.collaboration.chat.image_loading").data());
-    if ( chat.m_draftFailed )
-        ImGui::TextDisabled("%s",
-                            TR("ui.collaboration.chat.image_invalid").data());
-
-    if ( canSend && !chat.m_pickerPending && !chat.m_draftJob.valid() &&
-         (enterPressed || buttonPressed) ) {
-        // 无论发送是否被拒绝，都让用户可以连续输入或修正后重试。
+    // Enter 会结束本轮输入，即使正在准备图片也仍需恢复焦点。
+    if ( canSend && (enterPressed || buttonPressed) )
         m_shouldFocusChatInput = true;
+    if ( canSend && !preparingImage && (enterPressed || buttonPressed) ) {
         // 房间服务负责验证空白、长度和连接状态。
         // 这里按值交给 Peer；如果可靠通道拒绝，原始压缩字节仍供重试。
         // 发送成功和否由房间的网络确认结果决定，与预览纹理是否就绪无关。
@@ -2397,6 +2402,7 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
         m_chatSendFailed =
             result != Network::Collaboration::SubmitChatMessageResult::Accepted;
         if ( !m_chatSendFailed ) {
+            // 认证回执需要原始正文和图片，登记成功消息后再释放本地草稿。
             m_chatAuthors->attestSentMessage(sourceManager,
                                              *m_room,
                                              sentSequence,
@@ -2404,11 +2410,14 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
                                              chat.m_draftImage);
             // 只有服务接受后才清空输入，拒绝时保留用户文本。
             m_chatInput.fill('\0');
-            // 只有文本和所选附件同时被接受后才解除草稿，失败可以原样重试。
-            chat.m_draftImage.clear();
-            chat.m_draftName.clear();
-            chat.m_draftFailed = false;
+            // 只有文本和附件同时被接受后才解除草稿，失败可以原样重试。
+            clearChatImageDraft();
         }
+    }
+    if ( chat.m_draftFailed ) {
+        // 无效附件已清除，错误放在输入框外换行显示，正文可以继续发送。
+        ImGui::TextWrapped("%s",
+                           TR("ui.collaboration.chat.image_invalid").data());
     }
     if ( m_chatSendFailed ) {
         // 失败状态持续显示到下一次成功发送。
@@ -2418,11 +2427,17 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
     }
 }
 
-/// @brief 访问房间最新聊天记录并推进作者资料查询，侧栏无需处于前台。
-/// @warning 每帧调用，只启动有界后台批次并消费已结束回执。
+/// @brief 推进作者资料查询，并在房间切换时隔离之前的聊天草稿。
+/// @param sourceManager 用于作者资料缓存和已验证身份的关联。
+/// @details 可见侧栏在绘制前完成同步；隐藏时仍需清掉上一间的正文和待交付图片。
+/// @warning 每帧调用；后台任务仅做零等待查询，不在这里释放 GPU 纹理。
 void CollaborationView::updateChatAuthors(UIManager& sourceManager)
 {
-    if ( m_room ) m_chatAuthors->update(sourceManager, *m_room);
+    if ( !m_room ) return;
+    // 可以在其他视图退出或加入房间，不能依赖侧栏重新出现才作废旧草稿。
+    if ( m_chatImages->m_roomGeneration != m_room->chatGeneration() )
+        pollChatImages();
+    m_chatAuthors->update(sourceManager, *m_room);
 }
 
 /// @brief 在协作侧栏嵌入已注册日志窗口的只读内容。
