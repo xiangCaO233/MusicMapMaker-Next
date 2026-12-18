@@ -18,6 +18,7 @@
 #include "graphic/imguivk/VKTexture.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/session/context/SessionContext.h"
@@ -272,8 +273,9 @@ public:
     /// @note 离线权限在触发时复核，避免渲染菜单时取得会话长锁。
     bool isEnabled(const MainMenuContext&) const override
     {
-        return !m_optionsOpen && !m_openRequested && !m_waiting &&
-               !m_worker.joinable() && MenuUtil::hasActiveBeatmap(false);
+        return Logic::currentGalleryAccess().canPersist() && !m_optionsOpen &&
+               !m_openRequested && !m_waiting && !m_worker.joinable() &&
+               MenuUtil::hasActiveBeatmap(false);
     }
 
     /// @brief 固定本次导出来源与可选范围，再打开参数弹窗。
@@ -820,9 +822,13 @@ private:
 #endif
         // 原窗口可在选择文件的过程中失效；不要降级到另一个活动谱面。
         // 若会话已经被断线保护限制，仍由后台清理空的系统目标。
-        const auto source = m_source.lock();
-        const bool blocked =
-            !source || source->isCollaborationOfflineReadOnly();
+        // 选择器存续期间会话和项目可能分别切换。两者都仍允许输出时才可编码，
+        // 否则只走现有取消流程，释放系统文件占位和图集资源。
+        const auto source  = m_source.lock();
+        const bool blocked = !source ||
+                             !Logic::galleryAccess(*source).canPersist() ||
+                             !Logic::currentGalleryAccess().canPersist() ||
+                             source->isCollaborationOfflineReadOnly();
         std::optional<BeatmapScreenshotImage> image;
         if ( !blocked ) {
             // 复用预览采用的图集；绘制选项在打开选择器前已经固定。

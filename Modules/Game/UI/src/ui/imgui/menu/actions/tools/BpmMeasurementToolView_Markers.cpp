@@ -11,6 +11,7 @@
 #include "ui/utils/NativeFileDialog.h"
 #include "ui/utils/UIWidgetUtils.h"
 
+#include "logic/GalleryAccess.h"
 #include <ImGuiFileDialog.h>
 #include <algorithm>
 #include <array>
@@ -128,6 +129,8 @@ void BpmMeasurementToolView::consumeMarkerExport()
 void BpmMeasurementToolView::startMarkerExport(
     const std::filesystem::path& destination)
 {
+    // 系统选择器异步返回。工程切换后不能再按旧按钮状态创建输出任务。
+    if ( !Logic::currentGalleryAccess().canPersist() ) return;
     const auto source = selectedAudioAbsolutePath();
     auto*      pool   = Runtime::AppThreadPool::instance().getFileThreadPool();
     if ( !source || !pool || m_markers->m_markerExportFuture.valid() ) return;
@@ -258,6 +261,7 @@ void BpmMeasurementToolView::renderMarkerPanel()
         openBpmSegmentFilePicker(false);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(
+        !Logic::currentGalleryAccess().canPersist() ||
         m_selectedAudioTrackId.empty() || m_waveTimes.empty() ||
         m_selectedAudioIdentityNeedsAnalysis ||
         m_job->m_analysisRunning.load(std::memory_order_relaxed) ||
@@ -290,7 +294,7 @@ void BpmMeasurementToolView::renderMarkerPanel()
     /// 波形尚未完成时不能把旧音频的测量结果导出到新轨道。
     /// 导出期间按钮不可重复提交，普通章节编辑仍保持可用。
     /// 启用状态只读已发布的分析标志，不等待分析线程锁。
-    ImGui::BeginDisabled(busy);
+    ImGui::BeginDisabled(busy || !Logic::currentGalleryAccess().canPersist());
     if ( FeedbackButton(TR("ui.tools.bpm_measure.markers_export").data(),
                         ImVec2(-1.0f, 0.0f)) )
         openMarkerExportPicker();
@@ -405,6 +409,8 @@ void BpmMeasurementToolView::importBpmSegmentFile(
 void BpmMeasurementToolView::exportBpmSegmentFile(
     const std::filesystem::path& path)
 {
+    // 系统选择器异步返回。工程切换后不能再按旧按钮状态创建输出任务。
+    if ( !Logic::currentGalleryAccess().canPersist() ) return;
     auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
     if ( !pool || m_markers->m_bpmFileExport.valid() ) return;
 
@@ -464,7 +470,7 @@ void BpmMeasurementToolView::openBpmSegmentFilePicker(bool exporting)
         // 桌面可能同步完成，Android 会跨帧持有回调，先建立同一个存活令牌。
         // 令牌不拥有视图，项目关闭后不能借文件选择回调延长 UI 生命周期。
         m_markers->m_bpmFilePickerLifetime = std::make_shared<bool>(true);
-        const auto completed               = [this,
+        const auto completed = [this,
                                 exporting,
                                 lifetime = std::weak_ptr<bool>(
                                     m_markers->m_bpmFilePickerLifetime)](

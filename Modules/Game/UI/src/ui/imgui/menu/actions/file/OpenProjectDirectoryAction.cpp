@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "config/skin/translation/Translation.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectController.h"
 #include "logic/ProjectUiState.h"
 #include "ui/utils/DesktopPathUtils.h"
@@ -34,7 +35,9 @@ public:
     {
         (void)context;
         const auto project = Logic::ProjectController::instance().uiSnapshot();
-        return project && !project->m_projectRoot.empty();
+        // 暂存根只供展览会话解析资源，不能作为普通项目目录打开。
+        return Logic::currentGalleryAccess().canPersist() && project &&
+               !project->m_projectRoot.empty();
     }
 
     /// @brief 在系统文件管理器中打开当前项目根目录。
@@ -48,7 +51,8 @@ public:
         (void)activation;
         const auto project = Logic::ProjectController::instance().uiSnapshot();
         // false 表示选择目录本身而非请求打开其中某个文件。
-        if ( !project || project->m_projectRoot.empty() ||
+        if ( !Logic::currentGalleryAccess().canPersist() || !project ||
+             project->m_projectRoot.empty() ||
              !DesktopPathUtils::openInFileManager(project->m_projectRoot,
                                                   false) ) {
             // 项目失效和桌面打开失败统一给出短时可见反馈。
