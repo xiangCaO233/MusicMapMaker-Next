@@ -1,6 +1,7 @@
 #include "GalleryImages.h"
 
 #include "network/GalleryClient.h"
+#include "ui/imgui/ClipboardImage.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
 
 #include <fmt/format.h>
@@ -27,10 +28,6 @@ namespace Fs = std::filesystem;
 /// @brief 点阵尺寸预算，对 4K 以上或异常大图先拒绝再解码。
 /// @details 即使压缩内容很小，输入最大的临时 RGBA 缓冲也保持在 64 MiB。
 constexpr int GALLERY_IMAGE_MAX_PIXELS = 4096 * 4096;
-
-/// @brief 图片附件上传的文件大小限制，不放宽封面解码的原有预算。
-/// @details 重编码后重新检查文件长度，避免编码器提交部分文件。
-constexpr std::uintmax_t COMMENT_IMAGE_FILE_LIMIT = 8 * 1024 * 1024;
 
 /// @brief 保留截图可读性的压缩前最长边，限制 PNG 最坏体积。
 /// 编码后仍根据实际文件字节数决定能否上传。
@@ -148,7 +145,7 @@ std::vector<unsigned char> readGalleryImageFile(const Fs::path& path,
 }
 
 /// @brief 去除 GIF 里的源文件注释、文本和应用元数据，保留画布与动画帧。
-/// @param bytes 已被有界解码器验证的完整 GIF 数据。
+/// @param bytes 具有 GIF 签名且已检查压缩大小的数据，块结构仍须逐一验证。
 /// @return 可上传的同格式字节。结构与上游判定不一致则返回空。
 /// @details 图像块和图形控制扩展携带颜色、透明度和帧延时，原样保留。
 /// 播放端统一循环，因此无需保留可能包含源软件身份的专用循环扩展。
@@ -203,71 +200,81 @@ static std::vector<unsigned char> stripGifMetadata(
     return {};
 }
 
-/// @brief 将选中的静态图或 GIF 重写为不携带原文件元数据的附件。
-/// @param source 用户明确添加到草稿的文件。
-/// @param staged 当次发布独占暂存路径，仅使用通用名称。
-/// @return 完整图片可在协议上限内上传时为真。
-/// @details 先验证实际文件签名与像素尺寸。重编码只保留像素，不传播文件名、
-/// EXIF 或原图附带的文本。谱面截图按比例缩小，保留透明背景。
-/// GIF 仅去除不参与帧布局的扩展，并以和接收端相同的资源预算重新验证。
-/// 不把原图在本机覆盖。失败时部分暂存由调用方的目录守卫回收。
-/// 同一稿件的附件顺序保留在提交清单，文件扩展名不决定解码类型。
-/// @warning 仅在发布的后台线程调用，包含磁盘 I/O 与像素解码。
-static bool prepareCommentImage(const Fs::path& source, const Fs::path& staged)
+/// @brief 将静态图重写成有界 PNG，移除 EXIF、文本及其他源图元数据。
+/// @param image 已确认压缩体积符合限制的剪贴板数据。
+/// @return 可预览及上传的完整编码，任何检查失败时返回空。
+/// @warning 仅由后台预检调用，包含像素解码和缩放。
+static std::vector<unsigned char> encodeStaticCommentImage(
+    std::span<const unsigned char> image)
 {
-    const auto image = readGalleryImageFile(source, COMMENT_IMAGE_FILE_LIMIT);
-    const bool gif =
-        image.size() >= 6U && (std::memcmp(image.data(), "GIF87a", 6U) == 0 ||
-                               std::memcmp(image.data(), "GIF89a", 6U) == 0);
-    if ( gif ) {
-        // 发送前确认接收方能在同一帧预算内解码。不要重编码成静态的首帧。
-        // 清理后再验证可以发现元数据移除导致的结构变化，避免发布打不开的动画。
-        const auto cleaned = stripGifMetadata(image);
-        if ( decodeInlineMedia(cleaned).pixels.empty() ) return false;
-        // 保持 GIF 原压缩帧和帧延时，写入失败时不会触发上传。
-        std::ofstream stream(staged, std::ios::binary);
-        stream.write(reinterpret_cast<const char*>(cleaned.data()),
-                     static_cast<std::streamsize>(cleaned.size()));
-        stream.close();
-        // 检查关闭时的落盘结果，避免文件进入上传器后才发现部分数据写入。
-        return static_cast<bool>(stream);
-    }
     constexpr std::array<unsigned char, 8> PNG_SIGNATURE{ 137, 80, 78, 71,
                                                           13,  10, 26, 10 };
-    // 文件对话框的后缀仅用于选择。限制真实格式，避免误把其他动画或位图当静态附件。
+    // 平台转换只承诺输出候选编码。仍需按签名确认格式，以免其他动画丢失帧。
     const bool png =
         image.size() >= PNG_SIGNATURE.size() &&
-        std::ranges::equal(std::span(image).first(PNG_SIGNATURE.size()),
-                           PNG_SIGNATURE);
+        std::ranges::equal(image.first(PNG_SIGNATURE.size()), PNG_SIGNATURE);
     const bool jpeg = image.size() >= 3 && image[0] == 0xff &&
                       image[1] == 0xd8 && image[2] == 0xff;
-    if ( !png && !jpeg ) return false;
+    if ( !png && !jpeg ) return {};
     // 限制重编码的最大尺寸，RGBA 最坏情况下也接近而不会无界突破上传预算。
     // 限制 PNG 编码时的工作内存，原尺寸没有作为临时文件持久化。
     const auto pixels =
         decodeGalleryImage(image, 8192, COMMENT_IMAGE_UPLOAD_SIDE);
-    if ( pixels.m_pixels.empty() ) return false;
-    // 路径可能含非 ASCII 字符，使用 filesystem 路径打开流再交给编码器写入。
-    std::ofstream stream(staged, std::ios::binary);
-    if ( !stream ) return false;
+    if ( pixels.m_pixels.empty() ) return {};
+    // 透明像素和可见像素使用相同的四通道步长。交给编码器的是缩图缓冲，
+    // 其行宽既不依赖源 JPEG 通道数，也不继承从系统位图得到的行填充。
+    /// @brief 记录不可提交的部分编码，回调无返回值时也能报告失败。
+    struct PngOutput {
+        std::vector<unsigned char> m_bytes;  ///< 已验证长度的 PNG 字节。
+        bool m_failed = false;               ///< 任意回调越界后保持失败状态。
+    } output;
     const auto write = [](void* context, void* data, int bytes) {
-        // stb 不接收回调返回值，磁盘写入失败由关闭后的流状态统一报告。
-        auto& output = *static_cast<std::ofstream*>(context);
-        if ( bytes > 0 ) output.write(static_cast<const char*>(data), bytes);
+        // 回调数据由编码器借出，编码结束即失效，因此只在这里追加到独占缓冲。
+        auto& target = *static_cast<PngOutput*>(context);
+        if ( target.m_failed || bytes == 0 ) return;
+        // 先比较剩余预算再追加，成功返回的编码器也可能触发过越界回调。
+        if ( bytes < 0 ||
+             static_cast<std::size_t>(bytes) >
+                 COMMENT_IMAGE_FILE_LIMIT - target.m_bytes.size() ) {
+            target.m_failed = true;
+            return;
+        }
+        const auto* first = static_cast<const unsigned char*>(data);
+        target.m_bytes.insert(target.m_bytes.end(), first, first + bytes);
     };
+    // 回调因大小中止追加时编码器不一定报告失败，返回前同时检查两种状态。
+    // 编码器的内部工作空间由前面的缩放上限控制，回调上限保护输出缓冲。
     const bool encoded = stbi_write_png_to_func(write,
-                                                &stream,
+                                                &output,
                                                 pixels.m_width,
                                                 pixels.m_height,
                                                 4,
                                                 pixels.m_pixels.data(),
                                                 pixels.m_width * 4) != 0;
-    // 关闭后仍要检查流状态，包括系统实际刷出像素时发生的磁盘写入错误。
-    stream.close();
-    std::error_code error;
-    const auto      size = Fs::file_size(staged, error);
-    return encoded && stream && !error && size > 0 &&
-           size <= COMMENT_IMAGE_FILE_LIMIT;
+    return encoded && !output.m_failed ? std::move(output.m_bytes)
+                                       : std::vector<unsigned char>{};
+}
+
+/// @brief 在接收粘贴时完成预检，发送与本地预览共用版本。
+/// @details 静态图缩放后净化为 PNG。GIF 保留压缩帧和帧时长，由播放端统一循环。
+/// 附件摘要只从可发布的编码产生，格式相同的源图也可共享同一个预览缓存条目。
+/// @warning 调用者必须在后台读取系统快照并完成本函数。
+CommentImageDraftPtr prepareCommentImage(std::span<const unsigned char> source)
+{
+    // 原始大小先于签名与解码检查，不能用缩图后的大小替代输入预算。
+    if ( source.empty() || source.size() > COMMENT_IMAGE_FILE_LIMIT ) return {};
+    const bool gif =
+        source.size() >= 6U && (std::memcmp(source.data(), "GIF87a", 6U) == 0 ||
+                                std::memcmp(source.data(), "GIF89a", 6U) == 0);
+    auto bytes =
+        gif ? stripGifMetadata(source) : encodeStaticCommentImage(source);
+    if ( bytes.empty() ) return {};
+    // 清理后按接收方的动画预算重新验证，避免发布无法展示的多帧附件。
+    // 验证得到的像素只在本线程短暂存活，草稿只保存净化后的压缩字节。
+    if ( gif && decodeInlineMedia(bytes).pixels.empty() ) return {};
+    // 只在完整预检后交给界面。预览和发送共享最终附件，避免发布另一份像素内容。
+    return std::make_shared<const CommentImageDraft>(
+        CommentImageDraft{ clipboardPreviewKey(bytes), std::move(bytes) });
 }
 
 /// @brief 上传该评论的预检附件，返回服务端已确认的资产数组或第一项错误。
@@ -275,16 +282,16 @@ static bool prepareCommentImage(const Fs::path& source, const Fs::path& staged)
 /// @param drafts 由编辑器在提交时冻结的附件列表。
 /// @param temporaryRoot 调用方独占并负责清理的暂存目录。
 /// @details 所有图片在任何上传前完成预检。失败时已暂存的对象由服务端定期回收，
-/// 正文和已选文件仍保留给用户重试。
-/// 预检只产生本地的转换产物。既有讨论正文或批注的修订号不由这个函数持有。
+/// 正文和已粘贴的附件仍保留给用户重试。
+/// 暂存文件只适配上传接口，既有讨论正文或批注的修订号不由这个函数持有。
 /// 调用方在资产全部确认后提交引用，刷新并重试修订号不需要重复传输图片。
-/// 不同时保留多个源图的像素，逐张上传时只需借用转换后的短期文件路径。
+/// 附件已按接收预算净化，无需重复解码，也不必再次读取系统剪贴板。
 /// @warning 仅后台运行，主线程不可等待。
-Json uploadCommentImages(const GallerySession&              session,
-                         std::span<const CommentImageDraft> drafts,
-                         const Fs::path&                    temporaryRoot)
+Json uploadCommentImages(const GallerySession&                 session,
+                         std::span<const CommentImageDraftPtr> drafts,
+                         const Fs::path&                       temporaryRoot)
 {
-    // 后台调用边界独立检查数量，避免后续新增入口绕过文件选择页限制。
+    // 后台调用边界独立检查数量，避免后续新增入口绕过草稿附件限制。
     if ( drafts.size() > MAX_COMMENT_IMAGES )
         return { { "error", "invalid_images" } };
     // 没有独占目录时不改用工作目录，也不发送部分草稿。
@@ -295,10 +302,21 @@ Json uploadCommentImages(const GallerySession&              session,
         // 同一稿件的附件顺序就是评论展示顺序，私有源文件名与资产无关。
         auto staged =
             temporaryRoot / fmt::format("image-{}", prepared.size() + 1);
-        if ( !prepareCommentImage(draft.m_source, staged) )
+        if ( !draft || draft->m_bytes.empty() ||
+             draft->m_bytes.size() > COMMENT_IMAGE_FILE_LIMIT )
             return { { "error", "invalid_image" } };
+        // 来自同一草稿的附件使用不同序号。路径无需借用系统剪贴板的原始文件名，
+        // 并且后台不会将附件重新编码为其他内容摘要或破坏原有动图帧。
+        std::ofstream stream(staged, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(draft->m_bytes.data()),
+                     static_cast<std::streamsize>(draft->m_bytes.size()));
+        // 待全部附件落盘后才开始传输，关闭失败也不会上传部分文件。
+        stream.close();
+        if ( !stream ) return { { "error", "io_error" } };
         prepared.push_back(std::move(staged));
     }
+    // 从这里开始失败可能留有尚未引用的服务器资产。调用方仅消费完整的结果数组，
+    // 因此部分上传不会改变可见评论，重试仍由同一份已预检的本地附件生成。
     Json result = Json::array();
     // 顺序上传有界文件，不持有解码像素，也不让并发请求争用同一个暂存目录。
     for ( const auto& path : prepared ) {
