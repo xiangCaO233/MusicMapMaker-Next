@@ -14,6 +14,7 @@
 #include "imgui.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectResourceService.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/project/Project.h"
@@ -1103,6 +1104,7 @@ void BeatMapManagerView::onUpdate(LayoutContext& layoutContext,
                     }
 
                     if ( hovered &&
+                         Logic::currentGalleryAccess().canPersist() &&
                          Interaction::mouseClicked(ImGuiMouseButton_Right) ) {
                         // 右键只记录稳定相对路径，模态在表格之后绘制。
                         m_manageBeatmapPath = beatmap.m_filePath;
@@ -1199,6 +1201,8 @@ void BeatMapManagerView::onUpdate(LayoutContext& layoutContext,
         footerPos.x, footerPos.y + std::max(0.0f, footerSize.y - btnSize) * 0.5f
     };
 
+    // 展览谱面和临时对比画布均不可新增项目谱面。
+    ImGui::BeginDisabled(!Logic::currentGalleryAccess().canPersist());
     // 使用相同的整行按钮样式，同时保留谱面管理器原有页脚位置。
     ImGui::SetCursorScreenPos(buttonPos);
     if ( fullWidthAddButton({ footerSize.x, btnSize }) ) {
@@ -1209,13 +1213,21 @@ void BeatMapManagerView::onUpdate(LayoutContext& layoutContext,
         if ( wizard ) wizard->open();
     }
 
+    ImGui::EndDisabled();
+
     if ( ImGui::IsItemHovered() ) {
         // 悬浮提示说明图标按钮的新建谱面语义。
         ImGui::SetTooltip("%s", TR_CACHE("ui.file.new_map").data());
     }
 
     // 非空管理路径同时作为模态存活状态和当前操作目标。
-    bool showBMModal = !m_manageBeatmapPath.empty();
+    const bool projectWritable = Logic::currentGalleryAccess().canPersist();
+    if ( !projectWritable ) {
+        // 展览期间清除进入前遗留的删除弹窗目标，避免跨项目操作。
+        m_manageBeatmapPath.clear();
+        m_openManageModal = false;
+    }
+    bool showBMModal = projectWritable && !m_manageBeatmapPath.empty();
     if ( showBMModal ) {
         // 可见标题包含相对路径，`###` 后缀确保切换目标时内部 ID 不变。
         std::string windowTitle =

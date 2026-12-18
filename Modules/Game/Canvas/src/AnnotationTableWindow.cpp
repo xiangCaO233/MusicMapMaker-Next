@@ -15,6 +15,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "imgui.h"
 #include "log/colorful-log.h"
+#include "logic/GalleryAccess.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 #include "ui/imgui/markdown/MarkdownRenderer.h"
@@ -259,6 +260,10 @@ void AnnotationTableWindow::closeWindow()
 void AnnotationTableWindow::exportToPath(
     const std::filesystem::path& selectedPath)
 {
+    // 桌面和移动选择器都可能在切换项目后才回传路径。
+    // 即使暂存项目已关闭，也不能把残留的远端行当作普通谱面批注导出。
+    if ( m_data.gallery() || !Logic::currentGalleryAccess().canPersist() )
+        return;
     // 扩展名由打开弹窗时的格式决定；NFD 与内置对话框都可能返回无后缀路径。
     auto path = selectedPath;
     // 用户手输任意后缀时按所选格式归一，内容与文件名保持一致。
@@ -579,46 +584,54 @@ void AnnotationTableWindow::update(UI::UIManager* sourceManager)
                 ImGui::TextDisabled("%s",
                                     TR("ui.annotation.table.hint").data());
 
-            // 选择项固定且很少，保持在滚动表格外，使长批注表仍能直接导出。
-            // 文件格式与定位方式是正交选项，三种输出共用同一套记录。
-            // Combo 的隐藏 ID 保证切换翻译后控件身份不变。
-            const char* formats[]   = { "TXT", "DOCX", "XLSX" };
-            const char* positions[] = {
-                TR("ui.annotation.export.timestamp").data(),
-                TR("ui.annotation.export.beat").data(),
-            };
-            // 明示两个选择器的含义，避免只凭当前值猜测哪个是定位方式。
-            // 标签跟随语言即时翻译，隐藏 Combo ID 则保持稳定。
-            // 固定宽度只影响当前操作行，不改动下面表格的列宽。
-            // 当前选择仅保存在窗口实例中，不写回谱面配置。
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(TR("ui.annotation.export.format").data());
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(120.0F * dpiScale);
-            UI::FeedbackCombo(
-                "##AnnotationExportFormat", &m_exportFormat, formats, 3);
-            if ( !m_presentation->touchLayout() ) ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(TR("ui.annotation.export.position").data());
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(130.0F * dpiScale);
-            UI::FeedbackCombo(
-                "##AnnotationExportPosition", &m_exportPosition, positions, 2);
-            if ( !m_presentation->touchLayout() ) ImGui::SameLine();
-            if ( UI::FeedbackButton(
-                     TR("ui.annotation.export.button").data()) ) {
-                // 点击后才可能打开平台保存对话框；普通 UI 帧不碰文件系统。
-                openExportFilePicker();
-            }
-            if ( !m_exportStatusKey.empty() ) {
-                // 反馈保留到下一次导出，方便用户看到上一次的真实结果。
-                // 颜色只区分结果；文字仍是本地化内容以满足可读性。
+            // 展览表仍保留跳转、筛选和批注操作，隐藏会向外部文件写数据的整组控件。
+            if ( !m_data.gallery() &&
+                 Logic::currentGalleryAccess().canPersist() ) {
+                // 选择项固定且很少，保持在滚动表格外，使长批注表仍能直接导出。
+                // 文件格式与定位方式是正交选项，三种输出共用同一套记录。
+                // Combo 的隐藏 ID 保证切换翻译后控件身份不变。
+                const char* formats[]   = { "TXT", "DOCX", "XLSX" };
+                const char* positions[] = {
+                    TR("ui.annotation.export.timestamp").data(),
+                    TR("ui.annotation.export.beat").data(),
+                };
+                // 明示两个选择器的含义，避免只凭当前值猜测哪个是定位方式。
+                // 标签跟随语言即时翻译，隐藏 Combo ID 则保持稳定。
+                // 固定宽度只影响当前操作行，不改动下面表格的列宽。
+                // 当前选择仅保存在窗口实例中，不写回谱面配置。
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(
+                    TR("ui.annotation.export.format").data());
                 ImGui::SameLine();
-                const ImVec4 color = m_exportSucceeded
-                                         ? ImVec4(0.34F, 0.81F, 0.48F, 1.0F)
-                                         : ImVec4(1.0F, 0.42F, 0.32F, 1.0F);
-                ImGui::TextColored(
-                    color, "%s", TR(m_exportStatusKey.c_str()).data());
+                ImGui::SetNextItemWidth(120.0F * dpiScale);
+                UI::FeedbackCombo(
+                    "##AnnotationExportFormat", &m_exportFormat, formats, 3);
+                if ( !m_presentation->touchLayout() ) ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(
+                    TR("ui.annotation.export.position").data());
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(130.0F * dpiScale);
+                UI::FeedbackCombo("##AnnotationExportPosition",
+                                  &m_exportPosition,
+                                  positions,
+                                  2);
+                if ( !m_presentation->touchLayout() ) ImGui::SameLine();
+                if ( UI::FeedbackButton(
+                         TR("ui.annotation.export.button").data()) ) {
+                    // 点击后才可能打开平台保存对话框；普通 UI 帧不碰文件系统。
+                    openExportFilePicker();
+                }
+                if ( !m_exportStatusKey.empty() ) {
+                    // 反馈保留到下一次导出，方便用户看到上一次的真实结果。
+                    // 颜色只区分结果；文字仍是本地化内容以满足可读性。
+                    ImGui::SameLine();
+                    const ImVec4 color = m_exportSucceeded
+                                             ? ImVec4(0.34F, 0.81F, 0.48F, 1.0F)
+                                             : ImVec4(1.0F, 0.42F, 0.32F, 1.0F);
+                    ImGui::TextColored(
+                        color, "%s", TR(m_exportStatusKey.c_str()).data());
+                }
             }
 
             // 详情区占可用高度的固定比例，并限制上下界；表格获得剩余空间，

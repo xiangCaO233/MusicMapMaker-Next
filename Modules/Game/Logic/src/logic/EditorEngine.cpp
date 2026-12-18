@@ -1,5 +1,6 @@
 // 引擎在此按值取得完整配置快照，公开接口仅声明返回类型。
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 
 #include "EditorEngine_Impl.h"
 #include "audio/AudioManager.h"
@@ -1460,6 +1461,15 @@ std::int64_t EditorEngine::currentGalleryPostId() const
     return ProjectController::instance().currentGalleryPostId();
 }
 
+/// @brief 项目能力只依赖已发布的展览身份，不能用对比画布提升工程权限。
+/// @warning 菜单、快捷键和工具共享此读取，不增加锁或会话引用。
+GalleryAccess currentGalleryAccess()
+{
+    return { ProjectController::instance().currentGalleryPostId() > 0
+                 ? GalleryRole::Original
+                 : GalleryRole::Ordinary };
+}
+
 /// @brief 在拒绝写入临时项目时发出统一提示。
 /// @warning 低频编辑命令调用；项目实例访问必须与替换或关闭串行化。
 bool EditorEngine::rejectTemporaryProjectEdit() const
@@ -2404,6 +2414,8 @@ void EditorEngine::handleImportAudio(const CmdImportAudio& cmd)
     std::lock_guard<std::recursive_mutex> lock(
         impl().m_sessionRegistry.mutex());
 
+    // 后台制作完成也会直接调用这里，不能依赖 UI 命令分发的权限检查。
+    if ( !currentGalleryAccess().canPersist() ) return;
     /// @brief 项目命令服务的导入音频处理结果。
     auto result = ProjectController::instance().importAudio(cmd);
     if ( !result.m_imported ) {
@@ -2480,6 +2492,11 @@ void EditorEngine::setChartObjectClipboard(
     std::vector<ClipboardItem> notes, std::vector<SampleClipboardItem> samples,
     const SessionContext* sourceContext, bool isCut)
 {
+    // 时间线可从 UI 直接发布，不能仅在 CmdCopy 入队时限制系统剪贴板。
+    // 副本必须先建立会话隔离；无来源或仍在初始化时不接受复制。
+    if ( !currentGalleryAccess().canPersist() &&
+         (!sourceContext || !sourceContext->collaborationClipboardIsolated) )
+        return;
     // 混合载荷一次提交，避免 Note 和 Sample 分别更新时暴露半份剪贴板。
     impl().m_clipboard.setChartObjects(
         std::move(notes), std::move(samples), sourceContext, isCut);
@@ -2495,6 +2512,11 @@ void EditorEngine::setTimelineClipboard(
     std::vector<TimelineClipboardItem> items,
     const SessionContext* sourceContext, bool isCut)
 {
+    // 时间线可从 UI 直接发布，不能仅在 CmdCopy 入队时限制系统剪贴板。
+    // 副本必须先建立会话隔离；无来源或仍在初始化时不接受复制。
+    if ( !currentGalleryAccess().canPersist() &&
+         (!sourceContext || !sourceContext->collaborationClipboardIsolated) )
+        return;
     // 时间线载荷覆盖此前剪贴板种类，来源身份随同一次调用更新。
     impl().m_clipboard.setTimelines(std::move(items), sourceContext, isCut);
 }
@@ -2754,6 +2776,8 @@ void EditorEngine::syncProjectWithFile(const std::filesystem::path& mapPath)
     std::lock_guard<std::recursive_mutex> lock(
         impl().m_sessionRegistry.mutex());
 
+    // 文件树双击及跨帧的导出回调不能给展览补登记外部文件。
+    if ( !currentGalleryAccess().canPersist() ) return;
     /// @brief 项目命令服务的单文件同步结果。
     auto result = ProjectController::instance().syncProjectWithFile(mapPath);
     if ( result.m_changed ) {
@@ -2834,7 +2858,7 @@ void EditorEngine::pushCommand(LogicCommand&&               cmd,
 
     // 展览原谱面的只读规则由目标会话执行，临时副本仍可接收内存编辑。
     // 文件输出及远端替换对整个展览均无效，也不读取同路径副本的数据打包。
-    const bool isGallery = currentGalleryPostId() > 0;
+    const bool isGallery = !currentGalleryAccess().canPersist();
     if ( isGallery && (std::holds_alternative<CmdSaveTemporaryProject>(cmd) ||
                        std::holds_alternative<CmdSaveBeatmap>(cmd) ||
                        std::holds_alternative<CmdSaveBeatmapAs>(cmd) ||

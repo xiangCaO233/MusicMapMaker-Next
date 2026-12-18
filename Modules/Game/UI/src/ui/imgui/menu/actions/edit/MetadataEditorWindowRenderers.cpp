@@ -11,6 +11,7 @@
 #include "config/skin/translation/TranslationFormat.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ecs/components/InteractionComponent.h"
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/session/SamplePropertyEdit.h"
@@ -33,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -72,6 +74,8 @@ struct MetadataJsonEditorState {
     /// @brief 下一次渲染是否需要打开 ImGui 弹窗。
     /// @note 调用 FeedbackOpenPopup 后立即复位，避免每帧重复打开。
     bool requestOpen = false;
+    /// @brief 目标失效后保持到弹窗关闭，即使本帧弹窗被裁剪也不能恢复提交。
+    bool m_cancelPending = false;
     /// @brief 当前编辑目标的作用域标识。
     /// @note 例如谱面 Malody 页或某一组选中音符的 Malody 页。
     std::string scopeId;
@@ -121,6 +125,8 @@ struct OsuMetadataTextEditorState {
     /// @brief 下一次渲染是否需要打开 ImGui 弹窗。
     /// @note 用于把业务请求转换为下一帧 ImGui OpenPopup 调用。
     bool requestOpen = false;
+    /// @brief 目标失效后保持到弹窗关闭，即使本帧弹窗被裁剪也不能恢复提交。
+    bool m_cancelPending = false;
     /// @brief 纯文本编辑缓冲区。
     /// @note 保留完整头部与 Events 内容，包括原固定缓冲之后的记录。
     std::string textBuffer;
@@ -958,6 +964,9 @@ void openOsuMetadataTextEditor(const MetadataPropertyMap& props,
     auto& state       = osuMetadataTextEditorState();
     state.open        = true;
     state.requestOpen = true;
+    // 新建请求绑定本次已校验的目标，取消标记不会从旧草稿继承。
+    state.m_cancelPending = false;
+    state.result.reset();
     // 新编辑会话不继承旧语法错误。
     state.errorText.clear();
     // 使用稳定序列化顺序预填完整输入文本。
@@ -983,14 +992,21 @@ std::optional<MetadataPropertyMap> takeOsuMetadataTextResult()
 }
 
 /// @brief 渲染 OSU 元数据纯文本编辑弹窗。
+/// @param targetChanged 本帧失去原目标时关闭窗口，避免 ImGui 弹窗残留。
 /// @param dpiScale 当前窗口内容缩放。
 /// @warning UI 每帧绘制路径：仅弹窗打开时绘制固定缓冲区。
 /// @note 只有完整解析成功的文本会生成待写回结果。
 /// @warning 多行缓冲每帧绘制，但全文解析只在点击完成时执行。
-void renderOsuMetadataTextEditorPopup(float dpiScale)
+void renderOsuMetadataTextEditorPopup(float dpiScale, bool targetChanged)
 {
     // 静态状态保存多行缓冲和跨帧错误文本。
     auto& state = osuMetadataTextEditorState();
+    // 尚未打开的请求可以直接取消。可见弹窗必须在自己的 Begin 内关闭。
+    state.m_cancelPending |= targetChanged && state.open;
+    if ( state.m_cancelPending && state.requestOpen ) {
+        state.requestOpen = false;
+        state.open        = false;
+    }
     if ( state.requestOpen ) {
         // 一次性打开请求转换为 ImGui 弹窗栈状态。
         ::MMM::UI::FeedbackOpenPopup(
@@ -1009,6 +1025,12 @@ void renderOsuMetadataTextEditorPopup(float dpiScale)
                           ImGuiWindowFlags_None,
                           ImVec2(680.0f * dpiScale, 560.0f * dpiScale),
                           false) ) {
+        if ( state.m_cancelPending ) {
+            state.open = false;
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
         ImGui::TextUnformatted(
             // 明确该文本编辑器只覆盖五个受支持的元数据节。
             "按 .osu 文件的 General / Editor / Metadata / Difficulty / Events "
@@ -1151,8 +1173,11 @@ void openMetadataJsonEditor(const std::string& scopeId, const std::string& key,
     auto& state       = metadataJsonEditorState();
     state.open        = true;
     state.requestOpen = true;
-    state.scopeId     = scopeId;
-    state.key         = key;
+    // 新建请求绑定本次已校验的目标，取消标记不会从旧草稿继承。
+    state.m_cancelPending = false;
+    state.result.reset();
+    state.scopeId = scopeId;
+    state.key     = key;
     // 空作用域只展示键名，非空作用域显示层级来源。
     state.displayPath =
         scopeId.empty() ? key : fmt::format("{} / {}", scopeId, key);
@@ -1255,6 +1280,8 @@ std::optional<MetadataJsonEditResult> takeMetadataJsonEditResult(
 }
 
 /// @brief 渲染元数据字段 JSON 编辑弹窗。
+/// @param noteEditor 只渲染由当前父窗口发起的弹窗。
+/// @param targetChanged 本帧失去原目标时撤回草稿。
 /// @param dpiScale 当前窗口内容缩放。
 /// @warning UI 每帧绘制路径：只在原始文本变化时解析，否则借用已缓存的 DOM。
 /// @note 语法错误阻止完成；结构警告允许用户确认并保留自定义内容。
@@ -1264,10 +1291,19 @@ std::optional<MetadataJsonEditResult> takeMetadataJsonEditResult(
 /// 完成时把已验证的格式化文本连同作用域路由信息保存为一次性结果。
 /// @details 重建为空对象只修改尚未提交的缓冲；取消或标题栏关闭不会向属性表
 /// 产生任何结果，因此调用方数据保持不变。
-void renderMetadataJsonEditorPopup(float dpiScale)
+void renderMetadataJsonEditorPopup(float dpiScale, bool noteEditor,
+                                   bool targetChanged)
 {
     // 弹窗独占编辑文档，调用方只消费带作用域的确认结果。
     auto& state = metadataJsonEditorState();
+    // 弹窗 ID 归属于发起窗口，另一窗口不得消费打开或关闭请求。
+    if ( state.scopeId.starts_with("note_") != noteEditor ) return;
+    // 尚未打开的请求可以直接取消。可见弹窗必须在自己的 Begin 内关闭。
+    state.m_cancelPending |= targetChanged && state.open;
+    if ( state.m_cancelPending && state.requestOpen ) {
+        state.requestOpen = false;
+        state.open        = false;
+    }
     if ( state.requestOpen ) {
         // 一次性请求转换为 ImGui 弹窗栈状态。
         ::MMM::UI::FeedbackOpenPopup(
@@ -1286,6 +1322,14 @@ void renderMetadataJsonEditorPopup(float dpiScale)
                           ImGuiWindowFlags_None,
                           ImVec2(620.0f * dpiScale, 520.0f * dpiScale),
                           false) ) {
+        if ( state.m_cancelPending ) {
+            // 不允许旧的草稿在切换原谱、副本或关闭工程后写回。
+            state.open       = false;
+            state.m_document = MetadataJsonDocument{};
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
         // 完整路径帮助用户确认当前编辑的是哪一层格式字段。
         ImGui::Text("字段: %s", state.displayPath.c_str());
         ImGui::TextColored(ImVec4(0.55f, 0.55f, 0.55f, 1.0f),
@@ -1470,6 +1514,29 @@ void renderMetadataJsonEditorPopup(float dpiScale)
         state.m_document = MetadataJsonDocument{};
     }
 }
+/// @brief 在读取辅助弹窗结果前重新确认窗口的可编辑谱面身份。
+/// @param target 上次有效目标，使用弱引用避免已关闭的临时副本存活。
+/// @param current 本帧有效目标，无权限或没有谱面时为空。
+/// @param noteEditor 当前作用域归属于 Note 属性窗口。
+/// @return 旧弹窗需要关闭时返回 true。
+/// @details
+/// 正在编辑的谱面以模型实例为准，不能以磁盘路径或同名字段作为写回依据。
+/// 弹窗关闭与撤回结果分开处理，确保隐藏的格式页也不会消费旧结果。
+/// @warning 窗口可见时每帧比较所有权身份，不分配或读取谱面数据。
+bool updateMetadataPopupTarget(std::weak_ptr<BeatMap>&       target,
+                               const std::weak_ptr<BeatMap>& current,
+                               bool                          noteEditor)
+{
+    // 比较控制块可识别同路径重载，也避免复用模型地址误接收旧结果。
+    if ( !target.owner_before(current) && !current.owner_before(target) )
+        return false;
+    target     = current;
+    auto& json = metadataJsonEditorState();
+    // 只撤回本父窗口的结果。另一窗口可能正在编辑同一个模型。
+    if ( json.scopeId.starts_with("note_") == noteEditor ) json.result.reset();
+    if ( !noteEditor ) osuMetadataTextEditorState().result.reset();
+    return true;
+}
 }  // namespace
 
 /// @brief 渲染谱面元数据编辑窗口。
@@ -1538,23 +1605,40 @@ void renderMetadataEditorWindow(bool& showWindow)
     // 字体只包围 Begin 标题创建，不影响窗口正文控件。
     if ( titleFont ) ImGui::PopFont();
 
+    /// @brief 本窗口上次可编辑的谱面身份，用于撤回跨标签的草稿。
+    static std::weak_ptr<BeatMap> editTarget;
+    bool                          targetChanged = false;
     if ( opened ) {
         // 读取会话和直接访问谱面扩展属性期间持有统一递归锁。
         auto& engine = Logic::EditorEngine::instance();
         std::lock_guard<std::recursive_mutex> sessionLock(
             engine.getSessionMutex());
         // shared_ptr 局部副本保证本帧窗口绘制期间会话存活。
-        auto session = engine.getActiveSession();
+        auto       session = engine.getActiveSession();
+        const bool canEdit =
+            session && Logic::galleryAccess(*session).canEditChart();
+        // 协作离线与展览只读都必须在取得可变引用和消费弹窗结果前检查。
+        std::weak_ptr<BeatMap> current;
+        if ( canEdit && !session->isCollaborationOfflineReadOnly() )
+            current = session->getContext().currentBeatmap;
+        // 旧结果可能与当前格式页同名，先失效再进入任何 Tab。
+        targetChanged = updateMetadataPopupTarget(editTarget, current, false);
         if ( !session ) {
             // 无会话只显示状态，不创建可编辑属性引用。
             ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
                                "当前无活动的编辑器会话。");
+        } else if ( !canEdit ) {
+            // 原谱允许浏览，不能进入会创建属性表或修改组件的编辑控件。
+            ImGui::TextDisabled(
+                "%s", TR("ui.collaboration.permissions.read_only").data());
         } else if ( session->isCollaborationOfflineReadOnly() ) {
             // 离线协作副本统一进入只读门闩，不渲染编辑控件。
             renderCollaborationOfflineReadOnlyNotice(*session);
         } else {
             // 当前谱面由会话持有；局部共享所有权覆盖本帧引用。
-            auto beatmap = session->getContext().currentBeatmap;
+            auto       beatmap = session->getContext().currentBeatmap;
+            const bool creatorLocked =
+                !Logic::galleryAccess(*session).canPersist();
             if ( !beatmap ) {
                 // 会话存在但尚未载入谱面时给出明确前置条件。
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
@@ -1693,6 +1777,13 @@ void renderMetadataEditorWindow(bool& showWindow)
                         bool osuPropsChanged = false;
                         if ( auto result = takeOsuMetadataTextResult() ) {
                             // 全文结果一次性替换表格属性，再补齐标准字段。
+                            if ( creatorLocked ) {
+                                // 全文导入可能改写或省略
+                                // Creator，副本沿用基础作者。
+                                (*result)["Metadata::Creator"] =
+                                    getOsuMetadataDefaultValue(
+                                        *beatmap, "Metadata::Creator");
+                            }
                             props = std::move(*result);
                             ensureCompleteOsuMetadata(
                                 props, *beatmap, OSU_FIELDS);
@@ -1822,6 +1913,12 @@ void renderMetadataEditorWindow(bool& showWindow)
                                               valBuf);
                                 }
 
+                                // 副本的格式 Creator 与基础 Creator
+                                // 使用相同的锁定规则。
+                                // 禁用栈同时覆盖输入和默认按钮，避免复位也改变字段。
+                                ImGui::BeginDisabled(creatorLocked &&
+                                                     key ==
+                                                         "Metadata::Creator");
                                 ImGui::SetNextItemWidth(-1.0f);
                                 if ( EditorActivity::editControl(
                                          ImGui::InputText(
@@ -1876,6 +1973,7 @@ void renderMetadataEditorWindow(bool& showWindow)
                                     // 缺失且无快捷动作的字段用占位符保持表格结构。
                                     ImGui::TextDisabled("-");
                                 }
+                                ImGui::EndDisabled();
                             }
 
                             // 第二阶段收集不在预定义列表中的自定义字段。
@@ -1978,7 +2076,8 @@ void renderMetadataEditorWindow(bool& showWindow)
                                  "添加##add_osu_field") ) {
                             // 空键不创建属性，输入继续保留等待修正。
                             std::string nk = newOsuKey;
-                            if ( !nk.empty() ) {
+                            if ( !nk.empty() && !(creatorLocked &&
+                                                  nk == "Metadata::Creator") ) {
                                 // 同名键按新增/覆盖语义更新，随后维持完整默认表。
                                 props[nk] = newOsuVal;
                                 ensureCompleteOsuMetadata(
@@ -2518,8 +2617,8 @@ void renderMetadataEditorWindow(bool& showWindow)
     }
     if ( opened ) {
         // 辅助模态弹窗只在父窗口已 Begin 成功时绘制。
-        renderOsuMetadataTextEditorPopup(dpiScale);
-        renderMetadataJsonEditorPopup(dpiScale);
+        renderOsuMetadataTextEditorPopup(dpiScale, targetChanged);
+        renderMetadataJsonEditorPopup(dpiScale, false, targetChanged);
     }
     // Begin 返回 false 时仍必须调用 End 保持 ImGui 栈平衡。
     ImGui::End();
@@ -2996,18 +3095,33 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
     // 字体只包围窗口标题创建。
     if ( titleFont ) ImGui::PopFont();
 
+    /// @brief 本窗口上次可编辑的谱面身份，用于撤回跨标签的草稿。
+    static std::weak_ptr<BeatMap> editTarget;
+    bool                          targetChanged = false;
     if ( opened ) {
         // 访问会话和 ECS 期间持有编辑器递归锁。
         auto& engine = Logic::EditorEngine::instance();
         std::lock_guard<std::recursive_mutex> sessionLock(
             engine.getSessionMutex());
         // 局部 shared_ptr 保证本帧绘制期间会话存活。
-        auto session = engine.getActiveSession();
+        auto       session = engine.getActiveSession();
+        const bool canEdit =
+            session && Logic::galleryAccess(*session).canEditChart();
+        // 协作离线与展览只读都必须在取得可变引用和消费弹窗结果前检查。
+        std::weak_ptr<BeatMap> current;
+        if ( canEdit && !session->isCollaborationOfflineReadOnly() )
+            current = session->getContext().currentBeatmap;
+        // 两个 Session 的 ECS 句柄可能数值相同，切换谱面时先撤回旧结果。
+        targetChanged = updateMetadataPopupTarget(editTarget, current, true);
         if ( !session ) {
             // 无会话时只显示本地化提示，不构造 ECS 视图。
             ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
                                "%s",
                                TR("ui.tools.no_active_session").data());
+        } else if ( !canEdit ) {
+            // 原谱允许浏览，不能进入会创建属性表或修改组件的编辑控件。
+            ImGui::TextDisabled(
+                "%s", TR("ui.collaboration.permissions.read_only").data());
         } else if ( session->isCollaborationOfflineReadOnly() ) {
             // 离线协作会话统一进入只读门闩。
             renderCollaborationOfflineReadOnlyNotice(*session);
@@ -3887,7 +4001,7 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
     }
     if ( opened ) {
         // JSON 辅助弹窗只在父窗口 Begin 成功时绘制。
-        renderMetadataJsonEditorPopup(dpiScale);
+        renderMetadataJsonEditorPopup(dpiScale, true, targetChanged);
     }
     // 即使 Begin 返回 false 也必须调用 End。
     ImGui::End();

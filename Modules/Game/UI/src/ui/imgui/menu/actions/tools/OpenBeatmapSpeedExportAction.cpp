@@ -7,6 +7,7 @@
 #include "log/colorful-log.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/MalodyPackageCompatibility.h"
 #include "logic/session/SessionUtils.h"
 #include "logic/session/context/SessionContext.h"
@@ -821,6 +822,13 @@ private:
             m_progress = result.success ? 1.0f : 0.0f;
             m_status   = result.message;
 
+            // 先前普通项目启动的任务可能晚于项目切换完成。
+            // 文件属于原项目，禁止把缓存、资源或新会话登记到当前展览。
+            if ( result.success && result.beatmap &&
+                 !Logic::currentGalleryAccess().canPersist() ) {
+                m_status = "倍速文件已生成，未导入展览项目";
+                continue;
+            }
             if ( result.success && result.beatmap ) {
                 // 新文件已由后台落盘，先失效旧缓存再登记项目资源。
                 auto& engine = Logic::EditorEngine::instance();

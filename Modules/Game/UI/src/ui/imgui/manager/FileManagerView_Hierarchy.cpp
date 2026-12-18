@@ -12,6 +12,7 @@
 #include "imgui.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/project/PackageFileTypes.h"
 #include "mmm/project/Project.h"
@@ -1711,7 +1712,9 @@ void FileManagerView::renderFileEntryContextMenu(
         }
     }
 
-    if ( ::MMM::UI::FeedbackMenuItem(
+    // 暂存文件也不能经文件树定位，右键菜单不依赖全局菜单的可用状态。
+    if ( Logic::currentGalleryAccess().canPersist() &&
+         ::MMM::UI::FeedbackMenuItem(
              TR("ui.file_manager.context.open_path").data()) ) {
         // 文件要求系统管理器选中条目，目录直接打开自身。
         if ( !DesktopPathUtils::openInFileManager(entry.path,
@@ -2358,6 +2361,8 @@ void FileManagerView::activateFileEntry(const DirectoryEntryInfo& entry,
             }
         }
         if ( !foundBeatmap ) {
+            // 展览只打开清单内已登记的谱面，不能通过双击隐式添加新条目。
+            if ( !Logic::currentGalleryAccess().canPersist() ) return;
             // 文件树发现未登记谱面时先让项目模型吸收该文件。
             engine.syncProjectWithFile(entry.path);
             for ( const auto& bm : project->m_beatmaps ) {

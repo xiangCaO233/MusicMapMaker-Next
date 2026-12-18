@@ -14,6 +14,7 @@
 #include "log/colorful-log.h"
 #include "logic/BeatmapBackupService.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectDraftLaneService.h"
 #include "logic/UnlimitedIdleUpdateGate.h"
 #include "logic/ecs/components/TimelineComponent.h"
@@ -313,6 +314,10 @@ BeatmapSession::BeatmapSession(bool galleryComparison)
     m_interaction = std::make_unique<InteractionController>(*m_ctx);
     m_actions     = std::make_unique<ActionController>(*m_ctx);
 
+    // 对比可在本标签内部复制粘贴，借用既有的会话作用域，不能写到系统剪贴板。
+    // 先于载图命令建立隔离，首帧编辑也不会读到上一工程的剪切载荷。
+    if ( galleryComparison ) setCollaborationClipboardIsolated(true);
+
     // 先放入缓存再连接信号，组件变化只需标脏，缓存消费时再按需更新。
     m_ctx->timelineRegistry.ctx().emplace<System::ScrollCache>();
     m_ctx->timelineRegistry.on_construct<TimelineComponent>()
@@ -332,14 +337,19 @@ BeatmapSession::BeatmapSession(bool galleryComparison)
 void BeatmapSession::pushCommand(LogicCommand&& cmd)
 {
     // 元数据页等入口按会话定向发送，不能只依赖编辑引擎的全局拦截。
-    if ( m_galleryReadOnly.load(std::memory_order_relaxed) &&
+    const auto access = galleryAccess(*this);
+    if ( !access.canEditChart() &&
          (isBeatmapEditingCommand(cmd) ||
+          std::holds_alternative<CmdCopy>(cmd) ||
           std::holds_alternative<CmdReplaceBeatmapData>(cmd)) )
         return;
     // 临时对比沿用会话编辑，但任何文件输出和远端谱面替换都没有合法目标。
     // 首次载图仍由引擎通过 CmdLoadBeatmap 提交，不能用同步命令替换本机副本。
-    if ( m_galleryComparison &&
+    if ( !access.canPersist() &&
          (std::holds_alternative<CmdSaveBeatmap>(cmd) ||
+          std::holds_alternative<CmdInsertChartNote>(cmd) ||
+          std::holds_alternative<CmdApplyChartEdit>(cmd) ||
+          std::holds_alternative<CmdSetCollaborationResources>(cmd) ||
           std::holds_alternative<CmdSaveBeatmapAs>(cmd) ||
           std::holds_alternative<CmdPackBeatmap>(cmd) ||
           std::holds_alternative<CmdExportImdPackage>(cmd) ||
@@ -359,6 +369,16 @@ void BeatmapSession::pushCommand(LogicCommand&& cmd)
     }
     // 不在提交线程直接执行命令，维持会话状态更新的统一入口。
     m_commands->queue.enqueue(std::move(cmd));
+}
+
+/// @brief 只读身份优先，避免错误重用会话时意外放开编辑。
+/// @warning 读取创建时发布的独立角色位，不借此同步模型数据。
+GalleryAccess galleryAccess(const BeatmapSession& session)
+{
+    if ( session.m_galleryReadOnly.load(std::memory_order_relaxed) )
+        return { GalleryRole::Original };
+    return { session.isGalleryComparison() ? GalleryRole::Comparison
+                                           : GalleryRole::Ordinary };
 }
 
 /// @brief 标记已调度载入的会话只读；后续展览批注从网络入口提交。
@@ -581,6 +601,8 @@ bool BeatmapSession::isCollaborationOfflineReadOnly() const
 /// @note 仅在开关发生变化时创建新阶段，重复设置不刷新已有作用域身份。
 void BeatmapSession::setCollaborationClipboardIsolated(bool isolated)
 {
+    // 旧房间退场时的清理不能解除临时副本的永久隔离。
+    if ( m_galleryComparison && !isolated ) return;
     // 进程内各会话共用编号源；计数器仅保证编号唯一，不承载其他数据发布。
     static std::atomic_uint64_t nextScopeId{ 1 };
     const bool previous = m_collaborationClipboardIsolated.exchange(
@@ -648,7 +670,7 @@ void BeatmapSession::setMutationObserver(
     bool                                             publishCurrentSnapshot)
 {
     // 展览副本没有协作身份；滞后的房间状态不得把此处的编辑发布给其他用户。
-    if ( m_galleryComparison ) return;
+    if ( !galleryAccess(*this).canPersist() ) return;
     const bool requestSnapshot = observer != nullptr && publishCurrentSnapshot;
     // 更换观察者后旧的已接受序号不再适用，新的同步关系从零开始。
     m_latestAcceptedLocalObjectMutationSequence.store(
@@ -739,14 +761,16 @@ void BeatmapSession::Persistence::requestAutoSave(AutoSaveTrigger trigger)
 void BeatmapSession::requestAutoSave(AutoSaveTrigger trigger)
 {
     // 切换标签和失去焦点都可能发出信号；本机对比无需唤醒持久化任务。
-    if ( !m_galleryComparison ) m_persistence->requestAutoSave(trigger);
+    if ( galleryAccess(*this).canPersist() )
+        m_persistence->requestAutoSave(trigger);
 }
 
 /// @brief 查询是否仍有未触发的元数据尾随保存。
 /// @warning 逻辑调度路径。只读会话已持有的组件，不轮询 future。
 bool BeatmapSession::hasPendingMetadataAutoSave() const
 {
-    return !m_galleryComparison && m_persistence->hasPendingMetadataAutoSave();
+    return galleryAccess(*this).canPersist() &&
+           m_persistence->hasPendingMetadataAutoSave();
 }
 
 /// @brief 查询磁盘写入结果是否仍等待会话提交。
@@ -792,7 +816,7 @@ bool BeatmapSession::needsAutoSavePolling(
     const Config::AutoBackupConfig& backupConfig) const
 {
     // 脏标志由逻辑线程按当前谱面读取，调度器不保存可能在载图时失效的模型地址。
-    if ( m_galleryComparison ) return false;
+    if ( !galleryAccess(*this).canPersist() ) return false;
     return m_persistence->needsAutoSavePolling(
         *m_ctx, saveConfig, backupConfig);
 }
@@ -1079,7 +1103,7 @@ bool BeatmapSession::Persistence::flushPendingMetadataAutoSave(
 bool BeatmapSession::flushPendingMetadataAutoSave()
 {
     // 关闭、重载或打包可能直接调用此入口，成功跳过对比谱面的文件操作。
-    return m_galleryComparison ||
+    return !galleryAccess(*this).canPersist() ||
            m_persistence->flushPendingMetadataAutoSave(*m_ctx);
 }
 
@@ -1110,7 +1134,7 @@ bool BeatmapSession::Persistence::saveDirtyBeatmapForPackaging(
 bool BeatmapSession::saveDirtyBeatmapForPackaging()
 {
     // 打包前可能遍历后台会话，临时副本绝不能写回同路径的展览基线。
-    return m_galleryComparison ||
+    return !galleryAccess(*this).canPersist() ||
            m_persistence->saveDirtyBeatmapForPackaging(*m_ctx);
 }
 
@@ -1415,7 +1439,7 @@ void BeatmapSession::update(double dt, const Config::EditorConfig& config,
         isInteracting || processed || hasPendingCommands();
     // 组件只选出调度结果，实际保存仍经过命令入口，以便在途任务占用时排队。
     // 保持自动保存、独立备份、尾随元数据的原更新顺序，避免调度之间改变脏状态判断。
-    if ( !m_galleryComparison ) {
+    if ( galleryAccess(*this).canPersist() ) {
         // 只读资产提供资源解析路径；副本在任何时间都不能将编辑或备份写入磁盘。
         if ( const auto kind = m_persistence->takeConfiguredAutoSave(
                  ctx,

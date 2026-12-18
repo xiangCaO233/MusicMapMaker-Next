@@ -12,6 +12,7 @@
 #include "logic/BeatmapSession.h"
 #include "logic/BeatmapSyncBuffer.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/ecs/system/ScrollCache.h"
@@ -435,6 +436,26 @@ int runGalleryComparisonTest()
     originalPolyline.m_subNotes.emplace_back(originalHold);
     // 只读身份由真实展览打开时安装；本测试不允许普通谱面冒充来源。
     origin.makeGalleryReadOnly();
+    // 原谱和副本都没有输出权。会话策略不能错误依赖测试进程的工程焦点。
+    BeatmapSession ordinary;
+    if ( !galleryAccess(ordinary).canPersist() ||
+         !galleryAccess(ordinary).canEditChart() ||
+         !galleryAccess(origin).isOriginal() ||
+         galleryAccess(origin).canEditChart() ||
+         galleryAccess(origin).canPersist() ) {
+        XERROR("Gallery access did not follow the target session");
+        return 1;
+    }
+    // UI 的批注走远端接口；误路由的本地命令和复制均不能穿透原谱。
+    origin.pushCommand(CmdUpsertBeatmapAnnotation{});
+    origin.pushCommand(CmdMarkBeatmapMetadataDirty{});
+    origin.pushCommand(CmdCopy{});
+    // 外部工具和编辑器会把命令直接发到指定会话，不能依赖活动标签身份。
+    // 同时覆盖单物件写入、批处理以及绕过文件菜单的另存为请求。
+    origin.pushCommand(CmdInsertChartNote{});
+    origin.pushCommand(CmdApplyChartEdit{});
+    origin.pushCommand(CmdSaveBeatmapAs{});
+    if ( origin.hasPendingCommands() ) return 1;
 
     // 先核对资源和对象结构，再单独通过修改验证引用有实际独立生命周期。
     auto model = origin.cloneGalleryBeatmap();
@@ -487,6 +508,21 @@ int runGalleryComparisonTest()
     // 每个可从 UI 和工具直达的落盘命令在入队时都必须拒绝。
     // 即使资源名称仍指向同一文件，门禁也要在检查输出格式和覆盖前生效。
     // 没有启动文件线程的测试仍能区分从未入队和处理到半途才失败。
+    // 房间退出及外部工具均不能把副本提升成普通项目。
+    // 加载命令之前已按副本身份开启隔离，随后即使收到离开房间的通知，
+    // 对外可见标志和命令执行使用的上下文标志也应同时保持隔离。
+    // 二者之一被重置就可能向系统剪贴板发布本应只在副本内流转的对象。
+    comparison.setCollaborationClipboardIsolated(false);
+    if ( !galleryAccess(comparison).canEditChart() ||
+         galleryAccess(comparison).canPersist() ||
+         !comparison.isCollaborationClipboardIsolated() ||
+         !context.collaborationClipboardIsolated )
+        return 1;
+    // 验证普通本机命令与外部编辑事务的差异。前者已成功创建时间线，
+    // 后者要求可持久化的项目版本，不能仅因为副本允许编辑就接受。
+    // 两种工具共用同一批命令，无须在这里构造网络消息或 Lua 解释器。
+    comparison.pushCommand(CmdInsertChartNote{});
+    comparison.pushCommand(CmdApplyChartEdit{});
     comparison.pushCommand(CmdSaveBeatmap{});
     comparison.pushCommand(CmdSaveBeatmapAs{});
     comparison.pushCommand(CmdPackBeatmap{});

@@ -1,3 +1,4 @@
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectMediaService.h"
 
 #include "audio/AudioTimelineMixerNode.h"
@@ -61,13 +62,17 @@ struct MainAudioSource {
 
 /// @brief 只接受已登记的 Main 资源，工作线程无需解释调用端路径。
 /// @param args 调用参数；仅 resourceKey 可以选定主音轨。
+/// @param browsingOnly 只有声部和缓存目录查询可借用展览音轨。
 /// @return 主音轨地址和同代登记快照。匹配失败时 m_project 为空。
 /// @details 文件选择依据工程的 Main 条目，路径解析单独核对真实文件归属。
-MainAudioSource selectSource(const Json& args)
+MainAudioSource selectSource(const Json& args, bool browsingOnly)
 {
     const auto key = args.find("resourceKey");
     // 一次读取即可固定项目来源。请求期间不从可变的编辑器会话读取音频路径。
     auto project = ProjectController::instance().uiSnapshot();
+    // 工具校验参数期间可能已经换了工程。先固定来源再复核，避免把普通项目的
+    // 提交权限用在展览同名音轨上。调用方仍需在交付前核对快照是否过期。
+    if ( !browsingOnly && !currentGalleryAccess().canPersist() ) return {};
     if ( !project || !project->m_details || key == args.end() ||
          !key->is_string() )
         return {};
@@ -344,7 +349,7 @@ std::optional<std::vector<std::string>> parseProjectStemPath(
 /// @warning 后台目录扫描；缓存大小可能需要遍历各代次及后代文件。
 Editor::ProjectMediaResult readAudioStemCaches(const Json& arguments)
 {
-    const auto source = selectSource(arguments);
+    const auto source = selectSource(arguments, /*browsingOnly=*/true);
     const auto path   = parseProjectStemPath(arguments);
     if ( !source.m_project || !path )
         return failure("Invalid resourceKey or stemPath.");
@@ -392,7 +397,11 @@ Editor::ProjectMediaResult readAudioStemCaches(const Json& arguments)
 /// @warning 后台操作。可能解码整层 PCM 并递归恢复该缓存下的子级。
 Editor::ProjectMediaResult selectAudioStemCache(const Json& arguments)
 {
-    const auto source = selectSource(arguments);
+    // MCP 与 Lua 共用业务入口，不能从只读展览提取音频或切换本机声部缓存。
+    // 在解析资源前拒绝，避免读取暂存音频，查询资源列表仍正常可用。
+    if ( !currentGalleryAccess().canPersist() )
+        return failure("Gallery projects only support audio playback.");
+    const auto source = selectSource(arguments, /*browsingOnly=*/false);
     const auto path   = parseProjectStemPath(arguments);
     // 旧版未命名的缓存使用空字符串。字段存在是要求，内容为空也是有效历史键。
     const auto cache = arguments.find("cacheKey");
@@ -427,7 +436,7 @@ Editor::ProjectMediaResult selectAudioStemCache(const Json& arguments)
 Editor::ProjectMediaResult readAudioStems(const Json& arguments)
 {
     // 先校验源身份再接触缓存。资源移到工程外后，旧缓存仍不能用作访问入口。
-    const auto source = selectSource(arguments);
+    const auto source = selectSource(arguments, /*browsingOnly=*/true);
     if ( !source.m_project )
         return failure(
             "Unknown, unavailable, or expired main audio resourceKey.");
@@ -496,12 +505,16 @@ Editor::ProjectMediaResult readAudioStems(const Json& arguments)
 /// @details 原声直接解码有界输出；取声部时复用常驻的编辑器目录。
 Editor::ProjectMediaResult readAudioSlice(const Json& arguments)
 {
+    // MCP 与 Lua 共用业务入口，不能从只读展览提取音频或切换本机声部缓存。
+    // 在解析资源前拒绝，避免读取暂存音频，查询资源列表仍正常可用。
+    if ( !currentGalleryAccess().canPersist() )
+        return failure("Gallery projects only support audio playback.");
     Frame first{}, last{};
     if ( !parseInterval(arguments, first, last) )
         return failure(
             "Specify a non-empty [startSeconds, endSeconds) of at most 30 "
             "seconds.");
-    const auto source = selectSource(arguments);
+    const auto source = selectSource(arguments, /*browsingOnly=*/false);
     if ( !source.m_project )
         return failure(
             "Unknown, unavailable, or expired main audio resourceKey.");

@@ -12,6 +12,7 @@
 #include "event/logic/LogicCommandEvent.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/timing/TimingTemplate.h"
@@ -136,6 +137,9 @@ void loadTemplateLibrary(TimingTemplateEditorState& state)
 // 文件 IO 仅在明确保存或删除时执行，输入框编辑不触发保存。
 std::string saveTemplateLibrary(const std::vector<TimingTemplate>& library)
 {
+    // 副本可在本地试用已存模板，不能将展览数据保存到跨项目的个人库。
+    if ( !Logic::currentGalleryAccess().canPersist() )
+        return "展览项目不能修改个人模板库。";
     if ( library.size() > 256 ) return "个人模板库最多保存 256 个模板。";
     // 使用稳定版本包裹库，字段由领域模型集中定义。
     // 不将正在显示的目标时间戳写入模板偏移。
@@ -735,6 +739,8 @@ void TimelineCanvas::openTimingTemplateEditor()
 /// @note 无效选区保留旧草稿；错误由工具窗口显示。
 bool TimelineCanvas::captureSelectedTimingTemplate()
 {
+    // 在读取选区前拒绝，防止草稿跨项目保留后才点击保存。
+    if ( !Logic::currentGalleryAccess().canPersist() ) return false;
     std::vector<Timing> selected;
     // 与目标 BPM 使用同一份捕获，避免选区与红线属于不同版本。
     if ( !captureTimingTemplateContext(&selected) ) return false;
@@ -998,8 +1004,9 @@ void TimelineCanvas::renderTimingTemplateEditor()
                 ImGui::Separator();
                 // 捕获必须使用打开工具时的来源实例，不能从另一张谱面取选择集。
                 // 非空查询是常量操作，完整复制只发生在点击之后。
-                ImGui::BeginDisabled(!sameMap ||
-                                     m_selectedTimingEntities.empty());
+                ImGui::BeginDisabled(
+                    !sameMap || !Logic::currentGalleryAccess().canPersist() ||
+                    m_selectedTimingEntities.empty());
                 if ( Activity::action(UI::FeedbackButton("从选中创建")) &&
                      captureSelectedTimingTemplate() ) {
                     state.m_phase = TimingTemplateEditorPhase::FromSelection;

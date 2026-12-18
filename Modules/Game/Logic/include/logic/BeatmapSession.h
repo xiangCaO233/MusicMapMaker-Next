@@ -35,6 +35,7 @@ class BeatMap;
 namespace MMM::Logic
 {
 
+struct GalleryAccess;
 struct AnnotationTableSnapshot;
 struct TimingTableSnapshot;
 
@@ -346,6 +347,9 @@ private:
     /// 写入；权威命令消费路径读取，用于阻止旧快照覆盖未确认编辑。
     std::atomic_uint64_t m_latestAcceptedLocalObjectMutationSequence{ 0 };
 
+
+    /// @brief 只向统一策略开放展览身份，调用者无需接触内部的原子标志。
+    friend GalleryAccess galleryAccess(const BeatmapSession& session);
 
     /// @brief 只读展览会话禁止走本机谱面写入队列。
     /// @warning 逻辑线程创建时写一次，UI/逻辑命令提交者读；仅比较自身布尔值，用

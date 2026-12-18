@@ -25,6 +25,7 @@
 #include "config/Utf8Path.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "logic/AudioBatchExportService.h"
+#include "logic/GalleryAccess.h"
 #include "mmm/SafeParse.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "runtime/AppThreadPool.h"
@@ -624,6 +625,9 @@ struct ToolPluginView::Impl {
     {
         // - 声明式 build 没有导出权限，脚本加载和状态变化不会隐式触发文件写入。
         // - 用户动作和完成回调是两条明确的入口，后者允许串接批次。
+        // 单文件、批量导出和完成回调都经过这里，不能沿用上一次动作的项目权限。
+        if ( !Logic::currentGalleryAccess().canPersist() )
+            return "展览项目不支持音频导出";
         if ( !plugin.actionActive && !plugin.audioCompletionActive )
             return "仅可由用户动作或音频完成回调启动导出";
         // - 同一插件一次保留一个活跃编码任务，不能覆盖尚未发布的结果。
@@ -868,6 +872,12 @@ struct ToolPluginView::Impl {
                 // 读取是一项显式动作，避免恶意 build 在每次控件重建时扫描磁盘。
                 // 输出表只包含值语义数据，BeatMap 留在插件实例中供后续写出。
                 sol::table output = plugin.lua.create_table();
+                // 独立转换器会跨动作持有谱面，读入和写出均需按当前项目重新校验。
+                // 只读查询通过共享 chart 接口提供，不向转换器交付展览文件。
+                if ( !Logic::currentGalleryAccess().canPersist() ) {
+                    output["error"] = "展览项目不支持谱面转换";
+                    return output;
+                }
                 if ( !plugin.actionActive ) {
                     // 失败也返回结构化 error，Lua 不需要捕获异常。
                     // 这同时阻止 build 利用该 API 做重复磁盘读取。
@@ -1061,6 +1071,12 @@ struct ToolPluginView::Impl {
                 // 先以临时文件让同一写出路径运行格式特有的校验和文本生成。
                 // Lua 收到的是最终内容副本，不会持有临时文件流。
                 sol::table output = plugin.lua.create_table();
+                // 独立转换器会跨动作持有谱面，读入和写出均需按当前项目重新校验。
+                // 只读查询通过共享 chart 接口提供，不向转换器交付展览文件。
+                if ( !Logic::currentGalleryAccess().canPersist() ) {
+                    output["error"] = "展览项目不支持谱面转换";
+                    return output;
+                }
                 if ( !plugin.actionActive || !plugin.beatmap ) {
                     output["error"] = "请先读取谱面";
                     return output;
@@ -1130,6 +1146,11 @@ struct ToolPluginView::Impl {
                 // 写出是用户明确触发的低频操作，允许在此路径访问磁盘。
                 // 当前接口故意不提供任意路径的通用文件写入函数。
                 // 插件只能保存受支持的谱面后缀或走音频导出服务。
+                // 独立转换器会跨动作持有谱面，读入和写出均需按当前项目重新校验。
+                // 只读查询通过共享 chart 接口提供，不向转换器交付展览文件。
+                if ( !Logic::currentGalleryAccess().canPersist() ) {
+                    return std::string("展览项目不支持谱面转换");
+                }
                 if ( !plugin.actionActive || !plugin.beatmap ) {
                     return std::string("请先读取谱面");
                 }
