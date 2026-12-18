@@ -1180,15 +1180,21 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
 {
     const bool touch = !workspaceAllowsHoverFeedback();
     // 当前活动会话和项目共同决定能否作为房主。
-    auto&       engine        = Logic::EditorEngine::instance();
-    auto        activeSession = engine.getActiveNonLogoSession();
-    const auto* project       = engine.getCurrentProject();
+    auto&      engine        = Logic::EditorEngine::instance();
+    const auto galleryPostId = engine.currentGalleryPostId();
+    // 展览属于项目级限制，切到可编辑的临时对比画布也不能把它当作房主工程。
+    // 不读取展览会话的封面或曲名，避免离开展览后房卡沿用缓存中的展览信息。
+    const bool allowHost =
+        mayBindExistingSessionForCollaboration(true, galleryPostId);
+    const auto* project = engine.getCurrentProject();
     // UIManager 项目状态与逻辑项目指针必须同时有效。
     const bool hasProject =
         sourceManager && sourceManager->hasActiveProjectUiState() && project;
     // 开房额外要求活动非 Logo 会话已装载 Beatmap。
-    const bool hostReady = hasProject && activeSession &&
-                           activeSession->getContext().currentBeatmap;
+    auto activeSession =
+        allowHost && hasProject ? engine.getActiveNonLogoSession() : nullptr;
+    const bool hostReady =
+        activeSession && activeSession->getContext().currentBeatmap;
     // 指纹失败会同时禁用房主和访客入口。
     const bool fingerprintFailed =
         Network::Collaboration::collaborationBuildFingerprintState() ==
@@ -1241,7 +1247,9 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
 
     // 房主和目录区域默认展开，降低首次使用的发现成本。
     const ImGuiTreeNodeFlags headerFlags = ImGuiTreeNodeFlags_DefaultOpen;
-    if ( FeedbackCollapsingHeader(TR("ui.collaboration.host_room").data(),
+    // 展览期间隐藏整个开房区，在线目录、加入和日志继续按原流程工作。
+    if ( allowHost &&
+         FeedbackCollapsingHeader(TR("ui.collaboration.host_room").data(),
                                   headerFlags) ) {
         // 封面标签旁的帮助标记解释房卡用途和限制。
         ImGui::TextDisabled("%s", TR("ui.collaboration.room_cover").data());
@@ -1354,14 +1362,16 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
                 TR("ui.collaboration.build_fingerprint_calculating").data());
         }
         // 开房需要无挂起动作、有效身份/指纹、非空名称和完整本机项目。
-        ImGui::BeginDisabled(
-            m_pendingHostStart || m_pendingGuestJoin || !creatorValid ||
-            fingerprintFailed || m_roomName[0] == '\0' ||
-            !isCollaborationProjectRequirementSatisfied(true, hostReady));
+        ImGui::BeginDisabled(m_pendingHostStart || m_pendingGuestJoin ||
+                             !creatorValid || fingerprintFailed ||
+                             m_roomName[0] == '\0' ||
+                             !isCollaborationProjectRequirementSatisfied(
+                                 true, hostReady, galleryPostId));
         if ( FeedbackButton(TR("ui.collaboration.start_room").data(),
                             ImVec2(-1.0F, 0.0F)) ) {
             // 点击时按值冻结全部房主配置，后续输入变化不会影响请求。
-            Network::Collaboration::CollaborationHostRoomConfig config;
+            auto  pending = std::make_unique<PendingHostStart>();
+            auto& config  = pending->config;
             config.creator =
                 Config::AppConfig::instance().getEffectiveDefaultCreatorForUi();
             // 稳定参与者 ID 来自应用配置，不使用可变 Creator 作为身份键。
@@ -1373,17 +1383,10 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
             config.endpoint = m_room->serverEndpoint();
             config.requireMatchingBuildFingerprint =
                 m_requireMatchingBuildFingerprint;
-            config.buildFingerprint =
-                Network::Collaboration::collaborationBuildFingerprint();
-            if ( config.buildFingerprint.empty() ) {
-                // 指纹未就绪时跨帧保存配置，而不是阻塞 UI 等待。
-                auto pending       = std::make_unique<PendingHostStart>();
-                pending->config    = std::move(config);
-                m_pendingHostStart = std::move(pending);
-            } else {
-                // 已缓存指纹时可立即提交开房请求。
-                static_cast<void>(m_room->startHost(std::move(config)));
-            }
+            // 指纹已缓存时仍在点击帧提交。与跨帧等待共用同一个项目检查，
+            // 保证网络启动前复核展览身份，不依赖按钮的禁用状态。
+            m_pendingHostStart = std::move(pending);
+            advancePendingHostStart();
         }
         ImGui::EndDisabled();
     }
@@ -1534,7 +1537,7 @@ void CollaborationView::drawOfflineFlow(UIManager* sourceManager,
                         m_pendingHostStart || m_pendingGuestJoin ||
                         fingerprintFailed || !creatorValid || full ||
                         !isCollaborationProjectRequirementSatisfied(
-                            false, hasProject));
+                            false, hasProject, galleryPostId));
                     if ( FeedbackButton(
                              full ? TR("ui.collaboration.room_full").data()
                                   : TR("ui.collaboration.join_now").data(),
@@ -1735,12 +1738,19 @@ void CollaborationView::advancePendingHostStart()
     if ( !m_pendingHostStart || !m_room ) return;
 
     // 开房必须继续绑定当前本机项目和活动谱面。
-    auto&       engine        = Logic::EditorEngine::instance();
-    auto        activeSession = engine.getActiveNonLogoSession();
-    const auto* project       = engine.getCurrentProject();
-    if ( !project || !activeSession ||
-         !activeSession->getContext().currentBeatmap ) {
-        // 等待期间关闭项目时废弃已冻结配置。
+    auto& engine = Logic::EditorEngine::instance();
+    // 挂起请求先于界面绘制推进。等待时若已切入展览，必须丢弃原请求，
+    // 否则隐藏开房控件仍可能让上一项目的配置在新项目上自动提交。
+    if ( !isCollaborationProjectRequirementSatisfied(
+             true,
+             engine.getCurrentProject() != nullptr,
+             engine.currentGalleryPostId()) ) {
+        m_pendingHostStart.reset();
+        return;
+    }
+    auto activeSession = engine.getActiveNonLogoSession();
+    if ( !activeSession || !activeSession->getContext().currentBeatmap ) {
+        // 原项目仍存在但活动谱面已关闭时，同样取消开房。
         m_pendingHostStart.reset();
         return;
     }
