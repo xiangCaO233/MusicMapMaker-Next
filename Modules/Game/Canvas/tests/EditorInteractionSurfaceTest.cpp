@@ -19,6 +19,7 @@
 #include "logic/session/ActionController.h"
 #include "logic/session/ClipboardTypes.h"
 #include "logic/session/InteractionController.h"
+#include "logic/session/PlaybackController.h"
 #include "logic/session/SelectionState.h"
 #include "logic/session/context/SessionContext.h"
 #include "logic/session/tool/DrawTool.h"
@@ -514,6 +515,8 @@ bool testMouseBrushContinuation()
 /// @details 使用正式画笔、滚动缓存及动作栈，检查预览和提交结果。
 /// 同时覆盖关闭折线、普通四分拍与向下取整；缩放放大同拍内的像素位移。
 /// Flick 及其后续转折同样不能通过旧五像素门槛追加空持续段。
+/// 额外检查指针不动、靠滚轮跨拍的路径，区分画笔延伸和时间加速意图。
+/// 以默认屏蔽设置比较两种起笔策略，避免把经典桌面一并改为整拍滚动。
 /// @return 同拍保留单键，正反向跨拍分别生成正时长与零时长 Hold。
 bool testMouseHoldRequiresGridDrag()
 {
@@ -605,6 +608,98 @@ bool testMouseHoldRequiresGridDrag()
                                          Interaction::extendBrush(),
                                          bypass });
             };
+            // 让听觉时间和画面网格共用零点，排除固定显示偏移对下一条拍线的影响。
+            // 仅声明可导航时长，保持非活动会话，不加载音频设备。
+            context.lastConfig.visual.visualOffset =
+                -context.lastConfig.visual.staticVisualOffset;
+            context.audioTimelineTotalTime         = 4.0;
+            context.lastConfig.settings.scrollSnap = true;
+            // 刻意保留绘制时屏蔽加速的设置，否则旧实现也会通过整拍断言。
+            context.lastConfig.settings.disableScrollAccelerationWhileDrawing =
+                true;
+            PlaybackController playback(context);
+            // 让动画追到本次滚动终点，再用同一屏幕位置更新画笔，验证尾点跟随。
+            // 不把滚动的 Shift 状态传给画笔，纯鼠标始终使用自己的延伸策略。
+            const auto scrollAndUpdate = [&](float wheel, bool shift) {
+                playback.handleCommand(
+                    CmdScroll{ "Basic2DCanvas", wheel, shift });
+                context.animateTime = context.currentTime;
+                move(150, context.animateTime);
+            };
+            // 从尚未跨线的第一帧就要允许整拍移动，否则长条必须先手动拖动。
+            start();
+            scrollAndUpdate(-1.F, true);
+            // 120 BPM 下从 1 秒出发，一格整拍应落在 1.5 秒。
+            // 分别检查定位和草稿，避免时间轴正确但画笔仍停留在旧时间。
+            if ( std::abs(context.currentTime - 1.5) > 1e-6 ||
+                 context.brushState.type != MMM::NoteType::HOLD ||
+                 std::abs(context.brushState.duration - .5) > 1e-6 )
+                return false;
+            // 在同一笔中松开 Shift，应立即恢复四分拍，不改变起点或收笔。
+            scrollAndUpdate(-1.F, false);
+            // 普通滚轮只追加 0.125 秒。时长从最初的 1 秒起点累加，
+            // 若松开修饰键导致重新起笔，这一段就只剩下最后一个分拍。
+            if ( std::abs(context.currentTime - 1.625) > 1e-6 ||
+                 std::abs(context.brushState.duration - .625) > 1e-6 )
+                return false;
+            // 从分拍重新按下 Shift，反向偏好应让同一方向的滚轮退到整拍线。
+            // 落点是 1.5 秒，不能无视当前网格直接减去一拍得到 1.125 秒。
+            context.lastConfig.settings.reverseScroll = true;
+            playback.handleCommand(CmdScroll{ "Basic2DCanvas", -1.F, true });
+            if ( std::abs(context.currentTime - 1.5) > 1e-6 ) return false;
+            context.lastConfig.settings.reverseScroll = false;
+            tool.handleEndBrush(
+                context, { .cameraId = "Basic2DCanvas", .cancel = true });
+
+            // 关闭滚动吸附后仍保留 BPM 和分拍线，确保定位不会偷偷回到整拍。
+            // 用非默认三倍速和小数滚轮，区分连续位移、默认倍率和整格跳转。
+            auto& settings                 = context.lastConfig.settings;
+            settings.scrollSnap            = false;
+            settings.scrollSpeedMultiplier = 3.F;
+            for ( bool snapTail : { true, false } ) {
+                // 放置吸附单独决定尾点。两种情况下播放头都应停在网格之间。
+                settings.objectPlacementSnap = snapTail;
+                context.currentTime = context.animateTime = 1.0;
+                start();
+                scrollAndUpdate(-.375F, true);
+                // 0.25 秒 × 3 × 0.375 = 0.28125 秒。启用放置吸附时，
+                // 四分拍的就近取整和向下取整都会把尾点落到 1.25 秒。
+                const double duration = snapTail ? .25 : .28125;
+                if ( std::abs(context.currentTime - 1.28125) > 1e-6 ||
+                     context.brushState.type != MMM::NoteType::HOLD ||
+                     std::abs(context.brushState.duration - duration) > 1e-6 )
+                    return false;
+                // 松开 Shift 后同样的滚轮增量只移动 0.09375 秒。
+                // 从真实播放头继续，不能把上一帧吸附过的尾点当作滚动原点。
+                scrollAndUpdate(-.375F, false);
+                if ( std::abs(context.currentTime - 1.375) > 1e-6 ||
+                     std::abs(context.brushState.duration - .375) > 1e-6 )
+                    return false;
+                tool.handleEndBrush(
+                    context, { .cameraId = "Basic2DCanvas", .cancel = true });
+            }
+            // 后续经典画笔与前面的整拍对照共用相同的滚动和放置吸附设置。
+            settings.objectPlacementSnap = true;
+            settings.scrollSnap          = true;
+
+            // 经典起笔同样按住 Shift，但没有纯鼠标的跨分拍延伸策略。
+            // 紧接上一笔检查真实清理路径，防止前一笔的加速权限泄漏。
+            context.currentTime = context.animateTime = 1.0;
+            tool.handleStartBrush(context,
+                                  { .cameraId    = "Basic2DCanvas",
+                                    .mouseX      = 150,
+                                    .mouseY      = yAt(1.0),
+                                    .isShiftDown = true });
+            playback.handleCommand(CmdScroll{ "Basic2DCanvas", -1.F, true });
+            // 如果起笔被拒绝，滚动命令将走空闲分支，无法检验经典的限制。
+            // 经典默认应从 1 秒只进到下一分拍，不能跳到 1.5 秒。
+            if ( !context.brushState.isActive ||
+                 std::abs(context.currentTime - 1.125) > 1e-6 )
+                return false;
+            // 取消测试笔画，不向后续落点与撤销栈检查引入额外物件。
+            tool.handleEndBrush(
+                context, { .cameraId = "Basic2DCanvas", .cancel = true });
+            context.currentTime = context.animateTime = 1.0;
             // 同拍内显著移动仍应保留单键，不能单凭五像素门槛生成长条。
             start();
             // 第一个落点仍吸回原拍，第二个落点恰好回到按下的位置。
@@ -1771,8 +1866,22 @@ int main()
         frame(interaction, snapshot, false);
         io.AddKeyEvent(ImGuiMod_Shift, false);
         frame(interaction, snapshot, false);
+        ok &= shiftScroll;
+        // 空闲加速不能证明按住左键时画布也接收滚轮，分开验证两种状态。
+        // 在画笔已经起笔、指针静止的帧按下 Shift，避免鼠标移动掩盖路由错误。
+        // 此处只验证物理输入经画布发出的意图，实际步长由上面的会话测试核对。
+        shiftScroll = false;
+        frame(interaction, snapshot, true);
+        snapshot.brush.isActive = true;
+        io.AddKeyEvent(ImGuiMod_Shift, true);
+        io.AddMouseWheelEvent(0, -1);
+        frame(interaction, snapshot, true);
+        io.AddKeyEvent(ImGuiMod_Shift, false);
+        frame(interaction, snapshot, false);
+        // 测试画布未绑定运行中的会话，需同步收笔后的快照供下一次点击使用。
+        snapshot.brush.isActive = false;
         bus.unsubscribe<MMM::Event::LogicCommandEvent>(scrollSubscription);
-        // 解除观察后再开始画笔，滚动事件的计数不会被后续播放跟随干扰。
+        // 解除观察后再核对结果，避免下一组绘制手势污染滚轮断言。
         ok &= shiftScroll;
         int  starts = 0, updates = 0, ends = 0;
         bool extended      = true;
