@@ -1,6 +1,7 @@
 #include "ui/imgui/manager/GalleryView.h"
 
 #include "FullWidthAddButton.h"
+#include "GalleryChartMetadata.h"
 #include "GalleryImages.h"
 #include "GalleryPublishResources.h"
 #include "GalleryTransferProgress.h"
@@ -672,7 +673,7 @@ JobResult downloadExhibition(const GallerySession&     session,
                              GalleryTransferProgress&  progress)
 {
     // 独占目录涵盖整次打开事务。下载阶段不会写入到用户仍在编辑的项目。
-    // 只有最后读谱成功时才由返回值延长其生命周期。
+    // 只有读谱校验和所有资源交付都成功时，才由返回值延长其生命周期。
     auto directory = std::make_unique<TemporaryGalleryDirectory>();
     if ( directory->path().empty() ) return { { { "error", "io_error" } } };
     Fs::path chart;
@@ -714,8 +715,18 @@ JobResult downloadExhibition(const GallerySession&     session,
             knownSize && asset.m_size != 0 &&
             asset.m_size <= std::numeric_limits<std::uint64_t>::max() - bytes;
         if ( knownSize ) bytes += asset.m_size;
-        files.emplace_back(&asset, target);
+        // 清单不保证谱面在音频之前。把唯一入口放到首位，其他附件保留原顺序。
+        // 多入口可能将匿名投影与原谱混合，必须在请求任何资产之前拒绝。
+        if ( asset.m_kind == "chart" ) {
+            if ( !chart.empty() ) return { { { "error", "invalid_assets" } } };
+            chart = target;
+            files.emplace(files.begin(), &asset, target);
+        } else {
+            files.emplace_back(&asset, target);
+        }
     }
+    // 缺少公开谱面的旧帖不能打开，避免先下载整份附件才报告失败。
+    if ( chart.empty() ) return { { { "error", "preview_unavailable" } } };
     // 旧版服务器可能不含字节总量。此时进度条拥有文件分母，
     // 单文件拿到对象摘要后仍然可以显示已处理字节及缓存校验阶段。
     progress.start(
@@ -736,21 +747,21 @@ JobResult downloadExhibition(const GallerySession&     session,
         auto reply = Network::downloadGalleryAsset(
             session, asset->m_id, target, observe, progress.stopToken());
         if ( !flag(reply, "downloaded") ) return { std::move(reply) };
-        // 只有校验和正式写入都成功后，才把当前文件计为完成。
-        progress.finishFile();
-        // 唯一谱面路径用于初次选中画布；配套文件只作为项目资源被后续登记。
-        if ( asset->m_kind == "chart" ) chart = target;
+        if ( asset->m_kind != "chart" ) {
+            progress.finishFile();
+            continue;
+        }
+        // 网络下载与本机缓存命中均已通过摘要校验。只使用当前授权得到的文件，
+        // 不从帖子名、登录用户或同名本地工程推测信息。
+        if ( !progress.advanceTo(GalleryTransferStage::VerifyingChart) )
+            return { { { "error", "cancelled" } } };
+        auto metadata =
+            GalleryChartMetadata::load(target, asset->m_anonymousProjection);
+        if ( !metadata ) return { { { "error", "preview_unavailable" } } };
+        // 原来的入口校验提前到此处。界面可在下载音频期间读取结果，
+        // 全部附件就绪后仍由项目控制器正常打开临时项目，不额外读谱。
+        progress.finishFile(std::move(metadata));
     }
-    // 旧匿名帖可能只有附件，没有可公开的谱面。保留原项目而不是打开空画布。
-    if ( chart.empty() ) return { { { "error", "preview_unavailable" } } };
-    // 在移交目录前探测文档；损坏的展览不能触发原工作区切换。
-    // 传输完成仍需解析入口文件；此步骤与同目录的资源读写状态无关。
-    // 将状态切到解析，以免完整字节数让用户误以为画布已完成切换。
-    if ( !progress.finishBatch(GalleryTransferStage::VerifyingChart) )
-        return { { { "error", "cancelled" } } };
-    const auto map = MMM::BeatMap::loadFromFile(chart);
-    if ( map.m_baseMapMetadata.track_count <= 0 && map.m_allNotes.empty() )
-        return { { { "error", "preview_unavailable" } } };
     // 只是准备成功。逻辑请求明确接手前，取消或异常应继续由此所有者回收目录。
     return { {}, std::move(directory), std::move(chart) };
 }
@@ -1171,7 +1182,7 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
     }
     // HTTP 或活动会话切换不影响本次上传；所有文件与最终请求使用同一会话快照。
     // 服务端只有接受整份清单后才让帖子进入目录；全部资源已确认仍不是发布成功。
-    if ( !progress.finishBatch(GalleryTransferStage::Publishing) )
+    if ( !progress.advanceTo(GalleryTransferStage::Publishing) )
         return { { { "error", "cancelled" } } };
     return { Network::requestGallery(session,
                                      { { "type", "gallery_publish" },
@@ -1426,7 +1437,9 @@ public:
         m_page      = GalleryPage::Detail;
         m_postId    = id;
         m_wantsOpen = true;
-        m_post      = {};
+        // 后一帖的详情请求可能耗时，不能把已经完成的旧谱面信息带入等待页。
+        m_chartMetadata = {};
+        m_post          = {};
         m_entries.clear();
         m_discussionRoot.reset();
         m_topLevelMessage.fill(0);
@@ -1452,6 +1465,7 @@ public:
     /// 错误不提前关一张用户谱面，也不会把忙碌提示误当作关闭原工程的授权。
     void prepareExhibition()
     {
+        m_chartMetadata = {};
         // 旧服务可能仍返回匿名帖的原谱。拒绝接收未明确标注过的副本。
         if ( m_post.m_anonymous &&
              std::ranges::none_of(m_post.m_assets, [](const Asset& asset) {
@@ -1689,6 +1703,11 @@ public:
         // 避免误开项目、清空草稿或把用户的操作显示为连接失败。
         const bool cancelled = m_transferProgress &&
                                m_transferProgress->stopToken().stop_requested();
+        // 全部资产命中缓存时任务可能在两帧之间完成。释放进度槽前补收一次，
+        // 让后续项目切换阶段也能显示同一份摘要。失效或取消的任务不得回填。
+        if ( m_transferProgress && m_action == GalleryAction::OpenExhibition &&
+             !cancelled && !m_refreshIdentity )
+            m_transferProgress->read(m_transferView, m_chartMetadata);
         m_transferProgress.reset();
         const auto mutationPost = std::exchange(m_mutationPost, 0);
         if ( m_refreshIdentity || cancelled ||
@@ -1971,7 +1990,9 @@ public:
         m_feedLoaded      = false;
         m_nextFeedRefresh = 0.0;
         m_post            = {};
-        m_entryRefresh    = {};
+        // 账号变化可能改变匿名投影的访问范围，旧身份读取的字段不可复用。
+        m_chartMetadata = {};
+        m_entryRefresh  = {};
         m_entries.clear();
         // 主评论和回复草稿都属于原会话。登录变更后清除缓存，等待重新获取公开投影。
         m_likers.clear();
@@ -2961,7 +2982,7 @@ public:
         // 加载状态置于滚动区之外，上传和保存开始后始终提供明显反馈。
         if ( m_transferProgress ) {
             // read 只尝试取得进度槽，当前帧无需等待分片报告者。
-            m_transferProgress->read(m_transferView);
+            m_transferProgress->read(m_transferView, m_chartMetadata);
             // 取消入口固定在正文滚动区外，保持可用直到发表请求不可撤回。
             // 即使确认恰好到达，实际阶段仍由进度槽在取消时复核。
             if ( m_transferView.m_stage != GalleryTransferStage::Publishing ) {
@@ -3033,14 +3054,17 @@ public:
                 ImGui::SetScrollY(0);
                 m_top = false;
             }
-            ImGui::BeginDisabled(busy);
-            if ( m_page == GalleryPage::Feed )
-                drawFeed(zh);
-            else if ( m_page == GalleryPage::Publish )
-                drawPublish(zh);
-            else
-                drawDetails(zh);
-            ImGui::EndDisabled();
+            // 加载期间保留谱面和介绍的可读性，仅冻结可能触发新任务的控件。
+            if ( m_page == GalleryPage::Detail ) {
+                drawDetails(zh, busy);
+            } else {
+                ImGui::BeginDisabled(busy);
+                if ( m_page == GalleryPage::Feed )
+                    drawFeed(zh);
+                else
+                    drawPublish(zh);
+                ImGui::EndDisabled();
+            }
         }
         ImGui::EndChild();
         if ( feed && m_page == GalleryPage::Feed ) {
@@ -3475,11 +3499,12 @@ public:
 
     /// @brief 展览正文以帖子介绍、配套资源、批注和讨论组织。
     /// @param zh 是否使用简体中文详情文案。
+    /// @param busy 下载和等待项目切换时仍允许阅读，不允许重复进入。
     /// @details 用户可单独保存已发布的资产，谱面预览无需修改本地项目。
     /// 讨论和批注独立分页。用户对匿名状态的修改限于自己发表的条目。
     /// 帖正文、作者与路径名称显示已确认的服务端内容，不解释为插件输入。
     /// @warning 只绘制已获取的快照；下载、解析全部由操作按钮触发。
-    void drawDetails(bool zh)
+    void drawDetails(bool zh, bool busy)
     {
         if ( m_post.m_id == 0 ) return;
         // 详情可能在下载失败后仍留在窄栏内，进入按钮和完整作者名必须可读。
@@ -3498,18 +3523,22 @@ public:
         const char* author = m_post.m_anonymous || m_post.m_author.empty()
                                  ? label(zh, "匿名", "Anonymous")
                                  : m_post.m_author.c_str();
+        ImGui::BeginDisabled(busy);
         drawCreatorBadge(m_post.m_id,
                          0,
                          m_post.m_creatorId,
                          m_post.m_avatarDigest,
                          author,
                          ImGui::GetFontSize() * 1.7F);
+        ImGui::EndDisabled();
         // 时间可在日期和时分之间断开，不让右端的分钟数落到裁剪区外。
         ImGui::PushStyleColor(ImGuiCol_Text,
                               ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         wrapped(m_post.m_activity);
         ImGui::PopStyleColor();
         ImGui::EndGroup();
+        // 这里只显示文件线程交付的四项信息。谱面未就绪时不留空白。
+        drawGalleryChartMetadata(m_chartMetadata, zh);
         // 正文从服务读取并按纯文本输出，不渲染外部图片链接或执行项目插件。
         if ( !m_post.m_body.empty() ) {
             ImGui::Spacing();
@@ -3522,6 +3551,7 @@ public:
         const auto* enter = label(zh, "进入展览", "Enter exhibition");
         if ( width < discussionButtonWidth(enter) )
             enter = label(zh, "进入", "Enter");
+        ImGui::BeginDisabled(busy);
         if ( FeedbackButton(enter) ) {
             prepareExhibition();
         }
@@ -3530,6 +3560,7 @@ public:
                 TR_CACHE("ui.gallery.notifications").data()));
             drawNotificationSettings();
         }
+        ImGui::EndDisabled();
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
         // 当前清单给出可直接保存的原始文件名，预览选项只关联谱面文件自身。
         ImGui::SeparatorText(label(zh, "展览资产", "Exhibition assets"));
@@ -4768,6 +4799,8 @@ public:
     std::shared_ptr<GalleryTransferProgress> m_transferProgress;
     /// @brief 只在界面消费时更新；后台写入占用时可继续绘制本帧现有内容。
     GalleryTransferView m_transferView;
+    /// @brief 仅本次打开期间有效，不写入目录、发布请求或持久缓存。
+    GalleryChartMetadata m_chartMetadata;
     /// @brief 独立的列表自动查询结果，避免后台查询占用交互任务。
     std::future<Json> m_feedRefresh;
     /// @brief 侧栏静默刷新使用独立槽，不占用发布、翻页或编辑命令的忙碌状态。

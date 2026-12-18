@@ -1,5 +1,6 @@
 #include "GalleryTransferProgress.h"
 
+#include "GalleryChartMetadata.h"
 #include "ui/project/ProjectOpenProgressState.h"
 
 #include <imgui.h>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <utility>
 
@@ -85,9 +87,16 @@ void GalleryTransferProgress::report(std::uint64_t completed,
 /// @details 即使进度报告所有片已收齐，摘要或最终确认失败仍不能调用本函数。
 /// @pre 单个本地目标已正式交付，或服务器已返回合法的完整资产引用。
 /// @note 缓存命中是交付方式之一。单独统计便于说明没有重复下载。
-void GalleryTransferProgress::finishFile()
+/// @param chart 文件线程在加锁前已完成解析，锁内只移动摘要所有权。
+void GalleryTransferProgress::finishFile(
+    std::optional<GalleryChartMetadata> chart)
 {
     const std::lock_guard lock(m_mutex);
+    // 摘要与入口文件完成计数一起对 UI 可见。其余资产不覆盖尚未读取的摘要。
+    if ( chart ) {
+        m_pendingMetadata = std::move(chart);
+        m_current.m_stage = GalleryTransferStage::Downloading;
+    }
     // 回调只负责报告读取过程，累计已交付文件由事务调用者单独确认。
     ++m_current.m_completedFiles;
     m_current.m_completedBytes += m_current.m_fileTotal;
@@ -104,7 +113,7 @@ void GalleryTransferProgress::finishFile()
 /// @param stage 发布请求、谱面解析等在分片完成之后仍有实际工作的阶段。
 /// @return 一旦允许进入发表阶段，界面就不能再承诺取消未发表的草稿。
 /// @note 解析谱面仍可放弃结果，只有向服务端提交才是不可撤回的边界。
-bool GalleryTransferProgress::finishBatch(GalleryTransferStage stage)
+bool GalleryTransferProgress::advanceTo(GalleryTransferStage stage)
 {
     const std::lock_guard lock(m_mutex);
     // 在同一临界区裁决取消和发表，防止点击取消后帖子仍上线。
@@ -142,13 +151,20 @@ void GalleryTransferProgress::cancel()
 /// @brief 尽力复制后台状态，确保同一帧的计数、文件名和阶段相匹配。
 /// @param snapshot UI 独占的跨帧缓存，目标版本与之前显示一致。
 /// @warning 只有在真正刷新 UI 时调用，不会等待后台锁，也不执行文件访问。
-void GalleryTransferProgress::read(GalleryTransferView& snapshot) const
+void GalleryTransferProgress::read(GalleryTransferView&  snapshot,
+                                   GalleryChartMetadata& metadata)
 {
     // 入口位于热路径。正在发布新值时跳过本帧，不阻塞并且不清空已有状态。
     const std::unique_lock lock(m_mutex, std::try_to_lock);
     // 无新版本时不复制字符串。跨帧复用本机快照也避免依赖通知到达的顺序。
-    if ( lock && m_current.m_revision != snapshot.m_revision )
-        snapshot = m_current;
+    if ( !lock || m_current.m_revision == snapshot.m_revision ) return;
+    snapshot = m_current;
+    // 快速缓存命中可能已跳过多个进度版本，摘要必须保留到首次成功读取。
+    // 此时仍持有同一把短锁，后台不能同时修改待交付值或跨帧覆盖当前文件计数。
+    if ( m_pendingMetadata ) {
+        metadata = std::move(*m_pendingMetadata);
+        m_pendingMetadata.reset();
+    }
 }
 
 namespace
