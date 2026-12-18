@@ -6,6 +6,7 @@
 #include "event/project/ProjectEvents.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "runtime/AppThreadPool.h"
 
 #include <ice/thread/ThreadPool.hpp>
@@ -42,7 +43,9 @@ bool ProjectController::startDirectoryScan()
     std::shared_ptr<const ProjectUiState> revision;
     {
         std::lock_guard lock(EditorEngine::instance().getSessionMutex());
-        if ( !m_currentProject ) return true;
+        // 旧工程最后一次目录通知可能在进入展览后才过消抖期，直接消费它。
+        if ( !m_currentProject || !currentGalleryAccess().canPersist() )
+            return true;
         // 同目录重开仍会改变发布身份，不能只记录根路径作为工作归属。
         revision = uiSnapshot();
         // 只交接资源同步读取的字段，避免为一次目录探测复制工作区与草稿谱。
@@ -154,7 +157,8 @@ void publishProjectSave(const std::filesystem::path& manifest)
 /// @details 按实际内存资源发布 UI 快照，不要求写入成功才显示新列表。
 void ProjectController::queueDirectorySave()
 {
-    if ( !m_currentProject ) return;
+    // 后台保存与同步保存使用相同的展览边界，不向暂存根写入工程分片。
+    if ( !m_currentProject || !currentGalleryAccess().canPersist() ) return;
     // 用完整值记录未来写出的一致状态。相同工程中的新保存一定以更晚的
     // 序号替代此前待写配置，不能根据最终任务提交先后推断版本先后。
     publishUiSnapshot();
@@ -220,7 +224,7 @@ bool ProjectController::saveProject()
     // 同步保存仍保留原调用方的错误处理，关闭工程可据失败保留打开状态。
     if ( !m_currentProject ) return false;
     // 展览没有待保存的本机状态；外部保存入口不得写出全套项目分片。
-    if ( currentGalleryPostId() > 0 ) return true;
+    if ( !currentGalleryAccess().canPersist() ) return true;
     // UI 按内存实际内容刷新，即使磁盘保存失败也不能继续使用旧资源 ID。
     publishUiSnapshot();
     const auto& order = m_state->m_directorySaveOrder;
