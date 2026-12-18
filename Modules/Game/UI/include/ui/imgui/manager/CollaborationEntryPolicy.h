@@ -1,15 +1,32 @@
 #pragma once
 
+#include <cstdint>
+
 namespace MMM::UI
 {
+/// @brief 判断房间能否绑定当前本机谱面及其项目资源。
+/// @param isHost 访客必须等待远端快照，不能直接绑定本机画布。
+/// @param galleryPostId 当前项目的展览编号，零表示非展览项目。
+/// @return 只有房主可以共享非展览项目，展览内的临时对比谱面同样排除。
+/// @warning 每帧仅检查项目身份，不依赖当前焦点或谱面是否可编辑。
+[[nodiscard]] constexpr bool mayBindExistingSessionForCollaboration(
+    bool isHost, std::int64_t galleryPostId)
+{
+    return isHost && galleryPostId == 0;
+}
+
 /// @brief 判断协作入口是否满足项目打开要求。
 /// @param isHost 是否准备开启房间。
 /// @param hasProject 当前是否已经打开项目。
-/// @return 房主已打开项目或当前为访客连接流程时返回 true。
+/// @param galleryPostId 本轮检查时重新读取的展览编号，不沿用开房点击时的值。
+/// @return 访客可以浏览并申请加入，房主必须有可共享的本机项目。
 [[nodiscard]] constexpr bool isCollaborationProjectRequirementSatisfied(
-    bool isHost, bool hasProject)
+    bool isHost, bool hasProject, std::int64_t galleryPostId)
 {
-    return !isHost || hasProject;
+    // 访客走关闭本机项目的独立流程，不能把展览误报为没有打开项目。
+    if ( !isHost ) return true;
+    return hasProject &&
+           mayBindExistingSessionForCollaboration(isHost, galleryPostId);
 }
 
 /// @brief 判断访客入房前是否必须先关闭本机项目和谱面画布。
@@ -20,14 +37,6 @@ namespace MMM::UI
     bool hasProject, bool hasBeatmapCanvas)
 {
     return hasProject || hasBeatmapCanvas;
-}
-
-/// @brief 判断协作建立时是否允许绑定当前活动谱面会话。
-/// @param isHost 当前客户端是否为房主。
-/// @return 只有房主可绑定已打开的本机会话；访客必须等待远端快照创建新会话。
-[[nodiscard]] constexpr bool mayBindExistingSessionForCollaboration(bool isHost)
-{
-    return isHost;
 }
 
 /// @brief 判断协作谱面会话是否应进入离线只读状态。

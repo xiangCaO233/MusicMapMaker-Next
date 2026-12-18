@@ -358,7 +358,12 @@ void CollaborationLogWindow::updateSessionBinding()
     }
 
     // 只有策略允许的角色能把当前本机会话绑定到协作房间。
-    if ( !mayBindExistingSessionForCollaboration(m_room->isHost()) ) return;
+    // 房主连接可能比项目切换晚一帧完成。此时不能给展览画布安装写入观察者，
+    // 也不能把只读会话或本地对比副本当作可编辑的房间谱面。
+    if ( !mayBindExistingSessionForCollaboration(
+             m_room->isHost(),
+             Logic::EditorEngine::instance().currentGalleryPostId()) )
+        return;
 
     auto active = Logic::EditorEngine::instance().getActiveNonLogoSession();
     // Logo 会话不含可协作谱面，没有活动业务会话时等待后续帧。
@@ -390,16 +395,19 @@ void CollaborationLogWindow::updateSessionBinding()
 void CollaborationLogWindow::refreshHostResources()
 {
     // 仅 Hosting 状态的主机负责提供资源；访客和已连接后的其他状态直接返回。
-    if ( !m_room->isHost() ||
-         m_room->state() !=
-             Network::Collaboration::CollaborationRoomState::Hosting ) {
+    // 切换项目时旧绑定可能尚未释放。即使房间早已建立，也不可将旧谱面与
+    // 当前展览的临时资源目录配对，更不能据此生成对外发送的资源清单。
+    auto& engine = Logic::EditorEngine::instance();
+    if ( m_room->state() !=
+             Network::Collaboration::CollaborationRoomState::Hosting ||
+         !mayBindExistingSessionForCollaboration(
+             m_room->isHost(), engine.currentGalleryPostId()) ) {
         return;
     }
 
     auto session = m_boundSession.lock();
     // 资源清单必须对应一张实际谱面，空会话或空谱面没有可发布资源。
     if ( !session || !session->getContext().currentBeatmap ) return;
-    auto& engine  = Logic::EditorEngine::instance();
     auto* project = engine.getCurrentProject();
     auto* beatmap = session->getContext().currentBeatmap.get();
     // 项目缺失或身份组合未变化时不重复准备相同资源。
