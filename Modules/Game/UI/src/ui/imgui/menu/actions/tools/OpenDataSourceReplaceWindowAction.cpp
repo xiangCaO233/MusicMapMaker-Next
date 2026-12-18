@@ -4,6 +4,7 @@
 #include "config/skin/translation/Translation.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/project/Project.h"
@@ -46,7 +47,8 @@ public:
     bool isEnabled(const MainMenuContext& context) const override
     {
         (void)context;
-        return MenuUtil::hasActiveBeatmap(true);
+        return Logic::currentGalleryAccess().canPersist() &&
+               MenuUtil::hasActiveBeatmap(true);
     }
 
     /// @brief 打开数据来源替换工具窗口。
@@ -58,6 +60,7 @@ public:
     {
         (void)context;
         (void)activation;
+        if ( !Logic::currentGalleryAccess().canPersist() ) return;
         // 可见性与一次性打开请求分离，适配 ImGui 模态弹窗协议。
         m_showWindow          = true;
         m_openWindowRequested = true;
@@ -228,6 +231,13 @@ private:
     /// @note 候选刷新不会覆盖仍然有效的用户选择路径。
     void renderWindow(MainMenuContext& context)
     {
+        if ( !Logic::currentGalleryAccess().canPersist() ) {
+            // 切入展览时关闭遗留窗口和待打开请求，不让旧项目草稿跨过边界。
+            // 在模态窗口实际绘制前复核，避免菜单触发与画布切换交错。
+            m_showWindow          = false;
+            m_openWindowRequested = false;
+            return;
+        }
         // 固定 ### ID 保证可见中文标题变化时窗口状态仍稳定。
         constexpr const char* popupId =
             "数据来源替换工具###DataSourceReplaceModal";

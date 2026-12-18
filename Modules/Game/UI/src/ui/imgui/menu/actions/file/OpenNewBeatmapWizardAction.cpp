@@ -1,3 +1,4 @@
+#include "logic/GalleryAccess.h"
 #include "ui/UIManager.h"
 #include "ui/imgui/ShortcutUtils.h"
 #include "ui/imgui/manager/NewBeatmapWizard.h"
@@ -29,13 +30,15 @@ public:
 
     /// @brief 仅在已有项目时允许创建谱面。
     /// @param context 统一菜单上下文。
-    /// @return UI 已确认活动项目且不处于切换阶段时返回 true。
+    /// @return 项目已就绪且当前画布允许持久化谱面时返回 true。
     /// @warning UI 热路径：只读取 UIManager 的生命周期状态。
     bool isEnabled(const MainMenuContext& context) const override
     {
+        // 菜单、移动端操作方案和快捷键展示统一复用同一可用状态。
         return context.sourceManager &&
                context.sourceManager->hasActiveProjectUiState() &&
-               !context.sourceManager->isProjectTransitionInProgress();
+               !context.sourceManager->isProjectTransitionInProgress() &&
+               Logic::currentGalleryAccess().canPersist();
     }
 
     /// @brief 打开新建谱面向导视图。
@@ -77,7 +80,10 @@ private:
     /// @note 视图缺失时保持无操作，不发布虚假的向导打开阶段。
     void open(MainMenuContext& context, Logic::BeatmapCreateOrigin origin)
     {
-        if ( !context.sourceManager ) return;
+        // 快捷键和菜单最终入口复核展览权限，避免直接调用绕过禁用态。
+        if ( !context.sourceManager ||
+             !Logic::currentGalleryAccess().canPersist() )
+            return;
 
         auto* wizard = context.sourceManager->getView<NewBeatmapWizard>(
             "NewBeatmapWizard");

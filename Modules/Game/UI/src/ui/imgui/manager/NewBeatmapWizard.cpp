@@ -14,6 +14,7 @@
 #include "log/colorful-log.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectCommandService.h"
 #include "logic/ProjectController.h"
 #include "logic/SessionTypes.h"
@@ -790,6 +791,11 @@ bool NewBeatmapWizard::hasInternalNameConflict() const
 /// @warning 仅显式确认时调用。创建命令可能保存文件，禁止从绘制读路径触发。
 void NewBeatmapWizard::submitCreateRequest()
 {
+    // 提交时再次检查工程角色，覆盖向导打开后切入展览的情况。
+    if ( !Logic::currentGalleryAccess().canPersist() ) {
+        close();
+        return;
+    }
     // 最后一次从控件缓冲同步，保证失焦前输入也进入命令。
     syncMetaFromInputs();
 
@@ -1458,6 +1464,11 @@ void NewBeatmapWizard::handleResourceDrop(ResourceTarget target)
 /// 热路径：向导打开时每帧执行；项目资源递归扫描仅在对应下拉框展开时发生。
 void NewBeatmapWizard::update(UIManager* sourceManager)
 {
+    if ( !Logic::currentGalleryAccess().canPersist() ) {
+        // 展览切换会撤销尚未提交的新建草稿及其模态状态。
+        close();
+        return;
+    }
     // 仅消费一次就绪结果；普通绘制从不启动新的文件任务。
     pollResourceImport();
     if ( !m_isOpen || shouldWaitForManualBpmMeasurement(sourceManager) ) {
@@ -2018,6 +2029,8 @@ void NewBeatmapWizard::update(UIManager* sourceManager)
 /// 仍由具有有效 ImGui 帧上下文的 update 创建。
 void NewBeatmapWizard::open(Logic::BeatmapCreateOrigin origin)
 {
+    // 所有入口共用此门禁，包含快捷入口和 BPM 测量回填。
+    if ( !Logic::currentGalleryAccess().canPersist() ) return;
     // 目标状态先设为打开，拖放订阅从此开始接收事件。
     m_isOpen = true;
     // popup 打开请求由 UI 帧消费一次。
@@ -2042,6 +2055,8 @@ void NewBeatmapWizard::open(Logic::BeatmapCreateOrigin origin)
 bool NewBeatmapWizard::openWithMeasuredTimings(
     const std::string& audioTrackId, const std::vector<::MMM::Timing>& timings)
 {
+    // BPM 测量完成回调也必须经过同一持久化权限边界。
+    if ( !Logic::currentGalleryAccess().canPersist() ) return false;
     const auto project = Logic::ProjectController::instance().uiSnapshot();
     if ( m_isOpen || !project || audioTrackId.empty() || timings.empty() )
         return false;
