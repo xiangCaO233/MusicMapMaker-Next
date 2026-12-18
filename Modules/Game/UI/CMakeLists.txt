@@ -151,6 +151,8 @@ add_library(
   # 展览详情管理上传、讨论和只读谱面预览，与工作区设置独立。
   # 封面、头像和评论附件共用有界位图解码。
   src/ui/imgui/manager/GalleryImages.cpp
+  # 加载页复用入口谱面的校验结果，字段映射与布局均在客户端完成。
+  src/ui/imgui/manager/GalleryChartMetadata.cpp
   src/ui/imgui/manager/GalleryPublishResources.cpp
   # 资产进度快照只依赖现有传输通知，渲染不等待文件线程。
   src/ui/imgui/manager/GalleryTransferProgress.cpp
@@ -999,6 +1001,16 @@ target_link_libraries(EditorActivityOutboxTest PRIVATE UI Config Log)
 mmm_register_test_case(
   NAME EditorActivityOutboxTest COMMAND EditorActivityOutboxTest
   "${CMAKE_BINARY_DIR}/test_output/EditorActivityOutboxTest")
+
+# 展览摘要测试使用生产提取和绘制逻辑，在独立 ImGui 上下文验证宽窄布局与匿名约束。
+mmm_add_test_executable(UI GalleryChartMetadataTest
+                        tests/GalleryChartMetadataTest.cpp)
+target_link_libraries(GalleryChartMetadataTest PRIVATE UI Logic Log)
+
+# 使用只读的实际谱面文件复现旧帖加载，不需要连接展览服务或下载音频。
+mmm_register_test_case(
+  NAME GalleryChartMetadataTest COMMAND GalleryChartMetadataTest
+  "${MMM_TEST_RESOURCE_DIR}/ma/Future Downloader/1763795611.mc")
 
 # 参数输入回归使用真实 ImGui、原始触点与平台键盘快照，禁止创建系统音频设备。
 mmm_add_test_executable(UI MobileInputEditorTest

@@ -1,10 +1,13 @@
 #pragma once
 
+#include "GalleryChartMetadata.h"
+
 #include "network/GalleryClient.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 
@@ -18,8 +21,8 @@ enum class GalleryTransferStage : std::uint8_t {
     Uploading,          ///< 按清单顺序上传全部资产。
     Publishing,         ///< 所有资产已确认，正在提交帖子。
     PreparingDownload,  ///< 准备本次会话专用的目录和清单。
-    Downloading,        ///< 按清单顺序下载或还原缓存资产。
-    VerifyingChart      ///< 已完成资产传输，正在解析入口谱面。
+    Downloading,        ///< 先还原谱面，再下载或还原配套资产。
+    VerifyingChart      ///< 入口谱面已落盘，正在检查它的可读性。
 };
 
 /// @brief 文件线程发布给 UI 的一致状态；传输百分比不能代表帖子操作完成。
@@ -72,11 +75,12 @@ public:
                 Network::GalleryAssetTransferStage stage);
 
     /// @brief 只在上传确认或下载校验完整成功后累计文件。
-    void finishFile();
+    /// @param chart 只有入口谱面携带摘要，随后音频分片不再重复这一数据。
+    void finishFile(std::optional<GalleryChartMetadata> chart = std::nullopt);
 
-    /// @brief 整批文件确认后切换到发表请求或谱面解析。
+    /// @brief 入口文件就绪后进入解析，或在整批上传确认后提交帖子。
     /// @return 取消先于阶段切换时返回假，调用方不得继续提交。
-    [[nodiscard]] bool finishBatch(GalleryTransferStage stage);
+    [[nodiscard]] bool advanceTo(GalleryTransferStage stage);
 
     /// @brief 每个文件共享本批令牌，取消后不得启动下一条连接。
     [[nodiscard]] std::stop_token stopToken() const;
@@ -86,15 +90,18 @@ public:
 
     /// @brief 将最近状态读到 UI 自己的副本。并发写入时保留上一帧。
     /// @warning 渲染期间只允许尝试加锁，绝对不能等待背景线程。
-    void read(GalleryTransferView& snapshot) const;
+    /// @param metadata 接收一次性的谱面摘要；普通进度刷新保留原值。
+    void read(GalleryTransferView& snapshot, GalleryChartMetadata& metadata);
 
 private:
     /// @brief 仅保护一份小型进度值；调用者不会持锁执行传输或 UI 绘制。
-    mutable std::mutex m_mutex;
+    std::mutex m_mutex;
     /// @brief 生命周期覆盖界面和工作线程，取消只触发当前批次的等待器。
     std::stop_source m_stop;
     /// @brief 后台作者的当前状态，UI 不允许直接借用字符串存储。
     GalleryTransferView m_current;
+    /// @brief 单一 UI 消费者接收后移走，后续分片不会复制四个谱面字符串。
+    std::optional<GalleryChartMetadata> m_pendingMetadata;
 };
 
 /// @brief 绘制文件批次进度以及经确认的当前阶段和文件详情。
