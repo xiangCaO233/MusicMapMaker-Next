@@ -1,24 +1,26 @@
 #include "ui/imgui/markdown/AnnotationImageCache.h"
 
-#include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "mmm/annotation/BeatmapAnnotation.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/UIManager.h"
+#include "ui/imgui/ClipboardImage.h"
+#include "ui/imgui/MessageInputFrame.h"
 #include "ui/imgui/markdown/MarkdownImageCache.h"
-#include "ui/utils/NativeFileDialog.h"
+#include "ui/utils/AnnotationTextInput.h"
 #include "ui/utils/UIWidgetUtils.h"
+#include "ui/workspace/MobileInputEditor.h"
 
 #include <ice/thread/ThreadPool.hpp>
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <future>
+#include <imgui.h>
 #include <map>
 #include <memory>
 #include <span>
@@ -31,7 +33,7 @@
 /// @details 批注继续写入原生谱面与协作操作既有的内容字段，普通文本无需迁移。
 /// 附件标记使用 SHA-256 标识，可由画布、表格或跨谱面的相同附件共享。
 /// 正文与 Base64 之间有明确边界，渲染器不会把压缩数据当作 Markdown。
-/// 只有明确选择本机文件才进入文件读取，图片地址不能访问文件或网址。
+/// 仅用户显式粘贴的图像可作为附件，正文不能通过图片地址访问文件或网址。
 /// 展览资产使用服务端投影的地址及会话缓存，不经过本机编码与解码。
 ///
 /// 线程职责：
@@ -61,10 +63,12 @@ constexpr std::string_view IMAGE_MARKER    = "\n\n![Image](";
 /// @brief 内嵌文件、编码中间结果和像素都按无符号字节处理。
 using ImageBytes = std::vector<unsigned char>;
 
+}  // namespace
+
 /// @brief 获取内容摘要，避免在会话切换或重载后将附件误用作另一张图片。
 /// @param bytes 文件原始字节，身份与路径名、扩展名和解码色彩空间无关。
 /// @return 64 位小写十六进制字符，摘要失败返回空。
-std::string imageDigest(std::span<const unsigned char> bytes)
+std::string clipboardPreviewKey(std::span<const unsigned char> bytes)
 {
     std::array<unsigned char, 32> digest{};
     if ( mbedtls_sha256(bytes.data(), bytes.size(), digest.data(), 0) != 0 )
@@ -80,6 +84,8 @@ std::string imageDigest(std::span<const unsigned char> bytes)
     return text;
 }
 
+namespace
+{
 /// @brief 返回已通过有界结构检查的附件信息，各视图均借用源字符串。
 struct ImagePacket {
     std::string_view key;      ///< 仅用于去重和绘制，不作为数据可信依据。
@@ -121,28 +127,17 @@ ImagePacket splitPacket(std::string_view serialized)
              markdown.substr(0, markerPos) };
 }
 
-/// @brief 从显式文件选择读入压缩图片，校验格式和像素预算并保留 GIF 原始帧。
-/// @warning 文件线程负责读取、预检解码、计算摘要及编码。
-/// @param path 用户明确授权的文件路径，移动端可来自系统提供的工作副本。
-/// @return 摘要和 Base64。无权限、损坏、超尺寸、超帧预算及短读均返回空。
-std::string readImagePacket(const std::filesystem::path& path)
+/// @brief 验证剪贴板快照并封装为已有批注的持久格式。
+/// @warning 附件读取、摘要和动画解码均在后台执行，不持有编辑器状态。
+/// @param image 拥有独立数据的快照，可能是已授权、尚未读取的文件。
+/// @return 成功返回摘要和编码负载，失败不生成可提交的半包。
+std::string readImagePacket(ClipboardImage image)
 {
-    std::error_code error;
-    if ( !std::filesystem::is_regular_file(path, error) || error ) return {};
-    const auto size = std::filesystem::file_size(path, error);
-    if ( error || size == 0 || size > MAX_BEATMAP_ANNOTATION_IMAGE_BYTES )
-        return {};
-    // 确认可读文件的初始长度后才建立缓冲。
-    // 如果文件稍后缩短，放弃短读结果，不把不完整 GIF 存为附件。
-    // 如果文件稍后增长，本次仍只读取已经授权的有限长度。
-    ImageBytes    bytes(static_cast<std::size_t>(size));
-    std::ifstream stream(path, std::ios::binary);
-    if ( !stream.read(reinterpret_cast<char*>(bytes.data()),
-                      static_cast<std::streamsize>(bytes.size())) )
-        return {};
+    const auto bytes =
+        std::move(image).read(MAX_BEATMAP_ANNOTATION_IMAGE_BYTES);
     // 统一解码验证实际签名和帧预算；拒绝损坏 GIF 而非把它悄悄保存成静态图。
     if ( decodeInlineMedia(bytes).pixels.empty() ) return {};
-    auto digest = imageDigest(bytes);
+    auto digest = clipboardPreviewKey(bytes);
     if ( digest.empty() ) return {};
     // 编码器需要一个 NUL 位置，写入谱面时不包含该额外字节。
     // 实际附件不携带文件名或本机路径，重新打开谱面能够独立恢复。
@@ -154,6 +149,7 @@ std::string readImagePacket(const std::filesystem::path& path)
                                bytes.data(),
                                bytes.size()) != 0 )
         return {};
+    // 分隔符紧跟定长摘要，使草稿每帧可常数时间取得缓存键。
     digest.push_back(':');
     digest.append(reinterpret_cast<const char*>(encoded.data()), used);
     return digest;
@@ -179,7 +175,7 @@ MarkdownImagePixels unpackImage(std::string_view encoded, std::string_view key)
         return {};
     // 从旧文件或其他联机用户取得的包也必须通过摘要核验。
     bytes.resize(used);
-    if ( bytes.empty() || imageDigest(bytes) != key ) return {};
+    if ( bytes.empty() || clipboardPreviewKey(bytes) != key ) return {};
     return decodeInlineMedia(bytes);
 }
 }  // namespace
@@ -200,8 +196,13 @@ struct AnnotationImageCache::Impl {
     };
     std::map<std::string, Entry, std::less<>>
         entries;  ///< 透明查找不复制摘要。
-    std::vector<std::pair<std::string, std::string>>
-                                     pending;  ///< 短队列限制压缩输入内存。
+    /// @brief 已有批注传 Base64，展览草稿传已清洗的二进制，避免来回编码。
+    struct Job {
+        std::string key;      ///< 接收结果前按此摘要核对内容。
+        std::string payload;  ///< 包含所有编码字节，可脱离草稿独立解码。
+        bool        raw;      ///< 区分原始编码和谱面内嵌包。
+    };
+    std::vector<Job> pending;  ///< 条目上限同时约束所有窗口的排队内存。
     std::future<MarkdownImagePixels> future;   ///< 唯一运行中的解码任务。
     std::string                      active;   ///< 运行中结果对应的摘要。
     std::size_t                      bytes{};  ///< 当前 GPU 图集总字节数。
@@ -226,20 +227,43 @@ AnnotationImageCache::~AnnotationImageCache() = default;
 void AnnotationImageCache::prepareDocument(std::string_view serialized)
 {
     const auto packet = splitPacket(serialized);
-    if ( packet.key.empty() ) return;
-    // 透明 map 查找借用固定摘要，缓存命中不会分配临时字符串。
-    // 时间只决定资源回收先后，碰到同帧其他批注仍必须按摘要比较。
-    const auto existing = m_impl->entries.find(packet.key);
+    prepare(packet.key, packet.payload, false);
+}
+
+/// @brief 为未提交的附件借用已发布批注的动画时钟及纹理资源。
+/// @param key 对未编码成 Base64 的原始图片字节求得的摘要。
+/// @param payload 调用期间借用，只有未命中时才转为队列自有缓冲。
+/// @param raw 展览持有压缩文件字节，本地批注则沿用持久化字段。
+/// @warning 预览和 Markdown 复用同一条目，不在输入帧展开 GIF。
+MarkdownImage AnnotationImageCache::preview(std::string_view key,
+                                            std::string_view payload, bool raw)
+{
+    prepare(key, payload, raw);
+    return frame(key);
+}
+
+/// @brief 可见窗口按原始图像的摘要去重，缓存逐出后可再次登记。
+/// @warning 仅首次登记才复制有界编码；每帧命中不创建字符串。
+void AnnotationImageCache::prepare(std::string_view key,
+                                   std::string_view payload, bool raw)
+{
+    // 摘要长度与待排队数据同时受限，避免载入外来批注时无限复制负载。
+    // 已经通过格式检查的草稿还需要遵循相同的缓存预算。
+    if ( key.size() != DIGEST_BYTES || payload.empty() ||
+         payload.size() > CLIPBOARD_IMAGE_LIMIT )
+        return;
+    // 使用摘要作为统一身份，正文与草稿可共用一张动态图集。
+    const auto existing = m_impl->entries.find(key);
     if ( existing != m_impl->entries.end() ) {
         existing->second.touched = ImGui::GetTime();
         return;
     }
-    // 太多可见批注时，当前帧不会为每一项复制附件；以后仍可重新尝试。
+    // 先检查已有条目再判断容量，排队和解码期间的重复绘制也必须命中。
+    // 任务队列饱和时只延后预览，不影响草稿的原始附件。
     if ( m_impl->pending.size() >= MAX_PENDING ) return;
-    // 先登记键再进入队列，同帧另一个窗口不能重复复制同一编码包。
-    // 暂未就绪时允许正文照常可见，后续纹理上传才触发图片显示。
-    m_impl->entries[std::string(packet.key)].touched = ImGui::GetTime();
-    m_impl->pending.emplace_back(packet.key, packet.payload);
+    // 入队前登记身份，防止同一帧另一处预览重复排队。
+    m_impl->entries[std::string(key)].touched = ImGui::GetTime();
+    m_impl->pending.push_back({ std::string(key), std::string(payload), raw });
 }
 
 /// @brief 根据内部地址取当前动画帧，其他地址一律没有图片。
@@ -249,8 +273,14 @@ MarkdownImage AnnotationImageCache::findImage(
     std::string_view destination) const
 {
     if ( !destination.starts_with(BEATMAP_ANNOTATION_IMAGE_SCHEME) ) return {};
-    const auto it = m_impl->entries.find(
-        destination.substr(BEATMAP_ANNOTATION_IMAGE_SCHEME.size()));
+    return frame(destination.substr(BEATMAP_ANNOTATION_IMAGE_SCHEME.size()));
+}
+
+/// @brief 当前帧 UV 随动画时钟更新，调用者不持有纹理所有权。
+/// @warning 可见图片每帧调用；失败项保持占位，不能在此重试解码。
+MarkdownImage AnnotationImageCache::frame(std::string_view key) const
+{
+    const auto it = m_impl->entries.find(key);
     if ( it == m_impl->entries.end() || !it->second.finished ) return {};
     // 当前 UI 时间只用于计算帧坐标；图片正在等待时不预设有效纹理描述符。
     const auto& entry = it->second;
@@ -269,13 +299,22 @@ bool AnnotationImageCache::needReload()
         if ( !worker ) return false;
         // 将拥有型压缩文本移交闭包；仅 64 字节的键在 UI 与任务之间各保留一份。
         // 缓存对象不被任务捕获，退出应用不需要等待此前的 UI 请求结束。
-        auto [key, payload] = std::move(m_impl->pending.back());
+        auto job = std::move(m_impl->pending.back());
         m_impl->pending.pop_back();
-        m_impl->active = key;
-        m_impl->future = worker->enqueue(
-            [key = std::move(key), payload = std::move(payload)] {
-                return unpackImage(payload, key);
-            });
+        m_impl->active = job.key;
+        m_impl->future = worker->enqueue([job = std::move(job)] {
+            // Base64 负载先校验编码和长度。展览的压缩字节则跳过这次转换，
+            // 两个分支最后仍以相同像素预算生成动画图集。
+            if ( !job.raw ) return unpackImage(job.payload, job.key);
+            // 对二进制草稿同样校验内容寻址，错误摘要不能污染已发布批注。
+            const std::span<const unsigned char> bytes{
+                reinterpret_cast<const unsigned char*>(job.payload.data()),
+                job.payload.size()
+            };
+            if ( clipboardPreviewKey(bytes) != job.key )
+                return MarkdownImagePixels{};
+            return decodeInlineMedia(bytes);
+        });
     }
     // 非阻塞轮询只检查底层任务状态，不查询像素或磁盘。
     // 解码任务不操作 Vulkan，纹理始终由设备准备阶段安装。
@@ -380,13 +419,67 @@ MarkdownRenderOptions annotationMarkdownOptions(UIManager*            manager,
     return options;
 }
 
-/// @brief 原生选择器只持有观察引用，草稿关闭重开后不能更新上一条注释。
-/// @details 部分移动端选择器跨多个帧返回。弱引用保证取消、切换或重开
-/// 批注之后的旧回调只能丢弃结果，不能复用新的目标输入位置。
+namespace
+{
+/// @param image 纹理来自当帧缓存，GIF 的 UV 指向当前帧。
+/// @param width 可用宽度，独立于原图像素数和帧数。
+/// @param height 固定图块高度，防止正文输入区域随动画跳动。
+/// @brief 图片在预留区域内等比居中，不让图集安装或切换动画帧改变行高。
+/// @warning 仅使用当前帧纹理和 UV，不等待后台任务或持有纹理。
+void drawPreview(const MarkdownImage& image, float width, float height)
+{
+    const auto pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy({ width, height });
+    if ( !ImGui::IsItemVisible() ) return;
+    auto* draw = ImGui::GetWindowDrawList();
+    if ( !image.texture || image.size.x <= 0 || image.size.y <= 0 ) {
+        // 等待与失败使用不同占位，避免把正在准备的图片误认为空白。
+        draw->AddRectFilled(pos,
+                            { pos.x + width, pos.y + height },
+                            ImGui::GetColorU32(ImGuiCol_FrameBg),
+                            ImGui::GetStyle().FrameRounding);
+        draw->AddText(pos,
+                      ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                      image.failed ? "!" : "...");
+        return;
+    }
+    // 同一缩放比例保留截图的长宽比；剩余部分沿用整个输入框的底色。
+    const float  scale = std::min(width / image.size.x, height / image.size.y);
+    const ImVec2 size{ image.size.x * scale, image.size.y * scale };
+    const ImVec2 start{ pos.x + (width - size.x) * .5F,
+                        pos.y + (height - size.y) * .5F };
+    draw->AddImage(image.texture,
+                   start,
+                   { start.x + size.x, start.y + size.y },
+                   image.uv0,
+                   image.uv1);
+}
+}  // namespace
+
+/// @brief 展览草稿无需落盘或上传即可预览原始压缩数据。
+/// @param manager 可空，退出时即使缓存已经释放仍要提交占位矩形。
+/// @param bytes 预检后的图片，不接受路径和未经授权的远程引用。
+/// @details 这里的字节可包含 NUL，必须显式传入长度。空缓冲对应预检中的槽位。
+/// @warning 仅可见草稿登记后台加载；临时关闭预览时不销毁共享纹理。
+void drawClipboardPreview(UIManager* manager, std::string_view key,
+                          std::span<const unsigned char> bytes, float width,
+                          float height)
+{
+    auto* cache = manager ? manager->annotationImages() : nullptr;
+    // 预检未结束时不能登记失败条目，否则相同内容完成后仍会命中失败缓存。
+    const auto image =
+        cache && !bytes.empty()
+            ? cache->preview(
+                  key,
+                  { reinterpret_cast<const char*>(bytes.data()), bytes.size() },
+                  true)
+            : MarkdownImage{};
+    drawPreview(image, width, height);
+}
+
+/// @brief 任务只捕获剪贴板的快照，退出后不再访问草稿。
 struct AnnotationImageDraft::Pending {
-    std::future<std::string> future;          ///< 单个文件的有界读取与摘要。
-    bool                     dialog{ true };  ///< 原生选择器还未交付。
-    bool failed{ false };  ///< 选择失败时与后台验证失败同一路径提示。
+    std::future<std::string> future;  ///< 成功时包含摘要及 Base64，失败时为空。
 };
 
 /// @brief 恢复纯文本和编码包；切换目标时对话框的旧结果失效。
@@ -398,6 +491,7 @@ std::string_view AnnotationImageDraft::open(std::string_view stored)
     m_failed = false;
     m_packet.clear();
     // 旧附件恢复时只取编码内容；无需再次访问发布当时选择的原始路径。
+    // 从源批注复制压缩包后，外部更新或容器重排不影响本次编辑。
     const auto packet = splitPacket(stored);
     if ( !packet.key.empty() ) {
         m_packet = packet.key;
@@ -407,80 +501,111 @@ std::string_view AnnotationImageDraft::open(std::string_view stored)
     return packet.text;
 }
 
-/// @brief 选择、校验、移除一个可附于本条批注的图片。
-/// @details 完成选择后只更新草稿，提交与销毁仍由各编辑器窗口决定。
-/// 取消、文件读取失败或超过 GIF 展开预算均保留原有附件，允许用户继续编辑。
-/// @warning 任何等待都由轮询完成；只有用户明确点击时打开原生文件选择器。
-void AnnotationImageDraft::render()
+/// @brief 把草稿附件和多行正文绘制到同一输入框中。
+/// @details 预览按需在上方扩展，不占用正文已有的可见行数。
+/// 文本缓冲仍由各窗口持有，输入法提交与图片任务回执不会相互覆盖。
+/// @warning 只在用户粘贴时投递预检。任务持有图片快照，不能捕获草稿或窗口。
+/// @param manager 由当前编辑器持有，仅在 UI 线程查询缓存。
+/// @param text 外部正文缓冲，预览不会在里面插入占位字符。
+/// @param capacity 容量只约束用户文字，编码后的图片另有限制。
+/// @param label 由各入口提供的稳定标识，不随附件数量或正文变化。
+/// @return 键盘确认意图，不能代替调用方的权限和非空检查。
+bool AnnotationImageDraft::input(UIManager* manager, const char* label,
+                                 char* text, std::size_t capacity, ImVec2 size,
+                                 bool editable, bool submitWithShiftEnter,
+                                 bool keyboardSubmit)
 {
-    if ( m_pending && !m_pending->dialog &&
-         (!m_pending->future.valid() ||
-          m_pending->future.wait_for(std::chrono::seconds(0)) ==
-              std::future_status::ready) ) {
-        // 对话框取消没有 future，成功确认后才需要读取后台结果。
-        // 仅在 ready 分支取值，UI 不因图片 CPU 开销停止处理键盘和退出。
-        if ( m_pending->future.valid() ) {
-            auto packet = m_pending->future.get();
-            m_failed    = packet.empty();
-            if ( !m_failed ) m_packet = std::move(packet);
-        } else {
-            m_failed = m_pending->failed;
-        }
+    // 在测量布局前消费上一次粘贴，避免已显示的新图与旧草稿高度错开一帧。
+    // 请求来自线程池，草稿被放弃时无需等待文件或管道返回。
+    if ( m_pending && (!m_pending->future.valid() ||
+                       m_pending->future.wait_for(std::chrono::seconds(0)) ==
+                           std::future_status::ready) ) {
+        // 失败保留先前可提交的附件，不清空正文或选择区域。
+        auto packet =
+            m_pending->future.valid() ? m_pending->future.get() : std::string{};
+        m_failed = packet.empty();
+        if ( !m_failed ) m_packet = std::move(packet);
         m_pending.reset();
     }
-    ImGui::BeginDisabled(pending());
-    if ( FeedbackButton(TR("ui.annotation.image.add").data()) ) {
-        m_pending = std::make_shared<Pending>();
-        // 后缀过滤只简化选择；实际格式与尺寸由后台校验。
-        // 过滤器是静态值，异步的移动选择器不会借用临时栈地址。
-        static constexpr nfdu8filteritem_t IMAGES{ "PNG, JPEG, GIF",
-                                                   "png,jpg,jpeg,gif" };
-        NativeFileDialog::openFileAsync(
-            &IMAGES,
-            1,
-            nullptr,
-            [observer = std::weak_ptr<Pending>(m_pending)](
-                nfdresult_t result, const std::string& path) {
-                // 不捕获窗口地址。附件操作与目标谱面无关，旧请求失效后可直接丢弃。
-                const auto draft = observer.lock();
-                if ( !draft ) return;
-                draft->dialog = false;
-                draft->failed = result == NFD_ERROR;
-                if ( result != NFD_OKAY ) return;
-                if ( auto* worker = Runtime::AppThreadPool::instance().get() ) {
-                    draft->future =
-                        worker->enqueue([path = Config::utf8ToPath(path)] {
-                            // 选择的路径由用户明确授权，不由 Markdown
-                            // 字符串指定。 文件内容经后台提交，UI
-                            // 不等待图片读取或预检。
-                            return readImagePacket(path);
-                        });
-                } else {
-                    draft->failed = true;
-                }
-            });
-    }
-    // 移除只是清理已确认的附件缓冲，不能在用户提交前改动谱面模型。
-    // 短路径允许只带图片的批注，正文不需要人为加占位字符。
-    if ( hasImage() ) {
-        ImGui::SameLine();
-        if ( FeedbackButton(TR("ui.annotation.image.remove").data()) ) {
-            m_packet.clear();
-            m_failed = false;
+    // 右边距只换算一次，弹窗的自动测量不能让缩略图反向撑宽父窗口。
+    if ( size.x <= 0.0F )
+        size.x = std::max(1.0F, ImGui::GetContentRegionAvail().x + size.x);
+    const auto& style = ImGui::GetStyle();
+    const float side =
+        std::max(1.0F,
+                 std::min({ ImGui::GetFontSize() * 6,
+                            ImGui::GetIO().DisplaySize.y * .18F,
+                            size.x - style.FramePadding.x * 2 }));
+    // 加载与解码结束使用相同的图块高度，输入光标只随首次粘贴移动一次。
+    const float extra  = hasImage() || pending()
+                             ? side + style.FramePadding.y + style.ItemSpacing.y
+                             : 0.0F;
+    bool        submit = false;
+    ImGui::BeginDisabled(!editable);
+    {
+        MessageInputFrame frame(size.x, size.y + extra);
+        if ( extra > 0.0F ) {
+            // 预检替换期间不把旧附件误画成新图片。失败后恢复原图，禁止误提交。
+            MarkdownImage preview{};
+            if ( auto* cache = manager ? manager->annotationImages() : nullptr;
+                 cache && hasImage() && !pending() ) {
+                // 字段在 open 或后台编码时已经检查，正文不会参与 Base64 解码。
+                const std::string_view packet = m_packet;
+                preview = cache->preview(packet.substr(0, DIGEST_BYTES),
+                                         packet.substr(DIGEST_BYTES + 1),
+                                         false);
+            }
+            // 正文换行后恢复行首，缩略图与文字拥有相同的左内边距。
+            const auto pos = ImGui::GetCursorScreenPos();
+            ImGui::SetCursorScreenPos(
+                { pos.x + style.FramePadding.x, pos.y + style.FramePadding.y });
+            drawPreview(preview, side, side);
+            if ( removePreviewButton(
+                     TR("ui.annotation.image.remove").data()) ) {
+                // 释放旧任务的投递目标，已取消的结果不能覆盖后来粘贴的图片。
+                m_pending.reset();
+                m_packet.clear();
+                m_failed = false;
+            }
+        }
+        // 正文保持稳定 ID。附件出现时不能重新聚焦或全选原文，否则下一次
+        // 键入会替换用户粘贴前的文字，撤销栈也会丢失。
+        ImagePasteScope paste(editable);
+        submit = annotationTextInput(
+            label, text, capacity, size, submitWithShiftEnter, keyboardSubmit);
+        // 此时最后一项仍是正文，移动端只滚动键盘安全区内的输入区域。
+        if ( !keyboardSubmit ) keepMobileInputItemVisible();
+        // 在输入控件结束后才提取快照，避免移动端滚动逻辑读到移除按钮的区域。
+        // 即使同帧按下确认，下面设置的待处理状态也会阻止部分发送。
+        if ( auto image = paste.take() ) {
+            auto* worker =
+                Runtime::AppThreadPool::instance().getFileThreadPool();
+            m_failed = !worker;
+            if ( worker ) {
+                // 每次粘贴更换结果接收端。文件线程只持有快照，过时任务晚到也无处写回。
+                // 这里的共享状态仅在粘贴时分配，轮询不复制所有权。
+                m_pending = std::make_shared<Pending>();
+                m_pending->future =
+                    worker->enqueue([input = std::move(*image)]() mutable {
+                        return readImagePacket(std::move(input));
+                    });
+            }
         }
     }
     ImGui::EndDisabled();
+    // 错误信息不作为输入框内容，修正时不影响草稿的正文与图片。
     if ( m_failed )
-        ImGui::TextUnformatted(TR("ui.annotation.image.error").data());
+        ImGui::TextWrapped("%s", TR("ui.annotation.image.error").data());
+    return submit;
 }
 
-/// @brief 仅已验证选择或已载入的附件可参与保存。
+/// @brief 仅预检通过或已载入的附件可参与保存。
 bool AnnotationImageDraft::hasImage() const
 {
     return !m_packet.empty();
 }
 
-/// @brief 防止用户在确认原生选择与后台预检期间提前提交旧内容。
+/// @brief 预检期间禁止提交旧附件或仅提交正文。
 bool AnnotationImageDraft::pending() const
 {
     return m_pending != nullptr;

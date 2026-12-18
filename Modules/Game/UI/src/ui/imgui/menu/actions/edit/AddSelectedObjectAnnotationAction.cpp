@@ -17,7 +17,6 @@
 #include "ui/imgui/menu/utils/MenuUtil.h"
 #include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
-#include "ui/utils/AnnotationTextInput.h"
 #include "ui/utils/UIWidgetUtils.h"
 #include "ui/workspace/IWorkspacePresentation.h"
 #include <string_view>
@@ -274,19 +273,18 @@ public:
         // 表单内容保留在成员缓冲中，切换设置或焦点不会重新清空草稿。
         // 作者和权限在输入完成后复核，不能缓存弹窗刚打开时的许可。
         const bool submitFromKeyboard =
-            annotationTextInput("##SelectedObjectAnnotationMarkdown",
-                                m_content.data(),
-                                m_content.size(),
-                                ImVec2(-1.0F, 220.0F * context.dpiScale),
-                                submitWithShiftEnter,
-                                keyboardSubmit);
+            m_images.input(context.sourceManager,
+                           "##SelectedObjectAnnotationMarkdown",
+                           m_content.data(),
+                           m_content.size(),
+                           ImVec2(-1.0F, 220.0F * context.dpiScale),
+                           canAnnotate,
+                           submitWithShiftEnter,
+                           keyboardSubmit);
 
-        // 图片草稿独立于文本，选图预检完成后允许只提交图片。
-        // 权限在异步选择期间也可能变化，与提交按钮每帧共同复核。
-        // 选图完成只更新当前目标的附件草稿，不产生独立编辑步骤。
-        ImGui::BeginDisabled(!canAnnotate);
-        m_images.render();
-        ImGui::EndDisabled();
+        // 图片草稿独立于文本，粘贴预检完成后允许只提交图片。
+        // 权限在异步预检期间也可能变化，与提交按钮每帧共同复核。
+        // 粘贴完成只更新当前目标的附件草稿，不产生独立编辑步骤。
         const bool canSubmit =
             canAnnotate && !creator.empty() && !m_images.pending() &&
             (m_content.front() != '\0' || m_images.hasImage());
