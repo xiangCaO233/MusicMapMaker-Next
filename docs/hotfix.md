@@ -83,20 +83,4 @@ cmake --build build
 ctest --test-dir build --output-on-failure -R "^(UpdateCheckerTest|AssetSyncServiceTest)$"
 ```
 
-离线测试覆盖资源部分覆盖与完整包、制品篡改、基线变化、程序聚合身份、0.6.2 禁止程序热修复，以及正常合并和错误分支来源。GitHub 和服务器的实际公开发布留待 v0.6.3 建立 tag 后从维护分支执行。
-
-## 最近修改文件的注释率检查
-
-2026-10-13，仅统计本批修改的自维护代码，按 cloc 逐文件计算；文档不参与。热修复 unittest 24 项通过，本机构建通过；Linux 隔离小程序完成正式版、hotfix 1、hotfix 2 的真实 CPack DEB 打包、载荷校验和 dpkg 升级顺序检查。原 Debian 维护测试 13 项和 APT 发布测试 7 项通过；APT 索引集成测试因隔离容器缺少 apt-ftparchive 跳过。Gentoo 配方与 Manifest 的生成、幂等恢复和回退拒绝检查通过；完整 Gentoo 安装未执行。
-
-| 路径 | 注释行 | 代码行 | 比例 |
-| --- | ---: | ---: | ---: |
-| `.github/workflows/hotfix-release.yaml` | 74 | 171 | 30.20% |
-| `.github/workflows/hotfix-packages.yaml` | 27 | 63 | 30.00% |
-| `.github/workflows/ci.yaml` | 24 | 56 | 30.00% |
-| `cmake/linux-package.cmake` | 69 | 160 | 30.13% |
-| `scripts/ci/update-gentoo-overlay.sh` | 37 | 85 | 30.33% |
-| `scripts/hotfix/validate_deb.py` | 31 | 71 | 30.39% |
-| `scripts/hotfix/sync_packages.py` | 13 | 29 | 30.95% |
-| `scripts/hotfix/test_packages.py` | 32 | 73 | 30.48% |
-| `C:/coding/mmm-gentoo-overlay/scripts/update-source-release.py` | 40 | 86 | 31.75% |
+离线测试覆盖资源部分覆盖与完整包、制品篡改、基线变化、程序聚合身份、0.6.2 禁止程序热修复，以及正常合并和错误分支来源。

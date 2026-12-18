@@ -38,32 +38,3 @@ SHA-256：`af3337bbcae69da0e01ec2a0ee089600434f18cfc01809e5a3c2eae01379542d`。
 未声明该资源的旧皮肤继续使用 `note.note`，已有纹理 ID 保持不变。
 构建时随其他内置皮肤同步到配置目录，不修改用户选中的皮肤或项目配色。
 所有 PNG 和 OGG 使用仓库已有 Git LFS 规则。
-
-## 验证（2026-09-09）
-
-- `cmake --build build` 成功，PNG 透明边缘和特效已做贴图预览检查。
-- `SkinThemeBindingTest` 通过：实际加载 RM，检查独立头部、白色乘色、资源路径及 17/18 帧序列。
-- `ExtremeSvHoldRenderTest` 通过：独立头部 UV 选择及旧图集回退均生成正确头部。
-- `DefaultConfigAssetSyncTest` 通过：RM 入口、嵌套资源和增量同步正确，用户文件保留。
-- 完整 CTest 为 **132/133**；`MarkdownRendererTest` 触发未上传纹理的 ImGui 断言，复跑仍失败；本批未修改该测试或 Markdown 渲染代码。
-- `git diff --check` 通过，最终生成贴图与本机已安装资源逐字节一致。
-- 使用隔离 `MMM_CONFIG_ROOT` 和临时示例谱面进行实际 Vulkan 画面验收，确认蓝色单键、绿色长条／滑键／折线头、节点、双向箭头及预览区一致；截图保存在 `build/test_output/rm_visual/RM-connected.png`。
-- 图集透明度修正后，实际画面确认箭头、节点和尾端的连接无暗色断口，三项相关 CTest 均通过。
-- 实际验收同时补齐了可选头部 UV 向逻辑线程的发布；修正后上述三项相关 CTest 再次通过。
-
-本批修改文件按 `cloc --by-file` 统计。低于 30% 的既有文件在表中明确标记；此次只补充适配位置的说明，未扩展为整文件注释重写。
-
-| 文件（仓库相对路径） | 注释行 | 代码行 | 注释率 | 达到 30% |
-| --- | ---: | ---: | ---: | --- |
-| `Modules/Config/tests/SkinThemeBindingTest.cpp` | 67 | 470 | 12.48% | 否 |
-| `Modules/Game/Canvas/src/Basic2DCanvas_Rendering.cpp` | 42 | 803 | 4.97% | 否 |
-| `Modules/Game/Canvas/src/PreviewCanvas.cpp` | 71 | 735 | 8.81% | 否 |
-| `Modules/Game/Common/include/common/render/RenderSnapshot.h` | 192 | 499 | 27.79% | 否 |
-| `Modules/Game/Logic/src/logic/ecs/system/render/NoteRenderSystem_Notes_Polyline.cpp` | 252 | 587 | 30.04% | 是 |
-| `Modules/Game/Logic/src/logic/ecs/system/render/NoteRenderSystem_Notes_Types.cpp` | 77 | 176 | 30.43% | 是 |
-| `Modules/Game/Logic/tests/ExtremeSvHoldRenderTest.cpp` | 73 | 170 | 30.04% | 是 |
-| `assets/skins/rm/skin.lua` | 56 | 126 | 30.77% | 是 |
-| `cmake/SyncDefaultConfigAssets.cmake` | 23 | 54 | 29.87% | 否 |
-| `cmake/tests/DefaultConfigAssetSyncTest.cmake` | 39 | 104 | 27.27% | 否 |
-
-图集导出脚本 `resources/atlas/extract.sh`：注释 17 行、代码 21 行，注释率 44.74%。

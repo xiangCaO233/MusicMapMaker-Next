@@ -102,11 +102,11 @@ clang-cl 交叉构建需要与编译器版本、Windows x86_64 目标匹配的 c
 
 | 分支 | 用途 | 产物说明 |
 | --- | --- | --- |
-| `main` | 默认公开分支，保存稳定基线 | 从该分支手动运行脚本时，产物严格对应当前 `main` 提交；普通 push 不触发仓库当前的完整发布矩阵 |
-| `develop` | 日常开发与集成分支 | 包含即将合入稳定线的变化；适合本地验证，稳定性可能低于 `main` |
+| `main` | 已整合的开发主线 | 可能领先正式版。复现正式版请检出对应的发布 tag |
+| `feat/*`、`fix/*` | 功能与修复的短期分支 | 从最新 `main` 创建，经 PR 合并后删除 |
 | `ci` | 连续构建与发布编排分支 | push 会触发 Windows 三套、Linux 两套和 macOS ARM64 构建，并暂存到 `release/<产物目录>`；网站发布仍由 `workflow_dispatch` 的 `website-release` 任务显式执行 |
 
-原生 MSVC、MinGW UCRT64 和 MinGW CLANG64 脚本均不再 `fetch`、`checkout ci` 或 `reset --hard`；无论当前位于 `main`、`develop`、功能分支还是某个 detached commit，都会原样构建当前工作树。
+头文件依赖范围检查和音频引擎预编译包更新步骤见[增量构建与音频引擎维护](docs/build-maintenance.md)。
 
 ### 按需构建
 
@@ -312,11 +312,11 @@ Build scripts always build the currently checked-out commit. A branch determines
 
 | Branch | Purpose | Artifact behavior |
 | --- | --- | --- |
-| `main` | Default public branch and stable baseline | A manually invoked script produces binaries from the exact current `main` commit; a normal push does not trigger the repository's current full release matrix |
-| `develop` | Day-to-day development and integration | Contains changes intended for the stable line; appropriate for local validation, but potentially less stable than `main` |
+| `main` | Integration branch | May be ahead of the latest release. Check out the corresponding tag to reproduce a release. |
+| `feat/*`, `fix/*` | Short-lived feature and fix branches | Branch from the latest `main` and delete after merging the PR. |
 | `ci` | Continuous build and release orchestration | A push triggers three Windows builds, two Linux builds, and macOS ARM64, staging them under `release/<artifact-directory>`; website publication remains an explicit `workflow_dispatch` `website-release` job |
 
-The native MSVC, MinGW UCRT64, and MinGW CLANG64 scripts no longer perform `fetch`, `checkout ci`, or `reset --hard`. Whether the checkout is on `main`, `develop`, a feature branch, or a detached commit, they build that exact working tree.
+See [incremental builds and audio engine maintenance](docs/build-maintenance.md) for header dependency checks and prebuilt audio engine updates.
 
 ### On-demand builds
 

@@ -39,12 +39,4 @@ bash "$PWD/assets/skins/rm-old/resources/atlas/extract.sh"
 bash "$PWD/assets/skins/rm-old/resources/atlas/extract-effects.sh"
 ```
 
-## 验证
-
-构建成功。独立测试目录 `build/test_output/rm_old_check` 内 SkinThemeBindingTest、DefaultConfigAssetSyncTest 均通过，覆盖显示名、独立头部尺寸、资源存在、9/16 帧动画、加法模式以及图集增量分发。主构建 BUILD_TESTING=OFF 保持不变。
-
-贴图检查确认连接体不带端帽、箭头不带短杆、按键采用正俯视轮廓。此次未改用户皮肤选择，也未提交。
-
-本批 cloc（注释/代码）：`skin.lua` 58/129（31.02%），`extract.sh` 21/49（30.00%），`extract-effects.sh` 7/15（31.82%），同步 CMake 25/58（30.12%）。既有皮肤测试 70/489（12.52%）、同步测试 42/118（26.25%）低于 30%，未扩展为整文件注释重写。
-
 正俯视编辑使用内置图片模型，提示要点：垂直俯视、零透视与外露底部侧面，保留凹槽、四角切面、中央玻璃亮面及蓝绿配色。最终采用的源图及裁切尺寸对应 `topdown-source-atlas.png`，运行时结果合并存档为 `components-atlas.png`。

@@ -1,11 +1,9 @@
 编辑操作方案扩展
 
-本批基线
-  feat/editor-interaction-profiles 从 origin/main 的 4586d813 签出。
-  安卓接入仍保留在原 feat/android-sdl3 分支，本分支不夹带该分支的构建环境与 APK 修改。
+适用范围
   操作方案属于整个应用，所有打开的谱面统一使用当前选择；不随工程工作区切换。
-  生产内置 classic-desktop 与 mouse-only 两种方案，默认仍为经典桌面。
-  mouse-only 提供无需组合键的常用编辑入口；原生多指输入和移动端手势尚未接入。
+  内置 classic-desktop、mouse-only 和 touch-gestures 三种方案。
+  mouse-only 提供无需组合键的常用编辑入口。
 
 入口
   Modules/Game/UI/include/ui/interaction/EditorInteraction.h
@@ -108,4 +106,3 @@
   其他既有画布、Timeline、BPM、快捷键、配置与工具测试继续验证经典方案回归。
   TimingContextMenuTest 包含正式窗口延迟聚焦流程，验证菜单跨帧存活与编辑动作。
   测试通过 mmm_add_test_executable/mmm_register_test_case 登记，配置和输出位于 build。
-  本批尚未提供或验证原生多指输入源，也没有移动端交互方案或设备验收结论。
