@@ -333,6 +333,7 @@ return {
 	["ui.annotation.editor_title"] = "批注",
 	["ui.annotation.detail_edit_hint"] = "Shift + 右键编辑批注",
 	["ui.annotation.gutter_hint"] = "右键在此时间戳添加批注",
+	["ui.annotation.gallery_time_target"] = "展览批注将关联到所选物件的时间点。",
 	["ui.annotation.creator_required"] = "未设置默认创作者，无法添加批注。请先在设置中填写默认创作者。",
 	["ui.annotation.markdown_hint"] = "支持 Markdown 标题、列表、引用和代码块；不执行 HTML 或脚本。",
 	["ui.annotation.image.remove"] = "移除图片",

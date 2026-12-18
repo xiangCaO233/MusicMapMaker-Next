@@ -4,8 +4,11 @@
 #include "config/EditorSettings.h"
 #include "config/skin/translation/Translation.h"
 #include "config/skin/translation/TranslationFormat.h"
+#include "event/core/EventBus.h"
+#include "event/project/GalleryCanvasAnnotationRequestedEvent.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/session/context/SessionContext.h"
@@ -15,6 +18,7 @@
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
+#include "ui/imgui/status/IStatusMessageSink.h"
 #include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
 #include "ui/utils/UIWidgetUtils.h"
@@ -25,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -91,8 +96,11 @@ public:
     void execute(MainMenuContext&              context,
                  const MainMenuItemActivation& activation) override
     {
-        (void)context;
         (void)activation;
+        // 展览只持有远端时间点批注；在用户开始填写前就转交正式编辑入口。
+        // 本机副本仍由本地弹窗管理，不能把试验批注发到原展览。
+        // 快捷键、鼠标上下文菜单和移动端均通过相同 action 走此分流。
+        if ( openGalleryAnnotation(context) ) return;
         // 显式动作立即提供声音反馈，弹窗创建仍延迟执行。
         ::MMM::UI::PlayPopupOpenFeedback();
         // 分离打开请求与当前 ImGui 弹窗状态，避免嵌套弹窗作用域。
@@ -166,6 +174,20 @@ public:
             return;
         }
 
+        // 弹窗的草稿属于打开时的会话，切换项目不能把同值实体当作原目标。
+        // 返回原标签时继续保留输入；来源已关闭时只能由用户显式取消。
+        if ( !m_resetTarget && (m_owner.owner_before(session) ||
+                                session.owner_before(m_owner)) ) {
+            // 异标签帧不提交正文控件，返回时需要恢复一次输入焦点。
+            // 否则看得见原文，首次回车却会被别的控件消费。
+            m_restoreFocus = true;
+            ImGui::TextWrapped(
+                "%s", TR("ui.edit.note_metadata.annotation_denied").data());
+            renderCancelButton();
+            ImGui::EndPopup();
+            return;
+        }
+
         // 可变上下文只在持锁期间使用，所有实体句柄均属于对应 Registry。
         auto& contextState = session->getContextMutable();
         // 两个独立 Registry 的选择数量相加后必须恰好为一。
@@ -207,6 +229,7 @@ public:
         // 首次打开、实体变化或 Registry 种类变化时重建表单目标快照。
         if ( m_resetTarget || m_entity != entity ||
              m_objectKind != objectKind ) {
+            m_owner      = session;
             m_entity     = entity;
             m_objectKind = objectKind;
             // 折线悬停子物件可作为初始目标，其他对象回退到整体。
@@ -228,6 +251,7 @@ public:
 
         // 协作会话同时要求协议允许批注变更且不处于离线只读状态。
         const bool canAnnotate =
+            Logic::galleryAccess(*session).canEditChart() &&
             hasBeatmapMutationFlag(session->collaborationAllowedMutationFlags(),
                                    ::MMM::BeatmapMutationFlags::Annotations) &&
             !session->isCollaborationOfflineReadOnly();
@@ -265,7 +289,10 @@ public:
                                        : "ui.annotation.input_submit_hint")
                                     .data());
         // 新打开弹窗直接接收正文输入，随后各帧不抢回用户移动到按钮的焦点。
-        if ( ImGui::IsWindowAppearing() ) ImGui::SetKeyboardFocusHere();
+        if ( ImGui::IsWindowAppearing() || m_restoreFocus ) {
+            ImGui::SetKeyboardFocusHere();
+            m_restoreFocus = false;
+        }
         // 固定数组容量与 BeatmapAnnotation 协议上限一致，并预留结尾空字符。
         // 多行输入自身的 bool 表示内容变化，共用控件另行返回确认意图。
         // 只有当前正文持有焦点时才允许键盘确认，其他控件的回车不能穿透。
@@ -322,6 +349,92 @@ public:
     }
 
 private:
+    /// @brief 展览原谱将物件批注入口转交远端时间点编辑器。
+    /// @param context 提供失败和协议目标降级的状态说明。
+    /// @return 原谱请求已处理时为真；普通谱和临时副本继续本地流程。
+    /// @details 当前展览协议没有可跨客户端使用的物件锚点。
+    /// 新批注沿用画布时间点批注，同一位置上的多个物件共享时间坐标。
+    /// 不把本机 entity 或折线子索引伪装成远端对象标识。
+    /// 所有校验在创建正文草稿前完成，失败时用户没有已输入内容需要迁移。
+    /// 本地弹窗已存在时仍由其提交门禁保护，不能自动转发正文到另一帖子。
+    /// @warning 显式点击时短时持会话锁，不在这里下载或提交远端数据。
+    bool openGalleryAnnotation(MainMenuContext& context)
+    {
+        auto& engine = Logic::EditorEngine::instance();
+        Event::GalleryCanvasAnnotationRequestedEvent event;
+        {
+            // 目标、时刻与项目身份必须来自同一次会话读取。
+            // 事件只携带时间值，entt 句柄不得跨客户端传递。
+            const std::lock_guard lock(engine.getSessionMutex());
+            const auto            session = engine.getActiveSession();
+            if ( !session || !Logic::galleryAccess(*session).isOriginal() )
+                return false;
+            // 只读取选区索引与对应组件，禁止为了查找单选目标遍历整张谱面。
+            // 项目编号为空表示尚未完成展览交接，不能降级为普通本地批注。
+            const auto& state = session->getContext();
+            event.m_postId    = engine.currentGalleryPostId();
+            const auto count  = state.selectedNoteEntities.size() +
+                                state.selectedSampleEntities.size();
+            // 多选必须由用户重新确定目标，不隐式选择集合中排序最前的物件。
+            if ( event.m_postId <= 0 || count != 1U ) {
+                context.statusMessageSink.showStatusMessage(
+                    TR("ui.edit.note_metadata.annotation_single_only")
+                        .toString(),
+                    5.0F);
+                return true;
+            }
+            // 两类注册表允许使用相同整数句柄，必须先固定来源类型再访问组件。
+            // 不借用渲染时间或播放时钟，滚动和播放不会改变批注所指的物件时间。
+            const bool sample = !state.selectedSampleEntities.empty();
+            const auto entity = sample ? *state.selectedSampleEntities.begin()
+                                       : *state.selectedNoteEntities.begin();
+            const auto kind   = sample ? Logic::ChartObjectKind::AudioSample
+                                       : Logic::ChartObjectKind::PlayerNote;
+            if ( !isValidTarget(state, entity, kind) ) {
+                context.statusMessageSink.showStatusMessage(
+                    TR("ui.edit.note_metadata.annotation_denied").toString(),
+                    5.0F);
+                return true;
+            }
+            double seconds = 0.0;
+            if ( sample ) {
+                // 采样目标使用其物件时间，解码偏移只影响音频播放内容。
+                seconds = state.sampleRegistry
+                              .get<const Logic::SampleComponent>(entity)
+                              .m_timestamp;
+            } else {
+                const auto& note =
+                    state.noteRegistry.get<const Logic::NoteComponent>(entity);
+                // 悬停折线子节点时使用节点的绝对秒数，整体目标使用父物件起点。
+                // 目标选择不能从另一份折线或上次弹窗遗留的子索引继承。
+                const auto sub = resolveInitialSubIndex(state, entity);
+                seconds = sub < 0
+                              ? note.m_timestamp
+                              : note.m_subNotes[static_cast<std::size_t>(sub)]
+                                    .timestamp;
+            }
+            // 协议只接受七天内的非负毫秒；损坏物件不能被吸附到错误时刻。
+            constexpr double MAX_SECONDS = 7.0 * 24 * 60 * 60;
+            if ( !std::isfinite(seconds) || seconds < 0 ||
+                 seconds > MAX_SECONDS ) {
+                context.statusMessageSink.showStatusMessage(
+                    TR("ui.edit.note_metadata.annotation_denied").toString(),
+                    5.0F);
+                return true;
+            }
+            // 先验证有限值和边界，保证整数转换不会溢出。
+            // 与已有画布批注相同地四舍五入到毫秒，不按当前网格强制吸附。
+            event.m_timeMs = std::llround(seconds * 1000.0);
+        }
+        // 会话锁在事件派发前释放。远端编辑器自行验证帖子身份并保留失败草稿。
+        context.statusMessageSink.showStatusMessage(
+            TR("ui.annotation.gallery_time_target").toString(), 5.0F);
+        // 发送的是打开编辑器的意图。正文输入、图片上传与失败重试由远端表单负责。
+        // 用户仍需在该表单确认发送，此动作本身不会新增服务端批注。
+        Event::EventBus::instance().publish(event);
+        return true;
+    }
+
     /// @brief 判断选中实体是否仍是对应 Registry 中的可用批注目标。
     /// @param context 当前 Session 的 ECS 与选择上下文。
     /// @param entity 待验证实体句柄。
@@ -451,6 +564,12 @@ private:
     /// @brief 下一次解析有效目标时是否重置表单。
     /// @note 用户重新触发动作时置位，目标快照建立后清除。
     bool m_resetTarget{ true };
+    /// @brief 跨标签暂停时保留输入内容，只在原标签重新出现时恢复焦点。
+    bool m_restoreFocus{};
+
+    /// @brief 草稿所属会话的非拥有身份，避免切换后误写同值实体。
+    /// @note 不延长已关闭标签的寿命；只比较控制块，来源失效时只能取消。
+    std::weak_ptr<Logic::BeatmapSession> m_owner;
 
     /// @brief 当前弹窗对应的目标实体。
     /// @note 句柄仅用于检测目标变化，每帧访问前仍通过 Registry 验证。
