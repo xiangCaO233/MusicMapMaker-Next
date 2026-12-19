@@ -219,6 +219,17 @@ find_package(Vulkan REQUIRED)
 # target。
 add_subdirectory("3rdpty")
 
+# Linux 原生窗框需要 GLFW 的顶层句柄扩展，源码构建与生成预编译库走同一条路径。
+#
+# 其他平台及导入目标不读取第三方实现，不改变依赖来源选择。
+if(SOURCES_BUILD
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND TARGET glfw)
+  # 必须在 GLFW 已经声明源文件之后替换，避免干扰上游目标初始化。
+  include(cmake/glfw-wayland/Apply.cmake)
+  mmm_patch_wayland_glfw()
+endif()
+
 # PROJECT_LINKAGE 只描述第三方依赖链接偏好；业务模块维持静态库组织，避免未指定类型的 add_library 被 shared 偏好改写。
 set(BUILD_SHARED_LIBS
     OFF

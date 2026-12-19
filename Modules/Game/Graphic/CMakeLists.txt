@@ -163,6 +163,59 @@ if(UNIX
   target_compile_definitions(Graphic PRIVATE MMM_ENABLE_XDG_PORTAL_THEME)
   target_link_libraries(Graphic PRIVATE PkgConfig::GIO)
 
+  # GLFW 已管理窗口的显示连接，图形模块只需要额外的客户端协议绑定。
+  #
+  # X11 环境不强制安装 Wayland 开发包。检测决定是否编译自绘窗框和输入法支持， 实际使用的桌面后端仍由 GLFW 在创建窗口时选择。
+  pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
+  # 协议包只提供数据文件。通过 pkg-config 定位安装前缀，兼容非标准目录。
+  pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+  # 扫描器在构建机执行，不是应用运行时依赖。
+  find_program(WAYLAND_SCANNER wayland-scanner)
+  # v3 与旧版协议的焦点和提交模型不同，不能用 v1 或 v2 的 XML 替代。
+  set(IME_XML
+      "${WAYLAND_PROTOCOLS_DIR}/unstable/text-input/text-input-unstable-v3.xml")
+  # 窗框只需 xdg-shell 的内联请求，顶层对象及其协议描述仍由 GLFW 管理。
+  set(XDG_SHELL_XML "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
+  # 指针按钮采用 Linux 的 evdev 编码，其他 Unix 平台不编译该实现。
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND WAYLAND_CLIENT_FOUND
+     AND WAYLAND_SCANNER
+     AND EXISTS "${IME_XML}"
+     AND EXISTS "${XDG_SHELL_XML}")
+    # 头文件和私有协议描述必须来自同一版本，否则事件表布局可能不一致。 生成文件放在当前构建树，避免不同平台或配置相互覆盖。
+    set(IME_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/mmm-text-input-v3")
+    # private-code 避免将协议符号导出到同进程中的其他 Wayland 客户端。 XML 更新时同步重建两个输出，不要求手动清理构建目录。
+    add_custom_command(
+      OUTPUT "${IME_PREFIX}.h" "${IME_PREFIX}.c"
+      COMMAND "${WAYLAND_SCANNER}" client-header "${IME_XML}" "${IME_PREFIX}.h"
+      COMMAND "${WAYLAND_SCANNER}" private-code "${IME_XML}" "${IME_PREFIX}.c"
+      DEPENDS "${IME_XML}"
+      VERBATIM)
+    # 只生成客户端声明，避免在最终程序中重复定义 GLFW 的 xdg-shell 对象。
+    set(XDG_SHELL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mmm-xdg-shell.h")
+    add_custom_command(
+      OUTPUT "${XDG_SHELL_HEADER}"
+      COMMAND "${WAYLAND_SCANNER}" client-header "${XDG_SHELL_XML}"
+              "${XDG_SHELL_HEADER}"
+      DEPENDS "${XDG_SHELL_XML}"
+      VERBATIM)
+    # 协议实现与头文件仅在图形模块内部使用，不向 UI 传播构建依赖。 显式列出生成的头文件，让并行构建先完成扫描，再编译监听器。
+    target_sources(
+      Graphic
+      PRIVATE src/glfw/adapters/WaylandWindowAdapter.cpp "${XDG_SHELL_HEADER}"
+              src/glfw/WaylandTextInput.cpp "${IME_PREFIX}.c" "${IME_PREFIX}.h")
+    # 生成的头文件与其他使用 xdg-shell 的目标隔离，避免同名声明泄漏。
+    target_include_directories(Graphic PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    # GLFW 动态加载的协议库不能为适配器提供直接链接符号。
+    target_link_libraries(Graphic PRIVATE PkgConfig::WAYLAND_CLIENT)
+    # 宏仅控制实现文件中的工厂调用，不得影响公开窗口类的内存布局。
+    target_compile_definitions(Graphic PRIVATE MMM_ENABLE_WAYLAND_CLIENT)
+
+  else()
+    # 普通构建兼容不具备协议生成工具的 X11 开发机。
+    message(STATUS "缺少 Wayland 客户端开发包、协议或扫描器，使用标准窗框和 GLFW 字符输入")
+  endif()
+
   # X11 仅增强无边框窗口的移动、缩放与形状裁剪；Wayland-only 环境仍可构建并 使用基础 GLFW 窗口，因此这里保持可选查找。 未找到
   # X11 时不定义适配宏，X11WindowAdapter 会编译为 GLFW 后备实现。
   find_package(X11)

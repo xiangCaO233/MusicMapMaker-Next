@@ -164,7 +164,16 @@ stageMainSourceHeaders() {
     printf "staged %s\n" "${prebuiltRoot#${projectRoot}/}/headers/entt/include"
     # FreeType、GLFW、NFD、JSON 与 sol2 均提供标准公开 include 目录。
     stageDirectoryPackage "${prebuiltRoot}" "freetype" "${sourceRoot}/freetype/include"
-    stageDirectoryPackage "${prebuiltRoot}" "glfw" "${sourceRoot}/glfw/include"
+    # 共享原生头仅在 GLFW_EXPOSE_NATIVE_WAYLAND 下声明扩展。
+    # 先在构建树应用 #2874 声明，失败时保留已发布的头文件。
+    # 此处只复制公开头，不在第三方检出目录运行 patch。
+    local glfwStage
+    glfwStage="$(mktemp -d "${buildDir}/glfw-headers-XXXXXXXX")"
+    cp -R "${sourceRoot}/glfw/include" "${glfwStage}/include"
+    # 即使上游行号变化，也不能把 patch 生成的备份文件打进共享头包。
+    patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 -d "${glfwStage}" < "${projectRoot}/cmake/glfw-wayland/toplevel-header.patch"
+    stageDirectoryPackage "${prebuiltRoot}" "glfw" "${glfwStage}/include"
+    rm -r -- "${glfwStage}"
     stageDirectoryPackage "${prebuiltRoot}" "nativefiledialog-extended" "${sourceRoot}/nativefiledialog-extended/src/include"
     stageDirectoryPackage "${prebuiltRoot}" "nlohmann_json" "${sourceRoot}/nlohmann_json/include"
     stageDirectoryPackage "${prebuiltRoot}" "sol2" "${sourceRoot}/sol2/include"
