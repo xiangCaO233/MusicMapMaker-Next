@@ -79,6 +79,15 @@ copyLib() {
         exit 1
     fi
 
+    # 未打补丁或只启用 X11 的 GLFW 仍能正常链接，却会使 Wayland 退回系统窗框。
+    # 复制前核对归档，避免旧构建树覆盖可用的正式包。
+    # 读取完整输出，避免 pipefail 将 nm 提前收到的 SIGPIPE 判为缺失符号。
+    if [[ "${packageName}" == glfw ]] &&
+        ! nm -g --defined-only "${sourcePath}" | grep ' T glfwGetWaylandToplevel$' > /dev/null; then
+        printf 'error: missing glfwGetWaylandToplevel in %s\n' "${sourcePath}" >&2
+        exit 1
+    fi
+
     # 输出目录严格遵循 Linux 静态预编译约定。
     local outputPath="${prebuiltRoot}/binaries/linux/${packageName}/libs/x86_64/${prebuiltToolchain}/${compilerTag}/${buildType}/${outputName}"
     # install 同时创建父目录并统一只读归档权限。
