@@ -26,6 +26,7 @@ namespace MMM::Graphic
 {
 class ImGuiThemeRegistry;
 class NativeWindow;
+class PlatformTextInput;
 class VKRenderer;
 class VKRenderPass;
 class VKSwapchain;
@@ -112,12 +113,12 @@ public:
                                 float              durationSeconds = 1.5f);
 
     /**
-     * @brief 绘制临时中央通知 (每帧渲染)
+     * @brief 绘制输入法预编辑文本和临时中央通知
      * @warning
      * 热路径：渲染循环每帧执行；禁止文件系统访问、阻塞等待和异常处理。
 
      */
-    void drawCenterNotification();
+    void drawOverlays();
 
     /**
      * @brief 设置 ImGui 字体 (供初始化和重载使用)
@@ -194,6 +195,8 @@ private:
     struct Appearance;
     /// @brief 渲染线程访问，其他线程只投递字体重建请求。
     std::unique_ptr<Appearance> m_appearance;
+    /// @brief 文本输入桥借用窗口和 ImGui 上下文，必须在两个后端关闭前销毁。
+    std::unique_ptr<PlatformTextInput> m_textInput;
 
     /// @brief 持有启动诊断快照、验证层配置和与实例绑定的调试消息器。
     struct StartupDiagnostics;

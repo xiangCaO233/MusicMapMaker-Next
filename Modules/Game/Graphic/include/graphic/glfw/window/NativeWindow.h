@@ -44,6 +44,10 @@ public:
     NativeWindow& operator=(NativeWindow&&)      = delete;
     NativeWindow& operator=(const NativeWindow&) = delete;
 
+    /// @brief 由窗口系统提供标题栏时，菜单栏不重复绘制窗口按钮和拖动区。
+    /// @warning 菜单栏每帧查询，只读取不可变的窗口角色和 GLFW 平台标识。
+    [[nodiscard]] bool usesSystemFrame() const;
+
     /// @brief 判断窗口是否收到关闭请求。
     /// @return 收到关闭请求时返回 true。
     bool shouldClose() const;

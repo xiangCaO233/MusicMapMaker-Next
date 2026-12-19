@@ -15,6 +15,7 @@
 #include "graphic/imguivk/VKRenderPass.h"
 #include "graphic/imguivk/VKRenderer.h"
 #include "graphic/imguivk/VKSwapchain.h"
+#include "graphic/window/PlatformTextInput.h"
 #include "imgui.h"
 
 #ifdef MMM_MOBILE
@@ -411,6 +412,10 @@ void VKContext::release()
         m_vkRenderer->releaseCursorManager();
     }
 
+    // 平台输入法借用 ImGui 上下文和 GLFW 的显示连接，两者必须仍有效。
+    // 先撤销输入法回调，避免释放窗口后再访问 Wayland 的 surface。
+    m_textInput.reset();
+
     // ImGui Vulkan 后端借用渲染器 descriptor pool 和 device；GLFW
     // 后端借用窗口， 因此两者都要在渲染器、device 与 GLFW 之前关闭。
     if ( ImGui::GetCurrentContext() ) {
@@ -741,6 +746,15 @@ bool VKContext::initVKWindowRess(NativeWindow* native_window_ptr, int w, int h,
     // ImGui 最后初始化，因为其 Vulkan 后端需要已经存在的 device、队列、render
     // pass 和渲染器 descriptor pool。
     imguiVulkanInit(native_window_ptr->getWindowHandle(), mode);
+#ifdef MMM_ENABLE_WAYLAND_CLIENT
+    // GLFW 后端完成初始化后再安装输入法，不改动 X11 和无文本编辑的启动窗口。
+    // XWayland 也走 X11 后端，不能用环境变量判断当前窗口的协议。
+    if ( mode == VKWindowResourceMode::Application &&
+         glfwGetPlatform() == GLFW_PLATFORM_WAYLAND ) {
+        m_textInput =
+            createWaylandTextInput(native_window_ptr->getWindowHandle());
+    }
+#endif
     // 仅在完整初始化链返回后发布就绪标志，事件回调不会观察到半初始化资源。
     m_windowResourceMode         = mode;
     m_windowResourcesInitialized = true;
@@ -944,7 +958,7 @@ void VKContext::showCenterNotification(const std::string& message,
         static_cast<double>(durationSeconds);
 }
 
-/// @brief 在主视口中央绘制当前未过期通知，并在最后 0.3 秒淡出。
+/// @brief 在前景绘制输入法预编辑串和中央通知，通知在最后 0.3 秒淡出。
 ///
 /// 使用主视口前景绘制列表，不建立窗口或竞争交互焦点。绘制顺序独立于设置页、
 /// 下拉菜单和停靠窗口的层级，背板也不会被临时窗口的裁剪范围截断。
@@ -952,8 +966,11 @@ void VKContext::showCenterNotification(const std::string& message,
 ///
 /// @warning 热路径：渲染循环每帧调用；禁止加入文件系统访问、阻塞等待、完整遍历
 /// 或需要异常处理的操作。
-void VKContext::drawCenterNotification()
+void VKContext::drawOverlays()
 {
+    // 预编辑串只用于展示，输入法确认后才把最终字符交给文本框。
+    if ( m_textInput ) m_textInput->drawPreedit();
+
     // 过期或空文本直接退出，常态下不生成绘制命令。
     double currentTime =
         std::chrono::duration<double>(

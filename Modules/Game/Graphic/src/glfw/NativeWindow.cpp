@@ -30,6 +30,10 @@
 #    include <windows.h>
 #endif
 
+#if defined(MMM_ENABLE_WAYLAND_CLIENT)
+#    include "graphic/glfw/window/adapters/WaylandWindowAdapter.h"
+#endif
+
 #if defined(MMM_ENABLE_X11_FRAME_INTERACTION)
 #    include "graphic/glfw/window/adapters/X11WindowAdapter.h"
 #endif
@@ -301,8 +305,10 @@ NativeWindow::NativeWindow(int w, int h, const char* wtitle,
     XINFO("GLFW Version: {}", glfwGetVersionString());
     XINFO("GLFW Platform code: {}", glfwGetPlatform());
 
-    // 所有模式使用无装饰透明窗口；仅正式应用窗口允许用户改变尺寸。
-    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    // GLFW 能提供 Wayland 顶层句柄时，移动和缩放由自绘窗框适配器发起。
+    // 每次创建都重设提示，避免启动窗口的无装饰状态传递到正式窗口。
+    const bool systemFrame = usesSystemFrame();
+    glfwWindowHint(GLFW_DECORATED, systemFrame ? GLFW_TRUE : GLFW_FALSE);
     glfwWindowHint(
         GLFW_RESIZABLE,
         windowMode == NativeWindowMode::Application ? GLFW_TRUE : GLFW_FALSE);
@@ -314,8 +320,11 @@ NativeWindow::NativeWindow(int w, int h, const char* wtitle,
 #ifdef __linux__
     // Wayland app-id 与 X11 class name 对齐 desktop
     // 文件，供桌面环境分组和图标匹配。
-    glfwWindowHintString(GLFW_WAYLAND_APP_ID, "MusicMapMaker-Next");
-    glfwWindowHintString(GLFW_X11_CLASS_NAME, "MusicMapMaker-Next");
+    constexpr const char* APP_ID = "MusicMapMaker-Next";
+    glfwWindowHintString(GLFW_WAYLAND_APP_ID, APP_ID);
+    // 系统标题栏直接显示窗口名，沿用自绘菜单的产品名，避免露出内部代号。
+    if ( systemFrame ) wtitle = APP_ID;
+    glfwWindowHintString(GLFW_X11_CLASS_NAME, APP_ID);
 #endif
     // 不共享 OpenGL context；Vulkan surface 由后续图形上下文创建。
     m_windowHandle = glfwCreateWindow(w, h, wtitle, nullptr, nullptr);
@@ -442,6 +451,17 @@ NativeWindow::NativeWindow(int w, int h, const char* wtitle,
         // 安装。
         if ( glfwGetPlatform() == GLFW_PLATFORM_X11 ) {
             m_windowFrameAdapter = std::make_unique<X11WindowAdapter>(*this);
+        }
+#endif
+#if defined(MMM_ENABLE_WAYLAND_CLIENT)
+        if ( m_windowHandle && glfwGetPlatform() == GLFW_PLATFORM_WAYLAND &&
+             !systemFrame ) {
+            m_windowFrameAdapter = createWaylandWindowAdapter(m_windowHandle);
+            // 原生入口存在但当前后端未提供顶层句柄时，恢复可操作的标准窗框。
+            if ( !m_windowFrameAdapter ) {
+                glfwSetWindowAttrib(m_windowHandle, GLFW_DECORATED, GLFW_TRUE);
+                glfwSetWindowTitle(m_windowHandle, "MusicMapMaker-Next");
+            }
         }
 #endif
     }
@@ -704,13 +724,13 @@ NativeWindow::NativeWindow(int w, int h, const char* wtitle,
                         Win32WindowAdapter::iconifyPreservingMaximizedState(
                             m_windowHandle, m_lastRequestedMaximized);
 #elif defined(__APPLE__)
-                        // 优先使用 Cocoa miniaturize 维持无边框窗口平台行为。
-                        if ( !miniaturizeMacOSWindow(m_windowHandle) ) {
-                            glfwIconifyWindow(m_windowHandle);
-                        }
-#else
-                    // X11/Wayland 走 GLFW 标准最小化请求。
+                // 优先使用 Cocoa miniaturize 维持无边框窗口平台行为。
+                if ( !miniaturizeMacOSWindow(m_windowHandle) ) {
                     glfwIconifyWindow(m_windowHandle);
+                }
+#else
+        // X11/Wayland 走 GLFW 标准最小化请求。
+        glfwIconifyWindow(m_windowHandle);
 #endif
                         XINFO("Window iconified.");
                         break;
@@ -908,6 +928,25 @@ void NativeWindow::resizeAndCenter(int width, int height)
                          targetWidth,
                          targetHeight,
                          false);
+}
+
+/// @brief 仅 Wayland 正式窗口向合成器或 GLFW 的客户端装饰请求标准窗框。
+/// @warning 每帧菜单布局也会查询，不读取窗口位置或与合成器同步。
+bool NativeWindow::usesSystemFrame() const
+{
+#if defined(__linux__)
+    if ( m_windowMode != NativeWindowMode::Application ||
+         glfwGetPlatform() != GLFW_PLATFORM_WAYLAND )
+        return false;
+#    if defined(MMM_ENABLE_WAYLAND_CLIENT)
+    // 创建前按链接能力选择 GLFW 提示；创建后以实际就绪的适配器为准。
+    return m_windowHandle ? !m_windowFrameAdapter : !hasWaylandFrameSupport();
+#    else
+    return true;
+#    endif
+#else
+    return false;
+#endif
 }
 
 /// @brief 注销原生命令订阅、销毁 frame adapter，再释放 GLFW 窗口。

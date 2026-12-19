@@ -3,6 +3,7 @@
 #include "config/skin/translation/TranslationFormat.h"
 #include "event/core/EventBus.h"
 #include "event/ui/GLFWNativeEvent.h"
+#include "graphic/glfw/window/NativeWindow.h"
 #include "graphic/imguivk/VKTexture.h"
 #include "imgui.h"
 #include "logic/EditorEngine.h"
@@ -20,7 +21,7 @@
 namespace MMM::UI
 {
 
-/// @brief 渲染无系统标题栏窗口的顶部菜单、性能信息和窗口控制区。
+/// @brief 渲染顶部菜单、性能信息和无系统装饰时的窗口控制区。
 /// @param sourceManager UI 管理器，用于菜单动作和原生窗口拖拽区域同步。
 /// @param menuBarHeight 菜单栏的目标高度。
 /// @param sidebarWidth 当前侧栏宽度；保留参数用于统一布局接口。
@@ -193,13 +194,22 @@ void MainDockSpaceUI::renderMenuBar(UIManager* sourceManager,
         // menusEndX 标记左侧不可拖拽区域终点，也是首段拖拽区起点。
         float menusEndX = ImGui::GetCursorPosX();
 
+        // Wayland 窗框已有独立标题和系统按钮，菜单栏只保留业务菜单与性能信息。
+        // 这里使用创建窗口时的同一策略，不根据桌面环境猜测 GLFW 实际后端。
+        bool systemFrame = false;
+#ifndef MMM_MOBILE
+        if ( sourceManager && sourceManager->getNativeWindow() )
+            systemFrame = sourceManager->getNativeWindow()->usesSystemFrame();
+#endif
         // 应用标题以整个窗口为基准严格居中，不受左右控件宽度影响。
         const char* titleText = "MusicMapMaker-Next";
         if ( menuFont ) ImGui::PushFont(menuFont, menuFont->LegacySize);
         float titleWidth = ImGui::CalcTextSize(titleText).x;
         float titleX     = (barWidth - titleWidth) * 0.5f;
-        ImGui::SetCursorPosX(titleX);
-        ImGui::TextUnformatted(titleText);
+        if ( !systemFrame ) {
+            ImGui::SetCursorPosX(titleX);
+            ImGui::TextUnformatted(titleText);
+        }
         float titleEndX = titleX + titleWidth;
 
         // FT 和 FPS 沿用 ImGui 的帧率统计，TPU 按逻辑更新预算单独着色。
@@ -230,118 +240,132 @@ void MainDockSpaceUI::renderMenuBar(UIManager* sourceManager,
         const float statsWidth = ImGui::CalcTextSize(frameText.c_str()).x +
                                  ImGui::CalcTextSize(tpuText.c_str()).x;
 
-        // 右侧区域固定容纳最小化、最大化和关闭三个等宽按钮。
-        float numberOfButtons  = 3;
+        // 使用系统窗框时，右侧无需为窗口按钮预留空白。
+        // 自绘窗框则保留最小化、最大化和关闭三个等宽按钮。
+        float numberOfButtons  = systemFrame ? 0.0f : 3.0f;
         float buttonsAreaWidth = buttonSize * numberOfButtons;
         float buttonsStartX    = barWidth - buttonsAreaWidth;
 
         // 文本右对齐，避免与窗口控制分隔线发生视觉粘连。
         const float tpuGap = std::floor(12.0f * dpiScale);
         const float statsX = buttonsStartX - tpuGap - statsWidth;
-        ImGui::SetCursorPosX(statsX);
-        ImGui::TextUnformatted(frameText.c_str());
-        // 分隔符两侧的空格已经包含在文本中，统计项之间不增加组件间距。
-        ImGui::SameLine(0.0f, 0.0f);
-        ImGui::TextColored(tpuColor, "%s", tpuText.c_str());
+        // 系统允许自由收窄客户区，空间不足时优先保证业务菜单可操作。
+        // 保留自绘窗框的原有布局，拖拽命中区域仍依赖其统计项位置。
+        if ( !systemFrame || statsX >= menusEndX ) {
+            ImGui::SetCursorPosX(statsX);
+            ImGui::TextUnformatted(frameText.c_str());
+            // 分隔符两侧的空格已经包含在文本中，统计项之间不增加组件间距。
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::TextColored(tpuColor, "%s", tpuText.c_str());
+        }
         if ( menuFont ) ImGui::PopFont();
 
-        // 自绘标题栏把没有菜单或窗口按钮的部分声明为原生拖拽区域：
-        // 区域一覆盖菜单尾部到标题起点；
-        // 区域二覆盖标题文字本身，使标题也可拖动窗口；
-        // 区域三覆盖标题尾部到按钮起点，并包含性能文本。
-        // 区域坐标使用窗口局部坐标，由 UIManager 转换给平台窗口层。
-        // 三段拆开注册可排除左侧菜单以及右侧控制按钮的交互范围。
+        if ( !systemFrame ) {
+            // 自绘标题栏把没有菜单或窗口按钮的部分声明为原生拖拽区域：
+            // 区域一覆盖菜单尾部到标题起点；
+            // 区域二覆盖标题文字本身，使标题也可拖动窗口；
+            // 区域三覆盖标题尾部到按钮起点，并包含性能文本。
+            // 区域坐标使用窗口局部坐标，由 UIManager 转换给平台窗口层。
+            // 三段拆开注册可排除左侧菜单以及右侧控制按钮的交互范围。
 
-        std::vector<Event::DragArea> currentAreas;
-        // 宽度在这里保留原始差值，平台层和 ImGui 命中区共用同一组数据。
-        // UIManager 可据此替换上一帧区域，避免窗口缩放后仍使用陈旧坐标。
-        currentAreas.push_back(
-            { menusEndX, 0.0f, titleX - menusEndX, menuBarHeight });
-        currentAreas.push_back(
-            { titleX, 0.0f, titleEndX - titleX, menuBarHeight });
-        currentAreas.push_back(
-            { titleEndX, 0.0f, buttonsStartX - titleEndX, menuBarHeight });
+            std::vector<Event::DragArea> currentAreas;
+            // 宽度在这里保留原始差值，平台层和 ImGui 命中区共用同一组数据。
+            // UIManager 可据此替换上一帧区域，避免窗口缩放后仍使用陈旧坐标。
+            currentAreas.push_back(
+                { menusEndX, 0.0f, titleX - menusEndX, menuBarHeight });
+            currentAreas.push_back(
+                { titleX, 0.0f, titleEndX - titleX, menuBarHeight });
+            currentAreas.push_back(
+                { titleEndX, 0.0f, buttonsStartX - titleEndX, menuBarHeight });
 
-        // 管理器为空时仍可绘制顶栏，但无法同步平台命中测试区域。
-        if ( sourceManager ) {
-            sourceManager->setNativeWindowDragAreas(currentAreas);
-        }
+            // 管理器为空时仍可绘制顶栏，但无法同步平台命中测试区域。
+            if ( sourceManager ) {
+                sourceManager->setNativeWindowDragAreas(currentAreas);
+            }
 
-        // 透明命中区仅负责标题栏双击，不呈现可见按钮外观。
-        for ( const auto& area : currentAreas ) {
-            // 负宽度意味着菜单或标题与右侧控件重叠，不创建无效控件。
-            if ( area.w > 0 ) {
-                // ID 拼入横坐标用于区分三个同帧命中区；坐标只参与本帧控件标识。
-                // 这些控件不持久化状态，因此窗口移动后 ID
-                // 改变不会丢失业务数据。
-                ImGui::SetCursorPosX(area.x);
-                ImGui::InvisibleButton(
-                    fmt::format("DragArea##{}", area.x).c_str(),
-                    ImVec2(area.w, area.h));
-                if ( ImGui::IsItemHovered() &&
-                     Interaction::mouseDoubleClicked(ImGuiMouseButton_Left) ) {
-                    // 最大化由原生事件统一处理，保持各平台窗口行为一致。
-                    Event::EventBus::instance().publish(Event::GLFWNativeEvent{
-                        .type = Event::NativeEventType::
-                            GLFW_TOGGLE_WINDOW_MAXIMIZE });
+            // 透明命中区仅负责标题栏双击，不呈现可见按钮外观。
+            for ( const auto& area : currentAreas ) {
+                // 负宽度意味着菜单或标题与右侧控件重叠，不创建无效控件。
+                if ( area.w > 0 ) {
+                    // ID
+                    // 拼入横坐标用于区分三个同帧命中区；坐标只参与本帧控件标识。
+                    // 这些控件不持久化状态，因此窗口移动后 ID
+                    // 改变不会丢失业务数据。
+                    ImGui::SetCursorPosX(area.x);
+                    ImGui::InvisibleButton(
+                        fmt::format("DragArea##{}", area.x).c_str(),
+                        ImVec2(area.w, area.h));
+                    if ( ImGui::IsItemHovered() &&
+                         Interaction::mouseDoubleClicked(
+                             ImGuiMouseButton_Left) ) {
+                        // 最大化由原生事件统一处理，保持各平台窗口行为一致。
+                        Event::EventBus::instance().publish(
+                            Event::GLFWNativeEvent{
+                                .type = Event::NativeEventType::
+                                    GLFW_TOGGLE_WINDOW_MAXIMIZE });
+                    }
                 }
             }
+
+            // 分隔线将性能文本与高风险的原生窗口控制区明确分组。
+            float  lineX     = buttonsStartX - tpuGap * 0.5f;
+            ImVec2 windowPos = ImGui::GetWindowPos();
+            ImVec4 sepCol    = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            sepCol.w *= 0.5f;  // 降低分隔线透明度，避免比文字更醒目。
+            ImGui::GetWindowDrawList()->AddLine(
+                { windowPos.x + lineX, windowPos.y + menuBarHeight * 0.25f },
+                { windowPos.x + lineX, windowPos.y + menuBarHeight * 0.75f },
+                ImGui::GetColorU32(sepCol),
+                1.5f);  // 高 DPI 下仍保持可辨识的线宽。
+
+            ImGui::SetCursorPosX(buttonsStartX);
+
+            // 按钮之间不留空隙，使三个区域连续覆盖标题栏最右侧。
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+
+            // 三个按钮只发布操作意图，实际窗口调用由原生事件订阅方执行。
+            if ( DrawFontIconButton(
+                     ICON_MMM_MINIMIZE, buttonSize, hoverVec4) ) {
+                // 最小化不改变本地最大化状态，该状态由后续原生回调刷新。
+                Event::EventBus::instance().publish(Event::GLFWNativeEvent{
+                    .type = Event::NativeEventType::GLFW_ICONFY_WINDOW });
+            }
+            Utils::renderTooltip(TR("ui.window.minimize").data(),
+                                 Utils::TooltipDir::Left);
+
+            ImGui::SameLine();
+
+            const char* maxIcon =
+                m_isMaximized ? ICON_MMM_RESTORE : ICON_MMM_MAXIMIZE;
+            // 图标和提示依赖同一状态，避免视觉含义与操作结果相反。
+            const char* maxTip = m_isMaximized
+                                     ? TR("ui.window.restore").data()
+                                     : TR("ui.window.maximize").data();
+
+            if ( DrawFontIconButton(maxIcon, buttonSize, hoverVec4) ) {
+                // 不在点击帧预测
+                // m_isMaximized，避免平台拒绝请求时显示错误图标。
+                Event::EventBus::instance().publish(Event::GLFWNativeEvent{
+                    .type =
+                        Event::NativeEventType::GLFW_TOGGLE_WINDOW_MAXIMIZE });
+            }
+            Utils::renderTooltip(maxTip, Utils::TooltipDir::Left);
+
+            ImGui::SameLine();
+
+            ImVec4 dangerCol = Utils::UIThemeUtils::getDangerColor();
+            // 关闭按钮仅在悬停态使用危险色，默认态保持标题栏文字颜色。
+            if ( DrawFontIconButton(ICON_MMM_CLOSE, buttonSize, dangerCol) ) {
+                // 关闭请求仍需经过应用退出流程，以便上层处理未保存项目。
+                Event::EventBus::instance().publish(Event::GLFWNativeEvent{
+                    .type = Event::NativeEventType::GLFW_CLOSE_WINDOW });
+            }
+            Utils::renderTooltip(TR("ui.window.close").data(),
+                                 Utils::TooltipDir::Left);
+
+            // 依次恢复按钮间距以及菜单栏内部的圆角、边框设置。
+            ImGui::PopStyleVar(1);
         }
-
-        // 分隔线将性能文本与高风险的原生窗口控制区明确分组。
-        float  lineX     = buttonsStartX - tpuGap * 0.5f;
-        ImVec2 windowPos = ImGui::GetWindowPos();
-        ImVec4 sepCol    = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-        sepCol.w *= 0.5f;  // 降低分隔线透明度，避免比文字更醒目。
-        ImGui::GetWindowDrawList()->AddLine(
-            { windowPos.x + lineX, windowPos.y + menuBarHeight * 0.25f },
-            { windowPos.x + lineX, windowPos.y + menuBarHeight * 0.75f },
-            ImGui::GetColorU32(sepCol),
-            1.5f);  // 高 DPI 下仍保持可辨识的线宽。
-
-        ImGui::SetCursorPosX(buttonsStartX);
-
-        // 按钮之间不留空隙，使三个区域连续覆盖标题栏最右侧。
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-
-        // 三个按钮只发布操作意图，实际窗口调用由原生事件订阅方执行。
-        if ( DrawFontIconButton(ICON_MMM_MINIMIZE, buttonSize, hoverVec4) ) {
-            // 最小化不改变本地最大化状态，该状态由后续原生回调刷新。
-            Event::EventBus::instance().publish(Event::GLFWNativeEvent{
-                .type = Event::NativeEventType::GLFW_ICONFY_WINDOW });
-        }
-        Utils::renderTooltip(TR("ui.window.minimize").data(),
-                             Utils::TooltipDir::Left);
-
-        ImGui::SameLine();
-
-        const char* maxIcon =
-            m_isMaximized ? ICON_MMM_RESTORE : ICON_MMM_MAXIMIZE;
-        // 图标和提示依赖同一状态，避免视觉含义与操作结果相反。
-        const char* maxTip = m_isMaximized ? TR("ui.window.restore").data()
-                                           : TR("ui.window.maximize").data();
-
-        if ( DrawFontIconButton(maxIcon, buttonSize, hoverVec4) ) {
-            // 不在点击帧预测 m_isMaximized，避免平台拒绝请求时显示错误图标。
-            Event::EventBus::instance().publish(Event::GLFWNativeEvent{
-                .type = Event::NativeEventType::GLFW_TOGGLE_WINDOW_MAXIMIZE });
-        }
-        Utils::renderTooltip(maxTip, Utils::TooltipDir::Left);
-
-        ImGui::SameLine();
-
-        ImVec4 dangerCol = Utils::UIThemeUtils::getDangerColor();
-        // 关闭按钮仅在悬停态使用危险色，默认态保持标题栏文字颜色。
-        if ( DrawFontIconButton(ICON_MMM_CLOSE, buttonSize, dangerCol) ) {
-            // 关闭请求仍需经过应用退出流程，以便上层处理未保存项目。
-            Event::EventBus::instance().publish(Event::GLFWNativeEvent{
-                .type = Event::NativeEventType::GLFW_CLOSE_WINDOW });
-        }
-        Utils::renderTooltip(TR("ui.window.close").data(),
-                             Utils::TooltipDir::Left);
-
-        // 依次恢复按钮间距以及菜单栏内部的圆角、边框设置。
-        ImGui::PopStyleVar(1);
         ImGui::PopStyleVar(2);
         ImGui::EndMenuBar();
     }

@@ -832,8 +832,9 @@ void VKRenderer::render(NativeWindow&                window,
         graphicUserHook->onUpdateUI();
     }
 
-    // 通知属于主视口 UI，必须位于 ImGui::Render 生成 draw data 之前。
-    m_vkContext.drawCenterNotification();
+    // 输入法预编辑和通知属于主视口，必须在文本框之后、软件光标之前绘制。
+    // 此时业务控件已经处理完输入，覆盖层不能再提交可抢占焦点的控件。
+    m_vkContext.drawOverlays();
 
     // 读取 UI 命中测试最终选择的光标；窗口缩放形状即使软件模式也交给系统绘制。
     const ImGuiMouseCursor currentMouseCursor = ImGui::GetMouseCursor();
