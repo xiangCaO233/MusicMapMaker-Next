@@ -339,6 +339,20 @@ function Skin:resolve_paths(current_assets)
 	end
 end
 
+-- 标准的三组四音按文件名登记。皮肤可以只替换其中若干项。
+-- Normal 的基础音复用已有 note 音效和起音补偿，不额外建立同声采样池。
+local hit = Skin.audios.hiteffect
+hit.osu = {}
+for _, bank in ipairs({ "normal", "soft", "drum" }) do
+    for _, kind in ipairs({ "normal", "whistle", "finish", "clap" }) do
+        local name = bank .. "-hit" .. kind
+        -- 编号只有随谱文件才需要，皮肤回退始终使用无后缀的版本。
+        if name ~= "normal-hitnormal" then
+            hit.osu[name] = "audio/osu/" .. name .. ".wav"
+        end
+    end
+end
+
 -- 返回前解析一次，使 C++ 消费者始终收到可直接访问的完整路径。
 Skin:resolve_paths()
 

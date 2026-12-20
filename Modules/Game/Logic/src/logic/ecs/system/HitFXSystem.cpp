@@ -85,8 +85,11 @@ std::optional<std::size_t> HitFXSystem::loopingEffectFrameIndex(
 void HitFXSystem::triggerAudio(const HitEvent&             ev,
                                std::int32_t                playerTrackCount,
                                std::int32_t                draftTrackCount,
-                               const Config::EditorConfig& config)
+                               const Config::EditorConfig& config,
+                               const OsuHitLayer*          layer)
 {
+    // 固定四槽中未选中的层没有可播放的键，不能解引用空视图。
+    if ( layer && !layer->m_resource && !layer->m_builtin ) return;
     // 在申请音效通道与解析绑定采样之前过滤，不让关闭的内部滑键占用资源。
     if ( !shouldScheduleHitAudio(ev, config.settings.sfxConfig) ) return;
     auto& audioManager = Audio::AudioManager::instance();
@@ -100,10 +103,16 @@ void HitFXSystem::triggerAudio(const HitEvent&             ev,
             1.0f + (ev.trackSpan - 1) *
                        config.settings.sfxConfig.flickWidthVolumeMultiplier;
     }
-    volumeFactor *= sampleVolumeForEvent(ev);
+    // 附加音独立继承 osu! 音量，不重复乘上显式基础音的绑定增益。
+    volumeFactor *= layer ? layer->m_gain : sampleVolumeForEvent(ev);
     // 绑定音量作为乘数合入；未绑定事件保持默认单位音量。
 
-    const std::string& sfxKey = soundEffectKeyForEvent(ev);
+    // 每层仍走相同轨道和时间线，只有来自项目的实际采样进入绑定分组。
+    const bool bound =
+        layer ? layer->m_resource != nullptr : hasBoundSoundEffect(ev);
+    const std::string& sfxKey =
+        layer ? *(bound ? layer->m_resource : layer->m_builtin)
+              : soundEffectKeyForEvent(ev);
 
     const auto stereoEnvelope = stereoGainEnvelopeForEvent(
         // 声像按真实事件运动计算，不因视觉覆盖模式而丢失滑动方向。
@@ -121,9 +130,8 @@ void HitFXSystem::triggerAudio(const HitEvent&             ev,
         .playerTrackIndex = areaTrack >= 0
                                 ? static_cast<std::uint32_t>(areaTrack)
                                 : Audio::KEY_SOUND_INVALID_TRACK_INDEX,
-        .effectGroup      = hasBoundSoundEffect(ev)
-                                ? Audio::KeySoundEffectGroup::Bound
-                                : Audio::KeySoundEffectGroup::Unbound,
+        .effectGroup      = bound ? Audio::KeySoundEffectGroup::Bound
+                                  : Audio::KeySoundEffectGroup::Unbound,
     };
     audioManager.playSoundEffectScheduled(
         sfxKey, ev.timestamp, volumeFactor, stereoEnvelope, playbackControl);

@@ -1,4 +1,5 @@
 #include "logic/session/SessionUtils.h"
+#include "logic/OsuHitSounds.h"
 // 位置信息使用视口视觉设置。
 // 放置规则使用同一会话的编辑偏好，避免复制整个配置。
 #include "config/EditorConfigView.h"
@@ -239,7 +240,9 @@ bool sameSampleBinding(const std::optional<::MMM::AudioSampleBinding>& lhs,
 /// @param note 已带有节点值和绑定信息的组件快照，不借用派生子实体内容。
 /// @note 草稿状态保留给事件消费者，不在转换阶段过滤。
 /// @warning 编辑差分准备会复制绑定并追加事件，调用方负责限制到变更物件集合。
-void appendHitEvents(const NoteComponent&                        note,
+/// @param sounds 当前会话的组别规则。差分两侧必须按同一种模式解释基础音。
+/// 这里只提取物件覆盖值，最终采样编号由预约时所在的时间点决定。
+void appendHitEvents(const OsuHitSounds& sounds, const NoteComponent& note,
                      std::vector<System::HitFXSystem::HitEvent>& output)
 {
     using HitEvent = System::HitFXSystem::HitEvent;
@@ -283,6 +286,7 @@ void appendHitEvents(const NoteComponent&                        note,
 
     const int span =
         note.m_type == ::MMM::NoteType::FLICK ? std::abs(note.m_dtrack) + 1 : 1;
+    // 差分插入与整表重建都按原始参数建事件，移动后再按新时间解析采样组。
     output.push_back({ note.m_timestamp,
                        note.m_type,
                        HitRole::None,
@@ -292,7 +296,8 @@ void appendHitEvents(const NoteComponent&                        note,
                        note.m_duration,
                        false,
                        note.m_sampleBinding,
-                       note.m_isDraft });
+                       note.m_isDraft,
+                       sounds.parse(note.m_metadata, note.m_type) });
 }
 
 /// @brief 判断两个打击事件是否来自同一个音符状态。
@@ -304,11 +309,13 @@ void appendHitEvents(const NoteComponent&                        note,
 bool sameHitEvent(const System::HitFXSystem::HitEvent& lhs,
                   const System::HitFXSystem::HitEvent& rhs)
 {
+    // 同轨同拍也可能由多个物件分别触发口哨和拍手，不能只比较文件绑定。
     return lhs.timestamp == rhs.timestamp && lhs.type == rhs.type &&
            lhs.role == rhs.role && lhs.trackSpan == rhs.trackSpan &&
            lhs.trackIndex == rhs.trackIndex &&
            lhs.trackOffset == rhs.trackOffset && lhs.duration == rhs.duration &&
            lhs.isSubNote == rhs.isSubNote && lhs.isDraft == rhs.isDraft &&
+           lhs.osuSample == rhs.osuSample &&
            sameSampleBinding(lhs.sampleBinding, rhs.sampleBinding);
 }
 }  // namespace
@@ -372,7 +379,8 @@ bool applyNoteCacheMutationsIncrementally(
                 // 只排除派生子实体，不能直接用 noteCount 是否为零决定事件更新。
                 touchesHitEventNote = true;
                 if ( !ctx.isHitEventsDirty ) {
-                    appendHitEvents(*mutation.before, removedHitEvents);
+                    appendHitEvents(
+                        ctx.osuHitSounds, *mutation.before, removedHitEvents);
                 }
             }
         }
@@ -396,7 +404,8 @@ bool applyNoteCacheMutationsIncrementally(
                 // 若父子表示发生切换，旧侧与新侧分别判断，不能复用旧角色结论。
                 touchesHitEventNote = true;
                 if ( !ctx.isHitEventsDirty ) {
-                    appendHitEvents(*mutation.after, addedHitEvents);
+                    appendHitEvents(
+                        ctx.osuHitSounds, *mutation.after, addedHitEvents);
                 }
             }
         }
@@ -1369,7 +1378,7 @@ SnapResult getSnapResult(
         // 不能以 BPM 拍长直接推算像素高度替代滚动积分后的绝对坐标。
         // 投影仅作有效性检查，不在多候选间比较鼠标的像素距离。
         double snapAbsY = cache->getAbsY(candidate.snappedTime);
-        float  snapY    = judgmentLineY -
+        float snapY = judgmentLineY -
                       static_cast<float>(snapAbsY - currentAbsY) * renderScaleY;
         if ( !std::isfinite(snapY) || !std::isfinite(mouseY) ) continue;
 
@@ -1393,7 +1402,7 @@ void syncHitIndex(SessionContext& ctx)
     ensureHitEvents(ctx);
     // 定位基准是 animateTime，包含会话视觉偏移；不能改成设备采样时间。
     // 空事件表的查询结果为 end，距离为零，三个消费者均从空区间开始。
-    auto it                 = std::lower_bound(ctx.hitEvents.begin(),
+    auto it = std::lower_bound(ctx.hitEvents.begin(),
                                ctx.hitEvents.end(),
                                System::HitFXSystem::HitEvent{
                                    ctx.animateTime, ::MMM::NoteType::NOTE });
@@ -1598,16 +1607,18 @@ void rebuildHitEvents(SessionContext& ctx)
                 span = std::abs(note.m_dtrack) + 1;
             }
 
-            ctx.hitEvents.push_back({ note.m_timestamp,
-                                      note.m_type,
-                                      HitRole::None,
-                                      span,
-                                      note.m_trackIndex,
-                                      note.m_dtrack,
-                                      note.m_duration,
-                                      false,
-                                      note.m_sampleBinding,
-                                      note.m_isDraft });
+            ctx.hitEvents.push_back(
+                { note.m_timestamp,
+                  note.m_type,
+                  HitRole::None,
+                  span,
+                  note.m_trackIndex,
+                  note.m_dtrack,
+                  note.m_duration,
+                  false,
+                  note.m_sampleBinding,
+                  note.m_isDraft,
+                  ctx.osuHitSounds.parse(note.m_metadata, note.m_type) });
         }
     }
     // 播放游标要求事件有序，必须先排序再重新按时间定位。

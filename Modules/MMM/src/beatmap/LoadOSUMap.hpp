@@ -7,6 +7,7 @@
 #include "mmm/beatmap/OsuManiaTracks.h"
 #include "mmm/note/Hold.h"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -576,7 +577,31 @@ inline BeatMap loadOSUMap(std::filesystem::path path)
             timing_point_paras.emplace_back(token);
         }
 
-        // 创建timing
+        // 旧版 TimingPoints 允许省略末尾字段。先补缺失列，避免读取器
+        // 将省略的组和音量误判成显式零，或把仅有拍长的红线解释为绿线。
+        if ( timing_point_paras.size() >= 2 && timing_point_paras.size() < 7 ) {
+            // 第四列不存在时才从 General 取值。已经给出的 0 必须原样保留，
+            // 它在 Legacy 解码时使用 Normal，与物件上的自动选组不同。
+            const auto& group = osumeta_props["General::SampleSet"];
+            const auto  bank  = group == "Soft"   ? "2"
+                                : group == "Drum" ? "3"
+                                                  : "1";
+            // 从第三列开始按格式顺序提供缺省值；前两列为必需的时间与拍长。
+            // 音量字段省略时尊重旧版的 SampleVolume，缺少该全局项才用 100。
+            const std::array<std::string, 5> defaults{
+                "4",
+                bank,
+                "0",
+                osureader.get_value(
+                    "General", "SampleVolume", std::string("100")),
+                "1"
+            };
+            // 只补尾部，不覆盖谱面显式写入的节拍、编号和零音量。
+            // 第八列的效果位已有默认零值，不属于采样继承范围。
+            while ( timing_point_paras.size() < 7 )
+                timing_point_paras.emplace_back(
+                    defaults[timing_point_paras.size() - 2]);
+        }
         Timing timing;
         // Timing 自身区分红线 BPM 与绿线 SCROLL 语义。
         timing.from_osu_description(timing_point_paras);

@@ -15,6 +15,7 @@
 #include "logic/BeatmapBackupService.h"
 #include "logic/EditorEngine.h"
 #include "logic/GalleryAccess.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ProjectDraftLaneService.h"
 #include "logic/UnlimitedIdleUpdateGate.h"
 #include "logic/ecs/components/TimelineComponent.h"
@@ -175,8 +176,20 @@ void prefetchBoundNoteSounds(SessionContext& ctx)
         const auto& event = ctx.hitEvents[ctx.nextBoundSoundPrefetchIndex];
         if ( event.timestamp > prefetchEnd ) break;
         // 遇到窗口之后的首项就停止，保留游标等待播放位置继续推进。
-        if ( event.sampleBinding &&
-             !event.sampleBinding->m_audioResourceId.empty() ) {
+        if ( event.osuSample.m_mask ) {
+            // 只预读实际使用的谱面采样；皮肤常驻音效不能被提升为绑定分组。
+            // 同一事件至多四个声音，预读预算仍以物件数计量。
+            // 显式键音已经占据基础层，不再进入下方的普通绑定分支。
+            const auto layers = ctx.osuHitSounds.resolve(
+                event.osuSample,
+                event.timestamp,
+                event.sampleBinding ? &*event.sampleBinding : nullptr);
+            for ( const auto& layer : layers )
+                if ( layer.m_resource )
+                    audioManager.queueBoundNoteSoundEffectLoad(
+                        *layer.m_resource);
+        } else if ( event.sampleBinding &&
+                    !event.sampleBinding->m_audioResourceId.empty() ) {
             // 这里只提交资源身份，实际资源加载由音频管理器的队列推进。
             audioManager.queueBoundNoteSoundEffectLoad(
                 event.sampleBinding->m_audioResourceId);
@@ -189,16 +202,55 @@ void prefetchBoundNoteSounds(SessionContext& ctx)
 
 /// @brief 提交已就绪的键音，尚未解码的绑定音等待资源泵接纳。
 /// @return 已提交或按听感设置忽略时返回 true；需要稍后重试时返回 false。
-/// @warning 逻辑预约路径；只读准备状态，禁止同步探测或解码资源。
+/// @param retry 本轮是否正在复查已提交预读请求的事件。
+/// @warning 逻辑预约路径；只提交异步加载，禁止同步探测或解码资源。
 /// @details 此处只判断池是否可供预约，起播仍使用原始物件时间和现有路由规则。
 /// 只为绑定音效保留重试机会；缺失的皮肤常驻音效由皮肤加载流程处理。
 bool tryScheduleHitSound(SessionContext& ctx, std::size_t index,
-                         const Config::EditorConfig& config)
+                         const Config::EditorConfig& config, bool retry = false)
 {
     const auto& event = ctx.hitEvents[index];
     if ( !System::HitFXSystem::shouldScheduleHitAudio(
              event, config.settings.sfxConfig) )
         return true;
+    if ( event.osuSample.m_mask ) {
+        // 每次复查都从事件索引重取借用视图，等待队列不保存任何资源指针。
+        // 这样跳转、编辑或换肤后不会复用失效的音效池。
+        auto layers = ctx.osuHitSounds.resolve(
+            event.osuSample,
+            event.timestamp,
+            event.sampleBinding ? &*event.sampleBinding : nullptr);
+        auto& audio = Audio::AudioManager::instance();
+        // 先检查整组再提交，避免某一层的异步解码重试导致其他层重复播放。
+        // 定位后预约可能先于预读，沿用已有加载队列和下一次轮询时机。
+        // 首轮提交所有未就绪层，不让首个冷采样阻塞同一和弦的其余请求。
+        bool pending = false;
+        for ( auto& layer : layers ) {
+            if ( !layer.m_resource ||
+                 audio.isSoundEffectLoaded(*layer.m_resource) )
+                continue;
+            if ( event.timestamp - ctx.animateTime >
+                     BOUND_SOUND_PREFETCH_INTERVAL_SECONDS &&
+                 (retry ||
+                  audio.queueBoundNoteSoundEffectLoad(*layer.m_resource)) ) {
+                // 失败资源只在新事件或新预读窗口重试，避免每次轮询都启动解码。
+                pending = true;
+                continue;
+            }
+            // 下一次轮询若已跨过音符，旧事件将被直接丢弃。
+            // 在最后一次可用预约机会使用常驻声音，避免整组丢失。
+            // 未登记或本拍已没有下一次轮询机会时，单独回退这一层。
+            layer.m_resource = nullptr;
+        }
+        // 返回前没有提交任何播放请求，下一轮可以安全地重新计算全部层。
+        if ( pending ) return false;
+        // 一个事件可分发多个声音，视觉命中与 KPS 仍只推进一次。
+        for ( const auto& layer : layers )
+            if ( layer.m_builtin && layer.m_gain > 0 )
+                ctx.hitFXSystem.triggerAudio(
+                    event, ctx.trackCount, ctx.draftTrackCount, config, &layer);
+        return true;
+    }
     if ( event.sampleBinding &&
          !event.sampleBinding->m_audioResourceId.empty() &&
          !Audio::AudioManager::instance().isSoundEffectLoaded(
@@ -234,7 +286,7 @@ void retryWaitingHitSounds(SessionContext&             ctx,
         // 事件索引随跳转重置；仍须排除本轮已越过起播点的声音。
         // 已过拍的键音直接过期，避免批量解码完成时将先前的漏音叠到当前拍。
         if ( ctx.hitEvents[index].timestamp >= ctx.animateTime &&
-             !tryScheduleHitSound(ctx, index, config) ) {
+             !tryScheduleHitSound(ctx, index, config, true) ) {
             ctx.m_waitingKeySounds[remaining++] = index;
         }
     }

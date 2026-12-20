@@ -11,6 +11,7 @@
 #include "config/skin/translation/Translation.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ProjectController.h"
 #include "logic/ProjectResourceService.h"
 #include "logic/ProjectUiState.h"
@@ -849,6 +850,15 @@ PackageBeatmapInfo collectPackageBeatmapInfo(
     }
     for ( const auto& polyline : beatMap.m_noteData.polylines ) {
         appendNoteBinding(polyline);
+    }
+    // 只带走实际使用的谱内采样，回退层由接收方皮肤提供。
+    for ( const auto& name :
+          Logic::OsuHitSounds::collectFiles(beatMap, mapPath) ) {
+        // 文件已在谱面目录内验证。保留完整相对目录，
+        // 避免同一项目内另一首歌的同名音效被优先打包。
+        const auto file = relativePath.parent_path() / Config::utf8ToPath(name);
+        appendUniquePackageDependency(result.dependencyRelativePaths,
+                                      Config::pathToUtf8Generic(file));
     }
     for ( const auto& sample : beatMap.m_audioSamples ) {
         // ZIP 内的 WAV 由外层音包满足；整曲 BGM 仍需单独跟随谱包。

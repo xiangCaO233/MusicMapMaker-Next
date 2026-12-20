@@ -108,6 +108,8 @@ add_library(
   # ECS 变换、滚动缓存与命中特效作为同一静态库的一部分参与链接。
   src/logic/ecs/system/NoteTransformSystem.cpp
   src/logic/ecs/system/ScrollCache.cpp
+  # osu! 采样规则同时供会话调度和文件收集使用，不依赖 UI。
+  src/logic/OsuHitSounds.cpp
   src/logic/ecs/system/HitFXSystem.cpp
   # 双缓冲同步的非内联实现也必须进入库，公开头不替代源文件登记。
   src/logic/BeatmapSyncBuffer.cpp)

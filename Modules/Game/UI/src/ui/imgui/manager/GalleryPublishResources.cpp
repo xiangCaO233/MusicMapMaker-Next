@@ -1,6 +1,7 @@
 #include "GalleryPublishResources.h"
 
 #include "config/Utf8Path.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ProjectDirectoryScanner.h"
 #include "logic/ProjectResourceService.h"
 #include "logic/ProjectResourceTypes.h"
@@ -202,6 +203,19 @@ GalleryPublishResources resolveGalleryPublishResources(
                                                                         : 0;
         auto& existing = references[ref.m_audioReference];
         existing       = std::max(existing, role);
+    }
+    // 隐式音效只按谱面同目录的实际文件收集，不能误传皮肤内置回退音。
+    // 应用已有的去重和根目录校验，保留同时被显式引用的歌曲或自动采样身份。
+    for ( const auto& name : Logic::OsuHitSounds::collectFiles(map, chart) ) {
+        // 标准采样名的作用域是当前难度所在目录。项目中其他目录可能
+        // 也有同名音效，不能再经由全项目的资源别名反查。
+        const auto leaf     = Config::utf8ToPath(name);
+        const auto source   = chart.parent_path() / leaf;
+        const auto relative = result.m_chartName.parent_path() / leaf;
+        if ( isLocalAsset(source, canonicalRoot) &&
+             addAsset(result, source, relative, false) )
+            result.m_references.try_emplace(
+                name, Config::pathToUtf8Generic(relative));
     }
     // RM 的曲名来自谱面文件前缀，只有已定位曲子时导入器才创建 BGM 事件。
     // 对缺少相邻音轨的 RM，手工补选仍要还原同名相邻音轨，原文件才能正常读取。
