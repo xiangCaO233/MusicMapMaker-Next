@@ -76,6 +76,22 @@ std::string field(const Json& object, const char* key)
 }
 }  // namespace
 
+/// @brief 复用头像查询的身份边界，不依赖异步资料何时返回。
+/// @warning 可见列表逐条调用，只借用相邻记录，不构造持久分组。
+bool CollaborationChatAuthors::continuesGroup(const Message* previous,
+                                              const Message& current)
+{
+    // 历史达到条数或图片预算后可能从中间截断一组。
+    // 新首条必须重新带上署名；缺失身份的旧协议消息也不能借用相邻账号。
+    if ( !previous || !current.peerId || current.participantId.empty() ||
+         current.senderSession.empty() || !previous->senderSequence ||
+         !current.senderSequence )
+        return false;
+    // 同名成员、断线重连和槽位复用都要重新显示头像。
+    // 消息序号只刻画单次发送，不属于发送者身份。
+    return senderKey(*previous) == senderKey(current);
+}
+
 /// @brief 已确认的发送者可立即显示头像与资料链接。
 /// @warning 每条消息绘制时仅借用现有字段，不等待批次调度。
 const CollaborationChatAuthors::Author* CollaborationChatAuthors::find(

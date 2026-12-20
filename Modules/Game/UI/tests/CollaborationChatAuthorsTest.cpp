@@ -32,6 +32,65 @@ struct CollaborationChatAuthorsTestAccess {
         return chat;
     }
 
+    /// @brief 验证分组只看相邻发言，身份缺失或重连时不能沿用头像。
+    /// @return 纯图、图文交替及历史截断均保留正确的组首。
+    static bool grouping()
+    {
+        using Authors = CollaborationChatAuthors;
+        // 文字和附件必须来自两份独立的历史记录，防止地址相等掩盖错误。
+        // 分组不解码图片，任意非空字节即可覆盖纯附件分支。
+        auto first  = message();
+        first.text  = "A";
+        auto image  = message();
+        image.image = { 1, 2, 3 };
+        // 同一人连发时本地接收序号和远端发送序号都会前进。
+        // 它们不能作为组键，也不要求数值相同。
+        ++image.sequence;
+        ++image.senderSequence;
+        // 首条无论是文字还是被历史预算截断后留下的图片，都需要显示作者。
+        // 同一发送者的后续图片无需等待账户回执，内容差异不影响分组。
+        if ( Authors::continuesGroup(nullptr, first) ||
+             Authors::continuesGroup(nullptr, image) ||
+             !Authors::continuesGroup(&first, image) )
+            return false;
+        // 验证文字、纯图、再发文字时只有第一条显示作者。
+        // 图片即使仍在后台解码也算独立消息，不能用正文为空判断是否分组。
+        auto after = first;
+        after.sequence += 2;
+        after.senderSequence += 2;
+        if ( !Authors::continuesGroup(&image, after) ) return false;
+        auto reply = image;
+        // 同名不同人发言，前后两组必须各自展示身份。
+        // 两条边界分别检查，避免返回原作者后误用上一组的头像。
+        reply.participantId = "another";
+        if ( Authors::continuesGroup(&first, reply) ||
+             Authors::continuesGroup(&reply, image) )
+            return false;
+        // 单独改变连接代次、路由、原始署名，防止只按姓名或者临时槽位合并。
+        reply               = image;
+        reply.senderSession = "second";
+        if ( Authors::continuesGroup(&first, reply) ) return false;
+        // 只换路由，模拟成员连接映射重建。其余字段从原始样本恢复，
+        // 保证前一个测试中的会话变化不能替代这次比较。
+        reply = image;
+        ++reply.peerId;
+        if ( Authors::continuesGroup(&first, reply) ) return false;
+        // 原始署名区分大小写。账号资料回传的展示名称不参与此比较。
+        reply         = image;
+        reply.creator = "ada";
+        if ( Authors::continuesGroup(&first, reply) ) return false;
+        // 旧协议即使带有同名署名，也不能与已经核验的相邻消息共用资料。
+        // 两种顺序都验证，不能只校验新到达的消息而忽略前一条。
+        // 缺失连接代次时两份空值相等也不能当作同一个会话。
+        first.senderSession.clear();
+        after.senderSession.clear();
+        if ( Authors::continuesGroup(&first, after) ) return false;
+        first.senderSession  = image.senderSession;
+        image.senderSequence = 0;
+        return !Authors::continuesGroup(&first, image) &&
+               !Authors::continuesGroup(&image, first);
+    }
+
     /// @brief 验证首次查询成功后，同一连接上的图片和文字立即共用资料。
     /// @return 历史回填、立即展示和网络去重必须同时成立。
     static bool reuse()
@@ -126,14 +185,15 @@ struct CollaborationChatAuthorsTestAccess {
 };
 }  // namespace MMM::UI
 
-/// @brief 两种场景独立初始化，避免缓存污染掩盖首次查询。
+/// @brief 分组与缓存场景独立初始化，避免先前结果掩盖首次查询。
 int main()
 {
     // 由测试框架收集日志，失败以非零退出码传给 CTest。
     using MMM::UI::CollaborationChatAuthorsTestAccess;
-    if ( !CollaborationChatAuthorsTestAccess::reuse() ||
+    if ( !CollaborationChatAuthorsTestAccess::grouping() ||
+         !CollaborationChatAuthorsTestAccess::reuse() ||
          !CollaborationChatAuthorsTestAccess::isolation() ) {
-        XERROR("协作聊天头像复用或身份隔离失败");
+        XERROR("协作聊天分组、头像复用或身份隔离失败");
         return 1;
     }
     return 0;

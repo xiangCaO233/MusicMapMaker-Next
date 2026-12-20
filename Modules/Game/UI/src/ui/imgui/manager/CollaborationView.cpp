@@ -2287,48 +2287,72 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
             // 没有历史时显示只读占位。
             ImGui::TextDisabled("%s", TR("ui.collaboration.chat.empty").data());
         } else {
+            // 每帧从当前历史首条开始分组。历史淘汰和换房后不保留悬空指针。
+            const CollaborationChatAuthors::Message* previous = nullptr;
             for ( const auto& message : messages ) {
                 // sequence 低位作为本帧稳定 ImGui ID，文本本身无需隐藏后缀。
                 ImGui::PushID(static_cast<int>(message.sequence & 0x7FFFFFFFU));
-                if ( settings.collaborationChatBeijingTime ) {
-                    // 已记录的绝对时间不随系统时区或切换偏好改变。
-                    // 固定八位钟面宽度适合窄侧栏，消息仍可按正文自动折行。
-                    const auto clock =
-                        beijingClockTime(message.receivedUnixMilliseconds);
-                    ImGui::TextDisabled("[%02lld:%02lld:%02lld]",
-                                        static_cast<long long>(clock[0]),
-                                        static_cast<long long>(clock[1]),
-                                        static_cast<long long>(clock[2]));
-                } else {
-                    // 兼容旧版的房间相对分钟和秒数展示。
-                    // 分钟不按小时回卷，长时间联机仍能看到完整经过时长。
-                    const auto totalSeconds =
-                        message.elapsedMilliseconds / 1000U;
-                    ImGui::TextDisabled(
-                        "[%02llu:%02llu]",
-                        static_cast<unsigned long long>(totalSeconds / 60U),
-                        static_cast<unsigned long long>(totalSeconds % 60U));
+                const bool continuation =
+                    CollaborationChatAuthors::continuesGroup(previous, message);
+                // 只借用本轮遍历的相邻条目，不因正文为空或附件尚未加载跳过发送者。
+                // 此处先更新上一条，使中间插入纯图片也能正确切断前一组。
+                previous            = &message;
+                const auto drawTime = [&] {
+                    if ( settings.collaborationChatBeijingTime ) {
+                        // 已记录的绝对时间不随系统时区或切换偏好改变。
+                        // 固定八位钟面宽度适合窄侧栏，消息仍可按正文自动折行。
+                        const auto clock =
+                            beijingClockTime(message.receivedUnixMilliseconds);
+                        ImGui::TextDisabled("[%02lld:%02lld:%02lld]",
+                                            static_cast<long long>(clock[0]),
+                                            static_cast<long long>(clock[1]),
+                                            static_cast<long long>(clock[2]));
+                    } else {
+                        // 兼容旧版的房间相对分钟和秒数展示。
+                        // 分钟不按小时回卷，长时间联机仍能看到完整经过时长。
+                        const auto totalSeconds =
+                            message.elapsedMilliseconds / 1000U;
+                        ImGui::TextDisabled(
+                            "[%02llu:%02llu]",
+                            static_cast<unsigned long long>(totalSeconds / 60U),
+                            static_cast<unsigned long long>(totalSeconds %
+                                                            60U));
+                    }
+                };
+                if ( !continuation ) {
+                    // 额外留白只放在组与组之间，不改变连续消息的行距。
+                    if ( &message != &messages.front() ) ImGui::Spacing();
+                    drawTime();
+                    ImGui::SameLine();
+                    // 只有经过账号服务确认的资料提供链接，未确认的使用占位头像。
+                    static const std::string EMPTY_FIELD;
+                    // 直接按发送会话查询。即使绘制早于本帧后台轮询，
+                    // 新消息也能命中已确认的头像；换房后不能借用旧结果。
+                    const auto* author =
+                        m_chatAuthors->find(message, m_room->chatGeneration());
+                    sourceManager.drawPublicCreatorIdentity(
+                        author ? author->m_id : EMPTY_FIELD,
+                        author ? author->m_avatarDigest : EMPTY_FIELD,
+                        author ? author->m_name.c_str()
+                               : message.creator.c_str(),
+                        ImGui::GetFrameHeight());
                 }
-                ImGui::SameLine();
-                // 只有经过账号服务确认的资料提供链接，未确认的使用占位头像。
-                static const std::string EMPTY_FIELD;
-                // 直接按发送会话查询。即使绘制早于本帧后台轮询，
-                // 新消息也能命中已确认的头像；换房后不能借用旧结果。
-                const auto* author =
-                    m_chatAuthors->find(message, m_room->chatGeneration());
-                sourceManager.drawPublicCreatorIdentity(
-                    author ? author->m_id : EMPTY_FIELD,
-                    author ? author->m_avatarDigest : EMPTY_FIELD,
-                    author ? author->m_name.c_str() : message.creator.c_str(),
-                    ImGui::GetFrameHeight());
+                // 仅把同一条消息的正文与附件包在一起，保持独立的纹理键和滚动目标。
+                // 整组共用作者，但悬停某一条只能显示该条的接收时间。
+                ImGui::BeginGroup();
                 if ( !message.text.empty() ) {
                     // 表情以系统字形或可读回退文字显示，保留原消息的 UTF-8。
                     Graphic::drawEmojiText(message.text);
                 }
-                // 纯图片也保留作者和时间，并从下一行开始预览以腾出整列宽度。
+                // 纯图片同样可以作为组首，始终使用整行宽度显示预览。
                 // 图集缺少时仅绘制相同大小的占位；文本和作者不随任务闪动。
                 if ( !message.image.empty() )
                     drawChatImage(message.sequence, message.image);
+                ImGui::EndGroup();
+                if ( continuation && ImGui::BeginItemTooltip() ) {
+                    drawTime();
+                    ImGui::EndTooltip();
+                }
                 ImGui::PopID();
             }
             if ( messages.back().sequence != m_lastRenderedChatSequence ) {
