@@ -70,7 +70,7 @@ Environment:
   MMM_RELEASE_WINDOWS_DIR            网站公开 Windows 下载优先使用的产物目录，默认 windows-msvc-clang。
   MMM_RELEASE_LINUX_DIR              网站公开 Linux 下载优先使用的产物目录，默认 linux-gcc14。
   MMM_RELEASE_MACOS_DIR              网站公开 macOS 下载使用的产物目录，默认 macos-arm64。
-  MMM_VERSION_UPDATE_COMMIT          手动指定“上一次版本更新提交”，默认从 CMakeLists.txt 的 APPVER 变更记录推断。
+  MMM_VERSION_UPDATE_COMMIT          手动指定公告起点（不包含该提交），默认使用上一正式版 tag。
 EOF
 }
 
@@ -173,52 +173,6 @@ read_release_version() {
     fi
 }
 
-# 查找当前版本更新之前的上一版本更新提交作为 changelog 基线。
-find_version_update_commit() {
-    local release_version="$1"
-    local normalized_release_version
-    local commit_version
-    local version_update_commits
-    local commit_index
-
-    if [[ -n "${MMM_VERSION_UPDATE_COMMIT:-}" ]]; then
-        # 显式基线必须解析为 commit 对象。
-        git -C "${source_root}" rev-parse --verify "${MMM_VERSION_UPDATE_COMMIT}^{commit}"
-        return
-    fi
-
-    normalized_release_version="${release_version#v}"
-    # 只枚举实际修改过 APPVER 文本的提交。
-    mapfile -t version_update_commits < <(git -C "${source_root}" log --format=%H -G 'APPVER' -- CMakeLists.txt)
-    for commit_index in "${!version_update_commits[@]}"; do
-        # 从历史提交的 CMakeLists 精确读取当时版本。
-        commit_version="$(read_app_version_from_text < <(git -C "${source_root}" show "${version_update_commits[commit_index]}:CMakeLists.txt"))"
-        if [[ "${commit_version#v}" == "${normalized_release_version}" ]]; then
-            # 找到当前版本更新后，取更旧一项作为范围起点。
-            if (( commit_index + 1 >= ${#version_update_commits[@]} )); then
-                # 没有更旧版本时返回空，交由主流程明确失败。
-                return
-            fi
-            printf '%s\n' "${version_update_commits[commit_index + 1]}"
-            return
-        fi
-    done
-
-    printf '%s\n' "${version_update_commits[0]:-}"
-}
-
-# 为有父提交和仓库根提交分别构造可被 Git 接受的范围。
-commit_range_for_base() {
-    local base_commit="$1"
-    if git -C "${source_root}" rev-parse --verify "${base_commit}^" > /dev/null 2>&1; then
-        # 常规提交包含基线自身到 HEAD 的完整变化。
-        printf '%s^..HEAD\n' "${base_commit}"
-    else
-        # 根提交没有父项，只能直接使用单提交 revision。
-        printf '%s\n' "${base_commit}"
-    fi
-}
-
 # 将发布基线、分支信息、提交列表和逐提交详情写入模型上下文。
 write_branch_context() {
     local context_file="$1"
@@ -243,7 +197,7 @@ write_branch_context() {
         printf -- '- HEAD: %s\n' "$(git -C "${source_root}" rev-parse HEAD)"
         printf -- '- 发布版本: %s\n' "${release_version}"
         printf -- '- 版本声明: CMakeLists.txt 中的 APPVER\n'
-        printf -- '- 上一次版本更新提交: %s\n' "${base_commit}"
+        printf -- '- 公告起点（不含）: %s\n' "${base_commit}"
         printf -- '- 提交范围: %s\n' "${commit_range}"
         printf -- '- 提交数量: %s\n\n' "${commit_count}"
 
@@ -269,37 +223,23 @@ generate_changelog() {
     local context_file="$1"
     local changelog_file="$2"
     local release_version="$3"
-    local api_key
-
-    api_key="${DEEPSEEK_APIKEY:-${DEEPSEEK_API_KEY:-}}"
-    # 支持历史环境变量名，同时优先使用无下划线形式。
-    [[ -n "${api_key}" ]] || fail "未设置 DEEPSEEK_APIKEY 或 DEEPSEEK_API_KEY"
-
     log "使用 DeepSeek 生成 ${changelog_file}"
-    # 密钥和模型通过单次命令环境传入嵌入式 Python。
-    DEEPSEEK_EFFECTIVE_API_KEY="${api_key}" \
-    DEEPSEEK_EFFECTIVE_MODEL="${deepseek_model}" \
-    python3 - "${context_file}" "${changelog_file}" "${release_version}" <<'PY'
-import json
-import os
+    # 请求实现与热修复共用，网站入口保留命令行指定的模型和正式版格式校验。
+    # 兼容 bashrc 中未导出的密钥，仅传给本次 Python 调用。
+    DEEPSEEK_APIKEY="${DEEPSEEK_APIKEY:-${DEEPSEEK_API_KEY:-}}" \
+    DEEPSEEK_MODEL="${deepseek_model}" \
+    python3 - "${context_file}" "${changelog_file}" "${release_version}" "${script_dir}" <<'PY'
 import pathlib
 import sys
-import urllib.error
-import urllib.request
+
+# 用脚本自身所在目录定位请求模块，避免依赖工作目录或全局安装。
+sys.path.insert(0, sys.argv[4])
+from deepseek_changelog import generate
 
 # 三个位置参数分别固定输入、输出和期望版本标题。
 context_path = pathlib.Path(sys.argv[1])
 output_path = pathlib.Path(sys.argv[2])
 release_version = sys.argv[3]
-
-api_key = os.environ["DEEPSEEK_EFFECTIVE_API_KEY"]
-model = os.environ["DEEPSEEK_EFFECTIVE_MODEL"]
-# 生成长度、随机性、思考方式和网络超时均可由 CI 覆盖。
-max_tokens = int(os.environ.get("DEEPSEEK_MAX_TOKENS", "12000"))
-temperature = float(os.environ.get("DEEPSEEK_TEMPERATURE", "0.2"))
-thinking_type = os.environ.get("DEEPSEEK_THINKING", "enabled")
-reasoning_effort = os.environ.get("DEEPSEEK_REASONING_EFFORT", "low")
-timeout = int(os.environ.get("DEEPSEEK_TIMEOUT", "300"))
 
 # 明确使用 UTF-8 保存中文提交和提示词。
 context = context_path.read_text(encoding="utf-8")
@@ -319,7 +259,7 @@ user_prompt = f"""请为 {release_version} 生成 changelog.md。
 3. 使用 "## {release_version} - YYYY-MM-DD" 作为版本标题，日期按上下文生成时间所在日期。
 4. 按实际内容组织为“新增”“优化”“修复”“构建”“测试”“维护”“行为变化”等小节；没有内容的小节不要出现。
 5. 面向普通用户优先描述功能、稳定性、兼容性和可下载产物相关变化；内部实现细节只在会影响用户或发布质量时提及。
-6. 必须覆盖上下文中从上一次版本更新提交到 HEAD 的所有提交，不要遗漏明显的修复、构建和测试变化。
+6. 只总结提供的增量提交（不含上次发布提交，包含 HEAD），合并重复记录，不要遗漏明显的修复、构建和测试变化。
 7. 不要列 commit hash。
 8. 快速生成：不要复述分析过程，不要逐条解释提交；先合并同类变化，再直接写最终稿。
 9. 正文控制在约 600 至 1600 个中文字符、最多 24 个列表项；优先保留用户可感知的重要变化。
@@ -329,81 +269,7 @@ user_prompt = f"""请为 {release_version} 生成 changelog.md。
 {context}
 """
 
-# 请求使用非流式响应，便于一次性校验完整 Markdown。
-payload = {
-    "model": model,
-    "messages": [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ],
-    "stream": False,
-    "temperature": temperature,
-    "max_tokens": max_tokens,
-    "thinking": {"type": thinking_type},
-    "reasoning_effort": reasoning_effort,
-}
-
-# API key 只进入 Authorization header，不写入上下文或磁盘。
-request = urllib.request.Request(
-    "https://api.deepseek.com/chat/completions",
-    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-    headers={
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    },
-    method="POST",
-)
-
-# 区分 HTTP 响应错误与网络连接错误以保留诊断。
-try:
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = json.loads(response.read().decode("utf-8"))
-except urllib.error.HTTPError as error:
-    # 截取服务返回正文交给 CI 日志定位请求问题。
-    body = error.read().decode("utf-8", errors="replace")
-    print(f"DeepSeek HTTP {error.code}: {body}", file=sys.stderr)
-    sys.exit(1)
-except urllib.error.URLError as error:
-    # 网络层失败不生成空 changelog。
-    print(f"DeepSeek request failed: {error}", file=sys.stderr)
-    sys.exit(1)
-
-# 响应必须包含首个 choice 的 message.content。
-try:
-    choice = data["choices"][0]
-    content = choice["message"]["content"]
-except (KeyError, IndexError, TypeError) as error:
-    # 异常结构最多打印前 4000 字符，避免日志无限膨胀。
-    print(f"Unexpected DeepSeek response: {json.dumps(data, ensure_ascii=False)[:4000]}", file=sys.stderr)
-    raise SystemExit(1) from error
-
-# 非 stop 状态通常表示截断或服务端中止，不能作为正式 changelog。
-finish_reason = choice.get("finish_reason")
-if finish_reason != "stop":
-    usage = json.dumps(data.get("usage", {}), ensure_ascii=False)
-    print(
-        f"DeepSeek changelog generation stopped unexpectedly: "
-        f"finish_reason={finish_reason}, usage={usage}",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-if not isinstance(content, str):
-    # JSON 非字符串内容无法写入 Markdown 文件。
-    print("DeepSeek changelog response content is not a string", file=sys.stderr)
-    raise SystemExit(1)
-
-# 清理响应外围空白和模型可能附加的代码围栏。
-content = content.strip()
-if content.startswith("```"):
-    lines = content.splitlines()
-    if lines and lines[0].startswith("```"):
-        # 首行允许 markdown 等语言标签。
-        lines = lines[1:]
-    if lines and lines[-1].strip() == "```":
-        # 只移除成对出现在末尾的围栏行。
-        lines = lines[:-1]
-    content = "\n".join(lines).strip()
-
+content = generate(system_prompt, user_prompt)
 if not content.startswith("# Changelog"):
     # 缺少一级标题时补齐统一入口。
     content = f"# Changelog\n\n{content}"
@@ -619,7 +485,7 @@ commit_and_push_website() {
 # 编排版本范围、changelog、网站同步、部署与推送的完整事务。
 main() {
     local release_version
-    local version_update_commit
+    local base_commit
     local commit_range
     local commit_count
     local website_release_dir
@@ -636,14 +502,17 @@ main() {
     website_dir="$(cd -- "${website_dir}" && pwd)"
     # 版本和 Git 范围在修改网站仓之前确定。
     release_version="$(read_release_version)"
-    version_update_commit="$(find_version_update_commit "${release_version}")"
-    [[ -n "${version_update_commit}" ]] || fail "无法定位上一次版本更新提交"
-    commit_range="$(commit_range_for_base "${version_update_commit}")"
+    # 已发布的版本不是本次变更。直接排除其完整历史，包括合并时带入的第二父链。
+    # 不能取基线的父提交，否则上一次版本 PR 的分支内容会重新进入公告。
+    base_commit="$(python3 "${script_dir}/release_changelog_base.py" \
+        "${source_root}" "${release_version}" "${MMM_VERSION_UPDATE_COMMIT:-}")"
+    [[ -n "${base_commit}" ]] || fail "无法定位公告起点"
+    commit_range="${base_commit}..HEAD"
     commit_count="$(git -C "${source_root}" rev-list --count "${commit_range}")"
     [[ "${commit_count}" -gt 0 ]] || fail "提交范围为空: ${commit_range}"
 
     log "发布版本: ${release_version}"
-    log "版本更新提交: ${version_update_commit}"
+    log "公告起点（不含）: ${base_commit}"
     log "提交范围: ${commit_range} (${commit_count} commits)"
 
     # 临时目录集中保存可能较大的上下文和模型输出。
@@ -652,7 +521,7 @@ main() {
     generated_changelog_file="${context_dir}/changelog.md"
     trap "rm -rf -- '${context_dir}'" EXIT
     # trap 目标来自 mktemp 的已解析路径，不接受用户输入。
-    write_branch_context "${context_file}" "${release_version}" "${version_update_commit}" "${commit_range}" "${commit_count}"
+    write_branch_context "${context_file}" "${release_version}" "${base_commit}" "${commit_range}" "${commit_count}"
     generate_changelog "${context_file}" "${generated_changelog_file}" "${release_version}"
 
     prepare_website_git
@@ -716,7 +585,7 @@ main "$@"
 # 维护约束：临时上下文在成功、失败和信号退出时都由 trap 清理。
 # 维护约束：trap 删除目标必须始终来自 mktemp -d 返回值。
 # 维护约束：显式版本基线必须可解析为源码仓中的 commit。
-# 维护约束：自动基线只依据 CMakeLists.txt 的 APPVER 历史推导。
+# 维护约束：自动基线优先取可达的上一正式版 tag，无标签时再查 APPVER。
 # 维护约束：当前版本比较时只忽略一个开头 v 前缀。
 # 维护约束：找不到上一版本更新提交时必须阻止生成 changelog。
 # 维护约束：提交范围为空时不得调用模型或修改网站仓。
@@ -726,7 +595,7 @@ main "$@"
 # 维护约束：版本二级标题必须与当前 release_version 完全匹配。
 # 维护约束：代码围栏清理只处理响应最外层，不修改正文代码片段。
 # 维护约束：缺失一级标题只补充统一的 Changelog 标题。
-# 维护约束：DeepSeek HTTP 错误正文只进入 stderr，不写入 changelog。
+# 维护约束：DeepSeek HTTP 错误只记录状态码，不输出响应正文。
 # 维护约束：异常响应日志必须限制长度，避免 CI 日志失控。
 # 维护约束：网络或模型失败后不得回退到陈旧 changelog。
 # 维护约束：生成文件统一使用 UTF-8 和末尾单换行。

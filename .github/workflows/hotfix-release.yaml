@@ -138,6 +138,15 @@ jobs:
           # 两个清单即使只发布其中一个，也读取以明确当前正式版本背景。
           scp -P 22 podman@xiang233.top:/home/podman/data/caddy/web/mmm/download/assets/manifest.json baseline/manifest.json
           scp -P 22 podman@xiang233.top:/home/podman/data/caddy/web/mmm/download/check/check.json baseline/program.json
+          # 程序公告沿用网站发布 Runner 的 DeepSeek 配置，纯资产发布无需密钥。
+          # 放在下载基线之后，避免前面的拉取与基线复制依赖模型环境。
+          if [[ "${HOTFIX_SCOPE}" != assets && -f "${HOME}/.bashrc" ]]; then
+            set +eu
+            source "${HOME}/.bashrc"
+            # 兼容仅赋值而未 export 的旧 Runner 配置，不在命令行展开密钥。
+            export DEEPSEEK_APIKEY DEEPSEEK_API_KEY
+            set -euo pipefail
+          fi
           # Python 准备阶段只读线上基线，不读取服务器密钥或安装 SDK。
           python3 - <<'PY'
           import json, os, sys
