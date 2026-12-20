@@ -297,10 +297,10 @@ private:
              curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
              curl_easy_perform(handle) != CURLE_OK )
             return false;
-        // Windows 的 TLS 写入在升级后仍可能读取 easy 句柄的总时限。
-        // 仅为交互传输清除握手计时，不修改账号请求和后台预取的等待策略。
-        if ( m_limit.m_stop.stop_possible() &&
-             curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 0L) != CURLE_OK )
+        // Windows 的 TLS 写入在升级后仍会检查句柄上的总时限。
+        // 握手完成后统一清除，避免无取消令牌的评论图片等后台传输在第六秒中断。
+        // 随后的收发由 ExchangeLimit 控制，沿用各业务的截止时间或取消令牌。
+        if ( curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 0L) != CURLE_OK )
             return false;
         // 多路句柄只用于可移植的 socket 等待，仍由 easy 句柄维护协议状态。
         m_poller.reset(curl_multi_init());
