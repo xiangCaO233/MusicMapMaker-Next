@@ -322,15 +322,13 @@ private:
 
 /// @brief 检查聊天附件的编码签名及会话负载预算。
 /// @param image 完整的压缩字节，不含外部资源地址或文件名。
-/// @param maxOperationBytes 协作者的单帧负载限制。
+/// @note 图片独立于谱面增量操作，增大附件预算不能放宽编辑帧的校验。
 /// @return 长度与签名均合法时返回 true。
 /// @note 网络层只检查固定头和长度；完整图片解码由低频后台任务执行。
-[[nodiscard]] bool isChatImageValid(std::span<const std::uint8_t> image,
-                                    std::size_t maxOperationBytes)
+[[nodiscard]] bool isChatImageValid(std::span<const std::uint8_t> image)
 {
-    // 使用原负载预算，保证图片也服从房间更严格的配置。
-    if ( image.size() > MAX_COLLABORATION_CHAT_IMAGE_BYTES ||
-         !isOperationSizeValid(image.size(), maxOperationBytes) ) {
+    // 帧头和说明在解析时已单独限长，这里只核算附件本身。
+    if ( image.size() > MAX_COLLABORATION_CHAT_IMAGE_BYTES ) {
         return false;
     }
     // 探测只查看受支持格式的标准前缀，整个消息无需逐字节扫描。
@@ -698,7 +696,7 @@ std::expected<ByteBuffer, ProtocolError> encodeCollaborationMessage(
         const bool validText =
             (hasImage && chat->text.empty()) || isChatTextValid(chat->text);
         if ( chat->peerId == 0 || chat->sequence == 0 || !validText ||
-             (hasImage && !isChatImageValid(chat->image, maxOperationBytes)) ) {
+             (hasImage && !isChatImageValid(chat->image)) ) {
             return std::unexpected(ProtocolError::InvalidChatMessage);
         }
         // 文字专用帧的类型和正文布局保持不变。图片使用同版本新类型，
@@ -1160,7 +1158,7 @@ std::expected<CollaborationMessage, ProtocolError> decodeCollaborationMessage(
         const auto imageBytes = reader.remaining();
         if ( hasImage ) {
             // 先验证相同的类型和大小限制，再从原始帧复制图片。
-            if ( !isChatImageValid(bytes.last(imageBytes), maxOperationBytes) ||
+            if ( !isChatImageValid(bytes.last(imageBytes)) ||
                  !reader.readBytes(imageBytes, chat.image) ) {
                 return std::unexpected(ProtocolError::InvalidChatMessage);
             }

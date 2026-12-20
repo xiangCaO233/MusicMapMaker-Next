@@ -2,6 +2,7 @@
 
 #include "config/CreatorIdentity.h"
 #include "network/collaboration/CollaborationBuildFingerprint.h"
+#include "network/collaboration/CollaborationTypes.h"
 
 #include <nlohmann/json.hpp>
 #include <rtc/rtc.h>
@@ -46,7 +47,15 @@ constexpr std::size_t MAX_ROOM_COVER_BASE64_BYTES = 96U * 1024U;
 constexpr std::size_t MAX_ROOM_COVER_CHUNK_BYTES = 8U * 1024U;
 /// @brief WebRTC 协商的数据通道消息上限。
 /// @note receive 回调和 PeerConnection 配置共同执行该边界。
-constexpr int MAX_DATA_CHANNEL_MESSAGE_BYTES = 2 * 1024 * 1024;
+/// @details ChatImage 包含 12 字节公共头、两个 64 位标识和 16 位文字长度。
+/// 附件本身刚好达到上限时仍应能附加完整的 UTF-8 说明。
+constexpr int MAX_DATA_CHANNEL_MESSAGE_BYTES =
+    MAX_COLLABORATION_CHAT_IMAGE_BYTES + MAX_COLLABORATION_CHAT_MESSAGE_BYTES +
+    30;
+/// @brief 对尚未分发的帧另设总字节预算，避免按条数限流时积压数千张大图。
+/// @note 与连接事件分开计量，慢消费者不会阻止断开事件入队。
+constexpr std::size_t MAX_QUEUED_DATA_CHANNEL_BYTES =
+    4U * MAX_DATA_CHANNEL_MESSAGE_BYTES;
 /// @brief 回调线程允许积压的完整 DataChannel 消息数。
 /// @note 达到上限后拒绝新帧，优先保护进程内存和 RTC 工作线程。
 constexpr std::size_t MAX_QUEUED_DATA_CHANNEL_PACKETS = 4096;
@@ -579,6 +588,7 @@ public:
                 // 移出 unique_ptr 后地址不变，并把产品层队列立即置空。
                 connections = std::move(m_connections);
                 m_incomingPackets.clear();
+                m_incomingBytes = 0;
                 m_events.clear();
                 m_pendingJoinRequests.clear();
             }
@@ -712,6 +722,8 @@ public:
     {
         std::scoped_lock lock(m_mutex);
         if ( m_incomingPackets.empty() ) return false;
+        // 先归还实际帧长，移动后的缓冲不能再用于计量。
+        m_incomingBytes -= m_incomingPackets.front().payload.size();
         packet = std::move(m_incomingPackets.front());
         m_incomingPackets.pop_front();
         return true;
@@ -2015,9 +2027,13 @@ private:
         if ( connection->owner->m_stopping || !connection->joined ||
              !connection->connectedEventSent ||
              connection->owner->m_incomingPackets.size() >=
-                 MAX_QUEUED_DATA_CHANNEL_PACKETS ) {
+                 MAX_QUEUED_DATA_CHANNEL_PACKETS ||
+             packet.payload.size() > MAX_QUEUED_DATA_CHANNEL_BYTES -
+                                         connection->owner->m_incomingBytes ) {
             return;
         }
+        // 同一把锁保护计数与所有权转移，拒收的帧不占后续预算。
+        connection->owner->m_incomingBytes += packet.payload.size();
         connection->owner->m_incomingPackets.push_back(std::move(packet));
     }
 
@@ -2144,6 +2160,8 @@ private:
     /// @brief DataChannel 收到的完整协作协议帧。
     /// @warning 队列有固定上限；产品层必须持续非阻塞排空。
     std::deque<TransportPacket> m_incomingPackets;
+    /// @brief 队列内所有 payload 长度之和，随出队、停机同步扣减。
+    std::size_t m_incomingBytes = 0;
     /// @brief 等待产品层消费的连接生命周期事件。
     /// @warning 队列满时淘汰最旧项，因此事件消费者不得长期停滞。
     std::deque<WebRtcTransportEvent> m_events;

@@ -1312,7 +1312,7 @@ return {
 	["ui.collaboration.chat.send_failed"] = "消息为空、过长或暂时无法发送",
 	["ui.collaboration.chat.image_loading"] = "正在准备图片…",
 	["ui.collaboration.chat.image_unavailable"] = "图片暂不可用",
-	["ui.collaboration.chat.image_invalid"] = "请粘贴有效的 PNG、JPEG 或 GIF，大小不超过 512 KiB",
+	["ui.collaboration.chat.image_invalid"] = "请粘贴有效的 PNG、JPEG 或 GIF，大小不超过 16 MiB",
 	["ui.collaboration.closing_local_state"] = "正在关闭本机项目与谱面画布，完成后才会连接房间……",
 	["ui.collaboration.local_close_cancelled"] = "本机项目或谱面画布未能关闭，已取消加入房间。",
 	["ui.collaboration.refresh_rooms"] = "刷新房间列表",

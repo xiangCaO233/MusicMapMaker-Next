@@ -1313,7 +1313,7 @@ return {
 	["ui.collaboration.chat.send_failed"] = "The message is empty, too long, or could not be sent",
 	["ui.collaboration.chat.image_loading"] = "Preparing image…",
 	["ui.collaboration.chat.image_unavailable"] = "Image unavailable",
-	["ui.collaboration.chat.image_invalid"] = "Paste a valid PNG, JPEG, or GIF up to 512 KiB",
+	["ui.collaboration.chat.image_invalid"] = "Paste a valid PNG, JPEG, or GIF up to 16 MiB",
 	["ui.collaboration.closing_local_state"] = "Closing local projects and beatmap canvases before connecting…",
 	["ui.collaboration.local_close_cancelled"] = "The local project or beatmap canvas could not be closed, so joining was cancelled.",
 	["ui.collaboration.refresh_rooms"] = "Refresh Room List",

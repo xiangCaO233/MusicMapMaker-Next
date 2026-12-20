@@ -486,7 +486,8 @@ MarkdownImagePixels loadUpdateImage(const std::string& url,
 MarkdownImagePixels decodeInlineMedia(std::span<const unsigned char> bytes,
                                       unsigned                       staticEdge)
 {
-    constexpr std::size_t BYTE_LIMIT   = 8U * 1024U * 1024U;
+    // 聊天允许 16 MiB 编码体；各入口单独限制上传量，展开后的帧预算不变。
+    constexpr std::size_t BYTE_LIMIT   = 16U * 1024U * 1024U;
     constexpr std::size_t FRAME_BUDGET = 64U * 1024U * 1024U;
     if ( bytes.size() < 8U || bytes.size() > BYTE_LIMIT || staticEdge == 0U ||
          staticEdge > PREVIEW_GIF_EDGE )

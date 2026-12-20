@@ -46,6 +46,17 @@ int checkImages()
          decodeInlineMedia(bytes).frames != 2 )
         return 2;
 
+    // 保留完整双帧数据，尾部补齐到聊天允许的最大编码体积。
+    // 既检查快照未被截断，也检查草稿缩略图和接收端各自的解码入口。
+    ClipboardImage large;
+    large.m_bytes = bytes;
+    large.m_bytes.resize(16U * 1024U * 1024U);
+    const auto attachment = std::move(large).read(CLIPBOARD_IMAGE_LIMIT);
+    if ( attachment.size() != 16U * 1024U * 1024U ||
+         decodeInlineMedia(attachment, 128U).frames != 2 ||
+         decodeInlineMedia(attachment).frames != 2 )
+        return 20;
+
     // 构造 24 位、单像素位图。行高只有一行，仍需保留末尾的行对齐字节。
     // 剪贴板后端给 DIB 补文件头，公共层在后台将蓝绿红顺序转换成 PNG。
     ClipboardImage bmp;
