@@ -813,6 +813,16 @@ public:
         return error("unknown_action");
     }
 
+    /// @brief 为原已发布对象补回写入意图，复用草稿的回收及重试路径。
+    /// @return 两个期刊阶段都落盘后才可从元数据库移除回收任务。
+    bool queueRemoval(std::string_view id)
+    {
+        // 不信任外部保存的对象键，非法路径及仍在上传中的键不能接管。
+        // 即便同一键重复移交，清理前仍会核实数据库中没有现存引用。
+        return objectKind(id) && !m_drafts.contains(std::string(id)) &&
+               journalStage(id, '0') && journalStage(id, '1');
+    }
+
     /// @brief 扫描草稿期刊，且只删除确定没有发表的物件。
     /// @param now 当前 Unix 秒，用于排除本进程尚活动的草稿。
     /// @param isPublished 上层元数据数据库查询，错误时保守保留待检查对象。
@@ -1163,6 +1173,12 @@ bool GalleryAssetStore::ready(std::int64_t user, std::string_view id,
 void GalleryAssetStore::markPublished(std::string_view id)
 {
     m_impl->markPublished(id);
+}
+
+/// @brief 将回收意图交给与上传共用的存储实例，不在请求中执行网络删除。
+bool GalleryAssetStore::queueRemoval(std::string_view id)
+{
+    return m_impl->queueRemoval(id);
 }
 
 /// @brief 检查数据库引用后回收，过期未发表对象不会泄漏到后端。
