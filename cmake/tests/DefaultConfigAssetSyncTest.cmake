@@ -72,6 +72,15 @@ file(WRITE "${_MMM_SOURCE_ROOT}/skins/rm-old/skin.lua" "rm-old-v1")
 # 图集哨兵验证嵌套二进制式资源按原内容复制。
 file(WRITE "${_MMM_SOURCE_ROOT}/skins/rm-old/resources/atlas/source.png"
      "atlas-v1")
+# 入口与音频分属不同层级，许可及来源必须和音效一起进入新皮肤目录。
+set(_MMM_OSU_FILES
+    skin.lua LICENCE.md NOTICE.txt COPYING
+    # 仅验证目录同步，十二个音效的实际解码由 OsuHitSoundsTest 覆盖。
+    resources/audio/osu/normal-hitnormal.wav)
+foreach(_MMM_FILE IN LISTS _MMM_OSU_FILES)
+  # 使用相对路径作为不同文件的哨兵，防止复制时文件名或来源发生串换。
+  file(WRITE "${_MMM_SOURCE_ROOT}/skins/osu-legacy/${_MMM_FILE}" "${_MMM_FILE}")
+endforeach()
 # 预建翻译目标以覆盖已有用户目录升级场景。
 file(MAKE_DIRECTORY "${_MMM_CONFIG_ROOT}/assets/translations")
 # 自定义皮肤目录用于验证默认同步不会执行破坏性清理。
@@ -137,6 +146,14 @@ _mmm_assert_file_content("${_MMM_CONFIG_ROOT}/assets/skins/rm-old/skin.lua"
 _mmm_assert_file_content(
   "${_MMM_CONFIG_ROOT}/assets/skins/rm-old/resources/atlas/source.png"
   "atlas-v1" "RM(old) 图集同步")
+
+# 对照与源目录相同的层次结构，避免只同步入口而静默回退到 MMM 的声音。
+foreach(_MMM_FILE IN LISTS _MMM_OSU_FILES)
+  # 直接检查目标路径，不递归搜索同名文件，避免误命中另一套皮肤。
+  _mmm_assert_file_content(
+    "${_MMM_CONFIG_ROOT}/assets/skins/osu-legacy/${_MMM_FILE}" "${_MMM_FILE}"
+    "osu! Legacy 皮肤资源同步")
+endforeach()
 
 # 用户额外语言与自定义皮肤不属于受管默认文件，必须原样保留。
 _mmm_assert_file_content("${_MMM_CONFIG_ROOT}/assets/translations/custom.lua"

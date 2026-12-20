@@ -1,0 +1,9 @@
+MMM Legacy Hitsounds
+Audio: 12 original osu! Legacy hit samples, unmodified.
+Attribution: ppy Pty Ltd and osu! contributors.
+Source: https://github.com/ppy/osu-resources/tree/9451417dbd49db32a0583355c2f466bc9728a2df/osu.Game.Resources/Skins/Legacy
+Audio licence: Creative Commons Attribution-NonCommercial 4.0 International (LICENCE.md).
+https://creativecommons.org/licenses/by-nc/4.0/
+Only for non-commercial use. No affiliation with or endorsement by ppy.
+Skin layout: adapted from MusicMapMaker-Next Cecilia (xiang), GPL-3.0, see COPYING.
+Requires the MMM default skin for graphics, fonts, UI sounds and Flick.

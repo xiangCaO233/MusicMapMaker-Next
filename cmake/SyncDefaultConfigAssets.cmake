@@ -21,10 +21,12 @@ set(_MMM_SOURCE_IVM_SKIN "${MMM_SYNC_SOURCE_ASSETS_ROOT}/skins/ivm")
 set(_MMM_SOURCE_RM_SKIN "${MMM_SYNC_SOURCE_ASSETS_ROOT}/skins/rm")
 # 旧版 RM 使用独立目录和图集，不能覆盖新版 RM。
 set(_MMM_SOURCE_RM_OLD_SKIN "${MMM_SYNC_SOURCE_ASSETS_ROOT}/skins/rm-old")
+# osu! Legacy 仅提供打击音效，显示资源与默认皮肤共享。
+set(_MMM_SOURCE_OSU_SKIN "${MMM_SYNC_SOURCE_ASSETS_ROOT}/skins/osu-legacy")
 # 目标统一落在 AppPaths 使用的 assets 子目录。
 set(_MMM_DESTINATION_ASSETS "${MMM_SYNC_DESTINATION_CONFIG_ROOT}/assets")
 
-# 默认中英文和四套内置皮肤入口缺失时立即失败，避免生成不完整的本机资源目录。
+# 同步前统一检查翻译、内置皮肤入口和原版音效的署名及授权文件。 原版采样不能脱离来源和许可单独安装，缺件时在写入任何资源之前失败。
 foreach(
   _MMM_REQUIRED_FILE
   "${_MMM_SOURCE_TRANSLATIONS}/en_us.lua"
@@ -32,7 +34,12 @@ foreach(
   "${_MMM_SOURCE_DEFAULT_SKIN}/skin.lua"
   "${_MMM_SOURCE_IVM_SKIN}/skin.lua"
   "${_MMM_SOURCE_RM_SKIN}/skin.lua"
-  "${_MMM_SOURCE_RM_OLD_SKIN}/skin.lua")
+  "${_MMM_SOURCE_RM_OLD_SKIN}/skin.lua"
+  "${_MMM_SOURCE_OSU_SKIN}/skin.lua"
+  # LICENCE.md 约束采样，NOTICE.txt 记录具体上游版本，COPYING 适用于布局脚本。
+  "${_MMM_SOURCE_OSU_SKIN}/LICENCE.md"
+  "${_MMM_SOURCE_OSU_SKIN}/NOTICE.txt"
+  "${_MMM_SOURCE_OSU_SKIN}/COPYING")
   # 任一基础入口缺失都说明源码资源不完整，不能继续部分同步。
   if(NOT EXISTS "${_MMM_REQUIRED_FILE}")
     message(
@@ -47,6 +54,7 @@ function(_mmm_sync_managed_directory SOURCE_ROOT DESTINATION_ROOT)
     GLOB_RECURSE _MMM_MANAGED_FILES
     LIST_DIRECTORIES false
     RELATIVE "${SOURCE_ROOT}"
+    # 不按后缀筛选，避免遗漏随布局脚本分发的 COPYING。
     "${SOURCE_ROOT}/*")
   # 固定遍历顺序，便于不同平台复现日志和失败位置。
   list(SORT _MMM_MANAGED_FILES)
@@ -63,7 +71,7 @@ function(_mmm_sync_managed_directory SOURCE_ROOT DESTINATION_ROOT)
   # 不清理目标中的多余文件是保护用户扩展的关键约束。
 endfunction()
 
-# 五个受管资源根分别增量写入，所有目标都固定在 assets 下；用户配置文件和 ImGui 布局文件不属于同步输入，也不允许成为写入目标。
+# 各受管资源根分别增量写入，所有目标都固定在 assets 下；用户配置文件和 ImGui 布局文件不属于同步输入，也不允许成为写入目标。
 _mmm_sync_managed_directory("${_MMM_SOURCE_TRANSLATIONS}"
                             "${_MMM_DESTINATION_ASSETS}/translations")
 # 默认皮肤独立写入固定名称，避免影响同级自定义皮肤。
@@ -81,6 +89,10 @@ _mmm_sync_managed_directory("${_MMM_SOURCE_RM_SKIN}"
 # 旧版组件、动画图集和导出脚本一起增量同步，保留同目录用户扩展。
 _mmm_sync_managed_directory("${_MMM_SOURCE_RM_OLD_SKIN}"
                             "${_MMM_DESTINATION_ASSETS}/skins/rm-old")
+
+# 设置页扫描含 skin.lua 的直接子目录，因此这里同步展开的资源树。 独立目录保留与 mmm-default 的相对位置，也不会替换默认打击音。
+_mmm_sync_managed_directory("${_MMM_SOURCE_OSU_SKIN}"
+                            "${_MMM_DESTINATION_ASSETS}/skins/osu-legacy")
 
 # 演练定义及只读示例源独立分发，用户练习副本和学习进度不属于受管资源。
 if(EXISTS "${MMM_SYNC_SOURCE_ASSETS_ROOT}/walkthroughs")
