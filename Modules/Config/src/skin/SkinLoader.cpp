@@ -1,6 +1,7 @@
 #include "config/AppConfig.h"
 #include "config/AppPaths.h"
 #include "config/EditorSettings.h"
+#include "config/OsuHitSoundNames.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
 #include "log/colorful-log.h"
@@ -513,6 +514,18 @@ bool SkinBuilder::load(const std::string&           luaFilePath,
     m_data.audioLeadInSeconds.clear();
     if ( audiosTableOpt ) {
         parseAudiosRecursive(audiosTableOpt.value(), "");
+    }
+
+    // 普通组的基础音直接沿用 hiteffect.note，保留旧皮肤的声音与起音补偿。
+    // 其他槽位可由皮肤单独声明，未提供的采样统一取随包原创音效。
+    const auto osuRoot =
+        AppPaths::defaultSkinFilePath().parent_path() / "resources/audio/osu";
+    for ( const auto name : OSU_HIT_NAMES ) {
+        if ( name == "normal-hitnormal" ) continue;
+        const auto stem = std::string(name);
+        // 仅在换肤时登记，调度按现成键查找，不在演奏时访问磁盘。
+        m_data.audioPaths.try_emplace("hiteffect.osu." + stem,
+                                      osuRoot / (stem + ".wav"));
     }
 
     // effects 是可选扩展；缺失时 SkinData 构造默认值直接生效。

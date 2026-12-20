@@ -4746,10 +4746,35 @@ void BeatmapSession::handleCommand(const CmdPackBeatmap& cmd)
         .stage = "正在转换谱面、处理音频并压缩资源…" });
     // 未能提供更具体诊断的 I/O 或压缩失败仍保留明确的失败消息。
     std::string errorMessage = "无法完成资源包转换或写入，请检查资源和目标目录";
-    const bool  success =
+    // 文件选择器打开期间覆盖音效可能被移走。在不同格式分流前复查，
+    // 只移除已选列表中明确标为可选且已不存在的文件，保留原有顺序。
+    // 缺少权限、目录替代文件等异常仍由写包器报告，不吞掉真正的 I/O 错误。
+    std::vector<std::string> filteredPaths;
+    if ( !cmd.optionalProjectRelativePaths.empty() ) {
+        const std::unordered_set<std::string_view> optional(
+            cmd.optionalProjectRelativePaths.begin(),
+            cmd.optionalProjectRelativePaths.end());
+        for ( const auto& path : cmd.selectedProjectRelativePaths ) {
+            if ( optional.contains(path) ) {
+                const auto relative =
+                    Config::utf8ToPath(path).lexically_normal();
+                // 先检查边界再访问磁盘，非法路径交回写包器统一拒绝。
+                std::error_code ec;
+                if ( !packageRelativePathEscapesRoot(relative) &&
+                     !std::filesystem::exists(project->m_projectRoot / relative,
+                                              ec) &&
+                     !ec )
+                    continue;
+            }
+            filteredPaths.push_back(path);
+        }
+    }
+    const bool success =
         writeBeatmapPackage(*project,
                             outputPath,
-                            cmd.selectedProjectRelativePaths,
+                            cmd.optionalProjectRelativePaths.empty()
+                                ? cmd.selectedProjectRelativePaths
+                                : filteredPaths,
                             *packageTypes,
                             cmd.metadataOverrides,
                             cmd.saveConvertedBeatmapsToProject,

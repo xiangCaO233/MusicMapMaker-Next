@@ -1,5 +1,7 @@
 #pragma once
 
+#include "logic/OsuHitSounds.h"
+
 #include "common/ComparisonCanvas.h"
 
 #include "common/walkthrough/WalkthroughEditEvent.h"
@@ -164,6 +166,8 @@ struct SessionContext {
     /// @brief 用户持久化的 BGM 轨道数量，不包含末尾运行时追加轨。
     int32_t bgmTrackCount{ 0 };
 
+    /// @brief 与本会话命中事件配套的采样索引，不跨谱面共享相对文件名。
+    OsuHitSounds                  osuHitSounds;
     std::shared_ptr<MMM::BeatMap> currentBeatmap;  ///< 当前载入的谱面对象
     /// @brief 访客会话独占的已校验协作资源项目；离线与房主会话为空。
     std::shared_ptr<MMM::Project> collaborationProject;

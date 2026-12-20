@@ -24,6 +24,10 @@ struct GalleryCompanion {
     bool m_audio{};
     /// @brief 是否属于此谱面的主音轨。
     bool m_main{};
+
+    /// @brief 仅作谱面音效覆盖的附件在传输预检时允许缺失。
+    /// 同一路径还有显式用途时以显式引用为准。
+    bool m_optional{};
 };
 
 /// @brief 预检结果和匿名导出所需的资源映射。

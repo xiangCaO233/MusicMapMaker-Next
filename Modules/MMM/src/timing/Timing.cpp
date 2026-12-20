@@ -82,8 +82,8 @@ void Timing::from_osu_description(std::vector<std::string>& description)
      *
      *节拍（整型）： 一小节中的拍子数量。继承时间点（绿线）的这个值无效果。
      *
-     *音效组（整型）： 物件使用的默认音效组（0 = 谱面默认设置（SampleSet），1 =
-     *normal，2 = soft，3 = drum）。
+     *音效组（整型）： 物件使用的默认音效组（0 = Legacy 的 Normal（省略时继承
+     * SampleSet），1 = normal，2 = soft，3 = drum）。
      *
      *音效参数（整型）： 物件使用的自定义音效参数。
      *0 表示使用 osu! 默认的音效。

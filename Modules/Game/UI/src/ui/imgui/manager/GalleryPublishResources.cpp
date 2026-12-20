@@ -1,6 +1,7 @@
 #include "GalleryPublishResources.h"
 
 #include "config/Utf8Path.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ProjectDirectoryScanner.h"
 #include "logic/ProjectResourceService.h"
 #include "logic/ProjectResourceTypes.h"
@@ -83,9 +84,10 @@ bool isLocalAsset(const Fs::path& source, const Fs::path& canonicalRoot)
 /// @param source 本机可读路径，补选文件的实际名称可以与目标名称不同。
 /// @param name 浏览端还原资源布局时使用的相对地址。
 /// @param main 若来源属于必须存在的主音轨引用，本项计入发布门槛。
+/// @param optional 仅由标准采样名推导出的覆盖音效允许缺失。
 /// @note 上传前仍会重新执行预检，因此此处成功只对应本轮文件状态。
 bool addAsset(GalleryPublishResources& result, const Fs::path& source,
-              const Fs::path& name, bool main)
+              const Fs::path& name, bool main, bool optional = false)
 {
     // 加入前再次验证文件。多条引用可能长时间探测同一个目录，过程中的删除
     // 需要表现为失败，不能复用此前的存在性检查。
@@ -111,12 +113,15 @@ bool addAsset(GalleryPublishResources& result, const Fs::path& source,
         }
         // 首次只识别为普通配套时允许升级，不能让后续音效引用撤销已经验证的主音轨。
         existing->m_main = existing->m_main || main;
+        // 显式引用或手工添加的附件不因恰好同名而降级成软引用。
+        existing->m_optional = existing->m_optional && optional;
     } else {
         result.m_assets.push_back(
             { source,
               name,
               ProjectDirectoryScanner::isAudioFile(source),
-              main });
+              main,
+              optional });
     }
     // 只聚合成功加入的资产。声明文件名的谱面或存在无关音效的目录不满足发布条件。
     result.m_hasMain = result.m_hasMain || main;
@@ -319,6 +324,19 @@ GalleryPublishResources resolveGalleryPublishResources(
         }
     }
 
+    // 隐式音效只按谱面同目录的实际文件收集，不能误传皮肤内置回退音。
+    // 应用已有的去重和根目录校验，保留同时被显式引用的歌曲或自动采样身份。
+    for ( const auto& name : Logic::OsuHitSounds::collectFiles(map, chart) ) {
+        // 标准采样名的作用域是当前难度所在目录。项目中其他目录可能
+        // 也有同名音效，不能再经由全项目的资源别名反查。
+        const auto leaf     = Config::utf8ToPath(name);
+        const auto source   = chart.parent_path() / leaf;
+        const auto relative = result.m_chartName.parent_path() / leaf;
+        if ( isLocalAsset(source, canonicalRoot) &&
+             addAsset(result, source, relative, false, true) )
+            result.m_references.try_emplace(
+                name, Config::pathToUtf8Generic(relative));
+    }
     // 背景、视频及封面沿用谱面自己的路径，不扫描未引用的项目目录。
     // 这两项通常是同一张图，但也可能分别指向视频和封面。各自遵循原字段，
     // 使用清单位置去重，无法访问时不影响主音轨存在性的单独判断。

@@ -1002,6 +1002,16 @@ mmm_register_test_case(
   NAME EditorActivityOutboxTest COMMAND EditorActivityOutboxTest
   "${CMAKE_BINARY_DIR}/test_output/EditorActivityOutboxTest")
 
+# 音效用例从真实 osu! 文本到发布清单，按可选环境变量验证本地谱面与独立皮肤。 只在构建目录创建测试文件；使用 SDL
+# 虚拟设备，防止测试声响传到系统输出。
+mmm_add_test_executable(UI OsuHitSoundsTest tests/OsuHitSoundsTest.cpp)
+target_link_libraries(OsuHitSoundsTest PRIVATE UI Logic Audio Config Log)
+mmm_register_test_case(
+  NAME OsuHitSoundsTest COMMAND OsuHitSoundsTest "${CMAKE_SOURCE_DIR}/assets"
+  "${CMAKE_BINARY_DIR}/test_output/OsuHitSoundsTest")
+set_tests_properties(OsuHitSoundsTest PROPERTIES ENVIRONMENT
+                                                 "SDL_AUDIODRIVER=dummy")
+
 # 展览摘要测试使用生产提取和绘制逻辑，在独立 ImGui 上下文验证宽窄布局与匿名约束。
 mmm_add_test_executable(UI GalleryChartMetadataTest
                         tests/GalleryChartMetadataTest.cpp)

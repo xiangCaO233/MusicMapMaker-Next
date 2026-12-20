@@ -1,3 +1,4 @@
+#include "logic/OsuHitSounds.h"
 #include "logic/session/SessionUtils.h"
 #include "logic/session/context/SessionContext.h"
 
@@ -211,6 +212,8 @@ void SessionUtils::loadBeatmap(SessionContext&               ctx,
         // 事件表已清空，三个播放/预读游标同时回零并保持清洁状态。
         ctx.bgmTrackCount = 0;
         ctx.hitEvents.clear();
+        // 资源键属于被清空的项目，不能保留给下一次无项目预览。
+        ctx.osuHitSounds                = {};
         ctx.nextHitIndex                = 0;
         ctx.nextPredictHitIndex         = 0;
         ctx.nextBoundSoundPrefetchIndex = 0;
@@ -226,6 +229,8 @@ void SessionUtils::loadBeatmap(SessionContext&               ctx,
     SessionUtils::updateBackgroundSize(
         ctx, beatmap->m_baseMapMetadata, project);
 
+    // 从项目登记表复制资源 ID，不持有会被音频管理操作失效的资源指针。
+    ctx.osuHitSounds.load(*beatmap, project);
     ctx.trackCount = beatmap->m_baseMapMetadata.track_count;
     // 兼容轨数只写会话，不在载入时改写原模型的基础元数据。
     // 无有效玩家轨数时沿用加载兼容默认值；BGM 轨数允许为零。
@@ -557,28 +562,36 @@ void SessionUtils::loadBeatmap(SessionContext&               ctx,
         if ( subNotesSet.find(&note) != subNotesSet.end() ) continue;
         // 子节点在下面的折线遍历中保留角色，不能同时以独立物件角色触发一次。
         // 普通音符没有折线角色，覆盖一轨且持续时间为零。
-        ctx.hitEvents.push_back({ note.m_timestamp / 1000.0,
-                                  note.m_type,
-                                  HitRole::None,
-                                  1,
-                                  static_cast<int>(note.m_track),
-                                  0,
-                                  0.0,
-                                  false,
-                                  note.getSampleBinding() });
+        ctx.hitEvents.push_back(
+            { note.m_timestamp / 1000.0,
+              note.m_type,
+              HitRole::None,
+              1,
+              static_cast<int>(note.m_track),
+              0,
+              0.0,
+              false,
+              note.getSampleBinding(),
+              false,
+              // 音效位图随原物件存储，不能为每个附加音复制命中事件。
+              ctx.osuHitSounds.parse(note.m_metadata, note.m_type) });
     }
     for ( const auto& hold : beatmap->m_noteData.holds ) {
         if ( subNotesSet.find(&hold) != subNotesSet.end() ) continue;
         // 长条只产生一个携带持续时间的事件，不在加载时逐格展开连击或播放点。
-        ctx.hitEvents.push_back({ hold.m_timestamp / 1000.0,
-                                  hold.m_type,
-                                  HitRole::None,
-                                  1,
-                                  static_cast<int>(hold.m_track),
-                                  0,
-                                  hold.m_duration / 1000.0,
-                                  false,
-                                  hold.getSampleBinding() });
+        ctx.hitEvents.push_back(
+            { hold.m_timestamp / 1000.0,
+              hold.m_type,
+              HitRole::None,
+              1,
+              static_cast<int>(hold.m_track),
+              0,
+              hold.m_duration / 1000.0,
+              false,
+              hold.getSampleBinding(),
+              false,
+              // 结束时间已由 duration 表达，音效只使用长条头部的参数。
+              ctx.osuHitSounds.parse(hold.m_metadata, hold.m_type) });
     }
     for ( const auto& flick : beatmap->m_noteData.flicks ) {
         if ( subNotesSet.find(&flick) != subNotesSet.end() ) continue;
@@ -1082,6 +1095,8 @@ void SessionUtils::syncBeatmap(SessionContext& ctx)
         if ( ctx.m_needsTimingsSync ) {
             // 标脏且没有实体时交换空结果，表示用户已清空该类别而不是跳过同步。
             ctx.currentBeatmap->m_timings.swap(newTimings);
+            // 仅在时间点变更后刷新继承关系，普通音符增删无需重建资源表。
+            ctx.osuHitSounds.updateTimings(*ctx.currentBeatmap);
         }
         if ( ctx.m_needsNotesSync ) {
             // 所有新引用都指向新类型容器中的元素，必须一并交换完整容器集合。

@@ -74,6 +74,9 @@ public:
     void report(std::uint64_t completed, std::uint64_t total,
                 Network::GalleryAssetTransferStage stage);
 
+    /// @brief 从计划中去掉在发起传输前消失的可选附件，不计入已传文件。
+    void skipMissingFile();
+
     /// @brief 只在上传确认或下载校验完整成功后累计文件。
     /// @param chart 只有入口谱面携带摘要，随后音频分片不再重复这一数据。
     void finishFile(std::optional<GalleryChartMetadata> chart = std::nullopt);

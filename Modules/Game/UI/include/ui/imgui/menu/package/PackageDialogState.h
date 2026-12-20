@@ -29,6 +29,13 @@ struct PackageCandidateFile {
     /// @brief 选中该谱面时必须一起打包的资源相对路径列表。
     std::vector<std::string> dependencyRelativePaths;
 
+    /// @brief 已选谱面建议携带的覆盖音效，没有候选时不计入缺件。
+    std::vector<std::string> optionalDependencyRelativePaths;
+
+    /// @brief 当前是否有选中谱面建议携带本资源。
+    /// @note 用于识别首次选中，避免每次刷新依赖都覆盖用户的取消操作。
+    bool suggestedBySelectedBeatmaps{ false };
+
     /// @brief 当前格式候选列表中找不到的谱面依赖资源路径。
     std::vector<std::string> missingDependencyRelativePaths;
 
@@ -112,6 +119,16 @@ struct PackageDialogState {
 
     /// @brief 等待输出路径确认的已选项目相对文件路径。
     std::vector<std::string> pendingRelativePaths;
+
+    /// @brief 同一批已选路径中允许缺失的子集，不能跨批复用。
+    std::vector<std::string> pendingOptionalPaths;
+
+    /// @brief 重算谱面依赖，必需文件锁定，软引用只建议勾选。
+    /// @warning 仅候选变化时调用，纯内存操作，不访问文件系统。
+    void syncDependencies();
+
+    /// @brief 在打开输出对话框前冻结同一时刻的选择和依赖强度。
+    void freezeSelection();
 
     /// @brief 等待打包命令使用的元数据覆盖项。
     std::vector<Logic::PackageBeatmapMetadataOverride> pendingMetadataOverrides;

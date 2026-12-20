@@ -1,5 +1,7 @@
 #pragma once
 
+#include "logic/OsuHitSounds.h"
+
 #include "config/EditorConfigView.h"
 
 #include "audio/StereoGainEnvelope.h"
@@ -57,6 +59,8 @@ public:
         std::optional<::MMM::AudioSampleBinding> sampleBinding;
         /// @brief 事件是否来自当前谱面的草稿轨道区。
         bool isDraft{ false };
+        /// @brief 仅保存音效参数，叠加的声音不重复产生视觉事件。
+        OsuHitSample osuSample{};
 
         bool operator<(const HitEvent& other) const
         {
@@ -85,9 +89,11 @@ public:
     /// @param config 当前编辑器配置。
     /// @warning 逻辑预测播放热路径：每个待触发物件调用一次，只允许固定计算和
     /// 音效池调度，禁止文件访问或阻塞等待。
+    /// @param layer 可选的 osu! 声音层，只在本次预约期间借用。
     void triggerAudio(const HitEvent& ev, std::int32_t playerTrackCount,
                       std::int32_t                draftTrackCount,
-                      const Config::EditorConfig& config);
+                      const Config::EditorConfig& config,
+                      const OsuHitLayer*          layer = nullptr);
 
     /// @brief 判断事件是否为严格的折线内部滑键，排除首尾和独立物件。
     /// @warning 逻辑与渲染热路径：仅检查事件原始字段，不进行类型映射或分配。
