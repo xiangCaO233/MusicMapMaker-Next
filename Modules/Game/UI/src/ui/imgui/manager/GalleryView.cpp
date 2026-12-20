@@ -906,6 +906,8 @@ enum class GalleryAction {
     EditEntry,
     /// @brief 由同一个确认窗持有目标，回执只对该目标生效。
     DeleteContent,
+    /// @brief 仅按需读取目录选中条目的个人通知偏好，不进入展览。
+    ReadMute,
     /// @brief 修改本人在本次展览中的通知类别，不改动展览内容或讨论游标。
     Mute,
     /// @brief 获取本人评论或批注的一页点赞来源。
@@ -2019,11 +2021,27 @@ public:
             if ( !acceptEntries(result.m_response) )
                 m_error = "invalid_response";
             break;
+        case GalleryAction::ReadMute: {
+            // 目录的公共投影不含账号偏好。这里只消费选中行的编号和掩码；
+            // 不能走 Detail 的自动下载分支，也不能把浏览中的帖子替换掉。
+            // 响应与普通详情共用嵌套结构，不能从顶层读掩码，也无需解析资产。
+            // 比对远端编号后再解包，防止意外响应替换当前弹窗中的三项设置。
+            const auto post = result.m_response.find("post");
+            if ( post != result.m_response.end() && post->is_object() &&
+                 integer(*post, "id") == m_mutePost )
+                m_notificationMask = readMuteMask(*post);
+            // 不接受未携带偏好的旧版详情，避免把缺省位写回为零。
+            if ( !m_notificationMask ) m_error = "invalid_response";
+            break;
+        }
         case GalleryAction::Mute:
-            // 只显示服务端已持久化的值。错误或旧版本响应不能被解释为取消静默。
-            if ( const auto mask = readMuteMask(result.m_response) )
-                m_post.m_muteMask = mask;
-            else
+            // 静默不改变帖子内容和讨论修订号，无需刷新目录或跳回首楼。
+            // 写入回执没有帖子编号。前台串行任务锁定目标，目录排序不参与匹配。
+            // 仅更新同一帖的详情副本，不把其他展览的设置带入当前项目。
+            if ( const auto mask = readMuteMask(result.m_response) ) {
+                m_notificationMask = mask;
+                if ( m_post.m_id == m_mutePost ) m_post.m_muteMask = mask;
+            } else
                 m_error = "invalid_response";
             break;
         case GalleryAction::Likers:
@@ -2233,6 +2251,9 @@ public:
         m_missingThread = false;
         m_signedIn      = signedIn;
         m_reloadMute    = signedIn && m_activeExhibition != 0;
+        // 避免换号后打开同一行沿用上一位作者的偏好。
+        m_mutePost = 0;
+        m_notificationMask.reset();
         // 未发出的选择不能借用下一个登录者的令牌，已发出的任务只持有旧会话。
         // 错误也属于登录会话，不能带到下一位创作者的批注表。
         m_failedAnnotation = 0;
@@ -3532,8 +3553,17 @@ public:
                                 : label(zh,
                                         "匿名发布者###PostVisibility",
                                         "Hide publisher name###PostVisibility");
-                        // 缩短发布者按钮的文案时保留原控件 ID。
-                        if ( room < discussionButtonWidth(toggle) )
+                        // 将署名与静默视为一组。当前行不足时优先让两者一起移到下一行，
+                        // 不能只把通知挤到删除旁边。隐藏后缀不参与实际宽度计算。
+                        const auto* notifications = notificationTitle(zh);
+                        // 间距取自当前表格样式，不能用外层窗口的默认间距替代。
+                        const auto pairWidth = [&] {
+                            return discussionButtonWidth(toggle) +
+                                   itemSpacing.x +
+                                   discussionButtonWidth(notifications);
+                        };
+                        if ( pairWidth() > room ) {
+                            // 压缩两侧文案，保留明确的动作含义。触摸屏不依赖悬停提示。
                             toggle = post.m_anonymous
                                          ? label(zh,
                                                  "公开署名###PostVisibility",
@@ -3541,13 +3571,31 @@ public:
                                          : label(zh,
                                                  "隐藏署名###PostVisibility",
                                                  "Hide name###PostVisibility");
-                        // 单列下查看按钮已占满一行，发布者操作独占下一行。
-                        // 其他布局依照缩短后的实际文案测量，避免长译文挤出表格。
-                        if ( !stacked )
-                            discussionSameLineIfFits(
-                                discussionButtonWidth(toggle));
-                        if ( FeedbackButton(toggle, buttonSize) )
+                            notifications = label(zh, "通知", "Alerts");
+                        }
+                        const bool paired = pairWidth() <= room;
+                        // 竖排的查看按钮已经用完整行宽。两项能容纳时等分下一行，
+                        // 长译文不能等分时保留自然宽度，避免挤掉按钮文字。
+                        auto actionSize = buttonSize;
+                        if ( stacked && paired ) {
+                            const float half =
+                                std::floor((room - itemSpacing.x) * 0.5F);
+                            actionSize.x =
+                                half >= std::max(discussionButtonWidth(toggle),
+                                                 discussionButtonWidth(
+                                                     notifications))
+                                    ? half
+                                    : 0.0F;
+                        }
+                        // 极窄时容纳不了两个短标签，两个操作自然分行，避免文字互相覆盖。
+                        if ( !stacked && paired )
+                            discussionSameLineIfFits(pairWidth());
+                        if ( FeedbackButton(toggle, actionSize) )
                             togglePostVisibility(post);
+                        if ( paired ) ImGui::SameLine();
+                        // 目录刷新可以重新排列条目，弹窗始终继承帖子 ID。
+                        drawNotificationSettings(
+                            post, zh, notifications, actionSize);
                         drawDeletePost(post, zh, stacked);
                     }
                     ImGui::EndGroup();
@@ -3852,10 +3900,11 @@ public:
         if ( FeedbackButton(enter) ) {
             prepareExhibition();
         }
+        // 保留详情页登录用户设置本人提醒的能力，不要求对方是发布者。
         if ( m_signedIn && m_post.m_muteMask ) {
-            discussionSameLineIfFits(discussionButtonWidth(
-                TR_CACHE("ui.gallery.notifications").data()));
-            drawNotificationSettings();
+            const auto* notifications = notificationTitle(zh);
+            discussionSameLineIfFits(discussionButtonWidth(notifications));
+            drawNotificationSettings(m_post, zh, notifications);
         }
         drawDeletePost(m_post, zh);
         ImGui::EndDisabled();
@@ -4038,38 +4087,106 @@ public:
         return layout;
     }
 
-    /// @brief 每篇展览单独管理评论、批注和点赞提醒。
-    /// @pre 已取得当前展览详情，访客不显示设置入口。
-    /// @note 静默只影响未来的消息，讨论和批注列表仍要展示完整内容。
-    /// @details 用与帖子详情绑定的偏好构建下一次完整写入。弹层内保留上次
-    /// 已确认的值，写入完成后才允许继续修改，避免连续选项相互覆盖。
-    /// @warning 只在用户点击时向异步队列交付写入，不为通知选项单独轮询。
-    void drawNotificationSettings()
+    /// @brief 兼容与客户端更新不同步的语言包，尤其是旧版资源缺失的静默字段。
+    /// @param text 缓存持有的以空字符结尾的译文，不传入用户生成的标题。
+    /// @return 优先采用现有翻译；未解析的键回退到当前语言。
+    /// @warning 每行只检查固定前缀，不复制或拼接翻译字符串。
+    static const char* notificationText(bool zh, std::string_view text,
+                                        const char* cn, const char* en)
     {
-        if ( !m_signedIn || m_post.m_id != m_postId || !m_post.m_muteMask )
-            return;
-        // 同一个按钮可用于帖子详情和讨论侧栏。弹窗 ID 由所在窗口隔离。
-        if ( discussionButton(TR_CACHE("ui.gallery.notifications").data()) )
-            FeedbackOpenPopup("GalleryMute");
-        if ( !ImGui::BeginPopup("GalleryMute") ) return;
-        ImGui::TextDisabled("%s", TR_CACHE("ui.gallery.mute").data());
-        // 该值只来自当前账号的详情或写入确认，不能用作者身份推断。
-        const auto mask = *m_post.m_muteMask;
-        // 逐项显示静默状态。取消勾选只恢复此后的消息，不回补旧互动。
-        const auto option = [&](int bit, const char* text) {
-            bool muted = (mask & bit) != 0;
-            if ( FeedbackCheckbox(text, &muted) )
-                send(GalleryAction::Mute,
-                     { { "type", "gallery_set_mute" },
-                       { "id", m_postId },
-                       { "muteMask", mask ^ bit } },
+        return text.empty() || text.starts_with("ui.gallery.")
+                   ? label(zh, cn, en)
+                   : text.data();
+    }
+
+    /// @brief 目录布局与详情页共用同一份按钮文案。
+    /// @warning 布局测量与提交必须使用同一标签，避免旧语言包使按钮换行。
+    static const char* notificationTitle(bool zh)
+    {
+        return notificationText(zh,
+                                TR_CACHE("ui.gallery.notifications").view(),
+                                "展览通知",
+                                "Notifications");
+    }
+
+    /// @brief 目录与详情共用的分类静默菜单，只修改本人今后的提醒。
+    /// @param post 当前行快照，跨帧只保留其编号和已确认的偏好。
+    /// @param title 宽版与窄版标签可不同；弹层仍使用相同的固定标识。
+    /// @param zh 仅供缺失翻译时回退，不改变远端分类的含义。
+    /// @pre 仅对已登录用户调用。目录另由发布者权限控制按钮可见性。
+    /// @param size 窄版目录沿用其它发布者操作的触摸尺寸。
+    /// @warning 仅点击时读取单条详情；滚动、翻页、定时刷新均不追加网络请求。
+    void drawNotificationSettings(const Post& post, bool zh, const char* title,
+                                  ImVec2 size = {})
+    {
+        // 目录和详情共享同一前台任务槽，同一时刻至多有一个弹窗目标。
+        // 后台刷新只更新目录数组，不会覆盖弹窗已确认的选择。
+        if ( FeedbackButton(title, size) ) {
+            // 目录中重新打开任意一行都要放弃上次读到的掩码，即使前后是同一篇展览。
+            // 其他设备可能已经修改过这份偏好，本次提交必须基于最新读数。
+            m_mutePost         = post.m_id;
+            m_notificationMask = post.m_muteMask;
+            // 公共列表不携带静默位。打开时才请求，不能把缺省值当成全部接收。
+            // 详情已有当前账号的偏好，可直接展开；两处修改使用相同的写入目标。
+            if ( !m_notificationMask )
+                send(GalleryAction::ReadMute,
+                     { { "type", "gallery_get" }, { "id", m_mutePost } },
                      true);
-        };
-        ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
-        option(1, TR_CACHE("ui.gallery.mute_comments").data());
-        option(2, TR_CACHE("ui.gallery.mute_annotations").data());
-        option(4, TR_CACHE("ui.gallery.mute_likes").data());
-        ImGui::EndDisabled();
+            FeedbackOpenPopup("GalleryMute");
+        }
+        // 异步结果落地之前也必须逐帧提交原弹窗。关闭时不持有列表行指针，
+        // 后续回执只更新该帖编号对应的偏好，不会再次弹出窗口。
+        if ( m_mutePost != post.m_id || !ImGui::BeginPopup("GalleryMute") )
+            return;
+        ImGui::TextDisabled("%s",
+                            notificationText(zh,
+                                             TR_CACHE("ui.gallery.mute").view(),
+                                             "静默此展览的通知",
+                                             "Mute for this exhibition"));
+        if ( !m_notificationMask ) {
+            // 读取失败时关闭后可重试，不允许用未初始化的状态覆盖原偏好。
+            if ( !m_error.empty() )
+                ImGui::TextUnformatted(errorMessage(m_error, zh));
+            else
+                ImGui::TextDisabled("%s", label(zh, "正在读取…", "Loading…"));
+        } else {
+            const auto mask = *m_notificationMask;
+            // 这里的零是有效值，表示三个类别均接收，不等同于缺失字段。
+            // 关闭静默不会回补此前的消息，因此只显示已持久化的状态。
+            // 一次只切换一个分类，待服务确认完整掩码后再允许下次操作。
+            // 位值是服务端协议的一部分，与界面上的排列顺序无关。
+            // 评论与楼中楼共用一位，切换点赞通知时保留另外两类的设定。
+            const auto option = [&](int bit, const char* text) {
+                bool muted = (mask & bit) != 0;
+                if ( FeedbackCheckbox(text, &muted) )
+                    send(GalleryAction::Mute,
+                         { { "type", "gallery_set_mute" },
+                           { "id", m_mutePost },
+                           { "muteMask", mask ^ bit } },
+                         true);
+            };
+            ImGui::BeginDisabled(m_job.valid() || m_dialogPending);
+            option(1,
+                   notificationText(zh,
+                                    TR_CACHE("ui.gallery.mute_comments").view(),
+                                    "评论和回复",
+                                    "Comments and replies"));
+            option(
+                2,
+                notificationText(zh,
+                                 TR_CACHE("ui.gallery.mute_annotations").view(),
+                                 "批注",
+                                 "Annotations"));
+            option(4,
+                   notificationText(zh,
+                                    TR_CACHE("ui.gallery.mute_likes").view(),
+                                    "赞",
+                                    "Likes"));
+            ImGui::EndDisabled();
+            // 写入失败保留原勾选，错误贴近选项显示，用户可在原处再次操作。
+            if ( m_action == GalleryAction::Mute && !m_error.empty() )
+                ImGui::TextUnformatted(errorMessage(m_error, zh));
+        }
         ImGui::EndPopup();
     }
 
@@ -4106,11 +4223,6 @@ public:
                 zh, "这条主评论已删除。", "This comment has been deleted."));
             return;
         }
-        // 旧服务没有通知设置，不能单独提交 SameLine 影响下一段错误文案。
-        if ( m_discussionRoot && m_signedIn && m_post.m_muteMask )
-            discussionSameLineIfFits(discussionButtonWidth(
-                TR_CACHE("ui.gallery.notifications").data()));
-        drawNotificationSettings();
         // 消息发布失败不会重置编辑器焦点。错误在回复或重试前仍留在侧栏可见处。
         if ( !m_error.empty() ) wrapped(errorMessage(m_error, zh));
         if ( m_reactionFailed )
@@ -5366,6 +5478,10 @@ public:
     bool m_refreshIdentity = false;
     /// @brief 访客登录时只补取一次当前帖子中属于本人账号的偏好。
     bool m_reloadMute = false;
+    /// @brief 弹窗目标独立于 m_postId，目录中可直接操作另一篇本人发布的条目。
+    std::int64_t m_mutePost = 0;
+    /// @brief 当前目标已确认的个人偏好，零代表全部接收，空值代表尚未获取。
+    std::optional<int> m_notificationMask;
     /// @brief 等待中心停靠节点可用。
     // 在首帧有稳定节点前不会强制浮动客户端窗口重定位。
     bool m_dock = true;
