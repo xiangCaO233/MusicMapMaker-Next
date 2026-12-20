@@ -36,6 +36,13 @@ public:
             m_avatarDigest;  ///< @brief 公开头像的内容摘要，未设置时为空。
     };
 
+    /// @brief 相邻两条消息是否可共用组首的时间、头像和姓名。
+    /// @param previous 同一房间当前历史的上一条；首条传入空指针。
+    /// @param current 当前显示的消息，正文和图片仍独立绘制。
+    /// @warning 每条消息只比较身份字段，不访问账号服务或复制附件。
+    [[nodiscard]] static bool continuesGroup(const Message* previous,
+                                             const Message& current);
+
     /// @brief 在后台提交本机签发与其他消息的作者查询。
     /// @warning UI 每帧只探测任务，哈希和 TLS 交换均由后台处理。
     void update(UIManager&                                       manager,
