@@ -1,6 +1,7 @@
 #include "network/collaboration/CollaborationRoom.h"
 #include "network/collaboration/CollaborationBuildFingerprint.h"
 #include "network/collaboration/CollaborationDirectoryClient.h"
+#include "network/collaboration/CollaborationTypes.h"
 #include "network/collaboration_server/CollaborationSignalingServer.h"
 #include "runtime/AppThreadPool.h"
 
@@ -743,6 +744,32 @@ bool testPublicDirectoryWebRtcRoom(bool followOnly = false)
         guestApplyObjectDeltas[index].clear();
         guestApplyMutationSequences[index].clear();
         guestAcknowledgedMutationSequences[index].clear();
+    }
+
+    // 等待初始快照确认后再进行附件测试，避免把未完成准入误判成限额问题。
+    // 选择第一位访客发起即可同时覆盖房主接收与访客接收。
+    // 后续仍在原通道验证跟随，以发现大帧导致的连接关闭或队列阻塞。
+    // 真实 SCTP 通道的单消息协商上限还需容纳头和完整标题。
+    // 用访客提交覆盖两个方向，只有房主确认后的回传才会写入访客历史。
+    // 这里不执行图像解码，验证的是压缩字节在跨端收发后仍原样可用。
+    const std::string                       caption(1024, 'a');
+    MMM::Network::Collaboration::ByteBuffer image{
+        'G', 'I', 'F', '8', '9', 'a'
+    };
+    image.resize(16U * 1024U * 1024U);
+    image.back() = 0x3b;
+    if ( guests.front()->sendChatMessage(caption, image) !=
+             MMM::Network::Collaboration::SubmitChatMessageResult::Accepted ||
+         !pumpUntil(server, host, guests, [&] {
+             // 仅轮询记录是否出现，避免等待期间反复比较大缓冲。
+             return !host.chatMessages().empty() &&
+                    !guests.front()->chatMessages().empty();
+         }) )
+        return false;
+    // 两端都读回可见记录，防止历史内存预算在回调中淘汰刚到的图片。
+    for ( const auto* room : { &host, guests.front().get() } ) {
+        const auto& received = room->chatMessages().back();
+        if ( received.image != image || received.text != caption ) return false;
     }
 
     // 使用已经连通的真实 DataChannel 验证 Room 不能乐观启用跟随。

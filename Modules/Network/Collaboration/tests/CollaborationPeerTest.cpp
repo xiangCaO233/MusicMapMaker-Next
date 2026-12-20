@@ -768,10 +768,20 @@ void pumpPeers(CollaborationPeer&                               host,
         return false;
     }
 
-    // 强制降低负载上限及提交伪图片时，收发双方都不能接受附件。
-    // 把已编码的合法帧放入更低限额的房间模拟两端配置不同。
-    // 签名错误则由本机编码器直接拒绝，可以避免上传无效字节。
-    const auto imageTooLarge = decodeCollaborationMessage(*imageEncoded, 4U);
+    // 图片不占用编辑操作的限额，即使该限额小于 GIF 头也能收取。
+    if ( !decodeCollaborationMessage(*imageEncoded, 4U) ) return false;
+    // 直接扩充已编码帧并修正小端正文长度，覆盖接收端独立拦截超限附件的路径。
+    // 若不更新正文长度，只能测到公共帧头不匹配，无法验证图片边界。
+    // 空标题使正文固定为 18 字节元数据加原图，可直接替换附件长度。
+    // 保留原图开头，确保拒收原因与格式签名无关。
+    auto oversizedImage = *imageEncoded;
+    oversizedImage.resize(
+        oversizedImage.size() - gif.size() +
+        MMM::Network::Collaboration::MAX_COLLABORATION_CHAT_IMAGE_BYTES + 1);
+    for ( unsigned i = 0; i < 4; ++i )
+        oversizedImage[8 + i] =
+            static_cast<std::uint8_t>((oversizedImage.size() - 12) >> (8 * i));
+    const auto imageTooLarge = decodeCollaborationMessage(oversizedImage, 4U);
     const auto imageInvalid  = encodeCollaborationMessage(
         CollaborationChatMessage{ 7, 25, {}, { 1U, 2U, 3U } }, 16U);
     if ( imageTooLarge ||
@@ -1167,7 +1177,16 @@ void pumpPeers(CollaborationPeer&                               host,
         return false;
     }
     // 图片共用同一转发与去重水位，访客给附件同时附带表情文本。
-    const ByteBuffer image{ 'G', 'I', 'F', '8', '9', 'a', 1U, 0U, 1U, 0U };
+    // 在业务层模拟满额压缩体，传输和转发只验证签名，解码由剪贴板测试覆盖。
+    // 多一个字节的拒绝不应消耗序号或把消息排入访客发件箱。
+    ByteBuffer image{ 'G', 'I', 'F', '8', '9', 'a', 1U, 0U, 1U, 0U };
+    image.resize(16U * 1024U * 1024U + 1);
+    if ( guests[0]->submitChatMessage("", image) !=
+         SubmitChatMessageResult::InvalidMessage )
+        return false;
+    // 用同一缓冲回退到精确上限，附加的文字另计。
+    // 如仍借用默认 1 MiB 编辑限额，这次提交或房主解码便会失败。
+    image.pop_back();
     if ( guests[0]->submitChatMessage("🎵", image) !=
          SubmitChatMessageResult::Accepted ) {
         return false;

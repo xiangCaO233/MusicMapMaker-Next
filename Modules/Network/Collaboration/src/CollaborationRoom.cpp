@@ -145,7 +145,8 @@ constexpr std::size_t MAX_COLLABORATION_LOG_ENTRIES = 1000;
 constexpr std::size_t MAX_COLLABORATION_CHAT_ENTRIES = 200;
 /// @brief 单间历史的压缩图片预算，避免消息满额时保留上百张图片。
 constexpr std::size_t MAX_COLLABORATION_CHAT_HISTORY_IMAGE_BYTES =
-    8 * 1024 * 1024;
+    // 至少保留两张满额图片，避免刚收到的附件在本轮更新内被自己挤掉。
+    2 * MAX_COLLABORATION_CHAT_IMAGE_BYTES;
 /// @brief 每帧最多消费的传输生命周期事件数。
 /// @note 防止异常事件洪峰独占 UI 更新，其余事件留待下一帧。
 constexpr std::size_t MAX_TRANSPORT_EVENTS_PER_UPDATE = 256;

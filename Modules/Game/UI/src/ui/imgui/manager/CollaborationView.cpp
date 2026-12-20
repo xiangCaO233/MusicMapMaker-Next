@@ -2429,8 +2429,24 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
     }
     if ( chat.m_draftFailed ) {
         // 无效附件已清除，错误放在输入框外换行显示，正文可以继续发送。
-        ImGui::TextWrapped("%s",
-                           TR("ui.collaboration.chat.image_invalid").data());
+        // 启动时同步的语言包可能比客户端旧，仍含旧协议的固定上限。
+        // 只修正旧数值，保留语言包定义的前后缀和不带限额的自定义文案。
+        constexpr std::string_view legacyLimit = "512 KiB";
+        const auto hint   = TR("ui.collaboration.chat.image_invalid").view();
+        const auto offset = hint.find(legacyLimit);
+        if ( offset == std::string_view::npos ) {
+            ImGui::TextWrapped("%s", hint.data());
+        } else {
+            // 使用网络层的附件字节预算，不含说明和帧头。
+            // 按原文的字节偏移截取前缀，不分配临时字符串，也不把翻译当作格式串。
+            ImGui::TextWrapped(
+                "%.*s%zu MiB%s",
+                static_cast<int>(offset),
+                hint.data(),
+                Network::Collaboration::MAX_COLLABORATION_CHAT_IMAGE_BYTES /
+                    (1024U * 1024U),
+                hint.data() + offset + legacyLimit.size());
+        }
     }
     if ( m_chatSendFailed ) {
         // 失败状态持续显示到下一次成功发送。

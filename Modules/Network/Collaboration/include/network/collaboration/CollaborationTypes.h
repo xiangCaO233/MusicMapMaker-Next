@@ -27,8 +27,9 @@ inline constexpr std::size_t MAX_COLLABORATION_PARTICIPANTS = 8;
 /// @brief 单条协作聊天消息允许的最大 UTF-8 字节数。
 inline constexpr std::size_t MAX_COLLABORATION_CHAT_MESSAGE_BYTES = 1024;
 /// @brief 限制单条聊天附件在可靠 DataChannel 中占用的字节数。
-/// @details 图片与文字共用房间连接，附件不得挤占普通消息的整个负载预算。
-inline constexpr std::size_t MAX_COLLABORATION_CHAT_IMAGE_BYTES = 512 * 1024;
+/// @details 只计算压缩图片，不含说明文字、路由信息及协议头。
+inline constexpr std::size_t MAX_COLLABORATION_CHAT_IMAGE_BYTES =
+    16U * 1024U * 1024U;
 
 /// @brief 房主可分配给协作者的权限位。
 enum class CollaborationPermission : std::uint32_t {
