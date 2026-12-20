@@ -454,7 +454,7 @@ bool verifySkin(const fs::path& skin, const fs::path& assets)
                            assets / "translations") )
         return false;
     auto& audio = Audio::AudioManager::instance();
-    // 第二次调用加载的是可选皮肤，先清池以排除上一次成功解码的影响。
+    // 每次调用都可能加载不同皮肤，先清池以排除上一次成功解码的影响。
     audio.clearSoundEffects();
     const auto& paths = manager.getData().audioPaths;
     for ( const auto name : Config::OSU_HIT_NAMES ) {
@@ -592,8 +592,10 @@ int main(int argc, char** argv)
     auto& audio = MMM::Audio::AudioManager::instance();
     audio.init();
     bool ok = verifySkin(assets / "skins/mmm-default", assets);
-    // 原版音频为可选资产，日常回归不能依赖其分发或安装。
-    // 基础回归在安装外部皮肤之前执行，避免可选资源掩盖默认包缺件。
+    // 内置 Legacy 必须直接从资产树加载，不能依赖用户预先导入独立包。
+    // 两套皮肤分别解码，确保默认回退没有掩盖原版采样缺失。
+    ok = ok && verifySkin(assets / "skins/osu-legacy", assets);
+    // 外部包的安装流程独立于内置目录，保留按需验证入口。
     // 显式指定后必须执行 MSK 导入，不能只测试解压出来的目录。
     if ( const char* package = std::getenv("MMM_OSU_TEST_SKIN") ) {
         // 导入器会拒绝覆盖同名皮肤。每轮只在新建的空目录内导入，
