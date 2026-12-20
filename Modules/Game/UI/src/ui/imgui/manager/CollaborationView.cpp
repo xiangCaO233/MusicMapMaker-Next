@@ -2312,7 +2312,10 @@ void CollaborationView::drawChatSection(UIManager& sourceManager)
                 ImGui::SameLine();
                 // 只有经过账号服务确认的资料提供链接，未确认的使用占位头像。
                 static const std::string EMPTY_FIELD;
-                const auto* author = m_chatAuthors->find(message.sequence);
+                // 直接按发送会话查询。即使绘制早于本帧后台轮询，
+                // 新消息也能命中已确认的头像；换房后不能借用旧结果。
+                const auto* author =
+                    m_chatAuthors->find(message, m_room->chatGeneration());
                 sourceManager.drawPublicCreatorIdentity(
                     author ? author->m_id : EMPTY_FIELD,
                     author ? author->m_avatarDigest : EMPTY_FIELD,

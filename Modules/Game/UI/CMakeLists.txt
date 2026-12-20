@@ -675,6 +675,16 @@ target_link_libraries(CollaborationSelectableButtonTest PRIVATE UI)
 mmm_register_test_case(NAME CollaborationSelectableButtonTest COMMAND
                        CollaborationSelectableButtonTest)
 
+# 直接调用聊天作者缓存的查询与回执逻辑，测试期间不连接公网账号服务。 真实消息结构由 NetworkCollaboration 提供，UI
+# 对这个依赖只做私有链接。 同名重连与跨房间的缓存隔离均在本地时钟下重放，不等待网络重试。
+mmm_add_test_executable(UI CollaborationChatAuthorsTest
+                        tests/CollaborationChatAuthorsTest.cpp)
+# 复用正式查询调度实现，避免测试代码单独实现一份缓存键。
+target_link_libraries(CollaborationChatAuthorsTest PRIVATE UI
+                                                           NetworkCollaboration)
+mmm_register_test_case(NAME CollaborationChatAuthorsTest COMMAND
+                       CollaborationChatAuthorsTest)
+
 # Dock 标签关闭按钮测试覆盖标签悬浮色与固定红色危险高亮。 测试需要 ImGui 内部标签状态，因此同时链接 UI 与 3rd_imgui。
 mmm_add_test_executable(UI DockTabCloseHoverTest
                         tests/DockTabCloseHoverTest.cpp)
