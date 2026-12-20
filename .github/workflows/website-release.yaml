@@ -51,7 +51,13 @@ jobs:
           fi
 
           # 更新远端引用并只清理 CI 脚本相关未跟踪残留。
-          git fetch --prune origin +refs/heads/ci:refs/remotes/origin/ci
+          # 公告需要完整的祖先和正式标签，长期复用的 checkout 可能只拉过分支。
+          # 标签冲突应中断发布，不能强制移动已记录的正式版本。
+          fetch_options=(--prune --tags)
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            fetch_options+=(--unshallow)
+          fi
+          git fetch "${fetch_options[@]}" origin +refs/heads/ci:refs/remotes/origin/ci
           git clean -fd -- scripts/ci .github/workflows
           git checkout --force -B ci origin/ci
           # tracked 内容最终强制对齐刚获取的远端提交。
