@@ -1120,6 +1120,8 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
         std::string_view m_kind;
         /// @brief 预检时测得的文件大小，传输前会再次核对。
         std::uint64_t m_size{};
+        /// @brief 仅覆盖音效可在缺失时省略，不影响同名的实际必需资产。
+        bool m_optional{};
     };
     // 匿名稿和原谱是两个独立对象。即使当前帖子实名，后续仍可切换可见性。
     // 规划传输顺序时保留这两个阶段，不让单个谱面传完直接跳到发表状态。
@@ -1143,19 +1145,26 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
         const auto kind = asset == coverEntry ? "cover"
                           : asset->m_audio    ? "audio"
                                               : "resource";
-        files.push_back({ asset->m_source, asset->m_name, kind });
+        files.push_back(
+            { asset->m_source, asset->m_name, kind, 0, asset->m_optional });
     }
     std::uint64_t bytes = 0;
     for ( auto& file : files ) {
         // 总大小从准备就绪的真实文件读取，匿名副本不预估为原谱大小。
         std::error_code error;
         const auto      size = Fs::file_size(file.m_source, error);
+        // 文件可能在生成匿名谱面时被删除。只有确认已消失才跳过，
+        // 无权限、大小不合法等错误不应伪装成一次成功上传。
+        if ( file.m_optional && error == std::errc::no_such_file_or_directory )
+            continue;
         if ( error || size == 0 ||
              size > std::numeric_limits<std::uint64_t>::max() - bytes )
             return { { { "error", "invalid_file_size" } } };
         file.m_size = size;
         bytes += size;
     }
+    // 合法文件的长度必须为正，因此此时只有上面跳过的软引用仍为零。
+    std::erase_if(files, [](const auto& file) { return file.m_size == 0; });
     // 清单形成后确定总分母。之后进度仅随服务端确认的帧推进，
     // 读文件、压缩或编码等待期间保持真实的已上传数量。
     progress.start(GalleryTransferStage::Uploading, files.size(), bytes);
@@ -1170,6 +1179,18 @@ JobResult publishDraft(const GallerySession& session, const GalleryDraft& draft,
         progress.beginFile(name, file.m_size);
         auto response = Network::uploadGalleryAsset(
             session, file.m_source, file.m_kind, observe, progress.stopToken());
+        // 主音轨传输可能持续很久。只忽略上传握手前本地已消失的软引用，
+        // 不能将用户取消、服务端拒绝或网络失败静默变成成功。
+        // 使用非转换查询，错误字段缺失或不是字符串时沿用原响应检查。
+        const auto failure = response.find("error");
+        if ( file.m_optional && failure != response.end() &&
+             *failure == "invalid_file" ) {
+            std::error_code ec;
+            if ( !Fs::exists(file.m_source, ec) && !ec ) {
+                progress.skipMissingFile();
+                continue;
+            }
+        }
         const auto asset = response.find("asset");
         if ( asset == response.end() || !asset->is_object() )
             return { response.contains("error")

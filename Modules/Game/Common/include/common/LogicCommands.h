@@ -738,6 +738,11 @@ struct CmdPackBeatmap {
     /// @brief 需要写入包内的项目相对文件路径列表，使用 UTF-8 编码。
     std::vector<std::string> selectedProjectRelativePaths;
 
+    /// @brief 仅由谱面覆盖音效自动选中的路径，写包前消失时可以跳过。
+    /// @note 这是已选列表的子集，不能借此添加文件；同路径有强依赖时不列入。
+    /// 显式选择的普通资源仍走原来的文件完整性检查。
+    std::vector<std::string> optionalProjectRelativePaths;
+
     /// @brief 是否将转换出的目标谱面文件保存回项目目录。
     bool saveConvertedBeatmapsToProject{ false };
 

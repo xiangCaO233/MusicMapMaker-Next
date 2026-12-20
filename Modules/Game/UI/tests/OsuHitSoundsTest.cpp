@@ -1,6 +1,9 @@
 #include "logic/OsuHitSounds.h"
+#include "../src/ui/imgui/manager/GalleryChartMetadata.h"
 #include "../src/ui/imgui/manager/GalleryPublishResources.h"
+#include "../src/ui/imgui/manager/GalleryTransferProgress.h"
 #include "audio/AudioManager.h"
+#include "common/LogicCommands.h"
 #include "config/AppConfig.h"
 #include "config/EditorConfig.h"
 #include "config/EditorSettings.h"
@@ -10,6 +13,11 @@
 #include "config/skin/SkinData.h"
 #include "config/skin/SkinPackageService.h"
 #include "log/colorful-log.h"
+#include "logic/BeatmapSession.h"
+#include "logic/EditorEngine.h"
+#include "logic/ProjectController.h"
+#include "logic/ProjectResourceService.h"
+#include "logic/ProjectResourceTypes.h"
 #include "logic/ecs/system/HitFXSystem.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/Hold.h"
@@ -17,9 +25,11 @@
 #include "mmm/note/NoteType.h"
 #include "mmm/project/AudioResource.h"
 #include "mmm/project/AudioTrackType.h"
+#include "mmm/project/PackageFileTypes.h"
 #include "mmm/project/Project.h"
 #include "mmm/sample/AudioSample.h"
 #include "runtime/AppThreadPool.h"
+#include "ui/imgui/menu/package/PackageDialogState.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -27,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <miniz.h>
 #include <set>
 #include <string>
 #include <system_error>
@@ -169,6 +180,218 @@ CircleSize:4
     // 还需确认新增采样没有把原歌曲降格为普通附加音。
     std::ranges::sort(actual);
     return actual == expected && result.m_hasMain && !result.m_conflictingPaths;
+}
+
+/// @brief 检查已提交的 OSZ 目录，区分软引用缺件与整个事务失败。
+/// @param path 刚生成的独立测试包。
+/// @param withOverride 是否应包含覆盖声，主音轨与谱面始终必须存在。
+/// @note 不依赖读取顺序，压缩包可按照候选列表顺序写入文件。
+bool verifyArchive(const fs::path& path, bool withOverride)
+{
+    // 每次从磁盘重新打开已经关闭的输出，检查落盘中央目录。
+    // 不能复用写入端保存的成员列表，否则无法发现未完成的写包事务。
+    mz_zip_archive zip{};
+    if ( !mz_zip_reader_init_file(&zip, Config::pathToUtf8(path).c_str(), 0) )
+        return false;
+    // 完整检查成员身份，防止旧输出、漏传主音轨或夹带皮肤回退声蒙混过关。
+    const auto has = [&](const char* name) {
+        return mz_zip_reader_locate_file(&zip, name, nullptr, 0) >= 0;
+    };
+    const bool ok =
+        has("map.osu") && has("main.mp3") &&
+        has("soft-hitclap.wav") == withOverride &&
+        mz_zip_reader_get_num_files(&zip) == (withOverride ? 3U : 2U);
+    // 即使目录不符合预期也要释放读句柄，避免阻止测试目录清理。
+    mz_zip_reader_end(&zip);
+    return ok;
+}
+
+/// @brief 模拟上传主音轨后，等待队列末尾的可选附件已被删除。
+/// @return 进度应仅包含服务端确认的主音轨，且没有挂起文件。
+/// @note 不连接公网。手工建立接收过上传确认的进度，
+/// 可区分移除计划和调用 finishFile 伪造一次成功这两种行为。
+bool verifySkippedUpload()
+{
+    // 跳过尚未上传的附件要同时减少总件数和总字节，不能当作已传。
+    UI::GalleryTransferProgress progress(
+        UI::GalleryTransferStage::PreparingUpload);
+    progress.start(UI::GalleryTransferStage::Uploading, 2, 150);
+    // 第一项已经得到上传确认，代表耗时足以让后面的附件被移动的主音轨。
+    // 使用不等长的两个文件，可检测错误地减去前一个文件长度的实现。
+    progress.beginFile("main.mp3", 100);
+    progress.finishFile();
+    progress.beginFile("soft-hitclap.wav", 50);
+    progress.skipMissingFile();
+    UI::GalleryTransferView  view;
+    UI::GalleryChartMetadata metadata;
+    // 读取界面实际消费的快照；队列末尾没有下一次 beginFile 帮忙清空文件名。
+    progress.read(view, metadata);
+    return view.m_completedFiles == 1 && view.m_fileCount == 1 &&
+           view.m_totalBytes == 100 && view.m_completedBytes == 100 &&
+           view.m_file.empty();
+}
+
+/// @brief 准备一份用户确认后的打包清单，同时验证软引用可以单独取消。
+/// @param state 初始为空的对话框状态，成功后保留冻结路径用于实际写包。
+/// @param map 从项目磁盘文件重新加载的谱面，不依赖编辑器当前选择。
+/// @param chart 采样收集的路径基准，夹具的谱面位于项目根目录。
+/// @pre 覆盖文件仍在原处。删除步骤必须发生在清单冻结之后。
+/// @return 只有自动勾选、手动取消和重新选择都符合预期才通过。
+/// @note 使用相同对象重算依赖，以覆盖多次选择之间的状态继承。
+bool preparePackage(UI::PackageDialogState& state, const BeatMap& map,
+                    const fs::path& chart)
+{
+    // 直接操纵打包对话框使用的选择状态，避免依赖窗口焦点。
+    // 夹具只保留一个主音轨和一份覆盖声。路径来源已在真实项目中验证。
+    // 这里聚焦必选和建议选中同时出现时的操作行为。
+    state.candidateFiles = { { .relativePath            = "map.osu",
+                               .selected                = true,
+                               .dependencyRelativePaths = { "main.mp3" },
+                               .optionalDependencyRelativePaths =
+                                   Logic::OsuHitSounds::collectFiles(map,
+                                                                     chart) },
+                             { .relativePath = "main.mp3",
+                               .resourceType = PackageResourceType::Audio },
+                             { .relativePath = "soft-hitclap.wav",
+                               .resourceType = PackageResourceType::Audio } };
+    state.syncDependencies();
+    // 必需音轨与覆盖音效同为 Audio，不能通过文件类型区分锁定状态。
+    auto& sound = state.candidateFiles.back();
+    if ( !sound.selected || sound.requiredBySelectedBeatmaps ) return false;
+    // 软引用可以单独取消，后续依赖重算不得重新覆盖用户操作。
+    sound.selected = false;
+    state.syncDependencies();
+    if ( sound.selected ) return false;
+    // 即使用户先取消再选回，软引用身份也由谱面关系决定。
+    // 冻结的子集将穿过文件对话框，不能仅依赖选择时的复选状态。
+    sound.selected = true;
+    state.freezeSelection();
+
+    return state.pendingOptionalPaths.size() == 1 &&
+           state.pendingOptionalPaths.front() == sound.relativePath;
+}
+
+/// @brief 用实际项目、打包命令和展览预检覆盖文件在确认后消失的情况。
+/// @param root 本轮独占的空目录，避免前一轮生成的压缩包掩盖失败。
+/// @return 文件存在与删除两种状态的上传清单、包内内容和引用强度均符合预期。
+/// @pre 已初始化线程池与音频设备，当前无其他用户工程。
+bool verifyOptionalFiles(const fs::path& root)
+{
+    const auto chart = root / "map.osu";
+    const auto clap  = root / "soft-hitclap.wav";
+    // 编号一选择无后缀拍手。保留一条显式歌曲提示作为独立的强依赖对照。
+    std::ofstream(chart)
+        << "osu file format v14\n[General]\nAudioFilename: main.mp3\nMode: 3\n"
+           "[Difficulty]\nCircleSize:4\n[TimingPoints]\n0,500,4,2,1,100,1,0\n"
+           "[HitObjects]\n64,192,300,1,8,0:0:0:0:\n";
+    // 直接打包原格式，不执行音频转换。这里的非空文件只检查引用和归档，
+    // 解码测试使用另外的真实 WAV，避免依赖测试机器额外安装的编码器。
+    std::ofstream(root / "main.mp3") << "main";
+    std::ofstream(clap) << "optional";
+    // 真实命令从编辑器全局控制器取当前工程，先完成服务注册，
+    // 保证保存脏谱与选择代次的检查没有被替身绕开。
+    Logic::EditorEngine::instance();
+    auto& controller = Logic::ProjectController::instance();
+    if ( !controller.openProject(root).m_opened ) return false;
+    // 所有断言共用同一个工程，避免重新打开目录刷新掉要测试的过期登记。
+    // 通过局部作用域统一关闭项目，失败时也不会遗留打开的临时工程。
+    const bool ok = [&] {
+        // 取值快照与展览后台任务一致；写包期间工程可能自行刷新目录。
+        // 询问旧资源的引用时必须能稳定访问它原有的身份和相对路径。
+        const auto project = *controller.currentProject();
+        const auto found   = std::ranges::find(project.m_audioResources,
+                                               "soft-hitclap.wav",
+                                               &AudioResource::m_path);
+        if ( found == project.m_audioResources.end() ||
+             found->m_type != AudioTrackType::Effect )
+            return false;
+        // 这张谱没有显式键音，若识别为普通绑定，就会错误阻止移除文件。
+        // 确认只有一条引用还能防止多个消费者分别登记导致计数翻倍。
+        using Service   = Logic::ProjectResourceService;
+        const auto refs = Service::findAudioResourceReferences(project, *found);
+        if ( refs.size() != 1 ||
+             refs.front().m_kind !=
+                 Logic::BeatmapAudioReferenceKind::OsuHitSoundOverride )
+            return false;
+        // 资源 ID 恰巧相同也不能把其他目录的同名音效误算为本谱面依赖。
+        auto other   = *found;
+        other.m_path = "other/soft-hitclap.wav";
+        if ( Service::audioReferenceMatchesResource(
+                 project, refs.front(), other) )
+            return false;
+        const auto map = BeatMap::loadFromFile(chart);
+        // 预检和发表重新读取同一个工程快照，中途只改变文件系统。
+        // 原来的资源登记仍然存在，不能把登记当作强制上传承诺。
+        const auto gallery = [&] {
+            return UI::resolveGalleryPublishResources(
+                map, chart, &project, {}, {});
+        };
+        // 这里只模拟后台的配套资源准备，绝不实际发表测试帖。
+        // 检查软引用标志可捕获文件齐全时仅凭附件数量无法发现的错误。
+        const auto before = gallery();
+        if ( !before.m_hasMain || before.m_assets.size() != 2 ||
+             std::ranges::count(before.m_assets,
+                                true,
+                                &UI::GalleryCompanion::m_optional) != 1 )
+            return false;
+        // 反向验证同一个文件被手动指定为配套资源时的合并行为。
+        // 仍然只传一次，但用户显式选择的版本不能被静默丢弃。
+        // 两条路径同名这一事实不足以推断最终的依赖强度。
+        const auto manual = UI::resolveGalleryPublishResources(
+            map, chart, &project, { clap }, {});
+        if ( manual.m_assets.size() != 2 ||
+             std::ranges::any_of(manual.m_assets,
+                                 &UI::GalleryCompanion::m_optional) )
+            return false;
+        UI::PackageDialogState state;
+        if ( !preparePackage(state, map, chart) ) return false;
+        // 在项目控制器关闭前释放会话，避免异步回调借用已销毁的工程。
+        Logic::BeatmapSession session;
+        const auto            pack = [&](const char* filename) {
+            // 不重新查询磁盘生成选择，模拟路径选择器返回时文件才丢失。
+            session.pushCommand(Logic::LogicCommand{ Logic::CmdPackBeatmap{
+                .exportPath = Config::pathToUtf8(root / filename),
+                .selectedProjectRelativePaths = state.pendingRelativePaths,
+                .optionalProjectRelativePaths = state.pendingOptionalPaths } });
+            // 命令在更新入口消费。零增量不推进播放，因而无须等待设备回调。
+            session.update(0, Config::EditorConfig{}, false);
+        };
+        // 先证明相同清单能携带确实存在的覆盖音，避免始终忽略覆盖层也通过。
+        pack("present.osz");
+        if ( !verifyArchive(root / "present.osz", true) ) return false;
+        std::error_code ec;
+        // 必须真正删除这一个文件，不改清单、不重载项目；
+        // 如果删除失败，不能把后一轮仍读到音效误判成依赖逻辑错误。
+        if ( !fs::remove(clap, ec) ) return false;
+        // 即使项目快照里仍登记该路径，扫描也应解除旧引用，展览只带歌曲。
+        // 首次打开打包窗口时若已缺失，应连建议项都不生成。
+        // 与下方仍然携带旧选择的命令分别验证两种检查时机。
+        if ( !Logic::OsuHitSounds::collectFiles(map, chart).empty() )
+            return false;
+        const auto after = gallery();
+        if ( !after.m_hasMain || !after.m_missingMain.empty() ||
+             after.m_assets.size() != 1 ||
+             !Service::findAudioResourceReferences(project, *found).empty() )
+            return false;
+        // 第二次使用第一次冻结的路径。此时只有最终写包入口有机会过滤。
+        pack("absent.osz");
+        if ( !verifyArchive(root / "absent.osz", false) ) return false;
+        auto& sound = state.candidateFiles.back();
+        // 加入显式键音后，同一路径重新成为必需项。清单必须撤销旧的豁免。
+        state.candidateFiles.front().dependencyRelativePaths.push_back(
+            sound.relativePath);
+        state.syncDependencies();
+        state.freezeSelection();
+        if ( !sound.requiredBySelectedBeatmaps ||
+             !state.pendingOptionalPaths.empty() )
+            return false;
+        // 负例使用全新输出路径，旧包仍然存在不能证明事务通过或被拒绝。
+        // 预期命令输出缺件错误；文件系统查询失败则不能视作验证通过。
+        pack("required.osz");
+        return !fs::exists(root / "required.osz", ec) && !ec;
+    }();
+    (void)controller.closeProject();
+    return ok;
 }
 
 /// @brief 用真实的特效调度入口检查同一按键的分层播放。
@@ -401,6 +624,23 @@ int main(int argc, char** argv)
     // 实谱路径显式传入；不扫描用户谱面库，也不写回任何格式转换结果。
     if ( const char* chart = std::getenv("MMM_OSU_TEST_CHART") )
         ok = ok && verifyRealChart(MMM::Config::utf8ToPath(chart));
+    // 每轮独占目录，使重复运行不借用旧的包，也不会打开真实用户的工程。
+    // 测试输出根已有解析夹具，不可直接充当项目目录；
+    // 否则同名的覆盖音效可能来自另一套夹具，删除断言将失去意义。
+    const auto temp =
+        root /
+        ("soft-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    if ( !std::filesystem::create_directory(temp, ec) ||
+         !verifyOptionalFiles(temp) ) {
+        XERROR("覆盖音效软引用检查失败");
+        ok = false;
+    } else {
+        // 失败时保留目录，以便直接解压两个包定位差异。
+        std::filesystem::remove_all(temp, ec);
+    }
+    ok = ok && verifySkippedUpload();
     // 初始化后即使某个探针失败，也必须让后端释放音效池与混音节点。
     audio.shutdown();
     MMM::Runtime::AppThreadPool::instance().shutdown();

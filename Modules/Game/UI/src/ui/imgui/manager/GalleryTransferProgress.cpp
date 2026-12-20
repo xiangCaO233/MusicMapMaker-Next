@@ -83,6 +83,25 @@ void GalleryTransferProgress::report(std::uint64_t completed,
     ++m_current.m_revision;
 }
 
+/// @brief 本地可选文件在等待前序文件传输时消失，缩减剩余计划。
+/// @pre 已调用 beginFile，尚未向服务端发送当前文件的内容。
+/// @note 不增加已完成数，避免进度把跳过的附件计为已上传。
+void GalleryTransferProgress::skipMissingFile()
+{
+    const std::lock_guard lock(m_mutex);
+    // 分母未知时继续使用文件数量，不从零扣减字节。
+    if ( m_current.m_totalBytes >= m_current.m_fileTotal )
+        m_current.m_totalBytes -= m_current.m_fileTotal;
+    // 已确认的文件数不能倒退；同时清除上一个 beginFile 设置的名称，
+    // 防止最后一个可选文件被跳过后仍在发表阶段显示该文件。
+    if ( m_current.m_fileCount > m_current.m_completedFiles )
+        --m_current.m_fileCount;
+    m_current.m_fileTotal = 0;
+    m_current.m_fileBytes = 0;
+    m_current.m_file.clear();
+    ++m_current.m_revision;
+}
+
 /// @brief 把当前文件移入已交付计数，不继续加上当前文件的位置。
 /// @details 即使进度报告所有片已收齐，摘要或最终确认失败仍不能调用本函数。
 /// @pre 单个本地目标已正式交付，或服务器已返回合法的完整资产引用。

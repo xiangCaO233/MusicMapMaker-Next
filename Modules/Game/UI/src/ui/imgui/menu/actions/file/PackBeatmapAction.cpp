@@ -681,6 +681,9 @@ struct PackageBeatmapInfo {
     /// @note 路径均规范化为项目相对 UTF-8 通用形式且已去重。
     std::vector<std::string> dependencyRelativePaths;
 
+    /// @brief 随谱携带的可选覆盖音效，不进入缺件诊断。
+    std::vector<std::string> optionalDependencyRelativePaths;
+
     /// @brief 经谱面目录解析的 MyO2 内层 ZIP 路径，只让实际引用的音包进入候选。
     std::string myO2KeyBankPath;
 
@@ -857,7 +860,7 @@ PackageBeatmapInfo collectPackageBeatmapInfo(
         // 文件已在谱面目录内验证。保留完整相对目录，
         // 避免同一项目内另一首歌的同名音效被优先打包。
         const auto file = relativePath.parent_path() / Config::utf8ToPath(name);
-        appendUniquePackageDependency(result.dependencyRelativePaths,
+        appendUniquePackageDependency(result.optionalDependencyRelativePaths,
                                       Config::pathToUtf8Generic(file));
     }
     for ( const auto& sample : beatMap.m_audioSamples ) {
@@ -1064,6 +1067,9 @@ PackageCandidateScan scanPackageCandidates(
             *project, file.relativePath, fileType == PackageFileType::BmsZip);
         file.dependencyRelativePaths =
             std::move(beatmapInfo.dependencyRelativePaths);
+        // 可选文件没有候选时只走皮肤回退，不能加入下面的强依赖检查。
+        file.optionalDependencyRelativePaths =
+            std::move(beatmapInfo.optionalDependencyRelativePaths);
         file.hasStoreModeExtEligibleElements =
             beatmapInfo.hasStoreModeExtEligibleElements;
         file.hasNonOggMainAudio = beatmapInfo.hasNonOggMainAudio;
@@ -1260,11 +1266,6 @@ private:
     /// @return 至少一个已选谱面需要原点对齐时返回 true。
     bool hasSelectedPackageNonOggMainAudio() const;
 
-    /// @brief 收集当前已勾选的项目相对文件路径。
-    /// @return 已勾选的项目相对文件路径列表。
-    /// @note 保持候选排序，用于生成稳定的命令输入顺序。
-    std::vector<std::string> collectSelectedPackageRelativePaths() const;
-
     /// @brief 生成当前打包目标格式的默认输出文件名。
     /// @return 默认输出文件名。
     /// @note 使用项目根目录名作为基名并清理路径分隔符。
@@ -1423,6 +1424,7 @@ void PackBeatmapAction::requestPackBeatmapTo(std::string path)
     MenuUtil::dispatchCommand(Logic::CmdPackBeatmap{
         .exportPath                   = path,
         .selectedProjectRelativePaths = m_package.pendingRelativePaths,
+        .optionalProjectRelativePaths = m_package.pendingOptionalPaths,
         .saveConvertedBeatmapsToProject =
             // 仅目标支持、确有转换源且用户勾选时写回转换谱面。
         shouldShowConvertedBeatmapSaveOption(m_package.selectedFileType) &&
@@ -2142,8 +2144,7 @@ void PackBeatmapAction::renderPackageFileSelectionWindow(float dpiScale)
             if ( !canPack ) ImGui::BeginDisabled();
             if ( ::MMM::UI::FeedbackButton("打包到...", footerButtonSize) ) {
                 // 冻结当前选择为待处理路径，后续窗口不再依赖复选状态。
-                m_package.pendingRelativePaths =
-                    collectSelectedPackageRelativePaths();
+                m_package.freezeSelection();
                 if ( m_package.selectedFileType == PackageFileType::Mcz &&
                      m_package.selectedMalodyMode == MalodyMode::Key &&
                      hasSelectedPackageStoreModeExtCandidates() ) {
@@ -2670,58 +2671,56 @@ void PackBeatmapAction::setPackageCandidateSelected(std::size_t index,
 /// @warning UI 热路径：打包选择弹窗可见时由用户操作触发；按候选数量线性更新。
 /// @details 每次从已选谱面完整重建引用计数，避免多次全选、取消和切换谱面
 /// 后增量计数漂移。解除最后一个引用时会取消此前自动选中的媒体资源。
-void PackBeatmapAction::syncPackageDependencySelection()
+void PackageDialogState::syncDependencies()
 {
-    // 记录上一轮锁定状态，用于依赖解除时自动取消资源。
-    std::vector<bool> wasLocked;
-    wasLocked.reserve(m_package.candidateFiles.size());
-    for ( auto& file : m_package.candidateFiles ) {
-        // 所有引用计数从当前谱面选择重新推导，不做增量修补。
-        wasLocked.push_back(file.requiredBySelectedBeatmaps > 0);
-        file.requiredBySelectedBeatmaps = 0;
-    }
-
-    // 路径到候选索引的哈希表降低多谱面依赖同步复杂度。
-    std::unordered_map<std::string, std::size_t> candidateIndexByPath;
-    candidateIndexByPath.reserve(m_package.candidateFiles.size());
-    for ( std::size_t index = 0; index < m_package.candidateFiles.size();
-          ++index ) {
-        candidateIndexByPath[m_package.candidateFiles[index].relativePath] =
-            index;
-    }
-
-    // 只有已选谱面的依赖会产生锁定引用计数。
-    for ( const auto& file : m_package.candidateFiles ) {
+    // 同一文件可以既是某张谱面的覆盖音，也被另一张谱面显式绑定。
+    // 分开累计两种用途，结果不依赖候选和谱面的遍历顺序。
+    struct Usage {
+        /// @brief 强引用数供原有锁定和悬浮提示使用。
+        std::uint32_t m_required{};
+        /// @brief 多个软引用合并为一次建议，不触发锁定。
+        bool m_suggested{};
+    };
+    // 这里只在用户修改选择时查表，不把临时引用保存到候选状态。
+    // 所有键借用谱面候选的依赖路径字符串，第二轮只修改标志与计数，
+    // 不能在遍历期间增删候选或改写路径，否则键的视图会失效。
+    std::unordered_map<std::string_view, Usage> usages;
+    usages.reserve(candidateFiles.size());
+    for ( const auto& file : candidateFiles ) {
         if ( !file.selected ||
-             file.resourceType != PackageResourceType::Beatmap ) {
+             file.resourceType != PackageResourceType::Beatmap )
             continue;
-        }
-
-        for ( const auto& dependencyPath : file.dependencyRelativePaths ) {
-            // 扫描阶段已记录缺失项，这里只处理存在的候选资源。
-            const auto dependencyIt = candidateIndexByPath.find(dependencyPath);
-            if ( dependencyIt == candidateIndexByPath.end() ) continue;
-            auto& dependencyFile =
-                m_package.candidateFiles[dependencyIt->second];
-            // 计数而非布尔值便于多个已选谱面共享同一资源。
-            dependencyFile.requiredBySelectedBeatmaps++;
-        }
+        for ( const auto& name : file.dependencyRelativePaths )
+            ++usages[name].m_required;
+        for ( const auto& name : file.optionalDependencyRelativePaths )
+            usages[name].m_suggested = true;
     }
-
-    // 最终选择状态由新引用计数和上一轮锁定状态共同决定。
-    for ( std::size_t index = 0; index < m_package.candidateFiles.size();
-          ++index ) {
-        auto& file = m_package.candidateFiles[index];
-        if ( file.requiredBySelectedBeatmaps > 0 ) {
-            // 依赖资源强制随至少一张已选谱面进入包。
+    for ( auto& file : candidateFiles ) {
+        if ( file.resourceType == PackageResourceType::Beatmap ) continue;
+        // 只向真实候选应用建议，格式不支持或文件缺失时没有对应条目。
+        const auto it    = usages.find(file.relativePath);
+        const auto usage = it == usages.end() ? Usage{} : it->second;
+        // 强引用解除后仍有软引用时，保留已勾选状态并开放取消。
+        // 若同一批次同时解除了两类引用，再按原有规则取消自动选择。
+        if ( usage.m_required ||
+             (usage.m_suggested && !file.suggestedBySelectedBeatmaps) ) {
+            // 首次建议才自动勾选，取消后切换其他资源不能重新选回。
             file.selected = true;
-        } else if ( index < wasLocked.size() && wasLocked[index] &&
-                    file.resourceType != PackageResourceType::Beatmap ) {
-            // 曾仅因依赖自动选中的资源在最后引用解除时自动取消。
+        } else if ( !usage.m_suggested && (file.requiredBySelectedBeatmaps ||
+                                           file.suggestedBySelectedBeatmaps) ) {
+            // 最后一张关联谱面被取消，解除自动选择。
             file.selected = false;
         }
+        file.requiredBySelectedBeatmaps  = usage.m_required;
+        file.suggestedBySelectedBeatmaps = usage.m_suggested;
     }
+}
 
+/// @brief 依赖变化后同时刷新主音轨对齐条件。
+/// @warning 仅在候选或选择变化时调用，不允许在此重新读取谱面。
+void PackBeatmapAction::syncPackageDependencySelection()
+{
+    m_package.syncDependencies();
     // 初次出现非 OGG 主音轨时默认开启对齐；用户手动修改后只处理失效清空。
     m_package.alignNonOggMainAudioToOrigin =
         resolveNonOggAudioAlignmentSelection(
@@ -2805,23 +2804,22 @@ bool PackBeatmapAction::hasSelectedPackageNonOggMainAudio() const
                        });
 }
 
-/// @brief 收集当前已勾选的项目相对文件路径。
-/// @return 已勾选的项目相对文件路径列表。
-/// @warning UI 热路径低频分支：点击确认打包时执行；只遍历候选缓存。
-/// @note 返回结果包含自动锁定依赖，逻辑层无需再次推导 UI 选择状态。
-std::vector<std::string>
-PackBeatmapAction::collectSelectedPackageRelativePaths() const
+/// @brief 保持候选排序并冻结本次包内允许缺失的文件。
+/// @warning 用户确认时只读候选缓存，实际文件状态由写包线程复查。
+void PackageDialogState::freezeSelection()
 {
-    // 最坏情况全部选中，预留候选总数避免确认路径上多次扩容。
-    std::vector<std::string> selectedPaths;
-    selectedPaths.reserve(m_package.candidateFiles.size());
-    for ( const auto& file : m_package.candidateFiles ) {
-        if ( file.selected ) {
-            // 路径已在候选重建阶段规范化，可直接交给逻辑命令。
-            selectedPaths.push_back(file.relativePath);
-        }
+    pendingRelativePaths.clear();
+    // 旧输出路径选择器可能被取消，不能让上一批的软引用放宽本批要求。
+    pendingOptionalPaths.clear();
+    pendingRelativePaths.reserve(candidateFiles.size());
+    for ( const auto& file : candidateFiles ) {
+        if ( !file.selected ) continue;
+        pendingRelativePaths.push_back(file.relativePath);
+        // 明确键音、主音轨等用途优先于同名覆盖音，不能放宽写包检查。
+        if ( file.suggestedBySelectedBeatmaps &&
+             !file.requiredBySelectedBeatmaps )
+            pendingOptionalPaths.push_back(file.relativePath);
     }
-    return selectedPaths;
 }
 
 /// @brief 生成当前打包目标格式的默认输出文件名。

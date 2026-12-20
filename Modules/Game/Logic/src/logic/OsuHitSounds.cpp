@@ -297,6 +297,17 @@ std::vector<std::string> OsuHitSounds::collectFiles(
     std::error_code ec;
     const auto      parent = chart.parent_path();
     if ( parent.empty() ) return {};
+    // 项目扫描也经过此入口。对非 osu! 谱面避免逐个难度重复枚举资源目录。
+    // 匿名展览或混合格式可能只保留物件字段，不能仅依据文件后缀跳过。
+    if ( !map.m_metadata.map_properties.contains(MapMetadataType::OSU) ) {
+        const auto hasSample = [](const auto& note) {
+            return note.m_metadata.note_properties.contains(
+                NoteMetadataType::OSU);
+        };
+        if ( std::ranges::none_of(map.m_noteData.notes, hasSample) &&
+             std::ranges::none_of(map.m_noteData.holds, hasSample) )
+            return {};
+    }
     // 不追随软链接。文件消失或无权访问时不把不存在的皮肤回退项列为缺件。
     for ( std::filesystem::directory_iterator it(parent, ec), end;
           !ec && it != end;

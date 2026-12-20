@@ -1,6 +1,7 @@
 #include "logic/ProjectResourceService.h"
 #include "config/Utf8Path.h"
 #include "log/colorful-log.h"
+#include "logic/OsuHitSounds.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/project/Project.h"
 
@@ -169,6 +170,9 @@ constexpr AudioReferenceKindMask NOTE_SAMPLE_BINDING_MASK = 1U << 1U;
 /// @brief 自动采样物件引用位。
 constexpr AudioReferenceKindMask AUDIO_SAMPLE_EVENT_MASK = 1U << 2U;
 
+/// @brief 软引用参与用途查询，不占用显式键音的删除和重命名约束。
+constexpr AudioReferenceKindMask OSU_OVERRIDE_MASK = 1U << 3U;
+
 /// @brief 将引用用途转换为索引位。
 /// @param kind 引用用途。
 /// @return 对应的单一索引位。
@@ -182,6 +186,8 @@ AudioReferenceKindMask audioReferenceKindMask(BeatmapAudioReferenceKind kind)
         return NOTE_SAMPLE_BINDING_MASK;
     case BeatmapAudioReferenceKind::AudioSampleEvent:
         return AUDIO_SAMPLE_EVENT_MASK;
+    case BeatmapAudioReferenceKind::OsuHitSoundOverride:
+        return OSU_OVERRIDE_MASK;
     }
     return 0U;
 }
@@ -360,7 +366,14 @@ struct AudioReferenceLookupIndex {
              resourceKey.m_resourceId.empty() ) {
             return false;
         }
-        // 稳定 ID 无需路径解析，先处理当前格式的直接引用。
+        // 覆盖文件只能按本难度相邻的项目路径命中。另一首歌的资源 ID
+        // 即便就是该文件名，也不能通过下方旧格式的兼容匹配获得引用。
+        if ( reference.m_kind ==
+             BeatmapAudioReferenceKind::OsuHitSoundOverride )
+            return !resourceKey.m_projectPath.empty() &&
+                   projectPathKey(reference.m_audioReference) ==
+                       resourceKey.m_projectPath;
+        // 仅显式字段拥有稳定 ID 语义，以下兼容分支对软引用均不适用。
         if ( reference.m_audioReference == resourceKey.m_resourceId ) {
             return true;
         }
@@ -439,6 +452,13 @@ private:
         const auto kindMask = audioReferenceKindMask(reference.m_kind);
         // 所有兼容键复用同一个用途位，路径解释变化不能把绑定变成歌曲提示。
         // 重复引用合并用途而非增加计数，本索引回答是否引用，不负责统计物件数量。
+        // 批量推断和单资源查找保持同一作用域，禁止建立文件名别名。
+        if ( reference.m_kind ==
+             BeatmapAudioReferenceKind::OsuHitSoundOverride ) {
+            m_projectPathKinds[projectPathKey(reference.m_audioReference)] |=
+                kindMask;
+            return;
+        }
         m_resourceIdKinds[reference.m_audioReference] |= kindMask;
         // 用途位只表达存在性；重复十次绑定与一次绑定产生相同的位集合。
 
@@ -1572,10 +1592,11 @@ void ProjectResourceService::buildInitialResources(
             continue;
         }
 
-        const bool boundToNote = (referenceIndex.matchingKinds(resource) &
-                                  NOTE_SAMPLE_BINDING_MASK) != 0U;
-        // 玩家物件绑定的音效不能仅因文件较大就升级为主音轨。
-        if ( boundToNote ) continue;
+        // 没有歌曲提示时也不能仅按文件大小把按键声提升成主音轨。
+        // 显式歌曲用途已在上方处理，软引用本身不覆盖用户指定的主音轨。
+        if ( (referenceIndex.matchingKinds(resource) &
+              (NOTE_SAMPLE_BINDING_MASK | OSU_OVERRIDE_MASK)) != 0U )
+            continue;
 
         std::error_code fileSizeError;
         const auto      fileSize =
@@ -2230,7 +2251,21 @@ ProjectResourceService::probeBeatmapAudioReferences(
 
     // 先统一导入格式的元数据路径基准，再收集引用；不修改磁盘谱面。
     normalizeBeatmapMetadataPathsForProject(beatMap, project);
-    return collectBeatmapAudioReferences(beatMap, beatmapPath);
+    auto references = collectBeatmapAudioReferences(beatMap, beatmapPath);
+    // 内存引用收集还用于未保存会话的移动检查，不能在该路径引入目录遍历。
+    // 此处沿用项目内谱面位置构造引用，绝对路径仅用于发现同目录文件。
+    // 物件没有存储覆盖文件名，因此只在磁盘探测阶段补充已命中的文件。
+    // 存在相同显式引用时保留两种用途，硬依赖仍执行原有的完整性检查。
+    // 不写回物件或项目元数据，移走文件后的下一次扫描自然解除软引用。
+    const auto folder = Config::utf8ToPath(beatmapPath).parent_path();
+    for ( const auto& name : OsuHitSounds::collectFiles(beatMap, mapPath) ) {
+        const auto relative = folder / Config::utf8ToPath(name);
+        references.push_back(
+            { beatmapPath,
+              Config::pathToUtf8Generic(relative),
+              BeatmapAudioReferenceKind::OsuHitSoundOverride });
+    }
+    return references;
 }
 
 /// @brief 判断谱面音频引用是否指向指定项目资源。

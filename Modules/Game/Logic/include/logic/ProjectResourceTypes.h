@@ -15,6 +15,9 @@ enum class BeatmapAudioReferenceKind {
     NoteSampleBinding,
     /// @brief 按时间自动播放的采样事件。
     AudioSampleEvent,
+    /// @brief 通过组别和编号匹配的相邻打击音，缺失时允许退回皮肤。
+    /// @note 引用文本为完整项目相对路径，不是可改写的物件绑定或全局资源 ID。
+    OsuHitSoundOverride,
 };
 
 /// @brief 一个可追溯到具体谱面和字段用途的音频资源引用。
