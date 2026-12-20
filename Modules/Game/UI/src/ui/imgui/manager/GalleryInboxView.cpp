@@ -503,27 +503,19 @@ bool drawCategory(const char* id, const char* label, const char* icon,
     // 选中态沿用菜单链接色。普通项保持主题文字色并稍微弱化，避免依赖底色。
     const auto color = selected ? ImGui::GetColorU32(ImGuiCol_TextLink)
                                 : ImGui::GetColorU32(ImGuiCol_Text, 0.76F);
-    if ( wide ) {
-        // 分类标签预留固定缩进。已读后只隐藏圆点，不让文字横向移动。
-        // 不额外画选中圆点，以免主题链接色与未读标记看起来完全相同。
-        draw->AddText(
-            { origin.x + em * 2.35F, center - em * 0.5F }, color, label);
-    } else {
-        // 顶栏不保留侧栏缩进，极窄时不让本地化文本越过相邻按钮的边界。
-        const auto* caption = icon ? icon : label;
-        const float span    = ImGui::CalcTextSize(caption).x;
-        draw->AddText({ origin.x + (width - span) * 0.5F, center - em * 0.5F },
-                      color,
-                      caption);
-        // 图标模式下，悬浮说明仍使用完整本地化名称。
-        if ( icon && ImGui::IsItemHovered() ) ImGui::SetTooltip("%s", label);
-    }
-    // 宽屏使用标签前的缩进，窄屏使用右上角；图标与文字共用同一命中区。
-    // 保持已读和未读时的字体测量一致，避免临界宽度在两种布局间抖动。
+    // 按实际字体测量显示内容。侧栏两项左对齐，顶栏在各自的半栏内居中。
+    // 不把未读圆点计入文本宽度，已读回执到达时标签位置保持不变。
+    const auto* caption = icon ? icon : label;
+    const float span    = ImGui::CalcTextSize(caption).x;
+    const float left = origin.x + (wide ? em * 2.35F : (width - span) * 0.5F);
+    draw->AddText({ left, center - em * 0.5F }, color, caption);
+    // 图标模式下，悬浮说明仍使用完整本地化名称。
+    if ( icon && ImGui::IsItemHovered() ) ImGui::SetTooltip("%s", label);
     if ( unread ) {
-        const ImVec2 mark = wide ? ImVec2{ origin.x + em * 1.45F, center }
-                                 : ImVec2{ origin.x + width - em * 0.55F,
-                                           origin.y + em * 0.55F };
+        // 圆点紧跟标签右上角。滚动条挤压可用宽度时，保留按钮右侧的安全间距。
+        const float  right = origin.x + width - em * 0.32F;
+        const ImVec2 mark{ std::min(left + span + em * 0.42F, right),
+                           center - em * 0.5F };
         draw->AddCircleFilled(
             mark, em * 0.22F, ImGui::GetColorU32(ImGuiCol_TextLink));
     }
@@ -531,9 +523,9 @@ bool drawCategory(const char* id, const char* label, const char* icon,
     return clicked && !selected;
 }
 
-/// @brief 确认主窗口正在接收输入，避免中央提示在后台过期。
-/// @warning 仅有待展示消息时在 UI 线程查询，后台计时器不访问窗口。
-bool canShowReminder(UIManager& manager)
+/// @brief 确认应用处于前台，避免在后台消费提醒或标记已读。
+/// @warning 仅有待展示或待确认消息时在 UI 线程查询，后台计时器不访问窗口。
+bool hasInboxFocus(UIManager& manager)
 {
     // AppFocusLost 只描述当前帧的焦点事件，不能代表之后的整个失焦区间。
     auto* native = manager.getNativeWindow();
@@ -771,7 +763,7 @@ public:
             else if ( std::exchange(m_delivery->m_pending, false) )
                 m_showReminder = true;
         }
-        if ( !m_showReminder || !canShowReminder(manager) ) return;
+        if ( !m_showReminder || !hasInboxFocus(manager) ) return;
         // 图形上下文暂时不可用时，下一帧仍有机会展示，无需重发请求。
         if ( auto graphic = Graphic::VKContext::get() ) {
             graphic->get().showCenterNotification(
@@ -877,7 +869,8 @@ public:
         const auto through   = m_items.front().m_id;
         // 只用当前登录会话看到的首页编号确认。用户翻到历史页时不确认新消息，
         // 也不能按最新时间戳替代编号，否则同一秒内的新回复可能被意外清空。
-        if ( through <= confirmed ) return;
+        // 只要求应用在前台。停靠布局中焦点可留在编辑器，列表仍然对用户可见。
+        if ( through <= confirmed || !hasInboxFocus(manager) ) return;
         const auto session = manager.creatorGallerySession();
         auto* pool = Runtime::AppThreadPool::instance().getFileThreadPool();
         if ( !pool || !session || session->m_token.empty() ) return;
@@ -1083,9 +1076,6 @@ void GalleryInboxView::update(UIManager* manager)
         ImGui::Begin(TR_CACHE("ui.inbox.window").data(), &m_isOpen);
     FeedbackCurrentWindowCloseButton(wasOpen, &m_isOpen);
     if ( visible && m_isOpen ) {
-        // 只有实际处于前台的分区才代表阅读，遮挡标签不消耗未读消息。
-        if ( ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) )
-            m_impl->readSection(*manager);
         // 打开标签只加载正文，不改变账号提醒的同步节奏。
         const auto now = ImGui::GetTime();
         if ( !m_impl->m_request.valid() && now >= m_impl->m_refreshAt ) {
@@ -1100,7 +1090,7 @@ void GalleryInboxView::update(UIManager* manager)
         // 在切换到菜单字体后测量，避免 DPI 或皮肤字号变化导致断点漂移。
         const float em        = ImGui::GetFontSize();
         const float available = ImGui::GetContentRegionAvail().x;
-        // 给最长翻译保留圆点缩进和尾部留白，正文不足时才切到顶部导航。
+        // 给最长翻译保留左侧缩进与右上角圆点的余量，正文不足时才切到顶部导航。
         const float longest  = std::max(ImGui::CalcTextSize(replies).x,
                                         ImGui::CalcTextSize(likes).x);
         const float navWidth = std::max(em * 8.5F, longest + em * 3.5F);
@@ -1121,7 +1111,7 @@ void GalleryInboxView::update(UIManager* manager)
             // 奇数宽度的余量给第二列，避免半像素累积导致右端越界。
             const float first =
                 wide ? width : std::max(1.0F, std::floor(width * 0.5F));
-            const bool compact = !wide && first < longest + em;
+            const bool compact = !wide && first < longest + em * 1.5F;
             const bool toReplies =
                 drawCategory("##Replies",
                              replies,
@@ -1170,6 +1160,9 @@ void GalleryInboxView::update(UIManager* manager)
         if ( ImGui::BeginChild("MessageList",
                                { 0, 0 },
                                ImGuiChildFlags_AlwaysUseWindowPadding) ) {
+            // 仅在列表确实展开时确认，隐藏标签和被完全裁剪的列表保留未读。
+            // 导航已先处理点击，切换帧由 m_freshPage 拦住尚未替换的旧列表。
+            m_impl->readSection(*manager);
             for ( const auto& item : m_impl->m_items ) {
                 // 刷新可在列表头插入消息。使用通知标识使悬浮反馈跟随原记录。
                 ImGui::PushID(item.m_key.c_str());
