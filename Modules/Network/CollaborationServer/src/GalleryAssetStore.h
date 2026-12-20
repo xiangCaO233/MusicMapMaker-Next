@@ -52,6 +52,9 @@ public:
     /// @details 即使清理失败，后续回收也先从数据库确认公开引用。
     void markPublished(std::string_view id);
 
+    /// @brief 为已撤下的正式对象恢复可重试的回收期刊。
+    [[nodiscard]] bool queueRemoval(std::string_view id);
+
     /// @brief 回收超时的草稿和进程重启后遗留的未发布物件。
     /// @param now 当前服务端 Unix 时间秒。
     /// @param isPublished

@@ -853,6 +853,10 @@ const char* errorMessage(std::string_view error, bool zh)
         return label(zh,
                      "这份匿名展览缺少可公开的谱面副本。",
                      "This exhibition needs a public anonymous chart.");
+    if ( error == "not_found" )
+        return label(zh,
+                     "内容已移除或没有操作权限。",
+                     "Content removed or permission denied.");
     if ( error == "revision_conflict" )
         return label(zh,
                      "条目已有更新。已保留输入，请核对后重试。",
@@ -900,10 +904,29 @@ enum class GalleryAction {
     OpenExhibition,
     /// @brief 修改本人已有评论或批注。
     EditEntry,
+    /// @brief 由同一个确认窗持有目标，回执只对该目标生效。
+    DeleteContent,
     /// @brief 修改本人在本次展览中的通知类别，不改动展览内容或讨论游标。
     Mute,
     /// @brief 获取本人评论或批注的一页点赞来源。
     Likers
+};
+
+/// @brief 删除操作保存稳定身份，不借用可能被后台刷新替换的帖子或楼层。
+/// @details 条目修订固定在用户点击时，不以刷新后的版本暗中确认更多回复。
+struct Deletion {
+    /// @brief 展览目录与条目共享的目标帖编号。
+    std::int64_t m_post;
+    /// @brief 为零表示撤下整帖；非零必须和帖子、类别一起核验。
+    std::int64_t m_entry;
+    /// @brief 批注刷新独立于讨论分页，影响确认文案和成功后的失效范围。
+    bool m_annotation;
+    /// @brief 主楼确认必须告知用户会连带删除其他人的回复。
+    bool m_thread;
+    /// @brief 目录没有条目修订，条目使用选中时可见的快照。
+    std::optional<std::int64_t> m_revision;
+    /// @brief 只在撤下整帖时显示用户所选的标题。
+    std::string m_title;
 };
 
 /// @brief 点赞列表缓存只持有当前一页的公开署名和头像版本。
@@ -1430,7 +1453,14 @@ public:
                  std::future_status::ready )
                 return;
             // 轮询既不设置 m_error 也不占用 m_job，避免滚动区透明度周期性变化。
-            static_cast<void>(acceptEntries(m_entryRefresh.get()));
+            auto response = m_entryRefresh.get();
+            // 其他设备撤下主楼时，串查询明确返回不存在。不能继续展示旧串，
+            // 也不能把网络超时误判为删除。保留返回入口，由用户决定何时离开。
+            if ( m_discussionRoot && str(response, "error") == "not_found" ) {
+                m_missingThread = true;
+                return;
+            }
+            static_cast<void>(acceptEntries(response));
         }
 
         const double now = ImGui::GetTime();
@@ -1455,9 +1485,12 @@ public:
     void enterPost(std::int64_t id)
     {
         // 导航发生在浏览按钮点击时，不使用线程外返回的当前 editor/project ID。
-        m_page      = GalleryPage::Detail;
-        m_postId    = id;
-        m_wantsOpen = true;
+        // 缺失状态与稳定帖子身份绑定，不能从上一个被撤下的展览继承。
+        m_missingPost   = false;
+        m_missingThread = false;
+        m_page          = GalleryPage::Detail;
+        m_postId        = id;
+        m_wantsOpen     = true;
         // 后一帖的详情请求可能耗时，不能把已经完成的旧谱面信息带入等待页。
         m_chartMetadata = {};
         m_post          = {};
@@ -1626,6 +1659,201 @@ public:
             m_annotationError = std::exchange(m_error, {});
     }
 
+    /// @brief 只从服务确认归属的目录或详情行登记整帖删除。
+    /// @param post 使用行内身份而非当前打开的帖子，空闲刷新可改变目录排序。
+    /// @param zh 与同一行的查看和匿名控件使用相同语言。
+    /// @param stacked 单列布局下占满独立一行，保留触控宽度。
+    /// @warning 可见行每帧调用，仅点击时复制标题，宽度不足时另起一行。
+    void drawDeletePost(const Post& post, bool zh, bool stacked = false)
+    {
+        if ( !m_signedIn || !post.m_own ) return;
+        const auto* text = label(zh, "删除展览", "Delete exhibition");
+        if ( !stacked ) discussionSameLineIfFits(discussionButtonWidth(text));
+        if ( FeedbackButton(text,
+                            stacked ? ImVec2{ -1.0F, ImGui::GetFrameHeight() }
+                                    : ImVec2{}) ) {
+            // 目录可以在弹窗期间换页，绝不从行下标反查目标。
+            m_deletion =
+                Deletion{ post.m_id, 0, false, false, {}, post.m_title };
+            m_openDeletion = true;
+        }
+    }
+
+    /// @brief 记住选中条目的类别和版本，原始正文与图片仍归页面持有。
+    /// @param entry 完整条目投影，预览只用于导航，不得把截断内容当作操作目标。
+    /// @param annotation 批注没有父级，但不能因此套用主楼级联的提示。
+    /// @warning 只在菜单或详情按钮点击时登记，随后由根窗口统一打开。
+    void confirmEntryDeletion(const Entry& entry, bool annotation)
+    {
+        if ( !m_signedIn || !entry.m_own || m_job.valid() ) return;
+        // 上一次删除后，画布可能还在等待新基线。此时不能退回无版本删除。
+        // 已有列表刷到新版后即可重试，无需重新登录或打开项目。
+        if ( !(annotation ? m_markerRevision : m_entryRevision) ) {
+            m_error = "revision_conflict";
+            return;
+        }
+        // 匿名名称不能作为归属凭据，主楼判定只用于文案，服务端独立核对。
+        m_deletion = Deletion{ m_postId,
+                               entry.m_id,
+                               annotation,
+                               !annotation && !entry.m_parent,
+                               annotation ? m_markerRevision : m_entryRevision,
+                               {} };
+        m_openDeletion = true;
+    }
+
+    /// @brief 在固定的根作用域内绘制确认框，避免子菜单关闭时连带关闭确认。
+    /// @details 取消不改动现有草稿。发送期间锁定目标，失败后保留错误供查看。
+    /// @warning 每帧仅处理已登记的目标，写入在明确确认后交给网络线程。
+    void drawDeleteConfirmation(bool zh)
+    {
+        // 窗口 ID 与语言、帖子标题无关，切换翻译或遇到同名帖子都不重开弹窗。
+        const auto* title = label(
+            zh, "确认删除###GalleryDelete", "Confirm deletion###GalleryDelete");
+        if ( std::exchange(m_openDeletion, false) && m_deletion ) {
+            // 清除上一次命令的错误，不能把它误报成本次删除的结果。
+            m_error.clear();
+            ImGui::OpenPopup(title);
+        }
+        if ( !ImGui::BeginPopupModal(
+                 title, nullptr, ImGuiWindowFlags_AlwaysAutoResize) )
+            return;
+        if ( !m_deletion ) {
+            // 身份切换、项目变更和成功回执都使当前确认失效。
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        const auto& target = *m_deletion;
+        // 按可用宽度为说明和长标题换行，窄屏不把确认控件挤出视口。
+        ImGui::PushTextWrapPos(
+            ImGui::GetCursorPosX() +
+            std::min(ImGui::GetFontSize() * 24.0F,
+                     ImGui::GetMainViewport()->WorkSize.x * 0.8F));
+        if ( !target.m_entry ) {
+            // 标题是用户输入的普通文本，既不参与 ImGui 标识，也不当作格式串。
+            ImGui::TextUnformatted(target.m_title.c_str());
+            ImGui::TextUnformatted(label(
+                zh,
+                "删除这篇展览及全部讨论、批注和云端附件？本地文件不会删除。",
+                "Delete this exhibition, all discussions, annotations and "
+                "uploaded files? Local files will stay on your device."));
+        } else if ( target.m_annotation ) {
+            ImGui::TextUnformatted(
+                label(zh,
+                      "删除这条批注及其附图？",
+                      "Delete this annotation and its images?"));
+        } else if ( target.m_thread ) {
+            // 即使快照中暂无预览也要说明整串的影响，不能依赖已加载的回复页。
+            ImGui::TextUnformatted(label(
+                zh,
+                "删除这条主评论及楼中楼的全部回复？其他人的回复也会一起删除。",
+                "Delete this comment and all replies, including replies from "
+                "others?"));
+        } else {
+            ImGui::TextUnformatted(label(
+                zh,
+                "删除这条回复？后续回复会保留在主楼下。",
+                "Delete this reply? Later replies will stay in the thread."));
+        }
+        if ( !m_error.empty() )
+            ImGui::TextUnformatted(errorMessage(m_error, zh));
+        ImGui::PopTextWrapPos();
+        // 按钮所在行只借用当前目标；取消分支销毁目标后不能再读取其引用。
+        // 失败时不立即退出，避免独立批注表遮挡讨论侧栏中的错误提示。
+        // 请求已交付后不能再提供虚假的取消承诺。冲突时必须退出并查看新内容。
+        ImGui::BeginDisabled(m_job.valid());
+        // 把取消置于首位，键盘确认默认焦点时不会直接删除。
+        if ( FeedbackButton(label(zh, "取消", "Cancel")) ) {
+            m_deletion.reset();
+            ImGui::CloseCurrentPopup();
+        } else if ( m_error.empty() ) {
+            ImGui::SameLine();
+            if ( FeedbackButton(label(zh, "确认删除", "Delete")) ) {
+                Json request = { { "type",
+                                   target.m_entry ? "gallery_delete_entry"
+                                                  : "gallery_delete_post" },
+                                 { "id", target.m_post } };
+                // 只传稳定编号和类别，作者、匿名状态和级联范围均不由界面指定。
+                if ( target.m_entry ) {
+                    request["kind"] =
+                        target.m_annotation ? "annotation" : "comment";
+                    request["entryId"] = target.m_entry;
+                    if ( target.m_revision )
+                        request["baseRevision"] = *target.m_revision;
+                }
+                // 不走自动重试的编辑路径，不能越过用户确认时的讨论快照。
+                send(GalleryAction::DeleteContent, std::move(request), true);
+                // 只有条目写入依赖活动画布。目录操作不要求事先加载目标谱面。
+                if ( m_job.valid() && target.m_entry )
+                    m_mutationPost = target.m_post;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+
+    /// @brief 根据删除回执失效相应的目录、讨论或批注快照。
+    /// @param reply 本次写入的应答；单凭网络成功不能判断服务是否接受删除。
+    /// @details 此时业务任务的 future 已消费，允许派发下一次分页请求。
+    /// 不从 UI 直接更新公开楼层编号，匿名筛选和折叠预览都由服务端投影决定。
+    /// @warning 仅在消费完整应答时执行，不能在逐行绘制时改动容器。
+    void acceptDeletion(const Json& reply)
+    {
+        // 身份或画布改变时目标已被清空。后台可能仍完成写入，
+        // 但回执无权切换新用户的目录或修改其回复目标。
+        if ( !m_deletion ) return;
+        if ( !flag(reply, "deleted") ||
+             integer(reply, "id") != m_deletion->m_post ||
+             integer(reply, "entryId") != m_deletion->m_entry ) {
+            // 未确认所属对象的响应不能驱动本地清理。
+            m_error = "invalid_response";
+            return;
+        }
+        const auto target = std::move(*m_deletion);
+        m_deletion.reset();
+        if ( !target.m_entry ) {
+            // 即使刷新网络失败，也不再展示已经确认撤下的帖子。
+            std::erase_if(m_feed, [&](const Post& row) {
+                return row.m_id == target.m_post;
+            });
+            m_post   = {};
+            m_postId = 0;
+            m_page   = GalleryPage::Feed;
+            // 最后一项被移除后回到首页，避免停留在一个没有上一页入口的空游标。
+            requestFeed(m_feed.empty() ? 0 : m_feedCursor);
+            return;
+        }
+        // 迟到的赞踩回执只更新待确认表内的条目，移除后不能回填已删除内容。
+        m_reactions.erase({ target.m_post, target.m_entry });
+        if ( target.m_annotation ) {
+            // 状态清理由批注编号限定，其他批注的同步失败仍需对用户可见。
+            if ( m_failedAnnotation == target.m_entry ) m_failedAnnotation = 0;
+            // 不能直接把删除回执中的 revision 标作已读取。否则下次轮询会命中
+            // 快速路径并跳过包含删除结果的快照，旧图标将一直停留在画布上。
+            // 强制读取新的完整快照，包括最后一条删除后的空列表。
+            // 画布与两个平台的批注表通过同一个事件更新，不修改本地谱面。
+            m_annotationRefresh = {};
+            m_markerRevision.reset();
+            m_nextMarkerPoll = 0.0;
+            return;
+        }
+        if ( m_discussionRoot && m_discussionRoot->m_id == target.m_entry ) {
+            // 整串已消失，恢复进入前保留的主楼输入及其附件。
+            leaveDiscussionThread();
+            return;
+        }
+        // 草稿缓冲与已发表的编辑副本分开持有，退出编辑不应清空待发送内容。
+        // 解除直接回复目标后输入框恢复到主楼，不能继续提交已撤下的父编号。
+        if ( m_editEntry == target.m_entry ) m_editEntry = 0;
+        if ( m_replyTarget == target.m_entry ) m_replyTarget = 0;
+        // 只去掉目标行，其他草稿保留；服务端负责重算楼层、引用和回复数。
+        std::erase_if(m_entries, [&](const Entry& row) {
+            return row.m_id == target.m_entry;
+        });
+        requestEntries(m_entries.empty() ? 0 : m_entryCursor);
+    }
+
     /// @brief 从目录切换本人帖子当前使用的公开谱面和发布者署名。
     /// @param post 用户点击的目录行，编号独立于侧栏当前讨论的帖子。
     /// @warning 仅在按钮触发时派发异步任务，不打开谱面或切换当前项目。
@@ -1741,6 +1969,13 @@ public:
         if ( const auto error = str(result.m_response, "error");
              !error.empty() ) {
             // 自动刷新可恢复目录失败，交互任务的错误仍由其对应操作保留。
+            // 不能从写请求失败推断帖子已删除，因为服务对权限不足也返回
+            // not_found。
+            // 只有公开读页才足以判断楼层不存在，通用网络错误继续沿用原快照。
+            // 直达回复通知可能发生在主楼删除之后。保留用户返回目录的路径。
+            if ( m_action == GalleryAction::Entries && m_discussionRoot &&
+                 error == "not_found" )
+                m_missingThread = true;
             if ( m_action == GalleryAction::Annotate ||
                  m_action == GalleryAction::AnnotationVisibility ) {
                 m_annotationError = error;
@@ -1871,6 +2106,9 @@ public:
                 m_entryCursor = m_jumpEntry - 1;
             requestEntries(m_entryCursor);
             break;
+        case GalleryAction::DeleteContent:
+            acceptDeletion(result.m_response);
+            break;
         case GalleryAction::Visibility: requestDetail(); break;
         case GalleryAction::PostVisibility:
             // 发布者名字由更新后的目录投影统一返回。切换回公开也不从缓存推断原署名。
@@ -1990,8 +2228,11 @@ public:
     void syncIdentity(bool signedIn)
     {
         if ( signedIn == m_signedIn ) return;
-        m_signedIn   = signedIn;
-        m_reloadMute = signedIn && m_activeExhibition != 0;
+        // 不允许新会话接手上一账号尚未确认的操作。
+        m_deletion.reset();
+        m_missingThread = false;
+        m_signedIn      = signedIn;
+        m_reloadMute    = signedIn && m_activeExhibition != 0;
         // 未发出的选择不能借用下一个登录者的令牌，已发出的任务只持有旧会话。
         // 错误也属于登录会话，不能带到下一位创作者的批注表。
         m_failedAnnotation = 0;
@@ -2069,6 +2310,27 @@ public:
                 return;
             // 旧会话结果在状态切换时放弃；这里只消费仍属于这个项目的任务快照。
             const auto reply = m_annotationRefresh.get();
+            // 只有帖子修订接口能区分撤展和临时网络故障。撤展不关闭用户已下载的谱面，
+            // 但需要注销远端标记，否则本地仍会出现可交互的过期批注。
+            if ( str(reply, "error") == "not_found" ) {
+                // 后台读页可能在撤展之前已完成，先解除其结果槽再注销可见标记。
+                // 只处理当前活动帖的快照，不能清空其他展览尚未确认的反应队列。
+                m_missingPost  = true;
+                m_entryRefresh = {};
+                m_deletion.reset();
+                // 收起大图预览，阻止缓存纹理脱离已经失效的正文继续显示。
+                // 批注草稿仍可阅读和复制，但不能再尝试向已撤下的展览提交。
+                m_commentImagePreview.clear();
+                m_pendingAnnotationTime.reset();
+                m_annotations.clear();
+                m_annotationImageIds.clear();
+                // 空快照在逻辑线程清除连线和锚点，不与正在渲染的表格共享容器。
+                // 必须附带原帖编号，以免清空切换中的下一份画布。
+                Event::GalleryAnnotationSnapshotEvent empty;
+                empty.m_postId = id;
+                Event::EventBus::instance().publish(empty);
+                return;
+            }
             if ( const auto entries = reply.find("entries");
                  entries != reply.end() && entries->is_array() ) {
                 Event::GalleryAnnotationSnapshotEvent snapshot;
@@ -2121,7 +2383,8 @@ public:
                 const auto state = Network::requestGallery(
                     session,
                     { { "type", "gallery_entry_revision" }, { "id", id } });
-                if ( !state.contains("revision") ) return Json{};
+                // 单页内容缺失不代表整帖撤下，只有本次独立查询允许转交不存在状态。
+                if ( !state.contains("revision") ) return state;
                 // 快路径只请求版本。固定谱面长时间打开，不重复获取不变的批注正文。
                 const auto revision = integer(state, "revision");
                 if ( previous == revision ) return Json{};
@@ -2161,7 +2424,11 @@ public:
     void syncExhibition(std::int64_t id)
     {
         if ( id != m_activeExhibition ) {
+            // 新画布与旧确认窗的归属无关，撤销未交付的操作。
+            m_deletion.reset();
             const bool projectHandoff = m_waitingExhibition;
+            m_missingPost             = false;
+            m_missingThread           = false;
             m_activeExhibition        = id;
             m_failedAnnotation        = 0;
             m_reactionFailed          = false;
@@ -2200,7 +2467,12 @@ public:
             }
         }
         if ( id == 0 || id != m_postId ) return;
+        // 已撤下的帖子不会重用编号。保持当前文件可读，不再持续查询已失效的目录。
+        if ( m_missingPost ) return;
         pollCanvasAnnotations(id);
+        // 本轮可能刚收到整帖消失的回执，后续导航和表单不能再打开失效目标。
+        // 单独删除主楼则不应阻止同帖的批注操作或从收件箱进入其他讨论。
+        if ( m_missingPost ) return;
         // 显式分页或写入优先消费，后台讨论快照不能抢占该次状态转换。
         if ( m_job.valid() ) return;
         // 访客在展览中登录后，之前的投影已失效。只为这次身份切换补取详情，
@@ -2222,6 +2494,8 @@ public:
                 m_manager->revealGalleryAnnotation(id, target.m_entry);
                 return;
             }
+            // 消息目标取代旧串；新目标独立查询，旧串的失效不能遮住新内容。
+            m_missingThread                 = false;
             m_discussionRoot.emplace().m_id = target.m_thread;
             m_entries.clear();
             m_entryRevision.reset();
@@ -2238,7 +2512,8 @@ public:
         // 活动帖子已确认且快照请求没有阻塞。存在交互命令时则在下一帧继续等待，
         // 这样用户正在提交的评论不会丢失其确认状态。
         if ( m_pendingAnnotationTime ) openAnnotationDraft();
-        updateEntryRefresh();
+        // 失效串保留输入到用户主动返回为止，不轮询一个不可能重新出现的根编号。
+        if ( !m_missingThread ) updateEntryRefresh();
     }
 
     /// @brief 从最近确认的批注快照创建独立草稿，不修改讨论的选中行。
@@ -2312,10 +2587,10 @@ public:
         }
 
         // 读到有效基线才允许编辑旧条目。如果在点击后失去权限，只留关闭入口。
-        auto&       draft = *m_annotationDraft;
-        const float width = ImGui::GetFontSize() * 28.0F;
-        const bool  writable =
-            m_signedIn && (draft.m_id == 0 || draft.m_revision.has_value());
+        auto&       draft   = *m_annotationDraft;
+        const float width   = ImGui::GetFontSize() * 28.0F;
+        const bool writable = !m_missingPost && m_signedIn &&
+                              (draft.m_id == 0 || draft.m_revision.has_value());
         ImGui::BeginDisabled(!writable || m_job.valid());
         ImGui::SetNextItemWidth(width);
         if ( ImGui::InputDouble(label(zh, "位置（毫秒）", "Time (ms)"),
@@ -3273,6 +3548,7 @@ public:
                                 discussionButtonWidth(toggle));
                         if ( FeedbackButton(toggle, buttonSize) )
                             togglePostVisibility(post);
+                        drawDeletePost(post, zh, stacked);
                     }
                     ImGui::EndGroup();
                     // 复用分组的实际边界，不重复测量标题或计算按钮换行。
@@ -3581,6 +3857,7 @@ public:
                 TR_CACHE("ui.gallery.notifications").data()));
             drawNotificationSettings();
         }
+        drawDeletePost(m_post, zh);
         ImGui::EndDisabled();
         // 配置中的单一资产库不需要向用户暴露地址、对象目录或后端类型。
         // 当前清单给出可直接保存的原始文件名，预览选项只关联谱面文件自身。
@@ -3632,6 +3909,8 @@ public:
     /// @warning 只在点击返回时清除回复状态，重新读取根楼层由后台执行。
     void leaveDiscussionThread()
     {
+        // 无论主动退出还是主楼删除，恢复主列表时都应重新允许定时读页。
+        m_missingThread = false;
         m_discussionRoot.reset();
         m_message = m_topLevelMessage;
         m_topLevelMessage.fill(0);
@@ -3803,6 +4082,13 @@ public:
     void drawActiveDiscussion(bool zh)
     {
         if ( m_activeExhibition == 0 || m_activeExhibition != m_postId ) return;
+        // 此处只关闭讨论操作，不请求关闭项目；用户仍可处理本地未保存工作。
+        // 若需要返回目录，沿用侧栏展览入口原有的关闭和保存确认流程。
+        if ( m_missingPost ) {
+            wrapped(label(
+                zh, "这篇展览已删除。", "This exhibition has been deleted."));
+            return;
+        }
         // 侧栏只浏览讨论。画布与批注表触发的单独编辑窗口不会改变评论分页。
         const bool busy = m_job.valid() || m_dialogPending;
         if ( m_discussionRoot ) {
@@ -3813,6 +4099,12 @@ public:
                      label(zh, "返回讨论", "Back to discussion")) )
                 leaveDiscussionThread();
             ImGui::EndDisabled();
+        }
+        // 先画返回键再拦截失效串，不能把读者困在没有操作入口的空页。
+        if ( m_missingThread ) {
+            wrapped(label(
+                zh, "这条主评论已删除。", "This comment has been deleted."));
+            return;
         }
         // 旧服务没有通知设置，不能单独提交 SameLine 影响下一段错误文案。
         if ( m_discussionRoot && m_signedIn && m_post.m_muteMask )
@@ -4166,6 +4458,9 @@ public:
                                       ? label(zh, "改为公开", "Show name")
                                       : label(zh, "改为匿名", "Hide name")) )
                 setAnonymous(entry.m_id, !entry.m_anonymous);
+            // 完整楼层的菜单与预览分离，避免误删截断文字对应的其他回复。
+            if ( FeedbackMenuItem(label(zh, "删除", "Delete")) )
+                confirmEntryDeletion(entry, false);
             ImGui::EndPopup();
         }
     }
@@ -4206,6 +4501,9 @@ public:
                 // 后续同步成功后，其他楼层的错误仍需保留。
                 if ( m_failedAnnotation == result.m_entry )
                     m_failedAnnotation = 0;
+                // 一次回执同时覆盖两侧计数。切换投票时，另一侧可能恰好归零。
+                // 保留新点击的本地覆盖，防止慢回执把用户的选择跳回前一票。
+                annotation->m_dislikes = result.m_dislikes;
                 annotation->m_likes    = result.m_likes;
                 annotation->m_reaction = result.m_value;
             }
@@ -4298,7 +4596,7 @@ public:
     /// @brief 绘制单条评论的反应按钮以及本人评论的点赞名单入口。
     /// @param entry 最近一次读页或写回确认的楼层，不保存本地未确认状态。
     /// @param zh 决定点赞名单及其分页操作的语言。
-    /// @param annotation 批注表的详情只展示赞和本人可见的点赞名单。
+    /// @param annotation 批注与评论共用反应按钮，失败状态分别显示在各自详情中。
     /// @details 在服务端快照上只叠加本人的一票，刷新与回执都不会重复加减。
     /// @warning 每帧只格式化固定长按钮标签，列表查询由点击触发。
     void drawEntryReactions(const Entry& entry, bool zh,
@@ -4362,13 +4660,12 @@ public:
              likes,
              1,
              { 0.24F, 0.57F, 1.0F, 1.0F });
-        // 批注仅支持点赞和取消。展示、快速连点和点赞名单沿用评论路径。
-        if ( !annotation )
-            vote(ICON_MMM_THUMBS_DOWN,
-                 "GalleryDislike",
-                 projected(entry.m_dislikes, -1),
-                 -1,
-                 { 1.0F, 0.30F, 0.34F, 1.0F });
+        // 点踩与点赞互斥，再次选择同一反应会撤销。
+        vote(ICON_MMM_THUMBS_DOWN,
+             "GalleryDislike",
+             projected(entry.m_dislikes, -1),
+             -1,
+             { 1.0F, 0.30F, 0.34F, 1.0F });
         if ( !m_signedIn || !entry.m_own ) return;
 
         const auto* more = label(zh, "查看点赞", "View likes");
@@ -4811,6 +5108,14 @@ public:
     /// @brief 当前活动页面。
     // 页面切换不把账号状态混入绘制层，由活动结果分支完成读写同步。
     GalleryPage m_page = GalleryPage::Feed;
+    /// @brief 其他客户端撤展后保留本地项目，停止网络讨论和批注轮询。
+    bool m_missingPost = false;
+    /// @brief 失效的楼层串只允许返回，防止继续向旧楼层发送回复。
+    bool m_missingThread = false;
+    /// @brief 持有跨帧确认目标，成功或取消前不会用新列表重算。
+    std::optional<Deletion> m_deletion;
+    /// @brief 行级点击只在下一次根窗口更新时消费一次。
+    bool m_openDeletion = false;
     /// @brief 与在途业务任务一一配对。
     GalleryAction m_action = GalleryAction::Feed;
     /// @brief 线程池结果，不持有视图地址。
@@ -5162,6 +5467,7 @@ void GalleryView::update(UIManager* sourceManager)
     m_impl->syncExhibition(exhibition);
     // 这个弹窗独立于展览目录和讨论子窗，隐藏任一标签时仍能响应批注表。
     // 会话消失后的那一帧也执行绘制阶段，以关闭已失效的弹窗。
+    m_impl->drawDeleteConfirmation(chinese());
     m_impl->drawAnnotationEditor(chinese());
     m_impl->drawCommentImagePreview(chinese());
     // 临时项目使用真正的编辑器画布。目录对象仍拥有讨论草稿和后台任务。
@@ -5298,8 +5604,19 @@ bool GalleryView::drawAnnotationCreator(std::int64_t post, std::int64_t entryId,
             ImGui::TextWrapped(
                 "%s",
                 label(chinese(),
-                      "点赞同步失败，请重试。",
-                      "Could not sync likes. Please try again."));
+                      "赞踩同步失败，请重试。",
+                      "Could not sync your reaction. Please try again."));
+    }
+    // 归属独立于赞踩计数。桌面和移动端均从详情进入，不改变列表行高。
+    // 仅依据与当前画布匹配的批注快照授予入口。匿名作者显示的占位名不唯一。
+    // 列表可与详情在同一帧绘制，提交按钮的 ID 已限定在条目作用域内。
+    if ( detail && entry->m_own && m_impl->m_signedIn ) {
+        const auto* text = label(chinese(), "删除批注", "Delete annotation");
+        discussionSameLineIfFits(discussionButtonWidth(text));
+        ImGui::BeginDisabled(m_impl->m_job.valid());
+        if ( FeedbackSmallButton(text) )
+            m_impl->confirmEntryDeletion(*entry, true);
+        ImGui::EndDisabled();
     }
     ImGui::PopID();
     return true;
@@ -5320,7 +5637,8 @@ void GalleryView::beginAnnotation(std::int64_t postId, std::int64_t timeMs,
                                   std::int64_t entryId)
 {
     // 忽略上一画布的迟到输入；真正操作在下一个可用的界面更新帧发生。
-    if ( postId != m_impl->m_activeExhibition ) return;
+    // 撤展后临时谱面仍可阅读，画布保留的旧命令不能再创建远端草稿。
+    if ( postId != m_impl->m_activeExhibition || m_impl->m_missingPost ) return;
     m_impl->m_pendingAnnotationTime = timeMs;
     m_impl->m_pendingAnnotationId   = entryId;
 }

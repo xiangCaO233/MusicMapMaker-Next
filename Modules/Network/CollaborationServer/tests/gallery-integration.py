@@ -62,6 +62,13 @@ class ObjectBackend(BaseHTTPRequestHandler):
         self.send_response(201)
         self.end_headers()
 
+    def do_DELETE(self):
+        """模拟凭据保护的对象回收，幂等重试时允许对象已不存在。"""
+        if not self.verify():
+            return
+        self.send_response(204 if self.objects.pop(self.path, None) is not None else 404)
+        self.end_headers()
+
     def do_GET(self):
         """只按声明的范围返回原数据，并严谨标明整个对象长度。"""
         if not self.verify():
@@ -642,8 +649,8 @@ def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     # 分别防止重复累加和仅在消息表重复写入两类问题。
     assert annotation_like(1)["likes"] == 1
     assert annotation_like(1)["likes"] == 1
-    # 批注只支持点赞和撤销；非法点踩不能影响已经存在的赞。
-    assert annotation_like(-1)["error"] == "invalid_reaction"
+    # 三态之外的输入不能影响已写入的赞与通知。
+    assert annotation_like(2)["error"] == "invalid_reaction"
     annotation_likes = rpc(port, "gallery_notifications", other,
                            kind="like")["notifications"]
     assert len(annotation_likes) == 1 and annotation_likes[0]["entryId"] == note
@@ -652,7 +659,16 @@ def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     assert annotation_likes[0]["entryKind"] == "annotation"
     assert annotation_likes[0]["timeMs"] is not None
     assert rpc(port, "gallery_claim_notifications", other)["delivered"] == 1
-    assert annotation_like(0)["likes"] == 0
+    # 赞切换为踩时移除原有赞通知；重放同一选择不能增加第二票。
+    for _ in range(2):
+        vote = annotation_like(-1)
+        assert (vote["likes"], vote["dislikes"], vote["reaction"]) == (0, 1, -1)
+    assert not rpc(port, "gallery_notifications", other, kind="like")["notifications"]
+    # 重新读页校验持久化投影，而非只校验写入回显。
+    row = next(item for item in rpc(port, "gallery_entries", owner, id=post,
+               kind="annotation")["entries"] if item["id"] == note)
+    assert row["reaction"] == -1 and row["dislikes"] == 1
+    assert annotation_like(0)["dislikes"] == 0
     assert rpc(port, "gallery_set_reaction", other, id=post + 1, entryId=comment,
                reaction=1)["error"] == "not_found"
     reaction = lambda value: rpc(port, "gallery_set_reaction", other, id=post,
@@ -680,6 +696,73 @@ def verify_reactions_and_inbox(port, post, comment, reply, note, owner, other):
     assert reaction(0)["dislikes"] == 0
     assert reaction(1)["reaction"] == 1 and reaction(0)["reaction"] == 0
     assert rpc(port, "gallery_claim_notifications", owner)["delivered"] == 0
+
+
+def drop_deletion_schema(db):
+    """只撤销 v8 的新增对象，使旧库升级夹具不带未来的索引与触发器。"""
+    db.executescript("""
+        DROP TRIGGER gallery_retire_asset;
+        DROP TRIGGER gallery_retire_image;
+        DROP INDEX gallery_parent;
+        DROP INDEX gallery_recipient_entry;
+        DROP INDEX gallery_source_entry;
+        DROP TABLE gallery_sequence;
+        DROP TABLE gallery_reclaim;
+    """)
+
+
+def verify_deletion(port, post, owner, other, historical, root, reply, nested, point):
+    """用真实账户验证删除归属、匿名楼层、修订冲突与混合署名的整串级联。"""
+    def remove(user, entry, kind="comment", **fields):
+        return rpc(port, "gallery_delete_entry", user, id=post, entryId=entry,
+                   kind=kind, **fields)
+
+    def detail():
+        return rpc(port, "gallery_get", id=post)["post"]
+
+    # 旧账号编号已被复用。仅匹配数字编号会让新账号取得旧批注的删除权。
+    assert remove(other, historical, "annotation")["error"] == "not_found"
+    assert remove(None, root)["error"] == "unauthorized"
+    assert remove(other, root, own=True)["error"] == "not_found"
+    # 展览作者也不能越权单删他人的楼中楼，伪造类别不能误删自己的批注。
+    assert remove(owner, reply)["error"] == "not_found"
+    assert remove(owner, point)["error"] == "not_found"
+    assert remove(other, point, "annotation")["error"] == "not_found"
+    before = detail()
+    rev = rpc(port, "gallery_entry_revision", id=post)["revision"]
+    assert remove(other, reply, baseRevision=rev-1)["error"] == "revision_conflict"
+    # 删除中间回复保留下游图片，引用转到原始主楼；主楼回复数只减一。
+    assert remove(other, reply, baseRevision=rev)["revision"] == rev + 1
+    thread = rpc(port, "gallery_entries", id=post, kind="comment", threadId=root)
+    assert thread["root"]["replyCount"] == 1
+    assert [(row["id"], row["parentId"]) for row in thread["entries"]] == [(nested, root)]
+    assert thread["entries"][0]["images"]
+    # 另一位账号在保留回复下继续发言，整楼删除需跨越作者与直接父级。
+    child = rpc(port, "gallery_add_comment", other, id=post, parentId=nested,
+                body="嵌套回复", anonymous=False)["id"]
+    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=root, reaction=1)["likes"]
+    assert remove(owner, root)["deleted"]
+    # 另一个客户端仍停在串内时，需要明确收到不存在才能退出旧视图。
+    assert rpc(port, "gallery_entries", id=post, kind="comment", threadId=root)["error"] == "not_found"
+    assert remove(other, child)["error"] == "not_found"
+    assert rpc(port, "gallery_set_reaction", other, id=post, entryId=nested,
+               reaction=1)["error"] == "not_found"
+    # 总数包括所有回复，新增一条又随主楼一起删除，不影响原先其他串。
+    assert detail()["comments"] == before["comments"] - 3
+    assert detail()["annotations"] == before["annotations"]
+    assert remove(owner, point, "annotation")["deleted"]
+    assert detail()["annotations"] == before["annotations"] - 1
+    # 刚删除了最高编号。新回复不可复用，否则延迟重发会误删不同的内容。
+    fresh = rpc(port, "gallery_add_comment", other, id=post, body="新楼", anonymous=False)
+    assert fresh["id"] > child and remove(other, child)["error"] == "not_found"
+    assert rpc(port, "gallery_delete_post", id=post)["error"] == "unauthorized"
+    assert rpc(port, "gallery_delete_post", other, id=post)["error"] == "not_found"
+    # 发帖人已经改名，旧署名仍可验证归属，且撤下整帖后删除操作不能再次成功。
+    assert rpc(port, "gallery_delete_post", owner, id=post)["deleted"]
+    assert rpc(port, "gallery_delete_post", owner, id=post)["error"] == "not_found"
+    # 目录和画布走不同查询。删除后不能让修订探针继续返回上一版标记。
+    assert rpc(port, "gallery_entry_revision", id=post)["error"] == "not_found"
+    assert rpc(port, "gallery_get", id=post)["error"] == "not_found"
 
 
 def run(executable, probe, directory, backend_port):
@@ -900,6 +983,7 @@ def run(executable, probe, directory, backend_port):
     # 回到旧版数据库布局，测试启动迁移从实际存在的嵌套父编号装配索引。
     # 只去除串级派生字段和触发器，已有各层回复、匿名状态及修订完全保留。
     with sqlite3.connect(directory / "gallery.db") as db:
+        drop_deletion_schema(db)
         db.executescript("""
             DROP TRIGGER gallery_notify_reply;
             DROP TRIGGER gallery_notify_post_activity;
@@ -1086,7 +1170,8 @@ def run(executable, probe, directory, backend_port):
     # 切回旧版时尚未写入任何图片，已有楼层和修订仍由前文建立的两代进程持有。
     # 下一次打开只在真实 v4 元数据布局上创建附表，不能重新运行会覆盖历史的迁移。
     with sqlite3.connect(directory / "gallery.db") as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
+        drop_deletion_schema(db)
         db.executescript("""
             DROP TRIGGER gallery_notify_post_activity;
             DROP TRIGGER gallery_notify_reply;
@@ -1101,6 +1186,10 @@ def run(executable, probe, directory, backend_port):
     with service(executable, directory, backend_port) as port:
         image_root, emoji_body, images, point, gif, animation = verify_comment_images(
             port, probe, directory, alice, replacement, post_id, png)
+    # 从真实 v7 表结构启动，验证新增序号从旧数据末尾继续，而非从一覆盖旧记录。
+    with sqlite3.connect(directory / "gallery.db") as db:
+        drop_deletion_schema(db)
+        db.execute("PRAGMA user_version=7")
     with service(executable, directory, backend_port) as port:
         # 用全新服务和未登录的真实 C++ 探针读取附件，确认既不依赖草稿也不泄漏发帖人。
         # 主楼和回复走两个独立的投影分支，重启后两者都应保留原内容和排序。
@@ -1166,6 +1255,36 @@ def run(executable, probe, directory, backend_port):
         # 这组操作会新增主楼，放在楼层分页校验之后以免改变既有边界。
         # 此时原参与者已删除，需使用复用其数字编号的新账号及有效会话。
         verify_post_activity_and_mute(port, post_id, alice, replacement)
+        verify_deletion(port, post_id, alice, replacement, note, image_root,
+                        parent["id"], nested["id"], point)
+        # 公共访问随事务立即失效，不能等到对象后端删除才拒绝旧链接。
+        retired = [chart, audio, projection, legacy_cover, *images, gif, draft]
+        for asset in retired:
+            assert rpc(port, "gallery_asset_info", assetId=asset["id"])["error"] == "not_found"
+    # 校验所有外键与实际关联记录，避免列表不可见但通知仍引用已撤下内容。
+    with sqlite3.connect(directory / "gallery.db") as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        for table in ("gallery_entry", "gallery_asset", "gallery_notification",
+                      "gallery_comment_image", "gallery_reaction", "gallery_mute"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    # 重启使限频巡检立即执行，远端每轮只删少量对象，不能假定首轮全部回收。
+    with service(executable, directory, backend_port) as port:
+        assert not rpc(port, "gallery_list")["posts"]
+        if backend_port:
+            # 首轮后仍有待处理对象；后续重启覆盖远端限额和期刊跨进程恢复。
+            # 不能仅凭 SQLite 行已删除推断对象服务也已清理。
+            assert any("/assets/" + a["id"] not in ObjectBackend.objects for a in retired)
+        else:
+            assert all(not (directory / "assets" / a["id"]).exists() for a in retired)
+
+
+    if backend_port:
+        # 远端按每轮四个对象回收。夹具共九个对象，另留一轮给过期上传。
+        for _ in range(3):
+            with service(executable, directory, backend_port) as port:
+                assert not rpc(port, "gallery_list")["posts"]
+        # 检查每个传给后端的完整键，防止仅删除了谱面而未处理图片附件。
+        assert all("/assets/" + a["id"] not in ObjectBackend.objects for a in retired)
 
 
 if __name__ == "__main__":

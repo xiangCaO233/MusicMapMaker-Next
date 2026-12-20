@@ -441,6 +441,9 @@ private:
         }
         // 读取及匿名切换都由存储层结合账户 ID 与已核验的历史名称确定归属。
         // 访客没有所有者标记，已匿名条目的公开作者字段始终为空。
+        // 删除使用发表时的署名，公开展示则可能已经使用新名称。
+        // 因此所有者校验需要保存的名称历史，不能只传公开昵称或 creatorId。
+        // 无效会话在上层被拒绝，不把匿名作者显示的空字符串当作访客身份。
         const auto names = m_accounts.accountNames(user);
         // 互动身份由认证会话解析。请求里的身份字段无权代替反应者或消息接收者。
         const auto creatorId =
@@ -448,6 +451,9 @@ private:
                                action == "gallery_entries")
                 ? m_accounts.publishedCreatorId(user, names.front())
                 : std::string{};
+        // 撤展和删除楼层不消费上传草稿；只允许数据库中已发表的引用参与回收。
+        // 同一工作线程串行处理写入和巡检，已返回成功的删除不会再被旧清单授权。
+        // 上传请求和此处的事务入口互斥，不接受用户自行追加的删除对象列表。
         auto response = m_metadata.handle(input, user, names, now, creatorId);
         // 延续现有分页和修订协议，空列表或错误应答不需要访问账户资料。
         // 能生成 entries 时，存储层已经验证帖编号及请求字段类型。
@@ -493,6 +499,18 @@ private:
                     .count();
             if ( now >= nextCollection ) {
                 // 重启后首轮清理也依据发布表核对，对已提交资源不发起删除。
+                // 已发表对象没有草稿期刊，先把删除事务提交的键交给期刊。
+                // 同时覆盖整帖撤下、楼中楼级联、单条批注及其图片，无需从客户端接收路径。
+                // 物理回收可能晚于删除回执；此期间资源读取已经过公开清单校验。
+                // SQLite 查询失败时保留期刊，不把无法判断误当成无人引用。
+                // 外部后端失败时仍由下一轮 collect 重试，不重放用户的删除动作。
+                // 移交和扫描必须在队列锁外执行。即便工作线程在写期刊，
+                // 信令回调仍然能快速把后续请求排入有界队列。
+                m_metadata.stageRemovals(m_assets);
+                // 清单有公开与私有两种谱面投影，两者都应阻止文件被误收。
+                // 此处不能复用下载入口的 hasPublicAsset，匿名原件也需保留。
+                // 单个存储后端的路径构造与鉴权继续由资产层负责。
+                // 扫描没有新任务时也要进行，以处理前一次中断后留在磁盘的上传。
                 m_assets.collect(now, [this](std::string_view id) {
                     return m_metadata.hasAsset(id);
                 });

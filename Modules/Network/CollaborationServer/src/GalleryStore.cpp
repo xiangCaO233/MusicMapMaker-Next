@@ -63,7 +63,9 @@ struct Actor {
 /// @brief SQLite 展览库文件类型 MMMG，用于防止误将账户库作为展览库使用。
 constexpr int APPLICATION_ID = 0x4D4D4D47;
 /// @brief 当前展览库模式版本，评论互动和消息事件与展览共同提交。
-constexpr int SCHEMA_VERSION = 7;
+constexpr int SCHEMA_VERSION = 8;
+/// @brief 已经具备按展览静默与活动通知的版本，升级时不能再次重建收件箱。
+constexpr int ACTIVITY_SCHEMA_VERSION = 7;
 /// @brief 此版本已有回复与点赞表，后续迁移保留已读和交付状态。
 constexpr int INTERACTION_SCHEMA_VERSION = 6;
 /// @brief 该版本已保存评论及批注附件，不需重复创建图片表。
@@ -395,6 +397,33 @@ BEGIN
       AND NOT EXISTS(SELECT 1 FROM gallery_mute m WHERE m.post_id=p.id
           AND m.account_id=p.account_id AND m.author=p.author
           AND (m.mask & CASE WHEN NEW.kind='annotation' THEN 2 ELSE 1 END)<>0);
+END;
+)sql";
+
+/// @brief 为可删除的展览及讨论保留永久递增的编号和持久化的回收队列。
+/// @details 旧表主键没有 AUTOINCREMENT，删掉末行后 SQLite 会重新发放旧编号。
+/// 在独立单行上分配两类序号，避免迟到的删除、编辑或点赞命中新发表的内容。
+/// 不改写既有主键和外键，历史链接、缓存及通知可直接跨版本使用。
+/// 分配与插入共享事务，失败回滚时也不会发布未经确认的序号。
+/// 父指针和通知收件条目都是级联检查的反向路径，补索引避免整楼删除反复扫表。
+/// 资产元数据的外键级联同时记录对象键，不在数据库写锁内调用文件或远端后端。
+/// 队列只接受真实删除行的旧键，客户端没有提交回收路径的入口。
+constexpr char DELETION_SCHEMA[] = R"sql(
+CREATE TABLE gallery_sequence (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    post_id INTEGER NOT NULL, entry_id INTEGER NOT NULL
+);
+INSERT INTO gallery_sequence VALUES(1,coalesce((SELECT max(id) FROM gallery_post),0),
+                                     coalesce((SELECT max(id) FROM gallery_entry),0));
+CREATE INDEX gallery_parent ON gallery_entry(post_id,kind,parent_id);
+CREATE INDEX gallery_recipient_entry ON gallery_notification(recipient_entry);
+CREATE INDEX gallery_source_entry ON gallery_notification(source_entry);
+CREATE TABLE gallery_reclaim(id TEXT PRIMARY KEY NOT NULL);
+CREATE TRIGGER gallery_retire_asset AFTER DELETE ON gallery_asset BEGIN
+    INSERT OR IGNORE INTO gallery_reclaim VALUES(OLD.id);
+END;
+CREATE TRIGGER gallery_retire_image AFTER DELETE ON gallery_comment_image BEGIN
+    INSERT OR IGNORE INTO gallery_reclaim VALUES(OLD.id);
 END;
 )sql";
 
@@ -1146,6 +1175,123 @@ SELECT count(*) FILTER(WHERE value=1),count(*) FILTER(WHERE value=-1),
 FROM gallery_reaction WHERE entry_id=?
 )sql";
 
+/// @brief 按本人署名删除展览，由外键一并撤下讨论、批注、互动和资源索引。
+/// @param db 展览工作线程独占的数据库连接，已经启用外键校验。
+/// @param post 目录中确认的固定编号，不从当前排序或标题推算。
+/// @details 仅删除展览库中的记录，不触碰独立账号库和用户本地工程。
+/// 公开与匿名使用同一行，删除后两份谱面副本都不再可从公共路由读取。
+/// @param actor 只信任服务端解析的账号及其历史署名，不接受客户端传来的作者。
+/// @return 目标缺失和无权删除使用相同的响应，不能借此反查匿名发布者。
+Json deletePost(sqlite3* db, std::int64_t post, Actor actor)
+{
+    if ( !post ) return error("invalid_id");
+    // 单条语句及其触发器使用 SQLite 隐式事务；对象回收与撤下引用一起生效。
+    Statement remove(db,
+                     "DELETE FROM gallery_post WHERE id=? AND account_id=? "
+                     "AND author IN (SELECT value FROM json_each(?))");
+    if ( !remove.bind(post, actor.m_id, actor.nameSet()) ||
+         remove.step() != SQLITE_DONE )
+        return error("storage_error");
+    // 这里只关心主表是否匹配，附件和楼层数量不会改变操作结果。
+    if ( !sqlite3_changes(db) ) return error("not_found");
+    return { { "deleted", true }, { "id", post } };
+}
+
+/// @brief
+/// 删除本人发表的条目。只有主楼拥有整串的生命周期，展览作者没有额外管理权。
+/// @param request 必须指明类别与稳定条目编号，不能用楼层显示序号代替。
+/// @param post 限制作用域，防止从其他帖子跨帖操作。
+/// @param actor 当前账号的已验证身份，匿名条目也检查原始署名。
+/// @param now 服务端更新时间，不能被客户端倒置。
+/// @return 成功时回传目标和新的讨论修订号，所有派生计数都已提交。
+Json deleteEntry(sqlite3* db, const Json& request, std::int64_t post,
+                 Actor actor, std::int64_t now)
+{
+    const auto entry = numberField(request, "entryId").value_or(0);
+    const auto kind  = textField(request, "kind");
+    if ( !post || !entry ) return error("invalid_id");
+    if ( kind != "comment" && kind != "annotation" )
+        return error("invalid_target");
+
+    // 陈旧版本不能悄悄扩大确认范围，例如主楼确认期间刚刚收到其他访客的新回复。
+    // 回复转接没有变动正文、匿名或时间戳，不会触发内容更新的修订触发器。
+    // 校验、转接和移除必须处于同一个写事务，不能让新回复落到即将删除的父层。
+    Transaction txn(db);
+    if ( !txn.started() ) return error("storage_error");
+    const auto revision = checkEntryRevision(db, request, post);
+    if ( !revision ) return revision.error();
+    std::int64_t root = 0;
+    {
+        // 从数据库判断是否为主楼，忽略请求中可能伪造的 parentId 或
+        // threadRootId。
+        Statement row(db,
+                      "SELECT account_id,author,coalesce(thread_root_id,0) "
+                      "FROM gallery_entry WHERE post_id=? AND kind=? AND id=?");
+        if ( !row.bind(post, kind, entry) ) return error("storage_error");
+        const auto status = row.step();
+        if ( status != SQLITE_ROW )
+            return error(status == SQLITE_DONE ? "not_found" : "storage_error");
+        if ( !actor.owns(row.number(0), row.text(1)) )
+            return error("not_found");
+        root = row.number(2);
+    }
+
+    if ( root ) {
+        // 单删子回复不能代删他人的后续发言。仅重挂直接子女，更深引用仍然有效。
+        // 不重新插入条目，保留图片、时间和赞踩，也不会向主楼作者补发回复通知。
+        // thread_root_id
+        // 已经是稳定根，直接父指针变化不会改变这些子女的楼层归属。
+        // 计数按整个串累计，不能把直接子女的个数也算作被移除的回复。
+        Statement reparent(
+            db,
+            "UPDATE gallery_entry SET parent_id=? WHERE post_id=? "
+            "AND kind='comment' AND parent_id=?");
+        Statement count(
+            db,
+            "UPDATE gallery_entry SET thread_reply_count=thread_reply_count-1 "
+            "WHERE id=? AND post_id=? AND thread_reply_count>0");
+        if ( !reparent.bind(root, post, entry) ||
+             reparent.step() != SQLITE_DONE || !count.bind(root, post) ||
+             count.step() != SQLITE_DONE || sqlite3_changes(db) != 1 )
+            return error("storage_error");
+    }
+    // 以主楼编号一次选中全部深度，外键在语句末检查时没有悬空父指针。
+    // 批注和叶回复即便编号与请求中的其他标识重合，也只移除选中的一行。
+    const bool comment = kind == "comment";
+    Statement  remove(
+        db,
+        comment && !root
+            ? "DELETE FROM gallery_entry WHERE post_id=?1 AND kind='comment' "
+              "AND "
+              "id IN (SELECT id FROM gallery_entry WHERE post_id=?1 AND "
+              "kind='comment' AND thread_root_id=?2 UNION ALL SELECT ?2)"
+            : "DELETE FROM gallery_entry WHERE post_id=?1 AND id=?2");
+    if ( !remove.bind(post, entry) || remove.step() != SQLITE_DONE )
+        return error("storage_error");
+    // changes 只包括直接删除的楼层，不包括触发器处理的通知、图片和反应。
+    // 一次操作只推进一次修订，讨论列表和画布共享该失效信号。
+    // 计数不足代表历史数据不一致，回滚整个事务而非向客户端发送负数。
+    // 使用 max 保持活动时间不倒退，服务时钟回拨也不能重排为更早的活动。
+    const std::int64_t removed = sqlite3_changes(db);
+    Statement          update(
+        db,
+        comment
+            ? "UPDATE gallery_post SET "
+              "comments=comments-?1,entry_revision=entry_revision+1,updated_at="
+              "max(updated_at,?2) WHERE id=?3 AND comments>=?1"
+            : "UPDATE gallery_post SET "
+              "annotations=annotations-?1,entry_revision=entry_revision+1,"
+              "updated_at=max(updated_at,?2) WHERE id=?3 AND annotations>=?1");
+    if ( !removed || !update.bind(removed, now, post) ||
+         update.step() != SQLITE_DONE || sqlite3_changes(db) != 1 ||
+         !txn.commit() )
+        return error("storage_error");
+    return { { "deleted", true },
+             { "id", post },
+             { "entryId", entry },
+             { "revision", *revision + 1 } };
+}
+
 /// @brief 设置当前登录账号对一条公开评论的绝对反应。
 /// @details 0 撤销，1 点赞，-1
 /// 点踩。显式目标动作可安全重发，不在服务端翻转状态。
@@ -1171,16 +1317,14 @@ Json setReaction(sqlite3* db, const Json& request, std::int64_t post,
 
     // 评论与批注使用同一反应边。匿名只影响展示，消息仍归原作者。
     Statement target(db,
-                     "SELECT account_id,author,kind FROM gallery_entry "
+                     "SELECT account_id,author FROM gallery_entry "
                      "WHERE id=? AND post_id=?");
     if ( !target.bind(entry, post) ) return error("storage_error");
     const auto targetStatus = target.step();
     if ( targetStatus != SQLITE_ROW )
         return error(targetStatus == SQLITE_DONE ? "not_found"
                                                  : "storage_error");
-    // 批注提供肯定反馈；保留评论既有的点踩能力，不对批注开放该操作。
-    if ( target.text(2) == "annotation" && desired == -1 )
-        return error("invalid_reaction");
+    // 批注与评论共用三态反应。只有切换到赞才产生通知，点踩不暴露身份。
     const auto recipient = target.number(0);
     const auto author    = target.text(1);
 
@@ -1775,9 +1919,13 @@ Json publish(sqlite3* db, const Json& request, std::int64_t user,
 
     Transaction transaction(db);
     if ( !transaction.started() ) return error("storage_error");
+    // 序列在同一事务中分配，已删除的展览编号不再出现在目录。
+    if ( !execute(db, "UPDATE gallery_sequence SET post_id=post_id+1") )
+        return error("storage_error");
     Statement post(db,
-                   "INSERT INTO gallery_post(account_id,author,title,body,"
-                   "anonymous,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
+                   "INSERT INTO gallery_post(id,account_id,author,title,body,"
+                   "anonymous,created_at,updated_at) VALUES((SELECT post_id "
+                   "FROM gallery_sequence),?,?,?,?,?,?,?)");
     // 时间由服务端决定，创建首行时最新活动与发表时间相等。
     if ( !post.bind(user,
                     username,
@@ -1913,11 +2061,14 @@ Json addEntry(sqlite3* db, const Json& request, std::string_view kind,
         thread = check.number(0);
     }
 
+    // 评论、回复和批注共享编号空间，不能按主帖分别从零开始。
+    if ( !execute(db, "UPDATE gallery_sequence SET entry_id=entry_id+1") )
+        return error("storage_error");
     Statement insert(
         db,
-        "INSERT INTO gallery_entry(post_id,kind,account_id,author,"
+        "INSERT INTO gallery_entry(id,post_id,kind,account_id,author,"
         "body,anonymous,parent_id,time_ms,created_at,thread_root_id) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)");
+        "VALUES((SELECT entry_id FROM gallery_sequence),?,?,?,?,?,?,?,?,?,?)");
     // 主楼和批注的根留空，不触发子回复计数。直接父编号独立保留作串内引用。
     // 将时间点和父楼层写为各自的原始类型，外键再次检查帖内引用关系。
     if ( !insert.bind(id,
@@ -2123,7 +2274,7 @@ bool prepareSchema(sqlite3* db)
     const bool fresh = application == 0 && version == 0;
     if ( !fresh &&
          (application != APPLICATION_ID || version < DIGEST_SCHEMA_VERSION ||
-          version > INTERACTION_SCHEMA_VERSION) )
+          version > ACTIVITY_SCHEMA_VERSION) )
         return false;
 
     Transaction transaction(db);
@@ -2175,8 +2326,12 @@ bool prepareSchema(sqlite3* db)
     // 所有旧版本先升级到互动表，再执行唯一一次通知表重建。
     // 中断或 SQL 失败由事务析构回滚，原模式版本不提前推进。
     // 新触发器只作用于以后插入的条目，不向用户补发过去全部展览活动。
-    return execute(db, ACTIVITY_NOTIFICATION_SCHEMA) &&
-           execute(db, identity.c_str()) && transaction.commit();
+    if ( version < ACTIVITY_SCHEMA_VERSION &&
+         !execute(db, ACTIVITY_NOTIFICATION_SCHEMA) )
+        return false;
+    // 序号取当前最大值，迁移和新写入由同一写锁隔离。
+    return execute(db, DELETION_SCHEMA) && execute(db, identity.c_str()) &&
+           transaction.commit();
 }
 }  // namespace
 
@@ -2293,6 +2448,10 @@ Json GalleryStore::handle(const Json& request, std::int64_t user,
 
     // 认证后端冻结署名快照，不读取请求的 username、owner 或 author 字段。
     if ( !actor.authenticated() ) return error("unauthorized");
+    // 仅本人可删除，访客不会到达归属查询。
+    if ( action == "gallery_delete_post" ) return deletePost(db, id, actor);
+    if ( action == "gallery_delete_entry" )
+        return deleteEntry(db, request, id, actor, now);
     if ( action == "gallery_set_reaction" ) {
         if ( actor.m_creatorId.empty() ) return error("unauthorized");
         return setReaction(db, request, id, actor, now);
@@ -2356,6 +2515,35 @@ GalleryStore::publicEntryAuthor(std::int64_t post, std::int64_t entry) const
     if ( status != SQLITE_ROW ) return std::unexpected("storage_error");
     // SQLite 文本视图随语句释放，账号库匹配必须使用独立的发表时署名。
     return PublicEntryAuthor{ row.number(0), std::string(row.text(1)) };
+}
+
+/// @brief 把已提交的回收意图移交给对象存储的持久化期刊。
+/// @param assets 与当前库配对的暂存区，负责恢复本地或 HTTP 后端的删除操作。
+/// @warning 仅在展览工作线程的低频巡检中执行，不能从协议回调持锁调用。
+/// @note 即使数据库中没有剩余队列项，磁盘上仍可能存在等待重试的期刊。
+/// @details 每轮只读取一小批，服务重启或期刊写入失败仍能从数据库恢复。
+/// 先关闭扫描游标再逐条确认，避免遍历期间更改同一张表导致遗漏。
+void GalleryStore::stageRemovals(GalleryAssetStore& assets)
+{
+    if ( !m_db ) return;
+    std::array<std::string, 64> ids;
+    std::size_t                 count = 0;
+    {
+        Statement pending(
+            m_db.get(),
+            "SELECT id FROM gallery_reclaim ORDER BY rowid LIMIT 64");
+        // text() 借用的是当前行，推进之前须保留独立的短对象键。
+        while ( count < ids.size() && pending.step() == SQLITE_ROW )
+            ids[count++] = pending.text(0);
+    }
+    if ( !count ) return;
+    Statement done(m_db.get(), "DELETE FROM gallery_reclaim WHERE id=?");
+    for ( std::size_t i = 0; i < count; ++i ) {
+        // 先记期刊后移除队列项，崩溃最多导致再次移交，不能丢失回收任务。
+        if ( !assets.queueRemoval(ids[i]) ) continue;
+        if ( !done.bind(ids[i]) || done.step() != SQLITE_DONE || !done.reset() )
+            return;
+    }
 }
 
 /// @brief 确认存储对象已随帖子提交，可供外层下载。

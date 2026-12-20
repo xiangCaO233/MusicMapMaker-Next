@@ -15,6 +15,8 @@ struct sqlite3;
 
 namespace MMM::Network::CollaborationServer
 {
+class GalleryAssetStore;
+
 /// @brief 持久化展览帖、已发布资源清单、时间点批注与楼层回复。
 /// @details 实例由展览服务工作线程独占。文件资源正文由存储后端管理，
 /// 此处只提交已验证且可读取的资源引用。与账户数据库分开备份和迁移。
@@ -68,6 +70,9 @@ public:
     /// @param id 文件存储分配的公开标识。
     /// @return 已发布为真，明确不存在为假，读取异常为空。空结果不得触发清理。
     [[nodiscard]] std::optional<bool> hasAsset(std::string_view id) const;
+
+    /// @brief 每次例行回收前向资产期刊移交有限数量的已撤下对象。
+    void stageRemovals(GalleryAssetStore& assets);
 
     /// @brief 检查对象当前可向访客公开；原谱仍由 hasAsset 保护免于回收。
     /// @return 未公开或不存在为假，数据库异常为空。
