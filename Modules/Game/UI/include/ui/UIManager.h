@@ -140,6 +140,10 @@ public:
     /// @warning 可见行路径，只查当前展览的快照；数据未就绪时返回假。
     bool drawGalleryAnnotationCreator(std::int64_t post, std::int64_t entry,
                                       float side, bool detail = false);
+    /// @brief 在画布预留的一行内提交展览批注按钮。
+    /// @warning 每帧借用已注册视图，禁止创建新窗口。
+    void drawGalleryAnnotationActions(std::int64_t post, std::int64_t entry,
+                                      float width);
     /// @brief 借用 UI 生命周期持有的本机批注图片缓存。
     /// @warning 只查已注册纹理视图，不发起解码或上传。
     [[nodiscard]] AnnotationImageCache* annotationImages();

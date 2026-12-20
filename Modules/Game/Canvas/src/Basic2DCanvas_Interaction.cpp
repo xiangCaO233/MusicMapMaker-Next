@@ -1091,6 +1091,8 @@ struct AnnotationDetailCardEntry {
     /// @brief Markdown 正文完整排版高度。
     /// @details 用于计算滚动范围，卡片本身只显示有限行高。
     float contentHeight{ 0.0F };
+    /// @brief 操作栏占用高度，包含与正文的间隔；本地批注为零。
+    float footerHeight{};
 };
 
 /// @brief 批注详情卡片悬浮命中结果。
@@ -1103,6 +1105,8 @@ struct AnnotationDetailCardHit {
     /// @brief 指针是否命中了卡片正文中的链接。
     /// @details 当前卡片禁用交互链接，但仍传播 Markdown 命中语义供后续扩展。
     bool linkHovered{ false };
+    /// @brief 仅操作行阻止输入穿透，保留正文的画布导航能力。
+    bool actionsHovered{};
     /// @brief 卡片是否消费了本帧滚轮输入。
     /// @details 只有可滚动正文实际改变偏移时为 true。
     bool wheelConsumed{ false };
@@ -1228,8 +1232,9 @@ const char* annotationTargetLabelKey(
 /// @warning UI 热路径：只线性遍历当前快照最多 48 条可见批注，不排序、不访问
 /// ECS 或文件系统。
 /// @param sourceManager 当前画布的纹理宿主，仅借用至本帧结束。
+/// @param galleryPostId 当前展览；本地谱面及临时对比稿传零。
 AnnotationDetailCardHit renderConnectedAnnotationDetails(
-    UI::UIManager*                                             sourceManager,
+    std::int64_t galleryPostId, UI::UIManager* sourceManager,
     const std::vector<Common::Render::AnnotationRenderMarker>& markers,
     const Logic::CanvasLaneProjection& projection, float canvasScreenX,
     float canvasScreenY, float targetWidth, float targetHeight, float topY,
@@ -1279,7 +1284,9 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
     // 总卡片高度严格限制为可见画布的一半；空间连标题区都容不下时只画标记。
     const float maxCardHeight = targetHeight * 0.5F;
     if ( maxCardHeight <= cardFixedHeight ) return result;
-    const float maxVisibleContentHeight = maxCardHeight - cardFixedHeight;
+    // 只有展览批注需要固定操作行，普通批注继续使用原来的正文上限。
+    const float actionHeight =
+        ImGui::GetFrameHeight() + CANVAS_HOVER_OVERLAY_ITEM_SPACING_Y;
 
     const ImU32 connectorColor = annotationUiColor(
         "annotations.connector", ImVec4(0.42F, 0.72F, 0.96F, 0.86F));
@@ -1342,22 +1349,30 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
                     item.content,
                     UI::annotationMarkdownOptions(
                         sourceManager, item.document(), markdownOptions));
+                // 在避让前计入按钮高度，滚动长正文时按钮仍固定在卡片底部。
+                // 极矮画布为正文保留一行，避免正文上限成为负数。
+                const float footer = sourceManager && galleryPostId > 0 &&
+                                             item.m_galleryEntryId > 0
+                                         ? actionHeight
+                                         : 0.0F;
+                const float maxVisibleContentHeight = std::max(
+                    std::min(fontSize, maxCardHeight - cardFixedHeight),
+                    maxCardHeight - cardFixedHeight - footer);
                 const float visibleContentHeight =
                     std::clamp(contentLayout.size.y,
                                std::min(fontSize, maxVisibleContentHeight),
                                maxVisibleContentHeight);
                 entries[cardCount] = {
                     // marker/item 指针均指向当前快照容器，本帧布局完成前稳定。
-                    &marker,
-                    &item,
-                    index,
-                    std::max(fontSize, contentLayout.size.y),
+                    &marker, &item,
+                    index,   std::max(fontSize, contentLayout.size.y),
+                    footer,
                 };
                 placements[cardCount] = {
                     // preferredY 使用时间戳标记 Y，卡片高度包含标题、元数据、
                     // 两段间距、正文与上下 padding。
                     marker.canvasY,
-                    cardFixedHeight + visibleContentHeight,
+                    cardFixedHeight + visibleContentHeight + footer,
                     0.0F,
                 };
                 ++cardCount;
@@ -1404,24 +1419,33 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
         const bool  hovered = canvasHovered && pointerX >= cardLeftX &&
                               pointerX <= cardRightX && pointerY >= cardTopY &&
                               pointerY <= cardBottomY;
+        // 正文悬停仍会淡出；操作行保持不透明，否则按下时图标和计数会消失。
+        const float footerY = cardBottomY - CARD_PADDING - entry.footerHeight;
+        const bool  overActions = hovered && entry.footerHeight > 0 &&
+                                  pointerY >= footerY &&
+                                  pointerY <= cardBottomY - CARD_PADDING &&
+                                  pointerX >= cardLeftX + CARD_PADDING &&
+                                  pointerX <= cardRightX - CARD_PADDING;
         // 多张卡片理论上不重叠；若边界恰好共享，只保留首个命中，
         // 保持滚轮和目标提示归属稳定。
         if ( hovered && !result.marker ) {
-            result.marker    = entry.marker;
-            result.itemIndex = entry.itemIndex;
+            result.actionsHovered = overActions;
+            result.marker         = entry.marker;
+            result.itemIndex      = entry.itemIndex;
         }
 
         const int firstVertex = drawList->VtxBuffer.Size;
         // 记录本卡片绘制前顶点下标，后续 alpha 衰减只影响其连线、
         // 背景、文字与滚动条，不修改此前卡片或谱面内容。
-        const float opacity = annotationDetailOpacity(pointerX,
-                                                      pointerY,
-                                                      cardLeftX,
-                                                      cardTopY,
-                                                      cardRightX,
-                                                      cardBottomY,
-                                                      canvasHovered,
-                                                      fontSize * 2.0F);
+        const float opacity =
+            annotationDetailOpacity(pointerX,
+                                    pointerY,
+                                    cardLeftX,
+                                    cardTopY,
+                                    cardRightX,
+                                    cardBottomY,
+                                    canvasHovered && !overActions,
+                                    fontSize * 2.0F);
         const float sourceX =
             annotationConnectorSourceX(*entry.item, projection, markerCenterX);
         // 连接线从目标横向来源到批注时间点中心，再折向卡片边缘，
@@ -1504,7 +1528,7 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
                                  metadataPos.y + fontSize +
                                      CANVAS_HOVER_OVERLAY_ITEM_SPACING_Y };
         const ImVec2 contentMax{ cardMax.x - CARD_PADDING - SCROLLBAR_SPACE,
-                                 cardMax.y - CARD_PADDING };
+                                 canvasScreenY + footerY };
         // 正文区域位于元数据下方，并永久为滚动条留出右侧槽位。
         const float visibleContentHeight =
             std::max(1.0F, contentMax.y - contentMin.y);
@@ -1579,6 +1603,26 @@ AnnotationDetailCardHit renderConnectedAnnotationDetails(
                 { scrollbarX, thumbTop + thumbHeight },
                 hovered ? scrollbarHoverColor : scrollbarColor,
                 3.0F);
+        }
+        if ( entry.footerHeight > 0 ) {
+            // 详情正文只生成绘图命令。按钮需要真正的 ImGui 命中区，且必须
+            // 同时裁剪交互与显示，不能在画布上、下边界外留下隐形操作。
+            const auto   saved = ImGui::GetCursorScreenPos();
+            const ImVec2 start{
+                contentMin.x, contentMax.y + CANVAS_HOVER_OVERLAY_ITEM_SPACING_Y
+            };
+            // 滚动条只占正文右侧空间，页脚可用整个内宽。使用和高度测量时
+            // 相同的帧内边距，防止缩放或换肤后按钮超出命中区域。
+            const ImVec2 end{ cardMax.x - CARD_PADDING,
+                              cardMax.y - CARD_PADDING };
+            // 当前画布已有内容占位，不用操作栏的排版结果移动后续覆盖层。
+            // 外层绘图列表的裁剪不能阻止控件接收鼠标，必须压入窗口裁剪栈。
+            ImGui::PushClipRect(start, end, true);
+            ImGui::SetCursorScreenPos(start);
+            sourceManager->drawGalleryAnnotationActions(
+                galleryPostId, entry.item->m_galleryEntryId, end.x - start.x);
+            ImGui::SetCursorScreenPos(saved);
+            ImGui::PopClipRect();
         }
         // 统一衰减卡片、正文和连线，避免不透明文字继续遮挡音符。
         if ( opacity < 1.0F ) {
@@ -5072,9 +5116,16 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
     // 沿用当前选择或回到第一条。
     const Common::Render::AnnotationRenderMarker* hoveredMarker = nullptr;
     std::optional<std::size_t>                    hoveredDetailIndex;
-    bool                                          detailCardHovered   = false;
-    bool                                          detailLinkHovered   = false;
-    bool                                          detailWheelConsumed = false;
+    const auto                                    galleryPostId =
+        currentSnapshot.isGalleryComparison
+            ? 0
+            : Logic::EditorEngine::instance().currentGalleryPostId();
+    // 对比稿只展示本地批注，不能借用原展览的赞踩或删除权限。
+    // 画布和批注操作共用帧首取得的展览编号，避免切换期间两次读取不同结果。
+    bool actionsHovered      = false;
+    bool detailCardHovered   = false;
+    bool detailLinkHovered   = false;
+    bool detailWheelConsumed = false;
     if ( projection.valid && currentSnapshot.hasBeatmap ) {
         // 标记与详情连线裁剪在轨道纵向范围内，横向允许详情卡利用画布空间。
         auto* drawList = ImGui::GetWindowDrawList();
@@ -5098,6 +5149,7 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
             // 详情卡布局函数负责同时间戳多条批注的堆叠、内部滚动和链接
             // 命中，本层只消费其交互结果并维护编辑选择。
             const auto detailHit = renderConnectedAnnotationDetails(
+                galleryPostId,
                 m_annotationManager,
                 currentSnapshot.annotationMarkers,
                 projection,
@@ -5114,10 +5166,13 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
                 m_annotationDetailScrollY);
             if ( detailHit.marker ) {
                 // 详情卡命中优先于同位置的气泡，避免两个入口争用点击。
-                hoveredMarker       = detailHit.marker;
-                hoveredDetailIndex  = detailHit.itemIndex;
-                detailCardHovered   = true;
-                detailLinkHovered   = detailHit.linkHovered;
+                hoveredMarker      = detailHit.marker;
+                hoveredDetailIndex = detailHit.itemIndex;
+                detailCardHovered  = true;
+                // 操作行还要阻止 Shift 加右键进入原有编辑流程。
+                // 正文的滚轮消费状态单独返回，点击不应改变滚动位置。
+                actionsHovered      = detailHit.actionsHovered;
+                detailLinkHovered   = detailHit.linkHovered || actionsHovered;
                 detailWheelConsumed = detailHit.wheelConsumed;
                 if ( detailHit.itemIndex < detailHit.marker->items.size() ) {
                     // 目标仍存在时在谱面对象周围绘制提示；缺失目标只在详情
@@ -5188,12 +5243,8 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
 
     // 右键菜单独立于 hover 保持；移动到菜单后仍由冻结的稳定身份校验归属。
     // 纯鼠标模式不再要求详情卡 Shift+右键，经典入口完全保留。
-    // 原展览批注连到服务；临时对比稿改用自己的批注，关闭时与模型一并丢弃。
-    // 读取当前画布快照的模式，避免与同一展览项目的其他画布混用。
-    const auto galleryPostId =
-        currentSnapshot.isGalleryComparison
-            ? 0
-            : Logic::EditorEngine::instance().currentGalleryPostId();
+    // 只有本地批注走菜单；展览作者仍可从气泡正文编辑自己的内容。
+    // 编辑入口和操作栏均按当前画布的展览身份选择，不从作者名推断。
     const bool mouseAnnotationMenu =
         galleryPostId == 0 &&
         UI::Interaction::activeProfile().selectionContextMenu();
@@ -5595,7 +5646,7 @@ Basic2DCanvasInteraction::renderAnnotationGutter(
     // 弹窗始终阻止画布；悬停详情若已内部滚动，也不能再滚动画布。
     return {
         .blocksCanvas = annotationBlocksCanvas(
-            gutterHovered, detailCardHovered, editorPopupOpen),
+            gutterHovered, detailCardHovered, editorPopupOpen, actionsHovered),
         .passesWheelToCanvas = shouldPassAnnotationWheelToCanvas(
             annotationHovered, editorPopupOpen, detailWheelConsumed),
         .wheelConsumed = detailWheelConsumed,

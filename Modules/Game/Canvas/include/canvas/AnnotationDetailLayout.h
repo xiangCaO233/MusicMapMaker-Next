@@ -24,13 +24,16 @@ inline float annotationDetailOpacity(float pointerX, float pointerY, float left,
            0.75F * std::clamp(distance / std::max(1.0F, proximity), 0.0F, 1.0F);
 }
 
-/// @brief 卡片穿透画布输入；仅批注栏和编辑弹窗阻止画布交互。
+/// @brief 正文仍可穿透到画布，远端操作栏独占按钮按下和释放。
+/// @param actionsHovered 仅指操作行，不能将整张卡片变成遮挡区域。
 /// @warning UI 热路径：每帧仅执行常量级布尔判断。
 constexpr bool annotationBlocksCanvas(bool gutterHovered,
                                       bool detailCardHovered,
-                                      bool editorPopupOpen)
+                                      bool editorPopupOpen,
+                                      bool actionsHovered = false)
 {
-    return (gutterHovered && !detailCardHovered) || editorPopupOpen;
+    return actionsHovered || (gutterHovered && !detailCardHovered) ||
+           editorPopupOpen;
 }
 
 /// @brief 单张批注详情卡片的纵向布局输入与结果。

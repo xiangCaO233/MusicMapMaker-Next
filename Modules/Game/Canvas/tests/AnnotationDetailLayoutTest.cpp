@@ -96,11 +96,14 @@ bool testDirectionKeysCycleItems()
 bool testCardInputAndProximity()
 {
     using namespace MMM::Canvas;
-    // 详情卡片本身允许操作画布；只有空白批注栏和编辑弹窗阻止输入。
+    // 正文允许操作画布，点击连线卡片的操作行必须被拦截。
     // 画布未悬停时透明度保持完整，不应用局部指针淡化。
     // 透明度测试使用 20 像素衰减距离，便于精确验证中点插值结果。
     return !annotationBlocksCanvas(false, true, false) &&
            !annotationBlocksCanvas(true, true, false) &&
+           // 操作行位于栏外，必须独立于批注栏的命中结果。
+           annotationBlocksCanvas(false, true, false, true) &&
+           annotationBlocksCanvas(true, true, false, true) &&
            annotationBlocksCanvas(true, false, false) &&
            annotationBlocksCanvas(false, true, true) &&
            // 指针从卡片内部向外移动时，透明度应由 0.25 线性恢复到 1.0。
