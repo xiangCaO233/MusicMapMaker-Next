@@ -1284,6 +1284,16 @@ bool UIManager::drawGalleryAnnotationCreator(std::int64_t post,
     return gallery && gallery->drawAnnotationCreator(post, entry, side, detail);
 }
 
+/// @brief 转交气泡操作，展览关闭后不再接收旧画布的输入。
+/// @warning 可见卡片每帧调用，只做注册表查询。
+void UIManager::drawGalleryAnnotationActions(std::int64_t post,
+                                             std::int64_t entry, float width)
+{
+    // 不通过 galleryView() 延迟创建视图，避免画布晚到一帧重新打开目录。
+    if ( auto* gallery = getView<GalleryView>(GALLERY_VIEW_NAME) )
+        gallery->drawAnnotationActions(post, entry, width);
+}
+
 /// @brief 让画布和批注表复用当前展览的已授权附件纹理。
 /// @warning 每帧按既有视图名查找；不创建视图或发起下载。
 const IMarkdownImages* UIManager::galleryAnnotationImages()

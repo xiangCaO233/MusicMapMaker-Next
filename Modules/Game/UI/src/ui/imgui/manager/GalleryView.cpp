@@ -4594,13 +4594,16 @@ public:
     }
 
     /// @brief 绘制单条评论的反应按钮以及本人评论的点赞名单入口。
+    /// @param bubbleButtonWidth
+    /// 连线卡片分给每个控件的宽度，零表示详情页自由换行。
     /// @param entry 最近一次读页或写回确认的楼层，不保存本地未确认状态。
     /// @param zh 决定点赞名单及其分页操作的语言。
     /// @param annotation 批注与评论共用反应按钮，失败状态分别显示在各自详情中。
     /// @details 在服务端快照上只叠加本人的一票，刷新与回执都不会重复加减。
     /// @warning 每帧只格式化固定长按钮标签，列表查询由点击触发。
     void drawEntryReactions(const Entry& entry, bool zh,
-                            bool annotation = false)
+                            bool  annotation        = false,
+                            float bubbleButtonWidth = 0.0F)
     {
         // 只查找，不为可见但未操作的评论分配记录。翻页返回时沿用同一份选择。
         const auto key = std::pair{ m_postId, entry.m_id };
@@ -4628,15 +4631,38 @@ public:
                              icon,
                              count,
                              control);
-            discussionSameLineIfFits(discussionButtonWidth(text.data()));
             const bool selected = target == value;
-            // 选中只覆盖文字色，按钮的交互与皮肤反馈仍通过公共入口。
+            bool       changed  = false;
             ImGui::BeginDisabled(!m_signedIn || m_job.valid());
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{});
-            if ( selected ) ImGui::PushStyleColor(ImGuiCol_Text, tint);
-            const bool changed = FeedbackSmallButton(text.data());
-            if ( selected ) ImGui::PopStyleColor();
-            ImGui::PopStyleColor();
+            if ( bubbleButtonWidth > 0.0F ) {
+                // 连线气泡的正文已经完成布局，只允许在固定的页脚内横排。
+                // 使用独立的图标身份，计数变化时仍能收到按下对应的释放。
+                if ( value == -1 ) ImGui::SameLine();
+                const bool compact =
+                    discussionButtonWidth(text.data()) > bubbleButtonWidth;
+                // 图标模式也保留同一个隐藏 ID，切换显示精度不会打断按键。
+                if ( compact ) {
+                    text.fill(0);
+                    fmt::format_to_n(
+                        text.data(), text.size() - 1, "{}###{}", icon, control);
+                }
+                changed = FeedbackSelectableButton(
+                    text.data(),
+                    selected,
+                    { bubbleButtonWidth, ImGui::GetFrameHeight() });
+                // 窄栏容不下完整计数时，在悬停时提供准确数字。
+                if ( compact && ImGui::IsItemHovered() )
+                    ImGui::SetTooltip(
+                        "%s %lld", icon, static_cast<long long>(count));
+            } else {
+                discussionSameLineIfFits(discussionButtonWidth(text.data()));
+                // 选中只覆盖文字色，按钮的交互与皮肤反馈仍通过公共入口。
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{});
+                if ( selected ) ImGui::PushStyleColor(ImGuiCol_Text, tint);
+                changed = FeedbackSmallButton(text.data());
+                if ( selected ) ImGui::PopStyleColor();
+                ImGui::PopStyleColor();
+            }
             ImGui::EndDisabled();
             if ( changed ) {
                 auto& pending    = m_reactions[key];
@@ -4666,7 +4692,8 @@ public:
              projected(entry.m_dislikes, -1),
              -1,
              { 1.0F, 0.30F, 0.34F, 1.0F });
-        if ( !m_signedIn || !entry.m_own ) return;
+        // 气泡不展开点赞名单，名单仍在批注表详情中查看。
+        if ( bubbleButtonWidth > 0.0F || !m_signedIn || !entry.m_own ) return;
 
         const auto* more = label(zh, "查看点赞", "View likes");
         if ( likes > 0 ) {
@@ -5620,6 +5647,58 @@ bool GalleryView::drawAnnotationCreator(std::int64_t post, std::int64_t entryId,
     }
     ImGui::PopID();
     return true;
+}
+
+/// @brief 在连线卡片的独立操作行中使用批注表的乐观投票及删除确认。
+/// @param post 画布当前展览，与目录浏览中的帖子分开核验。
+/// @param entryId 服务端条目编号，同一时间点的多条批注各有自己的操作。
+/// @param width 已扣除气泡内边距的整行宽度。
+/// @warning 每张可见卡片只二分查找一次，不复制正文或轮询服务器。
+void GalleryView::drawAnnotationActions(std::int64_t post, std::int64_t entryId,
+                                        float width)
+{
+    // 切换谱面期间快照可能滞后，不能将旧条目的操作发送到新帖子。
+    if ( post <= 0 || post != m_impl->m_activeExhibition ||
+         post != m_impl->m_postId || m_impl->m_missingPost || entryId <= 0 )
+        return;
+    // 列表按远端编号聚合，快照尚未追上时宁可暂时不提交控件。
+    // 这里不能使用气泡在当前屏幕的排列序号，滚动和聚合都会改变它。
+    const auto& list = m_impl->m_annotations;
+    const auto  entry =
+        std::ranges::lower_bound(list, entryId, {}, &Entry::m_id);
+    if ( entry == list.end() || entry->m_id != entryId ) return;
+    // 匿名批注仍按服务端返回的当前账号归属判断，不比较姓名。
+    const bool own     = entry->m_own && m_impl->m_signedIn;
+    const int  columns = (entry->m_reactionsAvailable ? 2 : 0) + (own ? 1 : 0);
+    if ( !columns ) return;
+    // 使用紧凑的横向内边距，保留主题的纵向点击高度和按钮反馈。
+    const float gap  = std::min(ImGui::GetStyle().ItemSpacing.x, width / 16.0F);
+    const float cell = std::floor((width - gap * (columns - 1)) / columns);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, { gap, 0.0F });
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        { 2.0F, ImGui::GetStyle().FramePadding.y });
+    // 批注表与画布可能同帧展开同一条目，控件身份隔离但共用待发送的票。
+    // 背景颜色和悬停反馈由公共按钮提供，选中状态不依赖固定皮肤色值。
+    ImGui::PushID("AnnotationBubble");
+    ImGui::PushID(entry->m_key.c_str());
+    if ( entry->m_reactionsAvailable )
+        m_impl->drawEntryReactions(*entry, chinese(), true, cell);
+    if ( own ) {
+        if ( entry->m_reactionsAvailable ) ImGui::SameLine();
+        const auto* remove = label(chinese(), "删除", "Delete");
+        // 极窄卡片仅显示关闭图标，仍需单独确认，点击不会直接删除。
+        const bool compact = discussionButtonWidth(remove) > cell;
+        ImGui::BeginDisabled(m_impl->m_job.valid());
+        if ( FeedbackButton(compact ? ICON_MMM_CLOSE : remove,
+                            { cell, ImGui::GetFrameHeight() }) )
+            m_impl->confirmEntryDeletion(*entry, true);
+        if ( compact && ImGui::IsItemHovered() )
+            ImGui::SetTooltip("%s", remove);
+        ImGui::EndDisabled();
+    }
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::PopStyleVar(2);
 }
 
 /// @brief 批注布局访问当前展览的图片；其他 Markdown 目标不会被加载。
