@@ -121,3 +121,16 @@ if(BUILD_TESTING AND NOT ANDROID)
   endif()
   # 缺少工具不执行外网替代测试；离线入口仍可单独运行。
 endif()
+
+# 智能体使用单独的客户端目标，避免给服务端、更新器增加录音或订阅子进程依赖。 模型列表、流式事件和编辑器工具回调均在本机请求中完成，不启动回环监听。
+if(NOT MMM_MOBILE)
+  add_library(
+    EditorAi STATIC
+    src/ai/ApiProtocol.cpp
+    src/ai/ApiProvider.cpp)
+  target_link_libraries(EditorAi PUBLIC Network)
+  # 协议回归使用合成的服务端事件，不能读取开发者账号或执行计费请求。
+  mmm_add_test_executable(Network AiApiTest tests/AiApiTest.cpp)
+  target_link_libraries(AiApiTest PRIVATE EditorAi)
+  mmm_register_test_case(NAME AiApiTest COMMAND AiApiTest)
+endif()
