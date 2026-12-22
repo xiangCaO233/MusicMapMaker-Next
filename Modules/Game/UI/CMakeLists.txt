@@ -1091,7 +1091,10 @@ mmm_register_test_case(
 if(NOT MMM_MOBILE)
   target_sources(
     UI
-    PRIVATE src/ui/ai/AgentSettingsView.cpp
+    # 聊天窗口负责交互与请求生命周期，消息和输入栏的自绘布局独立维护。
+    PRIVATE src/ui/ai/AgentChatView.cpp
+            src/ui/ai/AgentChatWidgets.cpp
+            src/ui/ai/AgentSettingsView.cpp
             # 会话存储不属于可导出的项目设置。
             src/ui/ai/EditorAgent.cpp
             src/ui/ai/EditorAgentStore.cpp
