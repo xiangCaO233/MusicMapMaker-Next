@@ -228,7 +228,7 @@ bool checkProfessionalMenuPolicy()
 }
 
 /// @brief 检查分类覆盖与复合身份唯一性，防止同名字段跨页合并。
-/// @return 所有八个分类都有可检索设置且身份不重复时返回 true。
+/// @return 原有八类以及桌面专属的模型设置均可检索且身份不重复时返回 true。
 /// @details 不固定总行数，允许将来增加设置而不改测试期望。
 /// 同一标签在软件和项目页分别指向不同作用域，必须保留两个条目。
 bool checkCatalog()
@@ -245,7 +245,13 @@ bool checkCatalog()
             return false;
         tabs.insert(entry.m_tab);
     }
+    // 桌面客户端新增模型设置；移动端不注册对应视图，也不能留下悬空索引。
+#ifndef MMM_MOBILE
+    // 显式要求目标分类存在，避免增加无关分类也通过计数检查。
+    return tabs.contains(SettingsTab::AgentModels) && tabs.size() == 9;
+#else
     return tabs.size() == 8;
+#endif
 }
 
 /// @brief 验证当前中英文界面都能用 offset、偏移、误差找到三项视觉偏移。
@@ -264,6 +270,19 @@ bool checkSynonyms()
     };
     for ( const auto* language : { "zh_cn", "en_us" } ) {
         if ( !translator.switchLang(language) ) return false;
+#ifndef MMM_MOBILE
+        // 检查按提供方、用途、中文名称和英文名称进入同一模型页。
+        // 开关订阅或新增来源只改变页面内容，不应影响搜索索引。
+        // 这里故意用目录别名，因为用户输入的密钥和记忆不能进入搜索缓存。
+        for ( const auto* query : { "Claude",
+                                    "Gemini",
+                                    "记忆管理",
+                                    "model settings",
+                                    "联网搜索",
+                                    "共享焦点谱面" } )
+            if ( !matches(index, query).contains("ui.agent.settings") )
+                return false;
+#endif
         // 相同查询跨平台切换也必须使缓存失效，不能残留桌面的光标组命中。
         // 逐个检查组内稳定标签键，覆盖全部参数，而非仅检查本地化的组名。
         // 分组键不作为搜索词收录，不能用它构造本来就不命中的查询。

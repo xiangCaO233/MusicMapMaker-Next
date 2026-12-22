@@ -3,6 +3,20 @@
   "description": "设置搜索目录：每个实际设置行保留所属分类、分组和标签翻译键；fields 收集该行的选项、说明和提示。新增或改名设置行时同步此文件，不收录按钮或临时状态提示。 aliases 保留内置中英文名称、选项和近义词；修改默认语言文案时检查对应别名，皮肤覆写文案由运行时另行索引。",
   "entries": [
     {
+      "tab": "AgentModels",
+      "section": "ui.agent.settings",
+      "label": "ui.agent.settings",
+      "fields": [
+        "ui.agent.sources",
+        "ui.agent.effort",
+        "ui.agent.chart_context",
+        "ui.agent.search",
+        "ui.agent.memory"
+      ],
+      "keywords": "ai assistant provider API Key Codex Claude Gemini",
+      "aliases": "智能体 模型设置 模型来源 API 密钥 添加订阅 思考强度 记忆管理 联网搜索 共享焦点谱面 web search share focused chart model settings provider subscription reasoning effort memory"
+    },
+    {
       "tab": "Software",
       "section": "ui.settings.software.general",
       "label": "ui.settings.software.professional_mode",

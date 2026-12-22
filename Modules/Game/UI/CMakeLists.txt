@@ -1091,7 +1091,9 @@ mmm_register_test_case(
 if(NOT MMM_MOBILE)
   target_sources(
     UI
-    PRIVATE src/ui/ai/EditorAgent.cpp
+    PRIVATE src/ui/ai/AgentSettingsView.cpp
+            # 会话存储不属于可导出的项目设置。
+            src/ui/ai/EditorAgent.cpp
             src/ui/ai/EditorAgentStore.cpp
             src/ui/ai/EditorAgentTask.cpp
             # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
