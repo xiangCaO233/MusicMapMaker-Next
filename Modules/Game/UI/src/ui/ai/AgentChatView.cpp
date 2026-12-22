@@ -3,7 +3,9 @@
 #include "AgentChatWidgets.h"
 #include "config/Utf8Path.h"
 #include "config/skin/translation/Translation.h"
+#include "event/core/EventBus.h"
 #include "event/ui/UISettingsTabEvent.h"
+#include "event/ui/menu/OpenProjectEvent.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/Icons.h"
 #include "ui/UIManager.h"
@@ -223,6 +225,97 @@ void popupWidth()
         { w, 0 }, { w, ImGui::GetMainViewport()->WorkSize.y * .72F });
 }
 
+/// @brief 输入栏展示本次对话生效的授权档位，不能使用模型文字构造菜单项。
+/// @return 当前按钮实际宽度，模型标题据此扣除左边的固定区域。
+/// @warning 每帧只绘制本地枚举，权限不写入持久设置或模型上下文。
+float drawAccess(EditorAgent& agent, float available)
+{
+    /// @brief 模式、标题和说明成组维护，避免界面文案指向错误的权限。
+    struct Choice {
+        AgentAccess mode;         ///< 仅在用户选中操作时生效。
+        const char* label;        ///< 与提示使用同一帧的语言。
+        const char* description;  ///< 解释哪些行为会跳过批准。
+    };
+    // 文案指针只在本帧使用。语言切换后需重新取得缓存的当前版本。
+    // 顺序由低到高，首次打开弹层时最先看到的是逐次批准。
+    const std::array options{ Choice{ AgentAccess::Ask,
+                                      TR_CACHE("ui.agent.ask").data(),
+                                      TR_CACHE("ui.agent.ask_hint").data() },
+                              Choice{ AgentAccess::Auto,
+                                      TR_CACHE("ui.agent.auto").data(),
+                                      TR_CACHE("ui.agent.auto_hint").data() },
+                              Choice{ AgentAccess::Full,
+                                      TR_CACHE("ui.agent.full").data(),
+                                      TR_CACHE("ui.agent.full_hint").data() } };
+    const auto       selected =
+        std::ranges::find(options, agent.m_access, &Choice::mode);
+    // 最高档常驻警示色，即使菜单已收起也能辨认当前状态。
+    const bool full = agent.m_access == AgentAccess::Full;
+    if ( full )
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.F, .52F, .14F, 1.F });
+    if ( Chat::dropdown("##AgentPermissions", selected->label, available) )
+        ImGui::OpenPopup("##AgentPermissionsPopup");
+    if ( full ) ImGui::PopStyleColor();
+    // 必须在弹层提交新项目之前读取按钮几何；否则模型选择器的位置
+    // 会随最后一段权限说明的行宽变化，导致弹层打开时工具栏跳动。
+    const auto width = ImGui::GetItemRectSize().x;
+    popupWidth();
+    if ( ImGui::BeginPopup("##AgentPermissionsPopup") ) {
+        ImGui::TextDisabled("%s", TR_CACHE("ui.agent.access").data());
+        for ( const auto& choice : options ) {
+            // 长说明自动折行，避免权限后果只在悬停提示中出现。
+            ImGui::Separator();
+            if ( choice.mode == AgentAccess::Full )
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                                      ImVec4{ 1.F, .52F, .14F, 1.F });
+            if ( ImGui::Selectable(choice.label,
+                                   choice.mode == agent.m_access) )
+                agent.m_access = choice.mode;
+            if ( choice.mode == AgentAccess::Full ) ImGui::PopStyleColor();
+            ImGui::TextWrapped("%s", choice.description);
+        }
+        ImGui::EndPopup();
+    }
+    return width;
+}
+
+/// @brief 操作详情只按纯文本绘制，模型无法插入用于确认的链接或按钮。
+/// @details 请求在聊天工作线程等待。隐藏窗口不等同批准，重新打开可继续处理。
+/// 新项目由应用自己的写入回执标识，打开时复用普通项目打开事件和未保存检查。
+/// @warning 仅点击审核入口时构造文件路径，绘制阶段不探测磁盘。
+void drawFileActivity(EditorAgent& agent)
+{
+    if ( !agent.m_approval.empty() ) {
+        // 此处不复用聊天消息的富文本解析。命令中的标记应保留原样，
+        // 不允许输入内容创建超链接、图片或可交互的额外授权入口。
+        ImGui::SeparatorText(TR_CACHE("ui.agent.waiting").data());
+        // 代码和文件可能有很多行，滚动正文保留底部的拒绝和确认按钮。
+        if ( ImGui::BeginChild("AgentPermissionDetail",
+                               { 0, 7 * ImGui::GetTextLineHeightWithSpacing() },
+                               ImGuiChildFlags_Borders) )
+            ImGui::TextWrapped("%s", agent.m_approval.c_str());
+        ImGui::EndChild();
+        const auto* yes = TR_CACHE("ui.agent.allow").data();
+        // 先绘制拒绝按钮，键盘聚焦到第一个动作不能意外授予文件权限。
+        if ( FeedbackButton(TR_CACHE("ui.agent.deny").data()) )
+            agent.respond(false);
+        sameLineIfFits(yes);
+        if ( FeedbackButton(yes) ) agent.respond(true);
+    }
+    if ( !agent.m_createdProject.empty() ) {
+        ImGui::Separator();
+        ImGui::TextWrapped("%s", agent.m_createdProject.c_str());
+        // 只有原生写入器成功才会填入路径，回复文本不能构造审核按钮。
+        // 创建本身不切换工作区，用户仍可继续在当前谱面上工作。
+        // 通过项目控制器处理工作区切换，不在聊天 UI 直接加载谱面。
+        if ( FeedbackButton(TR_CACHE("ui.agent.review").data(), { -1, 0 }) ) {
+            Event::OpenProjectEvent event;
+            event.m_projectPath = Config::utf8ToPath(agent.m_createdProject);
+            Event::EventBus::instance().publish(event);
+        }
+    }
+}
+
 /// @brief 菜单勾选和窗口关闭共用 m_open；服务由应用帧驱动。
 /// 菜单项独占这个对象。它构造时不触发文件读取、认证或订阅任务，也不要求
 /// 已打开工程，以便先进行模型设置或发送只包含文字的独立对话。
@@ -294,15 +387,16 @@ private:
     void drawComposer(EditorAgent& agent, UIManager* manager,
                       const ComposerLayout& layout);
 
-    bool        m_wasBusy{};     ///< 接收末帧的正文后仍需跟随滚动。
-    bool        m_hadPreview{};  ///< 预览首次出现时跟随到底，之后允许手动回看。
-    bool        m_open{};        ///< 关闭窗口保留当前运行任务。
-    bool        m_focus{};       ///< 打开时请求一次键盘焦点。
-    bool        m_follow{ true };  ///< 手动向上翻阅时暂停自动滚动。
-    bool        m_forceEnd{};  ///< 新提交时回到最新消息，随后恢复普通滚动策略。
-    std::size_t m_limit{ PAGE_SIZE };   ///< 逐页展开旧消息。
-    std::string m_chatId;               ///< 草稿所属的历史会话身份。
-    std::string m_draft;                ///< 未发送的文字和转写。
+    bool m_wasBusy{};  ///< 接收末帧的正文后仍需跟随滚动。
+    bool m_waiting{};  ///< 只在新批准到达时定位一次，允许读长脚本时自由滚动。
+    bool m_hadPreview{};    ///< 预览首次出现时跟随到底，之后允许手动回看。
+    bool m_open{};          ///< 关闭窗口保留当前运行任务。
+    bool m_focus{};         ///< 打开时请求一次键盘焦点。
+    bool m_follow{ true };  ///< 手动向上翻阅时暂停自动滚动。
+    bool m_forceEnd{};      ///< 新提交时回到最新消息，随后恢复普通滚动策略。
+    std::size_t             m_limit{ PAGE_SIZE };  ///< 逐页展开旧消息。
+    std::string             m_chatId;              ///< 草稿所属的历史会话身份。
+    std::string             m_draft;               ///< 未发送的文字和转写。
     std::vector<Attachment> m_files;    ///< UTF-8 本机路径，仅随本轮提交。
     std::array<char, 160>   m_title{};  ///< 重命名输入只保留当前会话草稿。
 };
@@ -483,12 +577,18 @@ void AgentWindowToggleAction::drawHistory(EditorAgent&          agent,
             ImGui::TextDisabled("%s", agent.m_status.c_str());
         const bool preview = !agent.m_preview.empty();
         drawPreview(agent);
+        // 权限等待不会产生新的文本增量。回看历史时也要让首次请求进入视口，
+        // 否则后台已在等用户确认，界面却一直停在旧消息。
+        // 点击响应会同步清空卡片，下一条请求即使紧接到达也要重新定位。
+        if ( !m_waiting && !agent.m_approval.empty() ) m_forceEnd = true;
+        drawFileActivity(agent);
+        m_waiting = !agent.m_approval.empty();
         if ( !agent.m_error.empty() )
             ImGui::TextWrapped("%s", agent.m_error.c_str());
         // 最后一个增量和预览可能在 busy 变回 false 的同一帧抵达。
         // 最后一个增量可能与任务完成信号在同帧到达。
         // 保留上一帧的运行标记，让最终正文和确认区也能进入视口。
-        // 用户正在回看历史时，仅主动提交或切换会话能强制改变阅读位置。
+        // 用户正在回看历史时，仅主动提交、切换会话和新审批改变阅读位置。
         if ( m_forceEnd || (m_follow && (agent.m_busy || m_wasBusy ||
                                          preview != m_hadPreview)) )
             ImGui::SetScrollHereY(1.F);
@@ -757,9 +857,15 @@ void AgentWindowToggleAction::drawToolbar(EditorAgent&          agent,
             "%s\n%s", attach, TR_CACHE("ui.agent.attach_limit").data());
     ImGui::EndDisabled();
     // 仅将按钮右侧的空间交给模型名，超长模型名不会把麦克风挤到窗口外。
-    const float available = layout.m_split ? width : width - 3 * button;
+    // 加号和右侧的语音、发送按钮始终预留固定位置。
+    // 窄窗口把模型选择移到单独一行，权限入口留在加号旁边。
+    // 两行布局的模型标题不再重复扣除权限按钮宽度。
+    place(button, y);
+    const auto  access = drawAccess(agent, std::max(1.F, width - 3 * button));
+    const float available =
+        layout.m_split ? width : width - 3 * button - access;
     ImGui::EndDisabled();
-    place(layout.m_split ? 0.F : button, start.y);
+    place(layout.m_split ? 0.F : button + access, start.y);
     drawModels(agent, manager, available);
 
     // 开始、完成转写和丢弃录音相互独立。录音时保留右侧停止按钮以便取消。
@@ -929,7 +1035,7 @@ void AgentWindowToggleAction::renderDeferred(MainMenuContext& context)
         // 窄窗需要同时留出附件、语音、发送三个入口和可点击的模型标题。
         // 分行阈值以实际按钮尺寸表示，随字体缩放和皮肤行高同步变化。
         const ComposerLayout layout{
-            width, pad, input, files, width - 2 * pad < 8 * Chat::buttonSize()
+            width, pad, input, files, width - 2 * pad < 11 * Chat::buttonSize()
         };
         drawHistory(agent, layout, context.sourceManager);
         drawComposer(agent, context.sourceManager, layout);

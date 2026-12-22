@@ -1129,4 +1129,10 @@ if(NOT MMM_MOBILE)
   mmm_register_test_case(
     NAME AgentProjectWriterTest COMMAND AgentProjectWriterTest
     "${CMAKE_BINARY_DIR}/test_output/AgentProjectWriterTest")
+  # 默认测试用缺失的附件触发审批后的提前返回，不会向真实模型提交内容。
+  mmm_add_test_executable(UI AgentFileToolsTest tests/AgentFileToolsTest.cpp)
+  target_link_libraries(AgentFileToolsTest PRIVATE UI)
+  # 额外传入回环网址才会运行真实媒体用例，避免普通构建依赖外部下载器。
+  mmm_register_test_case(NAME AgentFileToolsTest COMMAND AgentFileToolsTest
+                         "${CMAKE_BINARY_DIR}/test_output")
 endif()

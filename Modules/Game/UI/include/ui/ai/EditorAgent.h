@@ -66,6 +66,12 @@ enum class AgentAccess {
 
 /// @brief 只含值的显示状态，供后台保存任务取得独立快照。
 struct AgentState {
+    /// @brief 权限仅在当前对话内生效，不从存档自动恢复高权限。
+    AgentAccess m_access{ AgentAccess::Ask };
+    /// @brief 本轮等待决定的具体操作及规范路径，由后台任务发布。
+    std::string m_approval;
+    /// @brief 已经落盘的新项目根，点击审核前不改变编辑器焦点。
+    std::string m_createdProject;
     /// @brief 当前配置的连接。
     std::vector<AgentSource> m_sources;
     /// @brief 当前连接标识。
@@ -140,6 +146,8 @@ public:
     bool send(std::string text, std::vector<std::string> paths);
     /// @brief 请求中止当前生成或丢弃录音。
     void cancel();
+    /// @brief 仅回答当前可见的单次批准请求，不会扩大其他工具的权限。
+    void respond(bool allow);
     /// @brief 开始录音或停止并转写，转写结果不自动发送。
     void record();
     /// @brief 仅在本机明确同意后提交上次预览。

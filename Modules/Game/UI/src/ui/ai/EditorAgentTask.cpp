@@ -61,6 +61,35 @@ void makePrompt(AI::Request& request, const AgentState& ui, const Tools& tools)
     }
 }
 
+/// @brief 工作线程挂起一项需要用户决定的操作。
+/// @warning 等待的是用户输入，不设置定时放行。关闭程序或主动停止直接拒绝。
+/// @details 工具回调按顺序执行，同一任务至多有一条待批准操作。
+/// 先发布正文再释放锁，谓词同时覆盖 UI 提前响应和条件变量的虚假唤醒。
+bool Task::approve(std::string message, std::stop_token stop)
+{
+    if ( stop.stop_requested() ) return false;
+    std::unique_lock lock(m_mutex);
+    // 清除上一条请求的答复。即使此前选择允许，下一次也要单独等待。
+    // 取消先于等待时，带停止令牌的谓词会直接返回，不能默认同意。
+    m_answer.reset();
+    m_pending.m_approval = std::move(message);
+    // 等待时释放短锁，UI 仍可取走权限请求、绘制窗口和停止本轮。
+    m_decision.wait(lock, stop, [this] { return m_answer.has_value(); });
+    return !stop.stop_requested() && m_answer.value_or(false);
+}
+
+/// @brief 决策只覆盖一个未完成的工具调用，网络线程自行继续工作。
+/// @warning 只在点击时触发；持锁区仅写入一个布尔值，不做文件操作。
+void Task::respond(bool allow)
+{
+    {
+        std::lock_guard lock(m_mutex);
+        m_answer = allow;
+    }
+    // 通知发生在释放互斥量之后，使后台可以直接取得决策。
+    m_decision.notify_one();
+}
+
 /// @brief 一个后台任务拥有请求数据和工具范围。网络回调不会触碰 UI 对象。
 /// @param request 主线程已经准备好的来源、模型和权限快照。
 /// @param paths 用户为当前消息主动选择的附件路径。
@@ -72,7 +101,7 @@ void makePrompt(AI::Request& request, const AgentState& ui, const Tools& tools)
 /// 文字增量经短临界区交付，网络 I/O 与领域工具调用始终在锁外。
 /// 任务成功结束且没有取消时，才允许将预览带回界面等待确认。
 void Task::start(AI::Request request, std::vector<std::string> paths,
-                 std::string wav, Tools tools)
+                 std::string wav, Tools tools, FileOptions options)
 {
     m_operation = request.m_operation;
     m_stop      = std::stop_source{};
@@ -83,8 +112,18 @@ void Task::start(AI::Request request, std::vector<std::string> paths,
          paths   = std::move(paths),
          wav     = std::move(wav),
          tools   = std::move(tools),
+         options = std::move(options),
          token   = m_stop.get_token()]() mutable {
             Completion done;
+            auto       ask = [this, token](std::string message) {
+                return approve(std::move(message), token);
+            };
+            // 托管搜索由提供方在请求内部调用，必须在发出请求前决定是否提供。
+            // 拒绝只去掉搜索能力，不取消用户主动发送的普通对话。
+            if ( request.m_search && options.m_mode == AgentAccess::Ask )
+                request.m_search = ask(options.m_webPrompt);
+            if ( token.stop_requested() ) return done;
+            FileTools files(std::move(options), token, ask);
             // 只解析用户本次指定的媒体，失败时不发送缺少附件的残余请求。
             // 请求数组非空由发送和录音入口保证，不能让媒体挂到历史消息上。
             if ( !paths.empty() || !wav.empty() ) {
@@ -150,9 +189,31 @@ void Task::start(AI::Request request, std::vector<std::string> paths,
                     m_pending.m_tool = name;
                 }
                 // 决不能把锁带到逻辑层或网络调用。
+                // 文件和项目创建不要求存在焦点谱面；只允许本轮提供给模型的能力。
+                // 文件操作在后台完成，不能从聊天正文中提取可执行指令。
+                if ( FileTools::accepts(name) ) {
+                    if ( std::ranges::none_of(
+                             request.m_tools, [&](const auto& entry) {
+                                 return entry.contains("name") &&
+                                        entry["name"] == name;
+                             }) )
+                        return nlohmann::json{ { "error",
+                                                 "Tool unavailable" } };
+                    const bool first  = files.m_createdProject.empty();
+                    auto       result = files.call(name, args);
+                    if ( first && !files.m_createdProject.empty() ) {
+                        // 审核入口需要立即可用。完成记录同时标记本轮确实发生写入，
+                        // 以免最后一次网络请求断开时恢复草稿并重复创建新工程。
+                        done.m_createdProject = true;
+                        std::lock_guard lock(m_mutex);
+                        m_pending.m_project = files.m_createdProject;
+                    }
+                    return result;
+                }
                 return tools.call(name, args);
             };
-            // 来源类型决定固定的调用实现，不允许请求任意本机命令或 URL。
+            // 供应商不直接取得本机解释器；所有本机调用均通过上述调度入口。
+            // 订阅客户端内建操作保持隔离，不与本轮用户授权混用。
             // 对话中途切换焦点不会改变本任务捕获的工具对象。
             if ( !token.stop_requested() ) {
                 if ( request.m_provider == "codex" ||
@@ -196,6 +257,11 @@ std::optional<Completion> Task::poll(AgentState& ui)
         message.m_text += update.m_text;
         message.m_reasoning += update.m_summary;
         if ( !update.m_tool.empty() ) ui.m_status = std::move(update.m_tool);
+        // 已发布的项目是独立文件系统结果，即使后续回复失败也要保留审核入口。
+        if ( !update.m_project.empty() )
+            ui.m_createdProject = std::move(update.m_project);
+        if ( !update.m_approval.empty() && !m_stop.stop_requested() )
+            ui.m_approval = std::move(update.m_approval);
         if ( update.m_input >= 0 ) ui.m_inputTokens = update.m_input;
         // 没有声明时沿用当前模型的目录信息，普通文本增量不会清空用量。
         if ( update.m_window > 0 ) ui.m_contextLimit = update.m_window;
@@ -205,6 +271,9 @@ std::optional<Completion> Task::poll(AgentState& ui)
     // 就绪后 get 不会等待网络，future 消费后不能重复交付同一结果。
     if ( !ready ) return {};
     auto done = m_future.get();
+    // 任务只能在等待批准已结束时完成。清掉与终态同帧抵达的过期卡片，
+    // 避免用户在下一轮开始前看到仍能点击的旧授权。
+    ui.m_approval.clear();
     // 用户可能在最后一个网络事件已到、UI 尚未取结果时按下停止。
     // UI 的停止意愿优先于已经就绪但尚未领取的后台结果。
     // 此处丢弃计划不会撤销此前由用户明确确认的其它操作。

@@ -212,14 +212,19 @@ bool storage(const std::filesystem::path& root)
         a.m_messages.push_back({ "user", "first", {}, { "audio.wav" } });
         a.m_messages.push_back({ "assistant", "answer", "summary", {} });
         // 模拟转写已经结束但尚未被输入框消费的状态。切换历史不能继承旧草稿。
-        a.m_transcript = "prior-transcript";
+        // 最高权限和平行工程的打开入口只属于当前会话，
+        // 即使归档重新载入，也不能从聊天历史重放文件权限。
+        a.m_access         = AgentAccess::Full;
+        a.m_createdProject = "test-project";
+        a.m_transcript     = "prior-transcript";
         a.newChat();
         sibling = a.m_chatId;
         // 新对话可与旧对话同名，恢复时只能按身份找到原先消息。
         a.renameChat(sibling, "draft");
         // 切换对话时仅共享显式启用的记忆，不混入上一轮的附件或消息。
         if ( !check(sibling != id && a.m_messages.empty() &&
-                        a.m_transcript.empty(),
+                        a.m_access == AgentAccess::Ask &&
+                        a.m_createdProject.empty() && a.m_transcript.empty(),
                     "new chat drops previous transcript") )
             return false;
         a.m_messages.push_back({ "user", "another-chat", {}, {} });
