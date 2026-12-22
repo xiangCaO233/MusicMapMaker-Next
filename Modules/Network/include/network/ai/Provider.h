@@ -55,4 +55,6 @@ struct Callbacks {
 
 /// @brief 通过内置 HTTPS 适配器执行，返回时全部回调结束。
 void runApi(const Request&, const Callbacks&, std::stop_token);
+/// @brief 通过官方订阅客户端执行，取消时回收本轮子进程。
+void runSubscription(const Request&, const Callbacks&, std::stop_token);
 }  // namespace MMM::AI

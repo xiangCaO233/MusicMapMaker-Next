@@ -127,10 +127,23 @@ if(NOT MMM_MOBILE)
   add_library(
     EditorAi STATIC
     src/ai/ApiProtocol.cpp
-    src/ai/ApiProvider.cpp)
-  target_link_libraries(EditorAi PUBLIC Network)
+    src/ai/ApiProvider.cpp
+    # 官方客户端的会话协议与 HTTPS 适配器分离，订阅令牌由客户端持有。
+    src/ai/Subscription.cpp
+    src/ai/SubscriptionClaude.cpp
+    src/ai/SubscriptionProtocol.cpp)
+  # 应用和离线测试共享网络初始化，子进程管道仅实现需要。
+  target_link_libraries(
+    EditorAi
+    PUBLIC Network
+    PRIVATE 3rd_sdl3)
   # 协议回归使用合成的服务端事件，不能读取开发者账号或执行计费请求。
   mmm_add_test_executable(Network AiApiTest tests/AiApiTest.cpp)
   target_link_libraries(AiApiTest PRIVATE EditorAi)
   mmm_register_test_case(NAME AiApiTest COMMAND AiApiTest)
+  # 订阅适配独立覆盖会话确认、模型发现和工具调用边界。
+  mmm_add_test_executable(Network AiSubscriptionTest
+                          tests/AiSubscriptionTest.cpp)
+  target_link_libraries(AiSubscriptionTest PRIVATE EditorAi)
+  mmm_register_test_case(NAME AiSubscriptionTest COMMAND AiSubscriptionTest)
 endif()
