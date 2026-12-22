@@ -9,6 +9,31 @@
 namespace
 {
 
+/// @brief 校验放置音色按单选序号保存，缺失或非法输入保留原有键音。
+/// @return 组号和音色能彼此独立地往返及回退时通过。
+bool testNotePlacementSound()
+{
+    // 选最后一组与最后一种，防止把合法上界当成非法值截断。
+    MMM::Config::SfxConfig source;
+    source.notePlacementBank  = 3;
+    source.notePlacementSound = 4;
+    // 从全新对象开始，防止残留字段掩盖漏写的配置键。
+    nlohmann::json         encoded = source;
+    MMM::Config::SfxConfig restored;
+    from_json(encoded, restored);
+    if ( restored.notePlacementBank != 3 || restored.notePlacementSound != 4 )
+        return false;
+
+    // 不能把音符的位图值 8 当成画笔菜单序号，也不能连带清除组号。
+    encoded["notePlacementSound"] = 8;
+    from_json(encoded, restored);
+    if ( restored.notePlacementBank != 3 || restored.notePlacementSound != 0 )
+        return false;
+    // 重用同一个对象载入旧版设置，验证不会带入上一份配置的选择。
+    from_json(nlohmann::json::object(), restored);
+    return restored.notePlacementBank == 0 && restored.notePlacementSound == 0;
+}
+
 /// @brief 验证新版立体打击音效开关使用明确的新字段持久化。
 /// @return 新字段往返且不再写出旧字段时返回 true。
 /// @details false 输入覆盖默认开启值，并检查旧键不会继续污染新配置。
@@ -242,7 +267,7 @@ int main()
 {
     // 先检查字段迁移，再覆盖分组控制、范围和非有限数值防御。
     // 各子测试日志提供具体失败类别，main 只返回聚合状态。
-    return testStereoHitEffectsRoundTrip() &&
+    return testNotePlacementSound() && testStereoHitEffectsRoundTrip() &&
                    testLegacyDirectionalFlickMigration() &&
                    testNewStereoSettingTakesPriority() &&
                    testHitSoundGroupControlsRoundTrip() &&

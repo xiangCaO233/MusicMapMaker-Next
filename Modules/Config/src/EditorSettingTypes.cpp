@@ -120,6 +120,9 @@ void to_json(nlohmann::json& json, const SfxConfig& config)
 {
     // 内部滑键开关与宽度缩放独立保存，不再写出旧版物件类型替换策略。
     json = nlohmann::json{
+        // 画笔偏好独立于混音设置，不能从皮肤文件名反推用户的选择。
+        { "notePlacementBank", config.notePlacementBank },
+        { "notePlacementSound", config.notePlacementSound },
         { "polylineSfxMode", config.polylineSfxMode },
         { "enablePolylineInternalFlickSfx",
           config.enablePolylineInternalFlickSfx },
@@ -151,6 +154,13 @@ void to_json(nlohmann::json& json, const SfxConfig& config)
 /// @note 缺失字段保持历史默认体验，增益统一限制到有效线性范围。
 void from_json(const nlohmann::json& json, SfxConfig& config)
 {
+    // 旧版没有这两个字段。非法序号分别恢复未设置，避免意外切到最后一档。
+    // 此处只接受单选序号，音符上的叠加位图由谱面解析器独立处理。
+    const int bank            = readConfigValue(json, "notePlacementBank", 0);
+    const int sound           = readConfigValue(json, "notePlacementSound", 0);
+    config.notePlacementBank  = bank >= 1 && bank <= 3 ? bank : 0;
+    config.notePlacementSound = sound >= 1 && sound <= 4 ? sound : 0;
+
     // 新策略独立于已废弃的 polylineStrategy；升级仍保持严格逻辑。
     config.polylineSfxMode =
         readConfigValue(json, "polylineSfxMode", PolylineSfxMode::Strict);

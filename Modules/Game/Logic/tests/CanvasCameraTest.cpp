@@ -3,10 +3,13 @@
 #include "common/render/RenderSnapshot.h"
 #include "config/AppPaths.h"
 #include "config/EditorConfig.h"
+#include "config/EditorSettings.h"
+#include "config/SfxConfig.h"
 #include "log/colorful-log.h"
 #include "logic/BeatmapSession.h"
 #include "logic/BeatmapSyncBuffer.h"
 #include "logic/EditorEngine.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ProjectDraftLaneService.h"
 #include "logic/ProjectResourceService.h"
 #include "logic/audio/AudioTimelineDescriptor.h"
@@ -16,6 +19,7 @@
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/ecs/components/TimelineComponent.h"
 #include "logic/ecs/components/TransformComponent.h"
+#include "logic/ecs/system/HitFXSystem.h"
 #include "logic/ecs/system/ScrollCache.h"
 #include "logic/session/ActionController.h"
 #include "logic/session/EditorAction.h"
@@ -31,7 +35,10 @@
 #include "logic/session/tool/GrabTool.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/beatmap/BeatmapMutationObserver.h"
+#include "mmm/metadata/NoteMetadata.h"
+#include "mmm/note/NoteType.h"
 #include "mmm/project/Project.h"
+#include "mmm/sample/AudioSample.h"
 
 #include <glm/vec2.hpp>
 
@@ -42,10 +49,12 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 /**
  * @file CanvasCameraTest.cpp
@@ -1431,6 +1440,75 @@ bool testBmsEditingHidesBgmLanes()
            context.bgmTrackCount == 1;
 }
 
+/// @brief 通过真实画笔提交两枚 Note，再更换画笔，检查事件只取物件上的选择。
+/// @return 空设置仍为单个原版事件，显式选择只解析出一个指定的声音层。
+/// @details 普通模式没有项目资源画笔，也应允许选择皮肤音色。
+/// @note 首次提交与重做应当分别通过事件生成验证，不能依赖重做补齐属性。
+/// 只比较组号和位图还不足以发现误用的音效池，因此同时断言最终资源键。
+/// 这里不启动声音设备，实际池加载和预约由 OsuHitSoundsTest 验证。
+bool testNotePlacementSound()
+{
+    using namespace MMM::Logic;
+    SessionContext context;
+    configureObjectEditingCanvas(context);
+    context.lastConfig.settings.professionalMode = false;
+    DrawTool tool;
+    auto&    sfx = context.lastConfig.settings.sfxConfig;
+    // 同一时间放在不同轨道，避免把同时发声的两个物件误判成重复事件。
+    // 首次沿用旧配置，第二次单选 Soft 组的拍手音。
+    // 判定线上的点击不拖动，排除长条退化和滑键连接对事件数的影响。
+    // 每笔单独提交，不能让撤销栈把两个同刻物件视为一次批处理。
+    for ( float x : { 150.0F, 250.0F } ) {
+        tool.handleStartBrush(context,
+                              CmdStartBrush{ .cameraId = "Basic2DCanvas",
+                                             .mouseX   = x,
+                                             .mouseY   = 300.0F });
+        tool.handleEndBrush(context,
+                            CmdEndBrush{ .cameraId = "Basic2DCanvas" });
+        sfx.notePlacementBank  = 2;
+        sfx.notePlacementSound = 4;
+    }
+    // 首先模拟播放开始前按需生成事件，确认只有第二笔进入分层解析。
+    // 同刻物件都应当保留，不能按时间戳去重，也不能为附加音产生独立事件。
+    SessionUtils::ensureHitEvents(context);
+    if ( context.hitEvents.size() != 2 ||
+         std::ranges::count_if(context.hitEvents, [](const auto& event) {
+             return event.osuSample.m_mask == 8;
+         }) != 1 )
+        return false;
+    // 恢复默认画笔后强制重建，排除仅在 UI 或临时预览状态保留选择的情况。
+    sfx.notePlacementBank = sfx.notePlacementSound = 0;
+    // 只撤销第二笔；重做应恢复先前所选音色，而非读取已清空的配置。
+    // 撤销后直接检查注册表，避免把尚未重建的事件缓存当作真实物件数量。
+    context.actionStack.undo(context);
+    if ( context.noteRegistry.view<NoteComponent>().size() != 1 ) return false;
+    context.actionStack.redo(context);
+    SessionUtils::rebuildHitEvents(context);
+    if ( context.hitEvents.size() != 2 ) return false;
+    bool original = false, clap = false;
+    for ( const auto& event : context.hitEvents ) {
+        // 同时间排序不承诺轨道顺序，按实际轨道识别两次提交。
+        if ( event.trackIndex == 0 ) {
+            // 位图为零时绕过 osu! 的时间点音量，不应凭空引入第二个采样源。
+            // 同时锁定传统键和物件倍率，避免只验证选择框的显示状态。
+            original = !event.osuSample.m_mask &&
+                       System::HitFXSystem::soundEffectKeyForEvent(event) ==
+                           "hiteffect.note" &&
+                       System::HitFXSystem::sampleVolumeForEvent(event) == 1.0F;
+        } else if ( event.trackIndex == 1 ) {
+            // 单选拍手不允许补上基础音，事件也不能进入绑定采样的增益分组。
+            // 没有活动时间点，第四槽只能来自画笔提交的显式组号。
+            // 检查实际资源名还可发现组号与音色序号互换的问题。
+            const auto layers = context.osuHitSounds.resolve(
+                event.osuSample, event.timestamp, nullptr);
+            clap = !event.sampleBinding && event.osuSample.m_mask == 8 &&
+                   layers[3].m_builtin &&
+                   *layers[3].m_builtin == "hiteffect.osu.soft-hitclap";
+        }
+    }
+    return original && clap;
+}
+
 /// @brief 验证项目音频选择按资源类型决定画笔在玩家区和 BGM 区的产物。
 /// @return Effect 可创建绑定 Note 与自动采样，Main 只允许创建自动采样，空选择
 /// 可创建静音采样草稿时返回 true。
@@ -1487,6 +1565,10 @@ bool testBrushAudioResourcePlacementRules()
         return false;
     }
 
+    // 同时存在皮肤画笔和项目资源时，显式键音应当独占普通物件。
+    // 选择拍手而非基础音，才能检测误把项目资源和额外层同时写入的回归。
+    // 后面同一画笔移至 BGM 区，已有的自动采样断言继续覆盖该路径。
+    context.lastConfig.settings.sfxConfig.notePlacementSound = 4;
     controller.handleCommand(MMM::Logic::CmdSetBrushAudioResource{
         // Effect 可同时绑定玩家物件和作为 BGM 区自动采样资源。
         .audioResourceId = "effect",
@@ -1510,7 +1592,8 @@ bool testBrushAudioResourcePlacementRules()
     }
     const auto& note = notes.get<MMM::Logic::NoteComponent>(*notes.begin());
     // Note 绑定必须保留资源 ID 与画笔音量，且不改变轨道位置。
-    if ( note.m_trackIndex != 0 || !note.m_sampleBinding ||
+    if ( context.osuHitSounds.parse(note.m_metadata, note.m_type).m_mask ||
+         note.m_trackIndex != 0 || !note.m_sampleBinding ||
          note.m_sampleBinding->m_audioResourceId != "effect" ||
          !near(note.m_sampleBinding->m_volume, 0.4) ) {
         XERROR("Effect brush selection did not bind the created note");
@@ -1584,8 +1667,8 @@ bool testBrushAudioResourcePlacementRules()
     for ( const auto entity : samples ) {
         const auto& sample = samples.get<MMM::Logic::SampleComponent>(entity);
         foundMain          = foundMain || (sample.m_track == 5 &&
-                                  sample.m_audioResourceId == "main" &&
-                                  near(sample.m_volume, 0.7));
+                                           sample.m_audioResourceId == "main" &&
+                                           near(sample.m_volume, 0.7));
     }
     if ( !foundMain ) return false;
 
@@ -9430,7 +9513,7 @@ int main()
                    testBrushTailConnectsOnlyUniqueTarget() &&
                    testDownwardFlickAndPolylineRemainSlides() &&
                    testPolylinePreservesHorizontalFirstGestureOrder() &&
-                   testBmsEditingHidesBgmLanes() &&
+                   testBmsEditingHidesBgmLanes() && testNotePlacementSound() &&
                    testBrushAudioResourcePlacementRules() &&
                    testSampleBrushFollowsPointerBeforeCommit() &&
                    testBrushStaysInStartingLaneKind() &&

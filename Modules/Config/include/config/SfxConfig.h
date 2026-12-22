@@ -20,6 +20,14 @@ void from_json(const nlohmann::json& json, PolylineSfxMode& mode);
 
 /// @brief 打击音效的独立开关、声像、增益与资源混音设置。
 struct SfxConfig {
+    /// @brief 新放置 Note 的采样组，零继承谱面，1～3 对应 Normal、Soft、Drum。
+    /// 这是画笔偏好，不能在播放时用它覆盖已有物件的选择。
+    int notePlacementBank{ 0 };
+
+    /// @brief 新放置 Note 的单选音色，零保留默认行为，1～4 按 osu! 位序排列。
+    /// 配置只保存选项序号，转换为谱面位图的工作留在放置提交时完成。
+    int notePlacementSound{ 0 };
+
     /// @brief 折线播放策略，默认保留现有听感而不在升级时自动切换。
     PolylineSfxMode polylineSfxMode{ PolylineSfxMode::Strict };
 
