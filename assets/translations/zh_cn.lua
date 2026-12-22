@@ -396,7 +396,7 @@ return {
 	["ui.edit.sample_properties.updated"] = "已更新自动采样属性",
 
 	["ui.view"] = "查看(&V)",
-	["ui.agent.title"] = "写谱智能体",
+	["ui.agent.title"] = "智能体",
 	["ui.agent.settings"] = "模型设置",
 	["ui.agent.models_short"] = "模型",
 	["ui.agent.provider"] = "提供方",

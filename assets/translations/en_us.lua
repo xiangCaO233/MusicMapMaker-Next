@@ -397,7 +397,7 @@ return {
 	["ui.edit.sample_properties.updated"] = "Automatic sample properties updated",
 
 	["ui.view"] = "&View",
-	["ui.agent.title"] = "Chart assistant",
+	["ui.agent.title"] = "Agent",
 	["ui.agent.settings"] = "Model settings",
 	["ui.agent.models_short"] = "Models",
 	["ui.agent.provider"] = "Provider",
