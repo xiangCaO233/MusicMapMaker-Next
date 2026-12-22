@@ -57,6 +57,13 @@ struct AgentEntry {
     bool m_enabled{};
 };
 
+/// @brief 用户在输入栏选择的本轮外部文件和联网搜索策略。
+enum class AgentAccess {
+    Ask,   ///< 对文件和联网搜索分别询问。
+    Auto,  ///< 自动处理常用音乐目录的音频与新项目，其他文件单独确认。
+    Full   ///< 允许以系统用户权限直接读写文件、联网和执行脚本。
+};
+
 /// @brief 只含值的显示状态，供后台保存任务取得独立快照。
 struct AgentState {
     /// @brief 当前配置的连接。

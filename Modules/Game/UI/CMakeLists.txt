@@ -1101,6 +1101,9 @@ if(NOT MMM_MOBILE)
             src/ui/ai/EditorAgentTask.cpp
             # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
             src/ui/ai/EditorAgentTools.cpp
+            # 文件授权只存在于内置智能体，外部协议不获得系统工具。
+            src/ui/ai/AgentFileTools.cpp
+            src/ui/ai/AgentSystemTools.cpp
             # 进程执行和音频分析在任务线程完成，项目写入不替换当前工程。
             src/ui/ai/AgentProcess.cpp
             src/ui/ai/AgentAudioAnalysis.cpp
