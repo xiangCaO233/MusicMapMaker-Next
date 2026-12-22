@@ -511,6 +511,15 @@ struct CmdApplyNoteColorToSelection {
     std::optional<glm::vec4> color;
 };
 
+/// @brief 对当前选区一次性更新键音，未提交的字段按物件分别保留。
+/// @details 零是明确的“未设置”，与多选时不修改该列的空值不同。
+struct CmdApplyNoteHitSoundToSelection {
+    /// @brief 采样组序号，1～3 依次对应 Normal、Soft、Drum。
+    std::optional<int> m_bank{};
+    /// @brief 单选音色的序号，1～4 对应基础音、口哨、镲、拍手。
+    std::optional<int> m_sound{};
+};
+
 /// @brief 设置颜色画笔使用的完整方案，不把方案值视为物件显式染色。
 struct CmdSetBrushNotePalette {
     /// @brief 完整方案颜色表，顺序与 NoteColorSlot 一致。

@@ -3380,6 +3380,8 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdRemoveBeatmapAnnotation> ||
                     std::is_same_v<T, CmdReplaceBeatmapData> ||
                     std::is_same_v<T, CmdApplyNoteColorToSelection> ||
+                    // 音色与配色均通过动作栈提交，不在 UI 直接写入注册表。
+                    std::is_same_v<T, CmdApplyNoteHitSoundToSelection> ||
                     std::is_same_v<T, CmdApplyNotePaletteToSelection> ||
                     std::is_same_v<T, CmdApplyBrushPaletteToEntity> ||
                     std::is_same_v<T, CmdClearNoteColorOverrides> ||
@@ -3432,6 +3434,8 @@ bool BeatmapSession::processCommands(const Config::EditorConfig& config,
                     std::is_same_v<T, CmdMirrorSelected> ||
                     std::is_same_v<T, CmdAlignSelectedToCommonBeats> ||
                     std::is_same_v<T, CmdApplyNoteColorToSelection> ||
+                    // 空选区和重复设置没有动作，沿用实际变更标志通知协作端。
+                    std::is_same_v<T, CmdApplyNoteHitSoundToSelection> ||
                     std::is_same_v<T, CmdApplyNotePaletteToSelection> ||
                     std::is_same_v<T, CmdApplyBrushPaletteToEntity> ||
                     std::is_same_v<T, CmdClearNoteColorOverrides> ||

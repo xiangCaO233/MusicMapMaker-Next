@@ -49,6 +49,9 @@ public:
     /// @param cmd 命令数据
     void handleCommand(const CmdApplyNoteColorToSelection& cmd);
 
+    /// @brief 对选中 Note 和长条头写入采样选择，整批共享一次撤销。
+    void handleCommand(const CmdApplyNoteHitSoundToSelection& cmd);
+
     /// @brief 处理将完整调色盘应用到选中音符的命令
     /// @param cmd 命令数据
     void handleCommand(const CmdApplyNotePaletteToSelection& cmd);

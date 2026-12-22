@@ -2709,11 +2709,11 @@ void ToolbarView::renderSoundEffectTool(float dpiScale)
     // 标题高度计入分隔后的标准项目间距。
     const float titleHeight =
         ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
-    // 放置偏好在滚动区顶部占两行，不参与混音轨道的行号计算。
+    // 放置偏好和选区提交在滚动区顶部占三行，不参与混音轨道的行号计算。
     // 理想高度覆盖全部逻辑行，实际高度在最小可用值和视口上限间夹取。
     const float desiredHeight = windowPadding * 2.0F + titleHeight +
                                 ImGui::GetTextLineHeightWithSpacing() +
-                                ImGui::GetFrameHeightWithSpacing() +
+                                2.0F * ImGui::GetFrameHeightWithSpacing() +
                                 static_cast<float>(totalRows) * rowHeight;
     // 可用高度至少保留设计最小值，小视口由窗口裁剪承担最终限制。
     const float availableHeight =
@@ -3042,6 +3042,7 @@ void ToolbarView::renderSoundEffectTool(float dpiScale)
     // 选择框直接放在外层列表，避免子窗口拦截触摸，首张混音卡仍是总线。
     // 在取得虚拟列表原点之前完成整个选择区，保持普通与专业模式的索引一致。
     // 选择框和混音项读取同一代配置，选区不会反向覆盖画笔。
+    // 提交按钮使用此帧的局部值，不需要等待引擎返回下一份快照。
     const auto& sfx   = editorConfig.settings.sfxConfig;
     int         bank  = sfx.notePlacementBank;
     int         sound = sfx.notePlacementSound;
@@ -3056,6 +3057,21 @@ void ToolbarView::renderSoundEffectTool(float dpiScale)
         config.settings.sfxConfig.notePlacementSound = sound;
         updateEditorConfig(config);
     }
+
+    // 选区写入必须由用户显式触发，单独调整画笔不能更新已经存在的音符。
+    // 此处只读取已发布的选择标志，不借用会话或扫描注册表。
+    // 具体可写性在执行命令时复核，选中自动采样时也不能跨域修改。
+    ImGui::BeginDisabled(!hasBeatmap ||
+                         !engine.hasActiveChartObjectSelection());
+    if ( FeedbackButton(TR("ui.key_sound_tool.apply_selected").data(),
+                        ImVec2(-1.0F, 0.0F)) ) {
+        // 未设置是明确的清除操作。两项作为一个动作入栈，一次撤销恢复整组选区。
+        MenuUtil::dispatchCommand(
+            Logic::CmdApplyNoteHitSoundToSelection{ bank, sound });
+    }
+    ImGui::EndDisabled();
+    if ( ImGui::IsItemHovered() )
+        Utils::renderTooltip(TR("ui.key_sound_tool.selection_help").data());
 
     // contentStart 是逻辑行零点，所有虚拟行都用绝对子窗口游标定位。
     // rowHeight 精确等于卡片高度与卡片间距之和，防止滚动后点击区域漂移。

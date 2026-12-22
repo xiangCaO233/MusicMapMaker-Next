@@ -1509,6 +1509,128 @@ bool testNotePlacementSound()
     return original && clap;
 }
 
+/// @brief 通过正式会话队列测试选区音色编辑的字段隔离与历史边界。
+/// @details 两个可编辑目标初始音色不同，另设未选、滑键和绑定资源作为对照。
+/// 先从组号不一致的导入长条开始，再逐步收敛到同组同音，最后分离选择。
+/// 既要证明可以跨元数据组编辑，也要保证没有改写其它采样属性。
+/// @note 通过队列消费命令，覆盖动作分派和真实选择索引，不直接调用处理器。
+/// @par 回归边界
+/// - 音色设置属于玩家物件编辑，不应要求开启仅供项目资源使用的专业模式。
+/// - 随谱采样的编号与百分比由来源数据决定，不能被画笔默认值覆盖。
+/// - 导入时合法的叠加音只在指定具体音色后才转换成单层。
+/// - 属性窗口的混合预览不得成为可持久化的负序号。
+/// @return 单列保留另一列，双列提交可整体撤销且只影响符合条件的物件时通过。
+bool testSelectionHitSounds()
+{
+    using namespace MMM::Logic;
+    using MMM::NoteType;
+    using MMM::NoteMetadataType;
+    BeatmapSession session;
+    auto&          ctx = session.getContextMutable();
+    configureObjectEditingCanvas(ctx);
+    MMM::Config::EditorConfig config;
+    config.settings.professionalMode = false;
+    // 使用真实选区索引，属性命令不能依赖界面打开或单个焦点物件。
+    // 时间递增以便从事件表辨别极短的单键和只在头部发声的长条。
+    /// @brief 在同一个注册表建立时间互异的对照物件。
+    /// @note 选择通过正式入口写入，保证交互组件与选择索引一致。
+    const auto add = [&](NoteType type, double seconds, bool selected = true) {
+        const auto entity = ctx.noteRegistry.create();
+        auto&      note   = ctx.noteRegistry.emplace<NoteComponent>(entity);
+        note.m_type       = type;
+        note.m_timestamp  = seconds;
+        if ( type == NoteType::HOLD ) note.m_duration = 0.5;
+        setChartObjectSelected(
+            ctx, ChartObjectKind::PlayerNote, entity, selected);
+        return entity;
+    };
+    const auto tap     = add(NoteType::NOTE, 1);
+    const auto hold    = add(NoteType::HOLD, 2);
+    const auto flick   = add(NoteType::FLICK, 3);
+    const auto bound   = add(NoteType::NOTE, 4);
+    const auto outside = add(NoteType::NOTE, 5, false);
+    // 绑定音色优先于皮肤选择。选区命令不能直接解绑，也不能遗留附加音。
+    // 该资源仅用作身份标记，测试不依赖项目目录中存在真实音频文件。
+    ctx.noteRegistry.get<NoteComponent>(bound).m_sampleBinding =
+        MMM::AudioSampleBinding{ "custom.wav", 0.5F };
+    // 动作可能替换组件，所有读取都必须重新按实体借用。
+    /// @brief 查询动作执行后的实时属性，禁止跨命令缓存返回的引用。
+    const auto metadata = [&](auto entity) -> MMM::NoteMetadata& {
+        return ctx.noteRegistry.get<NoteComponent>(entity).m_metadata;
+    };
+    // 让长条同时包含分组覆写、组合音、编号和音量，不能用画笔重建整行。
+    // 原始数据在第一次撤销后应逐字段恢复，不只是试听时听起来相同。
+    metadata(hold).note_properties[NoteMetadataType::OSU] = {
+        { "samplegroup", "2500:2:3:7:63:" }, { "sample", "9" }
+    };
+    const auto original = metadata(hold).note_properties;
+    // 两个混合值来自同一物件，避免仅对多选状态作特殊处理。
+    if ( OsuHitSounds::selection(metadata(hold), NoteType::HOLD) !=
+         std::pair{ -1, -1 } )
+        return false;
+    /// @brief 将一次属性提交和命令消费配对，使断言不依赖异步等待。
+    const auto apply = [&](CmdApplyNoteHitSoundToSelection cmd) {
+        // 零时间步只消费编辑队列，不让自然播放推进改变预约游标。
+        session.pushCommand(LogicCommand{ cmd });
+        session.update(0.0, config, false);
+    };
+    // 预先构建默认声音，后面的断言要求动作失效旧事件，而非首次按需加载。
+    SessionUtils::rebuildHitEvents(ctx);
+    // 第一列为混合哨兵时整条命令应拒绝，即使第二列是合法音色。
+    // 在有效提交之前断言历史深度，避免后续撤销把错误修改掩盖掉。
+    apply({ -1, 2 });
+    if ( ctx.actionStack.getUndoStackSize() != 0 ) return false;
+    apply({ .m_bank = 3 });
+    // 读取不存在的属性应返回空串，不能为断言补建来源字段。
+    /// @brief 对照导入字段原文，检测编号、终点或附加组的意外重排。
+    const auto holdField = [&](const char* key) {
+        return metadata(hold).get_value<std::string>(NoteMetadataType::OSU,
+                                                     key);
+    };
+    if ( holdField("samplegroup") != "2500:3:0:7:63:" ||
+         holdField("sample") != "9" || ctx.actionStack.getUndoStackSize() != 1 )
+        return false;
+    // 再次提交相同设置不产生额外撤销点。一次撤销同时恢复无属性的单键
+    // 和带有两套独立组号的长条，也不能改变已经选中的实体集合。
+    apply({ .m_bank = 3 });
+    ctx.actionStack.undo(ctx);
+    if ( !metadata(tap).note_properties.empty() ||
+         metadata(hold).note_properties != original )
+        return false;
+    ctx.actionStack.redo(ctx);
+
+    // 只改音色不应重写编号或增益。普通谱单选拍手必须恰好只有第四位。
+    apply({ .m_sound = 4 });
+    SessionUtils::ensureHitEvents(ctx);
+    // 编辑只变更音色，不能让长条额外生成尾事件，也不能删除其它对照对象。
+    // 先核对事件数，再按固定测试时间取出第二个事件，避免空容器越界。
+    if ( ctx.hitEvents.size() != 5 ) return false;
+    const auto& head = ctx.hitEvents[1].osuSample;
+    if ( head.m_mask != 8 || head.m_normal != 3 || head.m_volume != 63 ||
+         head.m_index != 7 || ctx.hitEvents[0].osuSample.m_mask != 8 )
+        return false;
+    // 同时清除两列时，普通单键回到无扩展路径，长条仍须保留非默认音量。
+    // 选中的项目绑定、滑键及未选物件都不应得到任何新采样字段。
+    // 重新检查三种对照，尤其要排除清除操作反向创建空来源表的情况。
+    apply({ 0, 0 });
+    if ( !metadata(tap).note_properties.empty() ||
+         holdField("samplegroup") != "2500:0:0:7:63:" ||
+         !metadata(flick).note_properties.empty() ||
+         !metadata(bound).note_properties.empty() ||
+         !metadata(outside).note_properties.empty() )
+        return false;
+
+    // 只选一枚音符时走相同的命令，另一枚必须停留在刚才的清除状态。
+    // 特意保留不可编辑的滑键与绑定对象，单选基于适用目标而非集合长度。
+    // 两项都显式指定时，读取端要能还原菜单序号，不能直接返回位图。
+    setChartObjectSelected(ctx, ChartObjectKind::PlayerNote, hold, false);
+    apply({ 2, 2 });
+    return OsuHitSounds::selection(metadata(tap), NoteType::NOTE) ==
+               std::pair{ 2, 2 } &&
+           OsuHitSounds::selection(metadata(hold), NoteType::HOLD) ==
+               std::pair{ 0, 0 };
+}
+
 /// @brief 验证项目音频选择按资源类型决定画笔在玩家区和 BGM 区的产物。
 /// @return Effect 可创建绑定 Note 与自动采样，Main 只允许创建自动采样，空选择
 /// 可创建静音采样草稿时返回 true。
@@ -9514,6 +9636,7 @@ int main()
                    testDownwardFlickAndPolylineRemainSlides() &&
                    testPolylinePreservesHorizontalFirstGestureOrder() &&
                    testBmsEditingHidesBgmLanes() && testNotePlacementSound() &&
+                   testSelectionHitSounds() &&
                    testBrushAudioResourcePlacementRules() &&
                    testSampleBrushFollowsPointerBeforeCommit() &&
                    testBrushStaysInStartingLaneKind() &&

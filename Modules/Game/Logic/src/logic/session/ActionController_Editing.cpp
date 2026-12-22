@@ -16,6 +16,7 @@
 #include "config/skin/translation/Translation.h"
 #include "log/colorful-log.h"
 #include "logic/EditorEngine.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ecs/components/InteractionComponent.h"
 #include "logic/ecs/components/NoteColorUtils.h"
 #include "logic/ecs/components/NoteComponent.h"
@@ -36,6 +37,8 @@
 #include "logic/session/TimelineSpeedCompensation.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/metadata/NoteMetadata.h"
+#include "mmm/note/NoteType.h"
 #include "mmm/timing/BpmNormalization.h"
 // 编辑操作需要校验与绑定插值曲线，直接声明算法依赖，避免借用 ECS 组件的包含。
 #include "mmm/timing/TimingInterpolationAlgorithms.h"
@@ -2952,6 +2955,51 @@ void ActionController::handleCommand(const CmdMirrorSelected& cmd)
                                               count,
                                               TR("ui.status.info.items"));
     }
+}
+
+/// @brief 给选中的独立 Note 与长条头应用采样选择。
+/// @param cmd 未提交的列保留各物件原值，显式零值恢复继承。
+/// @details 只读选择索引。一次提交对应一个历史动作，撤销时精确恢复来源字段。
+/// @warning 离散编辑命令只处理当前选区，不能在每轮更新扫描整谱或解码音频。
+void ActionController::handleCommand(const CmdApplyNoteHitSoundToSelection& cmd)
+{
+    // 先验证整个补丁，防止一个非法选项导致另一列单独生效。
+    if ( (!cmd.m_bank && !cmd.m_sound) ||
+         (cmd.m_bank && (*cmd.m_bank < 0 || *cmd.m_bank > 3)) ||
+         (cmd.m_sound && (*cmd.m_sound < 0 || *cmd.m_sound > 4)) )
+        return;
+
+    std::vector<BatchNoteAction::Entry> entries;
+    entries.reserve(m_ctx.selectedNoteEntities.size());
+    for ( const auto entity : m_ctx.selectedNoteEntities ) {
+        // 索引可能还保留紧邻命令移除的实体；不使用自动采样注册表的同号实体。
+        // 执行时按会话配置复核草稿可见性，不能依赖面板打开时的权限。
+        // 子实体只是折线的交互投影，对其写入的属性无法作为独立音符保存。
+        const auto* before = m_ctx.noteRegistry.try_get<NoteComponent>(entity);
+        if ( !before || before->m_isSubNote || before->m_sampleBinding ||
+             (before->m_type != NoteType::NOTE &&
+              before->m_type != NoteType::HOLD) ||
+             !SessionUtils::isNoteEditable(*before, m_ctx.lastConfig.settings) )
+            continue;
+
+        // 项目键音与滑键使用各自的播放路径，不能为了换皮肤音色解绑资源。
+        // 修改副本后按实际扩展表判重，保留颜色、几何和协作身份。
+        auto after = *before;
+        OsuHitSounds::editSelection(
+            after.m_metadata, after.m_type, cmd.m_bank, cmd.m_sound);
+        if ( after.m_metadata.note_properties ==
+             before->m_metadata.note_properties )
+            continue;
+        entries.push_back({ entity, *before, std::move(after) });
+    }
+    // 重复应用或空选区不能清除重做历史，也不应触发协作写回。
+    if ( entries.empty() ) return;
+    const auto label = TR("ui.key_sound_tool.edit_selected").data();
+    // BatchNoteAction 负责失效打击事件、保存标志和选区恢复。
+    // 不在此处直接替换播放队列，避免撤销和首次执行走不同的更新路径。
+    m_ctx.actionStack.pushAndExecute(
+        std::make_unique<BatchNoteAction>(std::move(entries), label), m_ctx);
+    m_ctx.lastActionMessage = label;
 }
 
 /// @brief 对全部已选可编辑根 Note 设置或清除单一颜色槽。

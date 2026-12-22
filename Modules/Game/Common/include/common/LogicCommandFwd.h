@@ -157,6 +157,9 @@ struct CmdSetBrushNoteColor;
 /// LogicCommands.h。
 struct CmdApplyNoteColorToSelection;
 
+/// @brief 对选中的独立音符批量修改采样组或音色，不改变画笔偏好。
+struct CmdApplyNoteHitSoundToSelection;
+
 /// @brief
 /// 设置颜色画笔使用的完整方案，不把方案值视为物件显式染色，完整载荷定义位于
 /// LogicCommands.h。
@@ -343,23 +346,23 @@ using LogicCommand = std::variant<
     CmdInsertChartNote, CmdApplyChartEdit, CmdCut, CmdDeleteSelected,
     CmdRemoveComposeLessonNote, CmdMirrorSelected,
     CmdAlignSelectedToCommonBeats, CmdSelectAll, CmdSetBrushNoteColor,
-    CmdApplyNoteColorToSelection, CmdSetBrushNotePalette,
-    CmdSetBrushAudioResource, CmdApplyNotePaletteToSelection,
-    CmdApplyBrushPaletteToEntity, CmdClearNoteColorOverrides,
-    CmdClearAllNoteColorOverrides, CmdSaveBeatmap, CmdSaveBeatmapAs,
-    CmdPackBeatmap, CmdScroll, CmdPanCanvas, CmdUpdateTimelineEvent,
-    CmdUpdateTimelineEvents, CmdDeleteTimelineEvent, CmdDeleteTimelineEvents,
-    CmdCreateTimelineEvent, CmdUpdateBpmWithKeepSpeedSv,
-    CmdKeepSpeedForBpmEvents, CmdCreateTimelineEvents, CmdReplaceBeatmapTimings,
-    CmdSetNoteAnnotation, CmdUpsertBeatmapAnnotation,
-    CmdRemoveBeatmapAnnotation, CmdReplaceBeatmapData,
-    CmdAcknowledgeCollaborationMutation, CmdReconcileCollaborationHistory,
-    CmdSetCollaborationResources, CmdSetCollaborationOfflineReadOnly,
-    CmdSetCollaborationClipboardIsolation, CmdStartMarquee, CmdUpdateMarquee,
-    CmdEndMarquee, CmdRemoveMarqueeAt, CmdStartBrush, CmdUpdateBrush,
-    CmdEndBrush, CmdStartErase, CmdUpdateErase, CmdEndErase,
-    CmdUpdateBeatmapMetadata, CmdMarkBeatmapMetadataDirty, CmdImportAudio,
-    CmdUpdateAudioResource, CmdRenameAudioResource,
+    CmdApplyNoteColorToSelection, CmdApplyNoteHitSoundToSelection,
+    CmdSetBrushNotePalette, CmdSetBrushAudioResource,
+    CmdApplyNotePaletteToSelection, CmdApplyBrushPaletteToEntity,
+    CmdClearNoteColorOverrides, CmdClearAllNoteColorOverrides, CmdSaveBeatmap,
+    CmdSaveBeatmapAs, CmdPackBeatmap, CmdScroll, CmdPanCanvas,
+    CmdUpdateTimelineEvent, CmdUpdateTimelineEvents, CmdDeleteTimelineEvent,
+    CmdDeleteTimelineEvents, CmdCreateTimelineEvent,
+    CmdUpdateBpmWithKeepSpeedSv, CmdKeepSpeedForBpmEvents,
+    CmdCreateTimelineEvents, CmdReplaceBeatmapTimings, CmdSetNoteAnnotation,
+    CmdUpsertBeatmapAnnotation, CmdRemoveBeatmapAnnotation,
+    CmdReplaceBeatmapData, CmdAcknowledgeCollaborationMutation,
+    CmdReconcileCollaborationHistory, CmdSetCollaborationResources,
+    CmdSetCollaborationOfflineReadOnly, CmdSetCollaborationClipboardIsolation,
+    CmdStartMarquee, CmdUpdateMarquee, CmdEndMarquee, CmdRemoveMarqueeAt,
+    CmdStartBrush, CmdUpdateBrush, CmdEndBrush, CmdStartErase, CmdUpdateErase,
+    CmdEndErase, CmdUpdateBeatmapMetadata, CmdMarkBeatmapMetadataDirty,
+    CmdImportAudio, CmdUpdateAudioResource, CmdRenameAudioResource,
     CmdUpdateAudioResourceConfig, CmdRemoveAudioResource, CmdRemoveBeatmap,
     CmdExportImdPackage, CmdSaveTemporaryProject>;
 
