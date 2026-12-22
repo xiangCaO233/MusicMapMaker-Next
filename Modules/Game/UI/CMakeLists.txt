@@ -1086,3 +1086,8 @@ target_link_libraries(NewBeatmapWizardReadModelTest PRIVATE UI)
 mmm_register_test_case(
   NAME NewBeatmapWizardReadModelTest COMMAND NewBeatmapWizardReadModelTest
   "${CMAKE_BINARY_DIR}/test_output/NewBeatmapWizardReadModelTest")
+
+# 桌面端采集麦克风输入并准备本轮聊天附件。
+if(NOT MMM_MOBILE)
+  target_sources(UI PRIVATE src/ui/ai/VoiceInput.cpp)
+endif()
