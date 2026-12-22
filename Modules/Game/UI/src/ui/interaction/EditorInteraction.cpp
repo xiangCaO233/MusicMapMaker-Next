@@ -744,6 +744,8 @@ static bool isChartingOperation(const Logic::LogicCommand& command)
            std::holds_alternative<CmdDeletePolylineNode>(command) ||
            std::holds_alternative<CmdApplyNotePaletteToSelection>(command) ||
            std::holds_alternative<CmdApplyNoteColorToSelection>(command) ||
+           // 批量设置只按一次创作操作计入活动，不按选区大小重复计数。
+           std::holds_alternative<CmdApplyNoteHitSoundToSelection>(command) ||
            std::holds_alternative<CmdClearNoteColorOverrides>(command) ||
            std::holds_alternative<CmdMirrorSelected>(command) ||
            std::holds_alternative<CmdAlignSelectedToCommonBeats>(command) ||

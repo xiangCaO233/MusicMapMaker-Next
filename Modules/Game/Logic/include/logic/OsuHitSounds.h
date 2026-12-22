@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +51,26 @@ struct OsuHitLayer {
 class OsuHitSounds
 {
 public:
+    /// @brief 将新放置物件的采样组和单选音色写入可往返的谱面字段。
+    /// @param metadata 新物件的扩展信息，保留其它编辑器属性。
+    /// @param type 仅处理普通 Note 和独立 Hold，滑键沿用专用打击音。
+    /// @param bank 组序号，零表示继承。
+    /// @param sound 音色序号，零表示使用默认基础音。
+    static void applyPlacement(NoteMetadata& metadata, NoteType type, int bank,
+                               int sound);
+
+    /// @brief 读取物件显式指定的组和音色，零代表未指定，负值代表多组或多层。
+    /// @warning 属性窗口逐帧借用选中物件，不构造文件路径或查询时间线。
+    [[nodiscard]] static std::pair<int, int> selection(
+        const NoteMetadata& metadata, NoteType type);
+
+    /// @brief 只更新用户提交的列，保留编号、音量、长条终点和其它来源属性。
+    /// @param bank 空值保留原组号，零清除显式组。
+    /// @param sound 空值保留原位图，零清除显式音色。
+    static void editSelection(NoteMetadata& metadata, NoteType type,
+                              std::optional<int> bank,
+                              std::optional<int> sound);
+
     /// @brief 事件建立时解析一次，新增物件沿用当前谱面上下文。
     OsuHitSample parse(const NoteMetadata& metadata, NoteType type) const;
     /// @brief 从已登记的项目资源建立索引，不在播放时枚举目录。

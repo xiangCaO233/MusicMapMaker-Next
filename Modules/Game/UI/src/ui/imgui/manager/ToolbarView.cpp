@@ -13,6 +13,7 @@
 #include "config/ColorPaletteFile.h"
 #include "config/EditorConfig.h"
 #include "config/LayoutPresets.h"
+#include "config/SfxConfig.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
 #include "config/skin/translation/Translation.h"
@@ -34,6 +35,7 @@
 #include "ui/imgui/manager/SoundEffectToolTrackLayout.h"
 #include "ui/imgui/menu/utils/MenuUtil.h"
 #include "ui/utils/NativeFileDialog.h"
+#include "ui/utils/NoteHitSoundControls.h"
 #include "ui/utils/UIThemeUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
 #include "ui/walkthrough/WalkthroughSpotlight.h"
@@ -2707,8 +2709,11 @@ void ToolbarView::renderSoundEffectTool(float dpiScale)
     // 标题高度计入分隔后的标准项目间距。
     const float titleHeight =
         ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+    // 放置偏好和选区提交在滚动区顶部占三行，不参与混音轨道的行号计算。
     // 理想高度覆盖全部逻辑行，实际高度在最小可用值和视口上限间夹取。
     const float desiredHeight = windowPadding * 2.0F + titleHeight +
+                                ImGui::GetTextLineHeightWithSpacing() +
+                                2.0F * ImGui::GetFrameHeightWithSpacing() +
                                 static_cast<float>(totalRows) * rowHeight;
     // 可用高度至少保留设计最小值，小视口由窗口裁剪承担最终限制。
     const float availableHeight =
@@ -3033,6 +3038,41 @@ void ToolbarView::renderSoundEffectTool(float dpiScale)
     const int bgmHeaderRow  = draftTrackBegin + draftRows;
     const int bgmMasterRow  = bgmHeaderRow + 1;
     const int bgmTrackBegin = bgmMasterRow + 1;
+    // 画笔设置与混音共用滚动区域，窄视口也能滚动到后面的逐轨设置。
+    // 选择框直接放在外层列表，避免子窗口拦截触摸，首张混音卡仍是总线。
+    // 在取得虚拟列表原点之前完成整个选择区，保持普通与专业模式的索引一致。
+    // 选择框和混音项读取同一代配置，选区不会反向覆盖画笔。
+    // 提交按钮使用此帧的局部值，不需要等待引擎返回下一份快照。
+    const auto& sfx   = editorConfig.settings.sfxConfig;
+    int         bank  = sfx.notePlacementBank;
+    int         sound = sfx.notePlacementSound;
+    renderNoteHitSoundControls(bank, sound, true);
+    if ( ImGui::IsItemHovered() )
+        Utils::renderTooltip(TR("ui.key_sound_tool.note_sound_help").data());
+    if ( bank != sfx.notePlacementBank || sound != sfx.notePlacementSound ) {
+        // 只在选择改变时复制最新配置，避免旧快照覆盖其它面板的增益调整。
+        // 两列同时发布给画笔，拖成滑键或折线时由提交端保留专用音效。
+        auto config                                  = currentEditorConfig();
+        config.settings.sfxConfig.notePlacementBank  = bank;
+        config.settings.sfxConfig.notePlacementSound = sound;
+        updateEditorConfig(config);
+    }
+
+    // 选区写入必须由用户显式触发，单独调整画笔不能更新已经存在的音符。
+    // 此处只读取已发布的选择标志，不借用会话或扫描注册表。
+    // 具体可写性在执行命令时复核，选中自动采样时也不能跨域修改。
+    ImGui::BeginDisabled(!hasBeatmap ||
+                         !engine.hasActiveChartObjectSelection());
+    if ( FeedbackButton(TR("ui.key_sound_tool.apply_selected").data(),
+                        ImVec2(-1.0F, 0.0F)) ) {
+        // 未设置是明确的清除操作。两项作为一个动作入栈，一次撤销恢复整组选区。
+        MenuUtil::dispatchCommand(
+            Logic::CmdApplyNoteHitSoundToSelection{ bank, sound });
+    }
+    ImGui::EndDisabled();
+    if ( ImGui::IsItemHovered() )
+        Utils::renderTooltip(TR("ui.key_sound_tool.selection_help").data());
+
     // contentStart 是逻辑行零点，所有虚拟行都用绝对子窗口游标定位。
     // rowHeight 精确等于卡片高度与卡片间距之和，防止滚动后点击区域漂移。
     // 区域标题也占用同一逻辑槽，换组时仍维持可预测的滚动步长。

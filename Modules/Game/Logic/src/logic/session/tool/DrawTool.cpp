@@ -2,7 +2,10 @@
 #include "common/LogicCommands.h"
 #include "common/walkthrough/WalkthroughEditEvent.h"
 #include "config/EditorConfigView.h"
+#include "config/EditorSettings.h"
+#include "config/SfxConfig.h"
 #include "log/colorful-log.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ecs/components/InteractionComponent.h"
 #include "logic/ecs/components/NoteColorUtils.h"
 #include "logic/ecs/components/NoteComponent.h"
@@ -1723,6 +1726,18 @@ void DrawTool::handleEndBrush(SessionContext& ctx, const CmdEndBrush& cmd)
           note.m_subNotes.size() < cmd.walkthroughMinimumSubNotes) ) {
         resetBrushState(ctx);
         return;
+    }
+
+    // 归并结束后才能区分独立 Note、Hold 与折线。只给新物件写画笔选择，
+    // 续写沿用原属性，显式项目键音优先，不能再叠加画笔选中的皮肤声音。
+    // 在构造历史动作前写入，使撤销后重做不依赖当时的工具栏状态。
+    if ( !ctx.brushState.replacesExistingObject &&
+         !ctx.brushState.m_pendingResume && !note.m_sampleBinding ) {
+        const auto& sfx = ctx.lastConfig.settings.sfxConfig;
+        OsuHitSounds::applyPlacement(note.m_metadata,
+                                     note.m_type,
+                                     sfx.notePlacementBank,
+                                     sfx.notePlacementSound);
     }
 
     /// @brief 正式替换沿用源练习身份；独立教学笔画沿用本次步骤令牌。

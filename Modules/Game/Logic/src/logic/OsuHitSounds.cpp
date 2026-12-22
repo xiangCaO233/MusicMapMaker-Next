@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <charconv>
 #include <iterator>
+#include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -72,7 +74,115 @@ std::string_view osuField(const auto& fields, std::string_view key)
     return it == fields.end() ? std::string_view{}
                               : std::string_view(it->second);
 }
+
+/// @brief 消费一段并保留后续原文，空字段同样占用一个位置。
+/// @param tail 指向未解析部分；调用方必须保证来源字符串在消费期间有效。
+/// @return 当前段不含分隔符。末段没有冒号时下次读取按缺失值处理。
+/// @warning 选区摘要与事件解析共用，只移动借用视图，不分配临时字符串。
+std::string_view takeField(std::string_view& tail)
+{
+    const auto end   = tail.find(':');
+    const auto field = tail.substr(0, end);
+    tail = end == tail.npos ? std::string_view{} : tail.substr(end + 1);
+    return field;
+}
 }  // namespace
+
+/// @brief 按最终物件类型编码画笔音色，避免把临时拖拽时的类型写入谱面。
+/// @details 组号与位图沿用 osu! 扩展，原生保存、撤销和导出共用同一份数据。
+/// 不写入时间点上的实际音量和文件编号，物件移动后仍可重新继承。
+void OsuHitSounds::applyPlacement(NoteMetadata& metadata, NoteType type,
+                                  int bank, int sound)
+{
+    // 画笔没有选择时不触碰物件的其它扩展属性。
+    if ( bank || sound ) editSelection(metadata, type, bank, sound);
+}
+
+/// @brief 读取原始选择，不能将时间点继承结果显示成手动指定的音色。
+/// @return 第一项是采样组序号，第二项是单选音色序号。两项分别判定混合状态。
+/// @warning 属性窗口逐帧读取，限于当前物件的固定字段。
+std::pair<int, int> OsuHitSounds::selection(const NoteMetadata& metadata,
+                                            NoteType            type)
+{
+    const auto it = metadata.note_properties.find(NoteMetadataType::OSU);
+    if ( it == metadata.note_properties.end() ) return {};
+    auto tail = osuField(it->second, "samplegroup");
+    // 长条首段是结束时间。即使其数值恰好等于合法组号也不能当作采样组。
+    if ( type == NoteType::HOLD ) takeField(tail);
+    const int normal   = osuNumber(takeField(tail));
+    const int addition = osuNumber(takeField(tail));
+    // 导入谱可能为附加音单独选组，或同时启用多个位。显示混合值，
+    // 直到用户明确选择替换，避免打开属性窗口就压平原始配置。
+    const int bank =
+        normal > 3 || (addition && addition != normal) ? -1 : normal;
+    const int mask = osuNumber(osuField(it->second, "sample")) & 15;
+    // 零位图和显式 HitNormal 最终可能播放同一声音，但编辑时要能区分。
+    // 只有与某个单独位完全相等时才能转成序号，不取组合中的第一位。
+    if ( !mask ) return { bank, 0 };
+    for ( int bit = 0; bit < 4; ++bit )
+        if ( mask == (1 << bit) ) return { bank, bit + 1 };
+    return { bank, -1 };
+}
+
+/// @brief 按列更新选区中一个物件的属性，新放置的音符也使用同一编码。
+/// @details 在动作的副本上修改，原始元数据由撤销快照保留。
+/// @param metadata 来源字段与 MMM 编辑器标记必须在同一副本上同步。
+/// @param type 决定是否保留长条终点前缀，不通过字段数量推测类型。
+void OsuHitSounds::editSelection(NoteMetadata& metadata, NoteType type,
+                                 std::optional<int> bank,
+                                 std::optional<int> sound)
+{
+    if ( type != NoteType::NOTE && type != NoteType::HOLD ) return;
+    // 画笔也直接调用此入口，校验必须早于建表及位移运算。
+    if ( (!bank && !sound) || (bank && (*bank < 0 || *bank > 3)) ||
+         (sound && (*sound < 0 || *sound > 4)) )
+        return;
+
+    auto& props  = metadata.note_properties;
+    auto& fields = props[NoteMetadataType::OSU];
+    if ( bank ) {
+        // 仅替换基础组和附加组。保持长条终点及后续编号、音量、文件名原文，
+        // 即使文件名自身带有冒号也不能按固定段数截断。
+        auto        tail = osuField(fields, "samplegroup");
+        std::string prefix;
+        if ( type == NoteType::HOLD ) {
+            const auto end = takeField(tail);
+            prefix         = end.empty() ? "0" : std::string(end);
+            prefix += ':';
+        }
+        // 先消费旧的两个组号再拼接余下部分。写回后不能继续使用旧视图。
+        takeField(tail);
+        takeField(tail);
+        // 附加组置零表示随基础组。编号和音量都未指定时可完全清除组字段，
+        // 长条导出时会用当前时长重新生成结束时间。
+        if ( !*bank && (tail.empty() || tail == "0:0:") )
+            fields.erase("samplegroup");
+        else
+            fields["samplegroup"] = prefix + std::to_string(*bank) + ":0:" +
+                                    (tail.empty() ? "0:0:" : std::string(tail));
+    }
+    if ( sound ) {
+        // 手动选择只写一位。清除时移除显式音色，保留已有采样组与时间点继承。
+        if ( *sound )
+            fields["sample"] = std::to_string(1 << (*sound - 1));
+        else
+            fields.erase("sample");
+        // 单选附加音禁止隐式补基础层，其它音色不再需要该标记。
+        // 清除时只移除自己的键，不影响颜色、批注等其它扩展。
+        // 原谱的普通模式仍按自身位图解码，此标记只属于编辑器指定的单选。
+        // 只有移除标记导致来源表变空时才清表，避免修改无关空来源。
+        if ( *sound > 1 ) {
+            props[NoteMetadataType::MMM]["singleHitSound"] = "1";
+        } else if ( const auto local = props.find(NoteMetadataType::MMM);
+                    local != props.end() &&
+                    local->second.erase("singleHitSound") &&
+                    local->second.empty() ) {
+            props.erase(local);
+        }
+    }
+    // 空来源表会使普通 MMM Note 错误进入 osu! 分层路径。
+    if ( fields.empty() ) props.erase(NoteMetadataType::OSU);
+}
 
 /// @brief 将原始位图与冒号字段压缩成可随事件复制的参数。
 /// @details 文件名仍由通用绑定提供，编辑或重命名后不能再播放旧文件名。
@@ -94,20 +204,22 @@ OsuHitSample OsuHitSounds::parse(const NoteMetadata& metadata,
     // 只消费数值段，保留空段位置；末尾文件名交给通用绑定处理。
     // 即使文件名含子目录，也不会被拿去拼接标准采样名。
     auto       tail = osuField(it->second, "samplegroup");
-    const auto next = [&] {
-        // 空段需要推进一个分隔符，缺少后续段则保持空视图。
-        const auto pos   = tail.find(':');
-        const auto value = osuNumber(tail.substr(0, pos));
-        tail = pos == tail.npos ? std::string_view{} : tail.substr(pos + 1);
-        return value;
-    };
+    const auto next = [&] { return osuNumber(takeField(tail)); };
     // 长条的结束时间不属于 hitSample；只在头部触发一次。
     if ( type == NoteType::HOLD ) next();
     OsuHitSample result;
     // 原生 mania 仅在位图为零或明确指定 Normal 时触发基础音。
     // 其他模式沿用叠加规则，文件名替换基础音的情况由播放时的实际绑定决定。
     result.m_mask = osuNumber(osuField(it->second, "sample")) & 15;
-    if ( !m_mania || !result.m_mask ) result.m_mask |= 1;
+    if ( !result.m_mask ) {
+        result.m_mask = 1;
+    } else if ( !m_mania && !(result.m_mask & 1) ) {
+        // 只在隐式叠加可能生效时查找标记，旧谱面不带该字段。
+        const auto local = metadata.note_properties.find(NoteMetadataType::MMM);
+        if ( local == metadata.note_properties.end() ||
+             osuField(local->second, "singleHitSound") != "1" )
+            result.m_mask |= 1;
+    }
     // 组编号在窄化前校验。非法值与未设置的值一样参与继承，
     // 保证损坏的来源字段不会在转换为字节时绕回另一个有效组。
     const auto normal = next(), addition = next();

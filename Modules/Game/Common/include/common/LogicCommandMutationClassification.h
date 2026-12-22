@@ -95,6 +95,8 @@ namespace MMM::Logic
                 std::is_same_v<T, CmdMirrorSelected> ||
                 std::is_same_v<T, CmdAlignSelectedToCommonBeats> ||
                 std::is_same_v<T, CmdApplyNoteColorToSelection> ||
+                // 音色写入音符元数据，不修改 BGM 自动采样或项目资源。
+                std::is_same_v<T, CmdApplyNoteHitSoundToSelection> ||
                 std::is_same_v<T, CmdApplyNotePaletteToSelection> ||
                 std::is_same_v<T, CmdApplyBrushPaletteToEntity> ||
                 std::is_same_v<T, CmdClearNoteColorOverrides> ||
@@ -103,7 +105,7 @@ namespace MMM::Logic
                 // 批次与单 Note 使用相同的对象权限，预览没有会话写命令。
                 std::is_same_v<T, CmdApplyChartEdit> ||
                 std::is_same_v<T, CmdRemoveComposeLessonNote> ) {
-                // 镜像、对齐和局部配色都只修改玩家物件几何或显示属性。
+                // 镜像、对齐、音色和局部配色均属于玩家物件编辑。
                 // 选择集内容在执行阶段解析，但不会跨出 Objects 数据域。
                 return ::MMM::BeatmapMutationFlags::Objects;
             } else if constexpr ( std::is_same_v<T, CmdUpdateTimelineEvent> ||

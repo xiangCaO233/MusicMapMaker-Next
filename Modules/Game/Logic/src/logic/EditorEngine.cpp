@@ -1101,6 +1101,8 @@ bool isTemporaryProjectMutationCommand(const LogicCommand& cmd)
          std::holds_alternative<CmdMirrorSelected>(cmd) ||
          std::holds_alternative<CmdAlignSelectedToCommonBeats>(cmd) ||
          std::holds_alternative<CmdApplyNoteColorToSelection>(cmd) ||
+         // 即使只改音色也要先为临时谱面建立可写项目。
+         std::holds_alternative<CmdApplyNoteHitSoundToSelection>(cmd) ||
          std::holds_alternative<CmdApplyNotePaletteToSelection>(cmd) ||
          std::holds_alternative<CmdApplyBrushPaletteToEntity>(cmd) ||
          std::holds_alternative<CmdClearNoteColorOverrides>(cmd) ||

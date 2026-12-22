@@ -20,6 +20,7 @@
 #include "logic/ProjectResourceTypes.h"
 #include "logic/ecs/system/HitFXSystem.h"
 #include "mmm/beatmap/BeatMap.h"
+#include "mmm/metadata/NoteMetadata.h"
 #include "mmm/note/Hold.h"
 #include "mmm/note/Note.h"
 #include "mmm/note/NoteType.h"
@@ -47,6 +48,68 @@ namespace
 {
 using namespace MMM;
 namespace fs = std::filesystem;
+
+/// @brief 验证画笔选择经原生谱面保存后仍只播放所选槽位。
+/// @param root 独立测试输出目录，文件不进入源资源树。
+/// @return 全部组合、默认值和长条字段均能正常解析时通过。
+/// @details MMM 需要记录手动单选的语义，mania 谱则由格式自身定义单选。
+/// 两个文件从同一模型独立写出，以免第一次导入的附加信息影响第二条路径。
+bool verifyPlacement(const fs::path& root)
+{
+    BeatMap map;
+    map.m_baseMapMetadata.track_count = 4;
+    // 每组四个物件，时间按槽位递增，避免依赖同刻物件的容器顺序。
+    // 测试没有 osu! 来源元数据，必须覆盖普通 MMM 谱的基础音补层规则。
+    for ( int slot = 0; slot < 12; ++slot ) {
+        auto& note       = map.m_noteData.notes.emplace_back();
+        note.m_timestamp = 100.0 * (slot + 1);
+        Logic::OsuHitSounds::applyPlacement(
+            note.m_metadata, note.m_type, 1 + slot / 4, 1 + slot % 4);
+    }
+    // 只选组时按该组基础音播放，Hold 的终点字段不能挤占组号。
+    // 设定非零持续时间，使导入器能区分长条和退化为点击的物件。
+    auto& hold       = map.m_noteData.holds.emplace_back();
+    hold.m_timestamp = 1500;
+    hold.m_duration  = 500;
+    Logic::OsuHitSounds::applyPlacement(hold.m_metadata, hold.m_type, 3, 0);
+    // 合成谱直接填充了拥有容器。模拟正式提交，在导出前更新跨类型引用表。
+    // osu! 导出遍历该表，原生保存则直接读取各类型的物件。
+    map.sync();
+    // 未设置与滑键均不应生成 osu! 字段，保留旧的分派路径。
+    NoteMetadata untouched;
+    Logic::OsuHitSounds::applyPlacement(untouched, NoteType::NOTE, 0, 0);
+    Logic::OsuHitSounds::applyPlacement(untouched, NoteType::FLICK, 2, 2);
+    if ( !untouched.note_properties.empty() ) return false;
+
+    // 两种格式均需保留组号和位图。导出 osu!mania 后只能依赖标准字段。
+    for ( const auto* name : { "placed.mmm", "placed.osu" } ) {
+        const auto path = root / name;
+        if ( !map.saveToFile(path) ) return false;
+        const auto restored = BeatMap::loadFromFile(path);
+        // 必须先核对容器长度，防止解析器跳过损坏物件后循环空跑。
+        // 普通音符和长条各自排序，不假定两种类型共享下标。
+        if ( restored.m_noteData.notes.size() != 12 ||
+             restored.m_noteData.holds.size() != 1 )
+            return false;
+        // 不沿用前一个文件的模式，确保单选标记能独立生效。
+        Logic::OsuHitSounds sounds;
+        sounds.load(restored, nullptr);
+        int slot = 0;
+        for ( const auto& note : restored.m_noteData.notes ) {
+            const auto sample = sounds.parse(note.m_metadata, note.m_type);
+            // 位图必须精确等于单个目标位，防止拍手又叠上一层基础音。
+            if ( sample.m_mask != (1 << (slot % 4)) ||
+                 sample.m_normal != 1 + slot / 4 )
+                return false;
+            ++slot;
+        }
+        // 若未跳过终点，组号将被错误解析成绝对毫秒值并退回继承。
+        const auto& head   = restored.m_noteData.holds.front();
+        const auto  sample = sounds.parse(head.m_metadata, head.m_type);
+        if ( sample.m_normal != 3 || sample.m_mask != 1 ) return false;
+    }
+    return true;
+}
 
 /// @brief 生成只包含音效判定所需内容的四轨谱，文件只写入测试输出目录。
 /// @details 小文件用于验证名称优先级，音频解码由真实皮肤样本单独覆盖。
@@ -418,7 +481,20 @@ bool verifyScheduling(Audio::AudioManager& audio)
     // 事件来自玩家区，使用普通键排除滑键宽度增益与草稿静音的影响。
     // 不注册任何项目资源，明确覆盖完全依赖皮肤的声音选择路径。
     // 逐组清理预约，使上一组残留的通道不能满足本组断言。
-    bool scheduled = true;
+    // 普通 MMM 物件不进入分层路径。加载完整十二音色后仍只能预约旧键，
+    // 并且池基础增益和物件倍率都必须为一，不能随皮肤音色数量变化。
+    fx.triggerAudio(event, 4, 0, config);
+    // 空时间线停在零秒，远期预约依旧占据通道，短采样也不会在断言前结束。
+    // 这里只验证声音来源与线性增益，不以驱动端的响度代替创作选择。
+    bool scheduled = audio.isSFXPlaying("hiteffect.note") &&
+                     audio.getSFXPoolVolume("hiteffect.note") == 1.0F &&
+                     fx.sampleVolumeForEvent(event) == 1.0F;
+    for ( const auto name : Config::OSU_HIT_NAMES ) {
+        // 同时检查普通组别名没有独立发声，其余十一项也应保持空闲。
+        if ( audio.isSFXPlaying("hiteffect.osu." + std::string(name)) )
+            scheduled = false;
+    }
+    audio.clearAllScheduledSoundEffects();
     for ( std::uint8_t bank = 1; bank <= 3; ++bank ) {
         // 四位全开，基础音与三种附加音必须同时存在。
         // 用同一事件调度，检查叠加时后一次调用不会取消前一个声音。
@@ -582,6 +658,10 @@ int main(int argc, char** argv)
     std::filesystem::create_directories(root, ec);
     // 文件匹配可完全脱离音频设备验证，失败时不创建工作线程。
     if ( ec || !verifySelection(root) ) return 2;
+    if ( !verifyPlacement(root) ) {
+        XERROR("画笔音色未能按单选规则保存并重新载入");
+        return 2;
+    }
     // 强制 SDL 并清空用户设备名，配合 CTest 的虚拟驱动。
     // 这项检查只确认解码与音效池，不能代替实体声卡听感验证。
     auto& settings = MMM::Config::AppConfig::instance().getEditorSettings();

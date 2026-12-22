@@ -12,15 +12,20 @@
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
 #include "logic/GalleryAccess.h"
+#include "logic/OsuHitSounds.h"
 #include "logic/ecs/components/InteractionComponent.h"
+#include "logic/ecs/components/NoteComponent.h"
 #include "logic/ecs/components/SampleComponent.h"
 #include "logic/session/SamplePropertyEdit.h"
+#include "logic/session/SessionUtils.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/Note.h"
+#include "mmm/note/NoteType.h"
 #include "mmm/project/Project.h"
 #include "ui/interaction/EditorActivityInput.h"
 #include "ui/interaction/EditorInteraction.h"
+#include "ui/utils/NoteHitSoundControls.h"
 #include "ui/utils/TimeFormatUtils.h"
 #include "ui/utils/UIWidgetUtils.h"
 #include <fmt/core.h>
@@ -42,6 +47,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace MMM::UI
@@ -3142,17 +3148,45 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
             auto& sessionContext = session->getContextMutable();
             auto& registry       = sessionContext.noteRegistry;
 
-            // 视图限定同时具有音符与交互组件的可选择实体。
-            auto view = registry.view<const Logic::NoteComponent,
-                                      const Logic::InteractionComponent>();
-            // 仅遍历该筛选视图，不扫描无交互组件的所有实体。
-            for ( auto e : view ) {
-                const auto& interaction =
-                    view.get<const Logic::InteractionComponent>(e);
-                if ( interaction.isSelected ) {
+            // 只读已选索引，同一轮收集元数据和音色摘要，不能为了两列属性扫描整谱。
+            // 不把时间点继承值填进选择框，否则移动物件后显示会与原始字段不符。
+            // hitChoice
+            // 为空表示没有符合条件的独立音符，与一组未设置的音符不同。
+            // 摘要仅在本帧有效，撤销、重做或切换会话后自然反映最新选择。
+            std::optional<std::pair<int, int>> hitChoice;
+            for ( auto e : sessionContext.selectedNoteEntities ) {
+                // 与旧视图采用相同的组件条件，过期句柄和取消选择的对象不进入表单。
+                // 即使自动采样与玩家音符使用同一数值句柄，也只读玩家注册表。
+                const auto* interaction =
+                    registry.try_get<Logic::InteractionComponent>(e);
+                if ( interaction && interaction->isSelected ) {
                     // 子音符由其父物件元数据语义管理，不独立进入批量编辑。
-                    const auto& nc = view.get<const Logic::NoteComponent>(e);
-                    if ( nc.m_isSubNote ) continue;
+                    const auto* component =
+                        registry.try_get<Logic::NoteComponent>(e);
+                    if ( !component || component->m_isSubNote ) continue;
+                    const auto& nc = *component;
+                    // 保留其它物件的通用元数据入口，但其声音不能参与可编辑项比较。
+                    // 资源绑定有自己的音量与文件来源。将其归为默认组会错误暗示
+                    // 换组能够覆盖绑定，且会令混合选区的共同值始终显示不一致。
+                    if ( !nc.m_sampleBinding &&
+                         (nc.m_type == NoteType::NOTE ||
+                          nc.m_type == NoteType::HOLD) &&
+                         Logic::SessionUtils::isNoteEditable(
+                             nc, sessionContext.lastConfig.settings) ) {
+                        const auto choice = Logic::OsuHitSounds::selection(
+                            nc.m_metadata, nc.m_type);
+                        if ( !hitChoice ) {
+                            // 第一个可编辑音符建立比较基准，不依赖选区的枚举顺序。
+                            hitChoice = choice;
+                        } else {
+                            // 两列独立判定，一列混合时另一列仍可展示共同值。
+                            // 混合状态对后续比较保持不变，不能被最后一个元素覆盖。
+                            if ( choice.first != hitChoice->first )
+                                hitChoice->first = -1;
+                            if ( choice.second != hitChoice->second )
+                                hitChoice->second = -1;
+                        }
+                    }
                     // 时间戳副本避免摘要阶段再次访问组件。
                     selectedNotes.push_back(
                         { e,
@@ -3206,6 +3240,24 @@ void renderNoteMetadataEditorWindow(bool& showWindow)
                                           sessionContext,
                                           engine,
                                           dpiScale);
+
+            // 在按元数据分组之前提供统一的多选入口，跨组音符也只提交一个动作。
+            // 控件只修改局部副本，关闭窗口或仅展开下拉框不影响谱面和放置偏好。
+            if ( hitChoice ) {
+                auto [bank, sound] = *hitChoice;
+                renderNoteHitSoundControls(bank, sound, false);
+                Logic::CmdApplyNoteHitSoundToSelection change;
+                // 未改动的列保持空值，不能将混合提示或其它物件的值写回选区。
+                // 零是有效选择，必须检查 optional
+                // 是否有值，不能仅判断序号非零。
+                // 控制器负责记录前后状态、刷新播放事件并通知协作观察者。
+                if ( bank != hitChoice->first ) change.m_bank = bank;
+                if ( sound != hitChoice->second ) change.m_sound = sound;
+                if ( change.m_bank || change.m_sound )
+                    engine.pushCommand(change);
+                ImGui::TextWrapped(
+                    "%s", TR("ui.key_sound_tool.selection_help").data());
+            }
 
             // 自动采样资源属性表单绘制在玩家音符元数据分组之前。
             renderSelectedSampleProperties(
