@@ -60,6 +60,10 @@ public:
 private:
     /// @brief 只有用户选择的自动模式才根据低风险范围自动批准。
     bool permit(bool lowRisk, std::string message) const;
+    /// @brief 通过受限参数调用 ripgrep，目录枚举和内容读取都需要独立授权。
+    /// @warning 仅在后台任务中启动进程，不从界面线程执行文件搜索。
+    nlohmann::json search(const std::filesystem::path& path,
+                          const nlohmann::json&        args) const;
     /// @brief 分派文件修改、子进程与视频提取，参数和权限在各操作前核对。
     nlohmann::json  systemCall(std::string_view             name,
                                const std::filesystem::path& path,

@@ -287,6 +287,38 @@ void appendFileTools(Json& tools)
         { { "path", str },
           { "filter", str },
           { "audioOnly", { { "type", "boolean" } } } });
+    // 目录筛选、查找命中文件和返回正文具有不同的数据披露范围。
+    // 模型只提交结构化条件，不能拼接额外参数启动预处理器。
+    // 搜索根必须明确，禁止用应用工作目录作为未指定路径的默认值。
+    // 文件枚举使用 glob 过滤名称，其他三种模式使用 pattern 过滤内容。
+    // 明确分开两套字段，防止一次文件名查询意外上传正文。
+    // 响应中的字节列遵循 rg 的一基规则，不能当作编辑器的字符索引。
+    const Json flag = { { "type", "boolean" } };
+    add("rg",
+        "Search a local directory or file with ripgrep. Required path: "
+        "absolute, downloads or music. "
+        "mode: content (default, returns matching lines), files_with_matches, "
+        "count (matching lines per file), or files (list paths without a "
+        "pattern). "
+        "Require pattern except in files mode. Regex by default; use "
+        "fixedStrings for literal text. "
+        "Optional single glob such as *.cpp or **/*.{mc,mmm}. limit 1..200, "
+        "default 50. Narrow the query if truncated. Never execute search "
+        "results.",
+        { { "path", str },
+          { "pattern", str },
+          { "glob", str },
+          { "mode",
+            { { "type", "string" },
+              { "enum",
+                Json::array({ "content",
+                              "files",
+                              "files_with_matches",
+                              "count" }) } } },
+          { "fixedStrings", flag },
+          { "ignoreCase", flag },
+          { "hidden", flag },
+          { "limit", { { "type", "integer" } } } });
     // 读文本与列目录分开声明，允许用户只同意发送文件名而保留内容。
     add("read_text",
         "Read a UTF-8 text file up to 32 KiB. Use the directory plus filename, "
@@ -374,7 +406,7 @@ bool FileTools::accepts(std::string_view name)
     // 远端可能保留切换平台前的工具名称，不能只靠省略工具声明来阻止执行。
     return name == "list_files" || name == "read_text" ||
            name == "analyze_audio" || name == "create_project" ||
-           name == "manage_file" ||
+           name == "manage_file" || name == "rg" ||
            (SHELL_AVAILABLE && name == "run_command") || name == "run_python" ||
            name == "extract_audio";
 }
@@ -520,6 +552,10 @@ Json FileTools::call(std::string_view name, const Json& arguments)
         return { { "error",
                    "Provide an absolute local path or downloads/name or "
                    "music/name" } };
+    // 目录搜索递归读取文本，不能沿用最近音频清单的低风险批准。
+    // 在普通文本和媒体分支之前分派，避免把搜索目录误判为音频文件。
+    // 即使只列命中文件也可能打开整棵目录下的文本，须由专用入口确认。
+    if ( name == "rg" ) return search(path, arguments);
     // 只返回授权后的数据；拒绝时不给出文件是否存在、大小等旁路信息。
     const Json denied = {
         { "error", "Access denied. Do not retry without user authorization." }

@@ -1104,6 +1104,8 @@ if(NOT MMM_MOBILE)
             # 文件授权只存在于内置智能体，外部协议不获得系统工具。
             src/ui/ai/AgentFileTools.cpp
             src/ui/ai/AgentSystemTools.cpp
+            # 直接通过进程执行器调用可选的 rg，不引入 Shell 或链接时依赖。
+            src/ui/ai/AgentRipgrep.cpp
             # 进程执行和音频分析在任务线程完成，项目写入不替换当前工程。
             src/ui/ai/AgentProcess.cpp
             src/ui/ai/AgentAudioAnalysis.cpp
@@ -1135,4 +1137,22 @@ if(NOT MMM_MOBILE)
   # 额外传入回环网址才会运行真实媒体用例，避免普通构建依赖外部下载器。
   mmm_register_test_case(NAME AgentFileToolsTest COMMAND AgentFileToolsTest
                          "${CMAKE_BINARY_DIR}/test_output")
+  # 找到本机 rg 时再验证真实进程。未安装时仍覆盖权限、拒绝和参数校验。 运行时按 PATH 启动；配置阶段只探测是否能执行真实回归，不固化开发机路径。
+
+  find_program(MMM_TEST_RG NAMES rg NO_CACHE)
+  # 交叉编译时宿主程序的存在不能说明目标系统可执行它。
+  if(MMM_TEST_RG AND NOT CMAKE_CROSSCOMPILING)
+    # 搜索夹具独立运行，不让两个并行的用例共享配置目录或临时文件。
+
+    # 复用现有套件入口，--rg 仅创建并读取当前测试的隔离文本夹具。
+    mmm_register_test_case(
+      NAME
+      AgentRipgrepTest
+      COMMAND
+      AgentFileToolsTest
+      CONFIG_ROOT
+      "${CMAKE_BINARY_DIR}/test_output/config/UI/AgentRipgrepTest"
+      "${CMAKE_BINARY_DIR}/test_output"
+      "--rg")
+  endif()
 endif()

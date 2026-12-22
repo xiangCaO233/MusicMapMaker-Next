@@ -5,6 +5,7 @@
 /// 文件回归对每次调用独立批准，检查允许单次操作不产生永久授权。
 /// 目录回归验证非递归删除，链接回归确保不能按音频后缀绕过文件类型。
 /// 非法节奏回归检查创建请求在批准与落盘之前失败。
+/// --rg 在检测到本机工具时独立验证真实搜索，不调用 shell。
 /// 手动第三参数仍保留下载、分析、创建和重载的完整真实媒体流程。
 /// 该地址必须是本机回环 HTTP 服务，默认测试不会访问公网素材。
 /// 本文件中的短轮询只驱动测试中的后台任务，不属于应用同步策略。
@@ -144,11 +145,12 @@ bool permissions(Agent::FileOptions options)
 #else
     constexpr bool shell = true;
 #endif
-    // 桌面三平台共享七个工具，只有 Linux 和 macOS 额外登记命令解释器。
-    // Python 和视频提取应不受 Shell 开关影响。
-    if ( definitions.size() != (shell ? 8 : 7) ||
+    // 桌面三平台共享八个工具，只有 Linux 和 macOS 额外登记命令解释器。
+    // Python、视频提取和搜索应不受 Shell 开关影响。
+    if ( definitions.size() != (shell ? 9 : 8) ||
          Agent::FileTools::accepts("edit_commit") ||
          Agent::FileTools::accepts("run_command") != shell ||
+         !Agent::FileTools::accepts("rg") ||
          !Agent::FileTools::accepts("run_python") )
         return false;
     // 逐项比对白名单，避免数量相同但实际包含不支持的工具。
@@ -192,14 +194,119 @@ bool permissions(Agent::FileOptions options)
                       { "destination", "downloads/no.mp3" } })
               .contains("error") )
         return false;
+    // 自动模式可以列最近的音乐，但递归文件搜索即使路径相同也必须询问。
     // Windows 拒绝未登记的 run_command 不应产生任何确认卡片。
+    if ( !automatic
+              .call("rg", { { "path", "downloads" }, { "pattern", "secret" } })
+              .contains("error") )
+        return false;
+    // 无内容条件的枚举必须显式选择 files。额外选项不应透传到原生命令行。
+    // 错误参数不应靠现场批准才能被拒绝，故同时验证提示数未增加。
+    if ( !automatic.call("rg", { { "path", "downloads" } }).contains("error") ||
+         !automatic
+              .call("rg",
+                    { { "path", "downloads" },
+                      { "pattern", "x" },
+                      { "pre", "bad" } })
+              .contains("error") ||
+         !automatic
+              .call("rg",
+                    { { "path", "downloads" },
+                      { "mode", "files" },
+                      { "limit", 201 } })
+              .contains("error") )
+        return false;
     // 非法跳转不应触发批准提示，更不能进入本地工具执行器。
     // 同时检查磁盘状态，防止返回错误但工具已经完成部分写入。
     // 跳转路径在授权前被拒绝，不能再增加提示计数。
-    return prompts == (shell ? 7 : 6) &&
+    return prompts == (shell ? 8 : 7) &&
            !fs::exists(options.m_downloads / "no.txt") &&
            automatic.call("read_text", { { "path", "downloads/../x" } })
                .contains("error");
+}
+
+/// @brief 使用真实的 rg 验证四种输出、特殊文件名和检索错误。
+/// @param options 经测试入口显式重定向的下载目录。
+/// @return 工具结果按路径、行号和字节列完整返回时为真。
+/// @details 不依赖源树中的文件，也不依赖开发机的音乐目录或用户配置。
+bool searchFixture(Agent::FileOptions options)
+{
+    // 子目录中的中文和空格都必须作为单独 argv 的一部分原样传递。
+    // 内容中的冒号和重复匹配用于区分按行计数与正则匹配总数。
+    auto folder = options.m_downloads / MMM::Config::utf8ToPath("搜索 目录");
+    std::error_code ec;
+    // 夹具目录位于 CTest 提供的独占子树内。
+    // 使用空格验证文件名不会被拆为两个参数，减号验证不会被当成选项。
+    if ( !fs::create_directories(folder, ec) ) return false;
+    const auto file = folder / "-demo file.txt";
+    std::ofstream(file, std::ios::binary)
+        << "intro\n谱:Beat:Beat\nBeat 42\n--pre=bad\n";
+    std::ofstream(folder / "other.md") << "Beat";
+    // 排除集合中的链接不能泄漏目标正文。部分 Windows 机器不允许创建链接，
+    // 这种情况下仍然验证目录、计数、文件筛选和平台路径分隔规则。
+    fs::create_symlink(file, folder / "link.txt", ec);
+    options.m_mode = AgentAccess::Full;
+    Agent::FileTools tools(options, {}, [](std::string) { return false; });
+    // 即使本机选择了完全访问，搜索仍须遵守结构化参数限制。
+    // 断言无需人工批准即可完成，确保执行走的是专用工具入口。
+    Json       q      = { { "path", "downloads" },
+                          { "pattern", "beat" },
+                          { "ignoreCase", true },
+                          { "glob", "*.txt" } };
+    const auto run    = [&] { return tools.call("rg", q); };
+    auto       output = run();
+    // 一个汉字和冒号占四个字节，紧接的第一个命中应为第 5 字节。
+    // 输出路径必须相对于搜索根目录，不能包含测试进程的绝对目录。
+    // 以原生路径比较，避免平台分隔符差异引发假失败。
+    // 使用有界的对象比较避免输出格式不符时访问不存在的数组项。
+    if ( output.contains("error") || output["truncated"] != false ||
+         output["results"].size() != 2 ) {
+        XERROR("rg: {}", output.dump());
+        return false;
+    }
+    auto row = output["results"][0];
+    if ( row["line"] != 2 || row["byteColumn"] != 5 ||
+         row["text"] != "谱:Beat:Beat" ||
+         row["path"] != MMM::Config::pathToUtf8(
+                            file.lexically_relative(options.m_downloads)) )
+        return false;
+    // 限制按整个输出生效，存在未返回的记录时必须明确标记截断。
+    q["limit"] = 1;
+    output     = run();
+    if ( output["truncated"] != true || output["results"].size() != 1 )
+        return false;
+    // 排除同名模式的其他扩展名，确认计数对象只含匹配行数。
+    // 命中一行内重复的 Beat 只计一行，下一行另计一次。
+    // 前一个用例的 limit=1 只限制返回的文件数，不限制文件内部搜索。
+    q["mode"] = "count";
+    output    = run();
+    if ( output["results"].size() != 1 || output["results"][0]["count"] != 2 )
+        return false;
+    // 只列命中文件时精确检查对象结构，不能包含意外泄露的正文和坐标。
+    q["mode"] = "files_with_matches";
+    if ( run()["results"] != Json::array({ Json{ { "path", row["path"] } } }) )
+        return false;
+    // 文件枚举无需表达式，不能把目录中的同类链接当成第二个普通文件。
+    q = { { "path", "downloads" }, { "mode", "files" }, { "glob", "*.txt" } };
+    if ( run()["results"] != Json::array({ Json{ { "path", row["path"] } } }) )
+        return false;
+    // 这里改为直接传绝对文件路径。即使工作目录有其他匹配文件，
+    // 单文件模式也不能递归读取父目录的其他内容。
+    // 以选项前缀开头的搜索词和文件名均只能按字面处理。
+    // 显式正则可匹配数字，但同一表达式在字面模式下应返回空数组。
+    q = { { "path", MMM::Config::pathToUtf8(file) },
+          { "pattern", "--pre=bad" },
+          { "fixedStrings", true } };
+    if ( run()["results"].size() != 1 ) return false;
+    q["pattern"] = "Beat [0-9]+";
+    // 同时检查空数组而非仅判断结果条数，避免把工具执行失败当作无匹配。
+    if ( run()["results"] != Json::array() ) return false;
+    q["fixedStrings"] = false;
+    if ( run()["results"].size() != 1 ) return false;
+    // 语法错误应保留独立诊断，不能等同于无匹配。
+    // 损坏正则应在 rg 解析时返回明确错误，不允许自动切换为字面匹配。
+    q["pattern"] = "[";
+    return run().contains("error");
 }
 
 /// @brief 通过生产工具操作隔离目录，不能将单次允许解释为对目录的永久授权。
@@ -526,6 +633,9 @@ int main(int argc, char** argv)
     // 把系统目录别名显式绑定到夹具，不探测测试机真实的下载目录。
     // 音乐目录留空，未绑定别名不能回退到当前工作目录。
     opts.m_downloads = tmp.path();
+    // 单独的搜索入口只能处理夹具数据，不与下方常规文件回归混用文件清单。
+    if ( argc == 3 && std::string_view(argv[2]) == "--rg" )
+        return searchFixture(opts) ? 0 : 9;
     // 普通 CTest 先验证离线权限和文件系统边界。
     // 可选媒体探针最后执行，避免依赖它才能覆盖审批取消。
     if ( !decisions(tmp.path()) ) return 3;

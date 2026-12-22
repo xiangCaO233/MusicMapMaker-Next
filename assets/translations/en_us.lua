@@ -402,7 +402,7 @@ return {
 	["ui.agent.ask"] = "Ask first",
 	["ui.agent.ask_hint"] = "Ask for files, commands, project creation and web search.",
 	["ui.agent.auto"] = "Auto",
-	["ui.agent.auto_hint"] = "Allow web search, find and analyze audio in Downloads or Music, and create projects next to it. Ask for other access.",
+	["ui.agent.auto_hint"] = "Allow web search, find and analyze audio in Downloads or Music, and create projects next to it. Ask for recursive search and other access.",
 	["ui.agent.full"] = "Full access",
 	["ui.agent.full_hint"] = "Allow commands, network access, file changes and deletion as your OS user without further prompts in this chat. Results go to the model.",
 	["ui.agent.allow"] = "Allow once",
