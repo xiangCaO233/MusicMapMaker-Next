@@ -1087,7 +1087,25 @@ mmm_register_test_case(
   NAME NewBeatmapWizardReadModelTest COMMAND NewBeatmapWizardReadModelTest
   "${CMAKE_BINARY_DIR}/test_output/NewBeatmapWizardReadModelTest")
 
-# 桌面端在进程内读取当前谱面并生成待确认的修改，不启动 MCP。
+# 智能体窗口和模型设置共享同一实例，关闭视图不销毁进行中的请求。 移动端没有对应的桌面文件选择和订阅进程，暂不挂接桌面视图。
 if(NOT MMM_MOBILE)
-  target_sources(UI PRIVATE src/ui/ai/EditorAgentTools.cpp src/ui/ai/VoiceInput.cpp)
+  target_sources(
+    UI
+    PRIVATE src/ui/ai/EditorAgent.cpp
+            src/ui/ai/EditorAgentStore.cpp
+            src/ui/ai/EditorAgentTask.cpp
+            # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
+            src/ui/ai/EditorAgentTools.cpp
+            src/ui/ai/VoiceInput.cpp)
+  # 只有窗口实现调用模型提供方，公共 UI 状态头不需要其网络依赖。
+  target_link_libraries(UI PRIVATE EditorAi)
+
+  # 本地测试直接驱动编辑器的预览和撤销队列，无需云端凭据。
+  mmm_add_test_executable(UI EditorAgentTest tests/EditorAgentTest.cpp)
+  # 链接正式控制器和领域工具，协议转换另由网络层测试覆盖。
+  target_link_libraries(EditorAgentTest PRIVATE UI)
+  # 额外传入期望的隔离路径，由测试进程核对环境后才读写本机存档。
+  mmm_register_test_case(
+    NAME EditorAgentTest COMMAND EditorAgentTest
+    "${CMAKE_BINARY_DIR}/test_output/config/UI/EditorAgentTest")
 endif()
