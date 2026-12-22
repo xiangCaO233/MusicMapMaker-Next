@@ -1101,6 +1101,7 @@ if(NOT MMM_MOBILE)
             src/ui/ai/EditorAgentTask.cpp
             # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
             src/ui/ai/EditorAgentTools.cpp
+            src/ui/ai/AgentAudioAnalysis.cpp
             src/ui/ai/VoiceInput.cpp)
   # 只有窗口实现调用模型提供方，公共 UI 状态头不需要其网络依赖。
   target_link_libraries(UI PRIVATE EditorAi)
