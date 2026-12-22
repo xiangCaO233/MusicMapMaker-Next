@@ -1102,6 +1102,7 @@ if(NOT MMM_MOBILE)
             # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
             src/ui/ai/EditorAgentTools.cpp
             src/ui/ai/AgentAudioAnalysis.cpp
+            src/ui/ai/AgentProjectWriter.cpp
             src/ui/ai/VoiceInput.cpp)
   # 只有窗口实现调用模型提供方，公共 UI 状态头不需要其网络依赖。
   target_link_libraries(UI PRIVATE EditorAi)
@@ -1114,4 +1115,13 @@ if(NOT MMM_MOBILE)
   mmm_register_test_case(
     NAME EditorAgentTest COMMAND EditorAgentTest
     "${CMAKE_BINARY_DIR}/test_output/config/UI/EditorAgentTest")
+  # 通过原生项目和谱面读取器检查音轨绑定，同时验证已有目标不能被覆盖。
+  mmm_add_test_executable(UI AgentProjectWriterTest
+                          tests/AgentProjectWriterTest.cpp)
+  # 使用 UI 正式建项路径并复用其传递的逻辑层依赖。
+  target_link_libraries(AgentProjectWriterTest PRIVATE UI)
+  # 建项夹具只清理自己占用的目录，不把共享测试资源用作目标项目。
+  mmm_register_test_case(
+    NAME AgentProjectWriterTest COMMAND AgentProjectWriterTest
+    "${CMAKE_BINARY_DIR}/test_output/AgentProjectWriterTest")
 endif()
