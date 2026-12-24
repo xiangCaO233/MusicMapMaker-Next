@@ -218,6 +218,8 @@ add_library(
   # 长截图独立栅格化正式轨道，菜单只负责快照和保存路径。
   src/ui/imgui/menu/actions/file/ExportBeatmapScreenshotAction.cpp
   src/ui/export/BeatmapLongScreenshot.cpp
+  # MCP 与 Lua 共享长图渲染和输出预算，复用文件导出的画布批次。
+  src/ui/export/ChartLongImage.cpp
   # 帮助菜单动作：更新检查、帮助路径和关于窗口。
   src/ui/imgui/menu/actions/help/CheckUpdateAction.cpp
   src/ui/imgui/menu/actions/help/OpenHelpPathAction.cpp

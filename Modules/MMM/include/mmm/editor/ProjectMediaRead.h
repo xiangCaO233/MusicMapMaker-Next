@@ -13,6 +13,8 @@ struct ProjectMediaResult {
     nlohmann::json m_data;
     /// @brief 音频查询成功时携带的完整 WAV；目录类查询留空。
     std::string m_wav;
+    /// @brief 长谱面图片查询成功时携带的完整 PNG；其他查询留空。
+    std::string m_png{};
 };
 
 /// @brief 跨入口共享的切片时长上限，避免单次请求占用整首歌的输出缓冲。
@@ -22,7 +24,7 @@ inline constexpr double MAX_AUDIO_SLICE_SECONDS = 30.0;
 using ProjectMediaReader =
     std::function<ProjectMediaResult(const nlohmann::json&)>;
 
-/// @brief 实例装配所需的四个独立读取入口，便于在协议测试中注入固定数据。
+/// @brief 实例装配所需的独立媒体读取入口，便于在协议测试中注入固定数据。
 struct ProjectMediaReaders {
     /// @brief 项目资源目录。
     ProjectMediaReader m_resources;
@@ -32,6 +34,8 @@ struct ProjectMediaReaders {
     ProjectMediaReader m_stems;
     /// @brief 指定主音轨的音频切片。
     ProjectMediaReader m_slice;
+    /// @brief 指定谱面区间的长图导出。
+    ProjectMediaReader m_longImage;
 };
 /// @brief 声部任务能力可独立注入；只有提供了该能力的宿主才公开任务工具。
 struct ProjectStemActions {

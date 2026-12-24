@@ -1,6 +1,6 @@
 /// @file BeatmapLongScreenshot.cpp
 /// @brief 静态输出普通编辑画布的多列谱面图。
-/// @details UI 线程固定皮肤及会话配置，调用正常物件和分拍线生成过程。
+/// @details 导出时固定皮肤及会话配置，调用正常物件和分拍线生成过程。
 /// 同一张 RGBA 图集服务每个分列，编码线程不依赖可变会话或渲染资源。
 /// 每个列保留批次、裁剪范围和时间标记，底板及贴图颜色以同一顺序合成。
 /// 压缩器逐行消费图像，整个高度不参与像素缓冲分配。
@@ -41,7 +41,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -121,11 +123,14 @@ class PngWriter
 {
 public:
     /// @brief 建立单一 zlib 流；所有 IDAT 块共享该流的压缩词典。
-    /// @param path 本次独占的暂存文件。
-    /// @note 打开失败不初始化流，begin 保证不会写出不完整的签名。
-    explicit PngWriter(const std::filesystem::path& path)
-        : m_file(path, std::ios::binary)
-        , m_initialized(m_file && mz_deflateInit(&m_stream, 1) == MZ_OK)
+    /// @param output 调用方持有的文件或内存流，完成后由调用方提交。
+    /// @param maxBytes 每次写入前扣减的预算，包含所有 PNG 块头和校验。
+    // 外层拥有输出流，决定提交到文件还是作为二进制工具结果返回。
+    // 预算覆盖签名、所有块的包头、负载和校验，不只计算 IDAT。
+    PngWriter(std::ostream& output, std::size_t maxBytes)
+        : m_sink(output)
+        , m_remaining(maxBytes)
+        , m_initialized(output && mz_deflateInit(&m_stream, 1) == MZ_OK)
     {
     }
 
@@ -165,16 +170,8 @@ public:
         return compress(MZ_NO_FLUSH);
     }
 
-    /// @brief 刷新最后一个压缩块，写入尾块并检查关闭时的写入错误。
-    /// @return 结束块和关流全部成功时返回 true。
-    /// @note 磁盘写满可能需要到关流才报告，提交操作不得提前。
-    bool finish()
-    {
-        if ( !compress(MZ_FINISH) || !chunk("IEND", {}) ) return false;
-        // 缓冲刷新可能在收尾时才报告磁盘写满，关闭后才能提交正式文件。
-        m_file.close();
-        return static_cast<bool>(m_file);
-    }
+    /// @brief 刷新最后一个压缩块并写入尾块，流的关闭由持有方负责。
+    bool finish() { return compress(MZ_FINISH) && chunk("IEND", {}); }
 
 private:
     /// @brief 将二进制数据原样写入流；空块允许没有数据。
@@ -183,7 +180,14 @@ private:
     void write(std::span<const unsigned char> bytes)
     {
         if ( !bytes.empty() ) {
-            m_file.write(reinterpret_cast<const char*>(bytes.data()),
+            // 先检查剩余容量，不能先让内存流增长后再检查总长度。
+            // 失败状态传播给整块的返回值，即使最后一次失败发生在 IEND 的 CRC。
+            if ( bytes.size() > m_remaining ) {
+                m_sink.setstate(std::ios::failbit);
+                return;
+            }
+            m_remaining -= bytes.size();
+            m_sink.write(reinterpret_cast<const char*>(bytes.data()),
                          static_cast<std::streamsize>(bytes.size()));
         }
     }
@@ -203,7 +207,7 @@ private:
         auto crc = mz_crc32(0, type, kind.size());
         if ( !bytes.empty() ) crc = mz_crc32(crc, bytes.data(), bytes.size());
         write(bigEndian(static_cast<std::uint32_t>(crc)));
-        return static_cast<bool>(m_file);
+        return static_cast<bool>(m_sink);
     }
 
     /// @brief 每次只保留固定大小的压缩输出，块边界无需对应像素行。
@@ -226,8 +230,10 @@ private:
         return true;
     }
 
-    /// @brief 只写临时文件，校验后才对外提交。
-    std::ofstream m_file;
+    /// @brief 借用输出流，错误状态由每个块统一检查。
+    std::ostream& m_sink;
+    /// @brief 剩余预算按字节计，文件导出不使用协议响应上限。
+    std::size_t m_remaining;
     /// @brief 整幅图共用一个连续的 DEFLATE 流。
     mz_stream m_stream{};
     std::array<unsigned char, 65536>
@@ -889,20 +895,22 @@ private:
 
 /// @brief 逐行编码；完整 PNG 就绪后才由调用方发布。
 /// @param image 准备好的画布列表、皮肤和字体路径。
-/// @param temp 暂存目录中的 PNG。
+/// @param output 由调用者独占的暂存文件或内存流。
+/// @param maxBytes 可写入的总字节数。
 /// @param stop 由工作线程拥有者传递的取消状态。
 /// @return 关闭 PNG 流后才能返回 Saved；最终路径由上层单独提交。
 /// @details 行合成只读导出快照，整个编码过程不占用编辑会话锁。
 /// 写入失败由上层撤销暂存路径，因此扫描器不用知道成品是否覆盖已有文件。
 ScreenshotResult encode(const BeatmapScreenshotImage& image,
-                        const std::filesystem::path& temp, std::stop_token stop)
+                        std::ostream& output, std::size_t maxBytes,
+                        std::stop_token stop)
 {
     ScreenshotRasterizer rasterizer(image);
     if ( !rasterizer.prepare(stop) )
         return stop.stop_requested() ? ScreenshotResult::Cancelled
                                      : ScreenshotResult::FontError;
     const auto [width, height, columns] = rasterizer.size();
-    PngWriter png(temp);
+    PngWriter png(output, maxBytes);
     if ( !png.begin(width, height) ) return ScreenshotResult::WriteError;
     std::vector<Color>         row(width);
     std::vector<unsigned char> bytes(1 + 3 * row.size());
@@ -925,7 +933,7 @@ ScreenshotResult encode(const BeatmapScreenshotImage& image,
         if ( !png.row(bytes) ) return ScreenshotResult::WriteError;
     }
     // 扫描行全写完并不代表 PNG 完整，仍需提交压缩尾数据和 IEND。
-    // 关闭文件后才让调用方拿到可读的最终结果。
+    // 外层在编码失败时丢弃整份输出。
     return png.finish() ? ScreenshotResult::Saved
                         : ScreenshotResult::WriteError;
 }
@@ -1025,7 +1033,7 @@ std::shared_ptr<const BeatmapScreenshotAtlas> loadBeatmapScreenshotAtlas()
 /// @details 私有注册表用线性时间，保留 BPM 曲线而不应用滚速效果。
 /// 输出按时间向右排列，每列内仍从下向上读谱。
 /// 缩短的最后一列不改变时间比例，选区边界运用普通贴图裁剪。
-/// @note 复用已有图集时不访问磁盘，仍在 UI 线程查询皮肤几何规则。
+/// @note 复用已有图集时不访问磁盘，后台查询皮肤几何规则时需持有皮肤发布锁。
 /// @warning 只在草稿提交或参数变化后的低频重建中排序，不在普通绘制时调用。
 /// @details 批次始终生成在成品坐标中，不读取桌面 DPI、预览面板尺寸或 GPU 状态。
 std::optional<BeatmapScreenshotImage> prepareBeatmapScreenshot(
@@ -1264,6 +1272,20 @@ std::optional<ImagePixels> previewBeatmapScreenshotRegion(
     return preview;
 }
 
+/// @brief 仅交付包含完整 IEND 的图像，避免把失败时的部分字节当作有效图片。
+std::string encodeBeatmapScreenshotPng(const BeatmapScreenshotImage& image,
+                                       std::size_t                   maxBytes)
+{
+    if ( image.m_columns.empty() || !image.m_atlas || !maxBytes ) return {};
+    // 仅保留压缩后的字节。使用与磁盘导出相同的过滤器和扫描顺序，
+    // 确保裁剪和透明度合成不会因输出介质不同而变化。
+    std::ostringstream output(std::ios::binary);
+    if ( encode(image, output, maxBytes, {}) != ScreenshotResult::Saved )
+        return {};
+    // 移出流持有的压缩数据，避免在适配器编码前再复制整张图。
+    return std::move(output).str();
+}
+
 /// @brief 完整编码后提交结果；通过 SAF 保存时还要确认文档写回成功。
 /// @param image 已固定几何和贴图的不可变输入。
 /// @param path 用户在系统或内置选择器确认的实际输出路径。
@@ -1291,9 +1313,16 @@ ScreenshotResult writeBeatmapScreenshot(const BeatmapScreenshotImage& image,
     if ( !std::filesystem::create_directory(stagingPath, error) )
         return ScreenshotResult::WriteError;
     StagingDirectory staging{ stagingPath };
-    const auto       temp   = stagingPath / "chart.png";
-    const auto       result = encode(image, temp, stop);
+    const auto       temp = stagingPath / "chart.png";
+    // 暂存流只在目录创建成功后打开，避免在失败路径触碰最终目标。
+    // 此处没有 HTTP 负载约束，保留原有文件导出的像素预算。
+    std::ofstream output(temp, std::ios::binary);
+    const auto    result =
+        encode(image, output, std::numeric_limits<std::size_t>::max(), stop);
+    // 磁盘写满可能在关闭流时才报告，重命名前必须检查最后一次刷新。
+    output.close();
     if ( result != ScreenshotResult::Saved ) return result;
+    if ( !output ) return ScreenshotResult::WriteError;
     if ( stop.stop_requested() ) return ScreenshotResult::Cancelled;
     std::filesystem::rename(temp, path, error);
     if ( error ) return ScreenshotResult::WriteError;
