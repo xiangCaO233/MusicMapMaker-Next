@@ -1,4 +1,5 @@
 #include "logic/ChartCreationService.h"
+#include "logic/ChartImageSource.h"
 #include "logic/ChartReadService.h"
 #include "logic/ProjectMediaService.h"
 #include "mmm/editor/ChartNoteTools.h"
@@ -7,9 +8,11 @@
 #include "config/Utf8Path.h"
 #include "logic/BeatmapSession.h"
 #include "logic/EditorEngine.h"
+#include "logic/GalleryAccess.h"
 #include "logic/ProjectController.h"
 #include "logic/ProjectUiState.h"
 #include "logic/SessionTypes.h"
+#include "logic/ecs/components/NoteColorUtils.h"
 #include "logic/session/context/SessionContext.h"
 #include "mmm/beatmap/BeatMap.h"
 #include "mmm/note/Flick.h"
@@ -18,6 +21,8 @@
 #include "mmm/project/Project.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -277,6 +282,163 @@ std::optional<Snapshot> readSelectedChart(std::string_view projectKey,
     return result;
 }
 
+/// @brief 从指定会话复制长图需要的正式几何，不借用排序索引或渲染候选。
+/// @param chartId 空值选焦点，否则只匹配指定画布。
+/// @return 忙碌、正在载入或目标没有文件输出权限时为空。
+/// @warning 低频整谱读取；只尝试加锁，不等待逻辑更新持有的会话锁。
+std::optional<ChartImageSource> readOpenChartImageSource(
+    std::string_view chartId)
+{
+    // 本入口不为读取启动逻辑循环，也不改变当前激活标签。
+    // 已有注册表锁同时保护会话列表与 ECS，不能另用一把局部锁替代。
+    const auto&            engine = EditorEngine::instance();
+    const std::unique_lock lock(engine.getSessionMutex(), std::try_to_lock);
+    // 权限与目标解析放在同一次会话事务，防止切换标签借用另一个会话的权限。
+    if ( !lock.owns_lock() || !currentGalleryAccess().canPersist() )
+        return std::nullopt;
+    const auto* entry = engine.getSessionEntry(engine.getActiveSessionIndex());
+    // 显式画布标识来自目录关联，不接受文件路径，也不匹配显示名。
+    // 查找只遍历会话条目；真正的全谱复制在目标唯一确定后执行。
+    if ( !chartId.empty() && (!entry || entry->cameraId != chartId) ) {
+        entry = nullptr;
+        for ( std::int32_t i = 0; i < engine.getSessionCount(); ++i ) {
+            const auto* candidate = engine.getSessionEntry(i);
+            if ( candidate && candidate->cameraId == chartId ) {
+                entry = candidate;
+                break;
+            }
+        }
+    }
+    // 欢迎画布不是真谱面；原谱与临时对比均不能通过导出接口持久化。
+    if ( !entry || !entry->session || entry->isLogoPlaceholder ||
+         !galleryAccess(*entry->session).canPersist() ||
+         entry->session->isCollaborationOfflineReadOnly() )
+        return std::nullopt;
+    // 会话可能已经登记但仍在载图，此时不能把上一张图的几何当成新来源。
+    // 导出资格按目标会话复核，不以焦点会话的可编辑性代替。
+    const auto& ctx = entry->session->getContext();
+    if ( !ctx.currentBeatmap ) return std::nullopt;
+    // 配置与物件同在锁内复制，后续缩放或主题调整不会撕裂本轮输入。
+    // 返回对象没有会话拥有权，关闭画布不影响已开始的图像编码。
+    ChartImageSource result;
+    result.m_lanes      = ctx.trackCount;
+    result.m_defaultBpm = ctx.currentBeatmap->m_baseMapMetadata.preference_bpm;
+    result.m_config     = ctx.lastConfig;
+    result.m_source     = "session";
+    result.m_chartId    = entry->cameraId;
+    // 直接读取真实组件，排序索引尚未重建也不会漏掉刚放下且尚未保存的物件。
+    // 子实体只服务交互；父组件内嵌节点才是长图中的完整折线路径。
+    for ( const auto& [entity, note] :
+          ctx.noteRegistry.view<const NoteComponent>().each() ) {
+        if ( note.m_isDraft || note.m_isSubNote || note.m_trackIndex < 0 ||
+             note.m_trackIndex >= ctx.trackCount )
+            continue;
+        // 根组件的字符串、颜色与路径容器都按值复制。
+        // 保留内嵌节点的原顺序，允许负时间和跨段长条原样参与边界计算。
+        result.m_notes.push_back(note);
+    }
+    // BPM 必须与物件同一事务捕获，不能事后从磁盘补入旧红线。
+    // 不展开插值为离散采样，拍网格可继续消费原生连续 BPM 定义。
+    // 与菜单导出一致忽略非有限时间，其他值留给既有绘制规范化逻辑。
+    for ( const auto& [entity, timing] :
+          ctx.timelineRegistry.view<const TimelineComponent>().each() ) {
+        if ( timing.m_effect == TimingEffect::BPM &&
+             std::isfinite(timing.m_timestamp) )
+            result.m_tempos.push_back(timing);
+    }
+    return result;
+}
+
+/// @brief 沿用标准载入规则，将领域叶节点投影成独立的秒域组件。
+/// @param note 已通过格式读取器创建的真实领域物件。
+/// @return 保留类型专属几何、元数据、采样与颜色缓存的值。
+/// @details 不创建 Session 或加载音频，避免为了关闭谱面的长图改变编辑状态。
+NoteComponent imageFileNote(const Note& note)
+{
+    NoteComponent result;
+    // 文件持久化时间为毫秒，组件及内嵌路径统一为秒。
+    result.m_type       = note.m_type;
+    result.m_timestamp  = note.m_timestamp / 1000.0;
+    result.m_trackIndex = static_cast<int>(note.m_track);
+    // 附加属性直接来自源模型，不能从另一张焦点图继承颜色或采样。
+    // 此处只做读取投影，不生成新的协作身份，不写回来源元数据。
+    result.m_metadata        = note.m_metadata;
+    result.m_annotation      = note.m_annotation;
+    result.m_sampleBinding   = note.getSampleBinding();
+    result.m_collaborationId = note.m_collaborationId;
+    // 类型标签由领域读取器保证与实际派生对象一致。
+    // Hold 时长与 Flick 轨差是不同单位，不能复用同一个几何字段。
+    if ( note.m_type == NoteType::HOLD )
+        result.m_duration = static_cast<const Hold&>(note).m_duration / 1000.0;
+    else if ( note.m_type == NoteType::FLICK )
+        result.m_dtrack = static_cast<const Flick&>(note).m_dtrack;
+    // 与会话标准载入相同，绘制使用已解析缓存，不在渲染环节解析颜色字符串。
+    loadNoteColorOverridesFromMetadata(result);
+    return result;
+}
+
+/// @brief 将关闭谱面的正式物件和完整 BPM 投影为与实时来源相同的组件。
+/// @param map 仅在本次已授权目录读取期间存在的文件模型。
+/// @return 不引用文件模型、物件引用表或会话的数据副本。
+ChartImageSource readFileChartImageSource(const BeatMap& map)
+{
+    ChartImageSource result;
+    result.m_lanes      = map.m_baseMapMetadata.track_count;
+    result.m_defaultBpm = map.m_baseMapMetadata.preference_bpm;
+    // 关闭项没有生效中的会话配置，读取编辑器发布的线程安全值副本。
+    // 不使用 AppConfig 的可变引用，以免后台查询与设置窗口同时访问。
+    result.m_config = EditorEngine::instance().getEditorConfig();
+    // 引用表可能包含折线子物件，只复制正式根，与菜单长图过滤保持一致。
+    for ( const Note& note : map.m_allNotes ) {
+        if ( note.m_isSubNote ||
+             note.m_track >=
+                 static_cast<std::uint32_t>(std::max(0, result.m_lanes)) )
+            continue;
+        // m_track 是无符号的持久化轨号；范围校验先于有符号组件转换。
+        // 文件草稿不属于 m_allNotes 的正式根投影，不在此加载项目草稿组。
+        auto component = imageFileNote(note);
+        if ( note.m_type == NoteType::POLYLINE ) {
+            const auto& path = static_cast<const Polyline&>(note).m_subNotes;
+            // 路径只分配一次，但不能按可见视口裁剪内部节点。
+            // 长图后续选择时间段时仍需要跨越边界的完整连接。
+            component.m_subNotes.reserve(path.size());
+            // 按源引用顺序保留绝对时间，不能把内部节点排序或当作独立根。
+            for ( const Note& sub : path ) {
+                const auto             leaf = imageFileNote(sub);
+                NoteComponent::SubNote segment;
+                segment.type          = leaf.m_type;
+                segment.timestamp     = leaf.m_timestamp;
+                segment.duration      = leaf.m_duration;
+                segment.trackIndex    = leaf.m_trackIndex;
+                segment.dtrack        = leaf.m_dtrack;
+                segment.metadata      = leaf.m_metadata;
+                segment.annotation    = leaf.m_annotation;
+                segment.sampleBinding = leaf.m_sampleBinding;
+                // 节点有自己的局部颜色与采样，不隐式继承父物件绑定。
+                // 组件缓存与元数据同时保留，使普通画布获得与打开文件相同的外观。
+                segment.customColors    = leaf.m_customColors;
+                segment.collaborationId = leaf.m_collaborationId;
+                component.m_subNotes.push_back(std::move(segment));
+            }
+        }
+        result.m_notes.push_back(std::move(component));
+    }
+    // 插值时长在领域 Timing 中已经是秒，只有锚点时间需要毫秒换算。
+    for ( const auto& timing : map.m_timings ) {
+        if ( timing.m_timingEffect != TimingEffect::BPM ||
+             !std::isfinite(timing.m_timestamp) )
+            continue;
+        // 文件事件顺序保持不变，同刻 BPM 的优先级由现有绘制入口统一决定。
+        // 元数据不能被简化成一个 BPM 数字，否则会丢失有效拍号。
+        result.m_tempos.push_back({ timing.m_timestamp / 1000.0,
+                                    timing.m_timingEffect,
+                                    timing.m_timingEffectParameter,
+                                    timing.m_metadata,
+                                    timing.m_interpolation });
+    }
+    return result;
+}
+
 /// @brief 从一次文件读取中复制时间线定义，拍位与时间线接口共用。
 /// @param map 已通过工程目录校验的谱面，文件时间单位为毫秒。
 /// @param kind 只查 BPM 时跳过效果事件，拍位不受滚动效果影响。
@@ -401,6 +563,27 @@ std::optional<Editor::ChartSnapshot> readProjectChart(
             snapshot.m_context.m_chartId = projectKey;
             return snapshot;
         });
+}
+
+/// @brief 整谱长图与物件分页共用项目目录授权，不创建或切换会话。
+/// @warning 低频读取；会话繁忙时立即失败，关闭谱面解析在会话锁外完成。
+std::optional<ChartImageSource> readChartImageSource(
+    std::string_view projectKey)
+{
+    // 输出权限先于源读取判断，展览的原谱与临时对比都不能变成长图文件。
+    if ( !currentGalleryAccess().canPersist() ) return std::nullopt;
+    // 空键只有焦点语义；无焦点时失败，不猜测目录中的第一张谱面。
+    // 显式键则由目录解析验证工程代次，过期键不能转成当前焦点。
+    if ( projectKey.empty() ) return readOpenChartImageSource({});
+    auto result = readSelectedChart<ChartImageSource>(
+        projectKey, readOpenChartImageSource, [projectKey](const BeatMap& map) {
+            auto source      = readFileChartImageSource(map);
+            source.m_chartId = projectKey;
+            return source;
+        });
+    // 解析关闭谱面期间可能切入展览工程，返回前再次复核输出边界。
+    if ( !currentGalleryAccess().canPersist() ) return std::nullopt;
+    return result;
 }
 
 /// @brief 选择实时或文件来源，为指定谱面投影同一套节奏与效果字段。

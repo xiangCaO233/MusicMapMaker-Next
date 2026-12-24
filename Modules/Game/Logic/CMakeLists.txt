@@ -174,6 +174,13 @@ target_link_libraries(EditorClipboardProtocolTest PRIVATE Logic Log)
 mmm_register_test_case(NAME EditorClipboardProtocolTest COMMAND
                        EditorClipboardProtocolTest)
 
+# 长图源覆盖目录关闭谱面、未保存 ECS、草稿过滤和导出权限；夹具只写构建树。 共享 Logic 库保证测试不会绕过正式目录授权或使用另一份快照实现。
+mmm_add_test_executable(Logic ChartImageSourceTest
+                        tests/ChartImageSourceTest.cpp)
+target_link_libraries(ChartImageSourceTest PRIVATE Logic Log)
+mmm_register_test_case(NAME ChartImageSourceTest COMMAND ChartImageSourceTest
+                       "${CMAKE_BINARY_DIR}/test_output")
+
 # 空选择必须保留内存剪贴板及系统导出槽；直接经过正式复制和剪切命令回归。 独立目标避免协议往返测试替代实际命令路径，资源身份不要求真实音频文件。
 mmm_add_test_executable(Logic EmptySelectionClipboardTest
                         tests/EmptySelectionClipboardTest.cpp)
