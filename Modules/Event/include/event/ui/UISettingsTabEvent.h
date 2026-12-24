@@ -15,7 +15,11 @@ enum class SettingsTab {
     Editor,         ///< 编辑器配置。
     Shortcut,       ///< 快捷键配置。
     Debug,          ///< 调试配置。
-    Account         ///< 谱师账号概况与登录。
+    Account,        ///< 谱师账号概况与登录。
+#ifndef MMM_MOBILE
+    // 移动端不装配智能体服务，不提供该设置页的导航目标。
+    AgentModels  ///< 桌面智能体模型源及本机记忆管理。
+#endif
 };
 
 /// @brief 请求设置窗口切换到指定配置页签。

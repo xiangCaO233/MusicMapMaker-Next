@@ -1086,3 +1086,73 @@ target_link_libraries(NewBeatmapWizardReadModelTest PRIVATE UI)
 mmm_register_test_case(
   NAME NewBeatmapWizardReadModelTest COMMAND NewBeatmapWizardReadModelTest
   "${CMAKE_BINARY_DIR}/test_output/NewBeatmapWizardReadModelTest")
+
+# 智能体窗口和模型设置共享同一实例，关闭视图不销毁进行中的请求。 移动端没有对应的桌面文件选择和订阅进程，暂不挂接桌面视图。
+if(NOT MMM_MOBILE)
+  target_sources(
+    UI
+    # 聊天窗口负责交互与请求生命周期，消息和输入栏的自绘布局独立维护。
+    PRIVATE src/ui/ai/AgentChatView.cpp
+            src/ui/ai/AgentChatWidgets.cpp
+            src/ui/ai/AgentSettingsView.cpp
+            # 会话存储不属于可导出的项目设置。
+            src/ui/ai/EditorAgent.cpp
+            src/ui/ai/EditorAgentStore.cpp
+            src/ui/ai/EditorAgentTask.cpp
+            # 编辑器读取与预览直接调用逻辑层，不引入 MCP 传输。
+            src/ui/ai/EditorAgentTools.cpp
+            # 文件授权只存在于内置智能体，外部协议不获得系统工具。
+            src/ui/ai/AgentFileTools.cpp
+            src/ui/ai/AgentSystemTools.cpp
+            # 直接通过进程执行器调用可选的 rg，不引入 Shell 或链接时依赖。
+            src/ui/ai/AgentRipgrep.cpp
+            # 进程执行和音频分析在任务线程完成，项目写入不替换当前工程。
+            src/ui/ai/AgentProcess.cpp
+            src/ui/ai/AgentAudioAnalysis.cpp
+            src/ui/ai/AgentProjectWriter.cpp
+            src/ui/ai/VoiceInput.cpp)
+  # 只有窗口实现调用模型提供方，公共 UI 状态头不需要其网络依赖。
+  target_link_libraries(UI PRIVATE EditorAi)
+
+  # 本地测试直接驱动编辑器的预览和撤销队列，无需云端凭据。
+  mmm_add_test_executable(UI EditorAgentTest tests/EditorAgentTest.cpp)
+  # 链接正式控制器和领域工具，协议转换另由网络层测试覆盖。
+  target_link_libraries(EditorAgentTest PRIVATE UI)
+  # 额外传入期望的隔离路径，由测试进程核对环境后才读写本机存档。
+  mmm_register_test_case(
+    NAME EditorAgentTest COMMAND EditorAgentTest
+    "${CMAKE_BINARY_DIR}/test_output/config/UI/EditorAgentTest")
+  # 通过原生项目和谱面读取器检查音轨绑定，同时验证已有目标不能被覆盖。
+  mmm_add_test_executable(UI AgentProjectWriterTest
+                          tests/AgentProjectWriterTest.cpp)
+  # 使用 UI 正式建项路径并复用其传递的逻辑层依赖。
+  target_link_libraries(AgentProjectWriterTest PRIVATE UI)
+  # 建项夹具只清理自己占用的目录，不把共享测试资源用作目标项目。
+  mmm_register_test_case(
+    NAME AgentProjectWriterTest COMMAND AgentProjectWriterTest
+    "${CMAKE_BINARY_DIR}/test_output/AgentProjectWriterTest")
+  # 默认测试用缺失的附件触发审批后的提前返回，不会向真实模型提交内容。
+  mmm_add_test_executable(UI AgentFileToolsTest tests/AgentFileToolsTest.cpp)
+  target_link_libraries(AgentFileToolsTest PRIVATE UI)
+  # 额外传入回环网址才会运行真实媒体用例，避免普通构建依赖外部下载器。
+  mmm_register_test_case(NAME AgentFileToolsTest COMMAND AgentFileToolsTest
+                         "${CMAKE_BINARY_DIR}/test_output")
+  # 找到本机 rg 时再验证真实进程。未安装时仍覆盖权限、拒绝和参数校验。 运行时按 PATH 启动；配置阶段只探测是否能执行真实回归，不固化开发机路径。
+
+  find_program(MMM_TEST_RG NAMES rg NO_CACHE)
+  # 交叉编译时宿主程序的存在不能说明目标系统可执行它。
+  if(MMM_TEST_RG AND NOT CMAKE_CROSSCOMPILING)
+    # 搜索夹具独立运行，不让两个并行的用例共享配置目录或临时文件。
+
+    # 复用现有套件入口，--rg 仅创建并读取当前测试的隔离文本夹具。
+    mmm_register_test_case(
+      NAME
+      AgentRipgrepTest
+      COMMAND
+      AgentFileToolsTest
+      CONFIG_ROOT
+      "${CMAKE_BINARY_DIR}/test_output/config/UI/AgentRipgrepTest"
+      "${CMAKE_BINARY_DIR}/test_output"
+      "--rg")
+  endif()
+endif()

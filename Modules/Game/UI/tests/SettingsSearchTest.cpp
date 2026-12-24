@@ -4,10 +4,14 @@
 #include "config/skin/translation/Translation.h"
 #include "log/colorful-log.h"
 #include "ui/UIManager.h"
+#ifndef MMM_MOBILE
+#    include "ui/ai/EditorAgent.h"
+#endif
 #include "ui/imgui/manager/SettingsSearchIndex.h"
 #include "ui/imgui/manager/SettingsView.h"
 #include "ui/imgui/menu/MainMenuTypes.h"
 #include "ui/imgui/menu/actions/MainMenuEditActions.h"
+#include "ui/imgui/menu/actions/MainMenuViewActions.h"
 #include "ui/imgui/menu/interfaces/IMainMenuItemActionHandler.h"
 #include "ui/imgui/menu/interfaces/IMainMenuToggleItemActionHandler.h"
 #include "ui/imgui/menu/items/MainMenuToggleItem.h"
@@ -228,7 +232,7 @@ bool checkProfessionalMenuPolicy()
 }
 
 /// @brief 检查分类覆盖与复合身份唯一性，防止同名字段跨页合并。
-/// @return 所有八个分类都有可检索设置且身份不重复时返回 true。
+/// @return 原有八类以及桌面专属的模型设置均可检索且身份不重复时返回 true。
 /// @details 不固定总行数，允许将来增加设置而不改测试期望。
 /// 同一标签在软件和项目页分别指向不同作用域，必须保留两个条目。
 bool checkCatalog()
@@ -245,7 +249,13 @@ bool checkCatalog()
             return false;
         tabs.insert(entry.m_tab);
     }
+    // 桌面客户端新增模型设置；移动端不注册对应视图，也不能留下悬空索引。
+#ifndef MMM_MOBILE
+    // 显式要求目标分类存在，避免增加无关分类也通过计数检查。
+    return tabs.contains(SettingsTab::AgentModels) && tabs.size() == 9;
+#else
     return tabs.size() == 8;
+#endif
 }
 
 /// @brief 验证当前中英文界面都能用 offset、偏移、误差找到三项视觉偏移。
@@ -264,6 +274,19 @@ bool checkSynonyms()
     };
     for ( const auto* language : { "zh_cn", "en_us" } ) {
         if ( !translator.switchLang(language) ) return false;
+#ifndef MMM_MOBILE
+        // 检查按提供方、用途、中文名称和英文名称进入同一模型页。
+        // 开关订阅或新增来源只改变页面内容，不应影响搜索索引。
+        // 这里故意用目录别名，因为用户输入的密钥和记忆不能进入搜索缓存。
+        for ( const auto* query : { "Claude",
+                                    "Gemini",
+                                    "记忆管理",
+                                    "model settings",
+                                    "联网搜索",
+                                    "共享焦点谱面" } )
+            if ( !matches(index, query).contains("ui.agent.settings") )
+                return false;
+#endif
         // 相同查询跨平台切换也必须使缓存失效，不能残留桌面的光标组命中。
         // 逐个检查组内稳定标签键，覆盖全部参数，而非仅检查本地化的组名。
         // 分组键不作为搜索词收录，不能用它构造本来就不命中的查询。
@@ -693,6 +716,148 @@ bool checkRadioGeometry()
     return passed;
 }
 
+#ifndef MMM_MOBILE
+/// @brief 在无 GPU 的帧里检查查看菜单与模型设置使用的实际视图。
+/// @details 只控制可见性，不添加来源、不访问凭据或发起推理。
+/// 验证固定窗口身份，避免中文和英文标题改变时重复打开停靠窗口。
+/// @param manager 与设置页共享的真实工作区入口。
+/// @return 菜单开关与聊天窗口可见性一致且设置页有绘制输出。
+bool checkAgentWindow(MMM::UI::UIManager& manager)
+{
+    MenuQueryStatusSink      sink;
+    MMM::UI::MainMenuContext context{ sink, &manager };
+    auto                     action = MMM::UI::createAgentWindowToggleAction();
+    auto*                    open   = action->value(context);
+    // 默认关闭，启动后不应自动抢占编辑画布。
+    // 直接观察动作提供的布尔地址，覆盖菜单勾选与窗口关闭共用同一状态。
+    // 不能在测试中创建额外的可见性变量，否则可能绕过生产菜单的写入目标。
+    if ( !open || *open ) return false;
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        action->renderDeferred(context);
+        ImGui::Render();
+        // 同一个聊天窗口包含历史和输入子区，仅检查标题所在的顶层窗口。
+        for ( auto* w : ImGui::GetCurrentContext()->Windows )
+            if ( w->Active &&
+                 std::string_view(w->Name).ends_with("###EditorAgentChat") )
+                return true;
+        return false;
+    };
+    // 复用菜单翻转值、执行动作、在延迟阶段绘制的顺序。
+    // 第二帧还会走已保存的浮动窗口尺寸和历史滚动逻辑。
+    // 此步骤不借用任意主画布，覆盖还没有打开项目时访问智能体的入口。
+    // 只看动作的布尔值无法捕获延迟绘制函数忘记注册窗口的问题。
+    *open = true;
+    action->execute(context, {});
+    if ( !frame() || !frame() || ImGui::GetDrawData()->TotalVtxCount == 0 )
+        return false;
+    // 不读取测试账号。直接为视图准备含长模型名的对话，保证回复、用量环、
+    // 多行提示词和历史滚动都参与布局，而测试进程绝不会访问远程模型。
+    auto& agent = MMM::UI::editorAgent();
+    // 同时启用用量环和非默认强度，覆盖模型入口可用宽度最小的情况。
+    // 文件名只存在于已发送的消息中，不能触发附件预览任务。
+    agent.m_model        = "a-model-name-longer-than-the-sidebar";
+    agent.m_effort       = "high";
+    agent.m_inputTokens  = 127;
+    agent.m_contextLimit = 512;
+    agent.m_messages     = {
+        { "user", "One more note?", {}, { "music.mp3" } },
+        { "assistant", std::string(1800, 'x'), "summary", {} }
+    };
+    // 正常宽度、窄侧栏、宽画布之间连续切换，第二帧才能看到稳定的 ScrollMax。
+    // 真实停靠窗口在缩放中也经历两帧重排，单帧断言会把上一布局当成结果。
+    // 这三档宽度分别覆盖单行工具条、分行工具条和阅读列限宽。
+    // 依次在同一个菜单动作上改变尺寸，不能重建窗口来清除上一次滚动值。
+    for ( float width : { 420.F, 235.F, 970.F } ) {
+        for ( int i = 0; i < 3; ++i ) {
+            ImGui::NewFrame();
+            ImGui::SetWindowSize("###EditorAgentChat", { width, 505 });
+            ImGui::SetNextWindowPos({ 0, 0 });
+            action->renderDeferred(context);
+            ImGui::Render();
+        }
+        // 通过稳定后缀识别生产窗口，避免活动语言或当前对话标题干扰测量。
+        // 多行输入框本身还有一级子窗，不能与整张输入卡片混淆。
+        // 停靠窗口关闭后 ImGui 仍可保留其对象，只认可本帧处于活动的行。
+        // 不按窗口创建顺序取值，避免弹层和字体图集改变遍历顺序。
+        ImGuiWindow *host = nullptr, *history = nullptr, *composer = nullptr;
+        for ( auto* window : ImGui::GetCurrentContext()->Windows ) {
+            if ( !window->Active ) continue;
+            std::string_view name(window->Name);
+            if ( name.ends_with("###EditorAgentChat") ) host = window;
+            if ( name.contains("/AgentHistory_") ) history = window;
+            if ( name.contains("/AgentComposer_") &&
+                 !name.contains("##AgentPrompt") )
+                composer = window;
+        }
+        // 长回复只能滚动历史。输入底板如果发生溢出，禁用滚动条会把最后一排
+        // 操作裁切掉，因此同时检查内部滚动范围和相对父窗边界。
+        if ( !host || !history || !composer || host->ScrollMax.y > 1 ||
+             history->ScrollMax.y <= 0 || composer->ScrollMax.y > 1 ||
+             history->Pos.y + history->Size.y > composer->Pos.y ||
+             composer->Pos.y + composer->Size.y > host->Pos.y + host->Size.y ||
+             composer->Pos.x + composer->Size.x > host->Pos.x + host->Size.x )
+            return false;
+    }
+    // 恢复临时显示快照，后续设置页应继续看到未绑定的真实状态。
+    // 后续空连接测试需要使用正常的默认强度和未知用量。
+    // 直接恢复测试替身，不能经会写入本机配置的选择接口清空。
+    agent.m_messages.clear();
+    agent.m_model.clear();
+    agent.m_effort      = "default";
+    agent.m_inputTokens = agent.m_contextLimit = 0;
+    // 主动关闭后仍调用延迟入口，保证不会在下一帧自行重新打开。
+    // 这个检查独立于后台任务，隐藏面板不表示销毁对话服务。
+    *open = false;
+    action->execute(context, {});
+    if ( frame() ) return false;
+    // 通过真实设置窗口切换到模型页，不直接调用字段回调。
+    // 这样能覆盖共用侧栏和内容区占宽，捕获只在停靠时出现的裁切。
+    MMM::UI::SettingsView view("AgentSettingsTest");
+    view.open(SettingsTab::AgentModels);
+    // 宽窗口先对齐双列，缩窄后允许字段上下排列，再放大恢复原布局。
+    // 不重建视图，才能发现子窗口误用上一次宽度的问题。
+    for ( float width : { 850.F, 380.F, 620.F } ) {
+        // 行高和卡片高度分别由一层自动测量决定，等待两层均完成重排。
+        // 额外渲染一帧，让滚动范围反映更新后的内容尺寸。
+        for ( int i = 0; i < 5; ++i ) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize({ width, 750 });
+            ImGui::SetNextWindowPos({ 0, 0 });
+            view.update(&manager);
+            ImGui::Render();
+        }
+        // 使用字段内部标识，不依赖翻译字宽、皮肤配色或图标字体。
+        // 两个开关在没有任何模型连接的情况下也要可见。
+        ImGuiWindow *share = nullptr, *search = nullptr;
+        for ( auto* window : ImGui::GetCurrentContext()->Windows ) {
+            if ( !window->Active ) continue;
+            // 这里仅匹配独立行，避免把顶层设置搜索输入框当成联网开关。
+            const std::string_view name(window->Name);
+            if ( name.contains("/Share_") ) share = window;
+            if ( name.contains("/Search_") ) search = window;
+        }
+        // 共享与搜索是相邻的全局偏好，必须有共同的列边界。
+        // 只要保留相对顺序和间隔，翻译换行引起的高度变化就是合法的。
+        if ( !share || !search || share->ParentWindow != search->ParentWindow ||
+             share->Pos.x != search->Pos.x || share->Size.x != search->Size.x ||
+             share->Pos.y + share->Size.y >= search->Pos.y )
+            return false;
+        // 子行禁用滚动条，溢出的部分无法通过滚动恢复。
+        // 一像素余量用于字体和边框在非整数坐标的取整差异。
+        for ( auto* row : { share, search } ) {
+            if ( row->ScrollMax.x > 1 || row->ScrollMax.y > 1 ||
+                 row->Pos.x <= row->ParentWindow->Pos.x ||
+                 row->Pos.x + row->Size.x >=
+                     row->ParentWindow->Pos.x + row->ParentWindow->Size.x )
+                return false;
+        }
+    }
+    return settingsContent() != nullptr &&
+           ImGui::GetDrawData()->TotalVtxCount > 0;
+}
+#endif
+
 /// @brief 驱动真实视觉页，验证展开、滚动、三秒高亮及手动滚动不被抢回。
 /// @param manager 唯一 UIManager，负责初始化 Clay 字体测量桥。
 /// @return 所有实际布局和隐藏设置场景都通过时返回 true。
@@ -861,6 +1026,10 @@ int main(int argc, char** argv)
         passed = checkProfessionalDisabledTooltip() &&
                  checkTooltipViewportBounds() && checkRadioGeometry() &&
                  checkNavigation(manager);
+#ifndef MMM_MOBILE
+        // 视觉页的滚动和高亮检查完成后再切换分类，避免影响既有输入序列。
+        passed = passed && checkAgentWindow(manager);
+#endif
     }
     ImGui::DestroyContext();
     return passed ? 0 : 5;

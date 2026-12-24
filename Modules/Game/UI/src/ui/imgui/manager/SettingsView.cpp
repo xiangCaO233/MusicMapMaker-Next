@@ -7,6 +7,9 @@
 #include "imgui.h"
 #include "mmm/SafeParse.h"
 #include "ui/Icons.h"
+#ifndef MMM_MOBILE
+#    include "ui/ai/AgentViewControls.h"
+#endif
 #include "ui/UIManager.h"
 #include "ui/imgui/DockNodeIds.h"
 #include "ui/imgui/ShortcutUtils.h"
@@ -76,6 +79,11 @@ const char* getCategoryShortLabel(Event::SettingsTab tab)
         return TR_CACHE("ui.settings.debug.short").data();
     case Event::SettingsTab::Account:
         return TR_CACHE("ui.settings.creator.short").data();
+#ifndef MMM_MOBILE
+    case Event::SettingsTab::AgentModels:
+        // 将短标签与设置内容标题分开，英文模式保持普通设置列宽。
+        return TR_CACHE("ui.agent.models_short").data();
+#endif
     }
     // 为未来未知枚举保留安全回退，测量结果自然为零宽。
     return "";
@@ -395,6 +403,12 @@ float measureSettingsTabLabelWidth(Event::SettingsTab     tab,
         return measureSettingsTextList(labels, font, snapshot.fontSize);
     }
     // 账户页的窄屏表单采用纵向标签，无固定宽度的设置项。
+#ifndef MMM_MOBILE
+    case Event::SettingsTab::AgentModels:
+        // 单列输入使用内容区宽度，模型来源和 ID 不作为固定宽度的标签。
+        // 否则长模型名可能把浮动设置窗口撑到屏幕之外。
+        break;  // 模型设置的控件宽度随可用空间变化。
+#endif
     case Event::SettingsTab::Account: break;
     case Event::SettingsTab::Debug: {
         /// 调试页仅测量保留的渲染和网络诊断开关。
@@ -538,6 +552,12 @@ float measureSettingsTabWidgetWidth(Event::SettingsTab     tab,
     }
     case Event::SettingsTab::Project: break;
     case Event::SettingsTab::Debug:
+#ifndef MMM_MOBILE
+    case Event::SettingsTab::AgentModels:
+        // 单列输入使用内容区宽度，模型来源和 ID 不作为固定宽度的标签。
+        // 否则长模型名可能把浮动设置窗口撑到屏幕之外。
+        break;  // 模型设置的控件宽度随可用空间变化。
+#endif
     case Event::SettingsTab::Account: break;  // 账户表单自己处理窄屏排版。
     }
 
@@ -726,8 +746,12 @@ SettingsView::LayoutMetricsCache SettingsView::buildLayoutMetrics(
     const float btnSize = std::floor(sidebarBaseW * scale);
     // 像素尺寸向下取整，让按钮边界在高 DPI 下保持清晰。
 
-    // 全部九个分类共同决定侧栏短标签的最大宽度。
-    const std::array<const char*, 9> labels{
+    // 仅统计当前平台可见的分类，共同决定侧栏短标签的最大宽度。
+    // 桌面额外的模型设置与创作者设置没有共同的账号状态，移动端不会为
+    // 缺少对应实现的分类分配宽度。
+    // 保持这里的测量字段与下方导航条一致，以免偏长的本地化名称在窄窗折行。
+    // 标签的可见性变化应该反映到宽度缓存中，不能复用另一个平台的类别数组。
+    const std::array labels{
         getCategoryShortLabel(Event::SettingsTab::Software),
         getCategoryShortLabel(Event::SettingsTab::Collaboration),
         getCategoryShortLabel(Event::SettingsTab::Visual),
@@ -736,7 +760,10 @@ SettingsView::LayoutMetricsCache SettingsView::buildLayoutMetrics(
         getCategoryShortLabel(Event::SettingsTab::Editor),
         getCategoryShortLabel(Event::SettingsTab::Shortcut),
         getCategoryShortLabel(Event::SettingsTab::Debug),
-        getCategoryShortLabel(Event::SettingsTab::Account)
+        getCategoryShortLabel(Event::SettingsTab::Account),
+#ifndef MMM_MOBILE
+        getCategoryShortLabel(Event::SettingsTab::AgentModels),
+#endif
     };
     // 侧栏总宽度由图标、分隔区、最长标签和两侧 padding 组成。
     const float maxLabelWidth =
@@ -1336,6 +1363,23 @@ void SettingsView::drawContent()
                                                rect);
                         });
 
+#ifndef MMM_MOBILE
+        // 模型来源独立于 MMM 账号，使用插件图标区分两种授权入口。
+        // 新类别使用同样的固定行高和可滚动容器。高 DPI 设置下该项仍能
+        // 随底部分类一起滚动，不需要创建另一个悬浮侧栏。
+        vbox.addElement(
+            "AgentModelsTab",
+            Sizing::Grow(),
+            Sizing::Fixed(btnSize),
+            [&](Clay_BoundingBox rect, bool) {
+                DrawCategoryButton(
+                    Event::SettingsTab::AgentModels,
+                    ICON_MMM_PUZZLE,
+                    getCategoryShortLabel(Event::SettingsTab::AgentModels),
+                    rect);
+            });
+#endif
+
         // 所有分类登记完毕后，以 Child 可用高度统一执行 Clay 布局。
         ImVec2 startPos = ImGui::GetCursorScreenPos();
         vbox.renderInCurrent(
@@ -1410,6 +1454,15 @@ void SettingsView::drawContent()
                     drawShortcutSettings();
                     break;
                 case Event::SettingsTab::Debug: drawDebugSettings(); break;
+#ifndef MMM_MOBILE
+                case Event::SettingsTab::AgentModels:
+                    // 有单独表单 ID 的模型页不共享创作者输入草稿。模型标题、
+                    // 提供方下拉菜单和别名字段只读智能体当前已发布的状态。
+                    // 设置可以从聊天窗口跳转，也能直接从侧栏选择；
+                    // 两个入口都复用同一个设置窗口实例和停靠位置。
+                    drawAgentSettings();
+                    break;
+#endif
                 case Event::SettingsTab::Account:
                     // 借用窗口管理器的单一认证会话，账号设置和统计随同一会话变化。
                     if ( m_sourceManager )

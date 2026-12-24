@@ -41,6 +41,9 @@
 #include "ui/imgui/ClipboardBridge.h"
 #include "ui/imgui/FloatingManagerUI.h"
 #include "ui/imgui/MainDockSpaceUI.h"
+#ifndef MMM_MOBILE
+#    include "ui/ai/EditorAgent.h"
+#endif
 #include "ui/imgui/ShortcutUtils.h"
 #include "ui/imgui/SideBarUI.h"
 #include "ui/imgui/audio/AudioSpectrumView.h"
@@ -754,6 +757,10 @@ UIManager::UIManager() : m_impl(std::make_unique<Impl>())
 /// 为零表示对应注册未成功或未发生， 逐项检查避免向 EventBus 传入无效 ID。
 UIManager::~UIManager()
 {
+#ifndef MMM_MOBILE
+    // 先结束流式请求及录音，避免后台继续访问即将销毁的编辑器服务。
+    shutdownEditorAgent();
+#endif
     // 先解除外部静态文件选择器对 NativeWindow handle 的观察。
     NativeFileDialog::bindMainWindow(nullptr);
     auto& eventBus = Event::EventBus::instance();
@@ -2191,6 +2198,11 @@ void UIManager::onPrepareResources(vk::PhysicalDevice&   physicalDevice,
 /// 遍历或完整排序。
 void UIManager::onUpdateUI()
 {
+#ifndef MMM_MOBILE
+    // 模型响应和编辑回执独立于停靠标签的可见性，隐藏窗口不打断请求。
+    // 更新只合并后台已完成的数据，其余帧仍能继续处理编辑器输入。
+    updateEditorAgent();
+#endif
     // 只采集本次 UI 帧的显式编辑。窗口之间切换不会主动补时或重置时间锚点。
     EditorActivity::beginFrame(m_impl->m_editorActivity &&
                                m_impl->m_editorActivity->isTracking() &&

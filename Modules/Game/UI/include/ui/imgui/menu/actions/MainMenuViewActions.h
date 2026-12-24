@@ -32,6 +32,11 @@ createFixedToolWindowToggleAction();
 /// @brief 创建管理器标签显示开关处理器。
 std::unique_ptr<IMainMenuToggleItemActionHandler>
 createManagerLabelsToggleAction();
+#ifndef MMM_MOBILE
+/// @brief 创建持有智能体停靠窗口的可见性开关。
+std::unique_ptr<IMainMenuToggleItemActionHandler>
+createAgentWindowToggleAction();
+#endif
 /// @}
 
 }  // namespace MMM::UI

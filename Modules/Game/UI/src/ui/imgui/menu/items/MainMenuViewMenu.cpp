@@ -28,6 +28,13 @@ MainMenuViewMenu::MainMenuViewMenu()
         "ui.view.annotation_details",
         MainMenuItemTextKind::TranslationKey,
         createAnnotationDetailsToggleAction()));
+#ifndef MMM_MOBILE
+    // 智能体以独立停靠窗口显示，进入设置不会占用当前谱面的页签。
+    registerItem(std::make_unique<MainMenuToggleItem>(
+        "ui.agent.title",
+        MainMenuItemTextKind::TranslationKey,
+        createAgentWindowToggleAction()));
+#endif
     // 分隔窗口可见性与工具栏外观配置两个职责区域。
     registerItem(std::make_unique<MainMenuSeparatorItem>());
     // 工具栏按钮细分配置由专用子菜单项统一承载。

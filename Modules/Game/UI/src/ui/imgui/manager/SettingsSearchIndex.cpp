@@ -16,6 +16,8 @@ namespace
 /// 因此行的所属分类必须来自目录身份，不能从标签翻译键推断。
 /// 这里的顺序仅用于读取目录分类名，不参与用户配置序列化。
 /// 账号页使用自己的分类名，查找时不会回落到软件设置的 Creator 条目。
+/// 桌面模型来源使用同样的单独页签身份；编译掉该页时，目录解析会忽略
+/// 对应的条目，以免移动端搜索结果出现无实现的页面。
 constexpr std::array CATEGORY_KEYS{
     std::pair{ Event::SettingsTab::Software, "ui.settings.software" },
     std::pair{ Event::SettingsTab::Collaboration, "ui.settings.collaboration" },
@@ -25,12 +27,20 @@ constexpr std::array CATEGORY_KEYS{
     std::pair{ Event::SettingsTab::Editor, "ui.settings.editor" },
     std::pair{ Event::SettingsTab::Shortcut, "ui.settings.shortcut" },
     std::pair{ Event::SettingsTab::Debug, "ui.settings.debug" },
-    std::pair{ Event::SettingsTab::Account, "ui.settings.creator" }
+    std::pair{ Event::SettingsTab::Account, "ui.settings.creator" },
+#ifndef MMM_MOBILE
+    std::pair{ Event::SettingsTab::AgentModels, "ui.agent.settings" },
+#endif
 };
 /// @brief 目录中分类名与枚举的显式映射，与可见文本无关。
-constexpr std::array CATEGORY_NAMES{ "Software", "Collaboration", "Visual",
-                                     "Project",  "Beatmap",       "Editor",
-                                     "Shortcut", "Debug",         "Account" };
+/// @invariant 顺序应和 CATEGORY_KEYS 相同，平台条件也必须成对维护。
+constexpr std::array CATEGORY_NAMES{
+    "Software",    "Collaboration", "Visual", "Project", "Beatmap",
+    "Editor",      "Shortcut",      "Debug",  "Account",
+#ifndef MMM_MOBILE
+    "AgentModels",
+#endif
+};
 
 /// @brief 只判断 ASCII 空白，避免逐字节 locale 转换破坏中文 UTF-8。
 /// @details 输入来自 UTF-8 文本框，非 ASCII 字节必须作为原文保留。
