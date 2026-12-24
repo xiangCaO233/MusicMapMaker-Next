@@ -19,12 +19,13 @@ add_library(
   # 创建是独立写工具，由宿主显式注入。
   src/tools/ChartCreateTool.cpp
   src/tools/ProjectChartsTool.cpp
-  # 各媒体工具拥有独立发现契约，复用 WAV 的 MCP 输出适配。
+  # 各媒体工具拥有独立发现契约，复用 MCP 二进制内容输出适配。
   src/tools/ProjectMediaTool.cpp
   src/tools/ProjectResourcesTool.cpp
   src/tools/ChartSettingsTool.cpp
   src/tools/AudioStemsTool.cpp
   src/tools/AudioSliceTool.cpp
+  src/tools/ChartLongImageTool.cpp
   # 声部目录、任务提交和独立轮询由各自的工具实例提供。
   src/tools/StemAutomationTools.cpp
   # 根和子声部共用缓存发现与切换接口。

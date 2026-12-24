@@ -15,7 +15,14 @@
 #include "config/EditorConfig.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
+#include "logic/BeatmapSession.h"
+#include "logic/EditorEngine.h"
 #include "logic/ecs/components/NoteComponent.h"
+#include "mmm/beatmap/BeatMap.h"
+#include "mmm/editor/ProjectMediaRead.h"
+#include "ui/export/ChartLongImage.h"
+
+#include <nlohmann/json.hpp>
 
 #include <stb_image.h>
 
@@ -152,6 +159,117 @@ MMM::Logic::NoteComponent makeNote(NoteType type, double time, int lane,
     return note;
 }
 
+/// @brief 通过媒体服务导出真实会话，保留一张多列 PNG 供独立查看。
+/// @param directory 专用构建输出目录，不读取任何本地用户谱面。
+/// @return 时间轴、选区和 PNG 一致且焦点未改变时返回零。
+/// @details 协议测试单独检查 Base64，稳定位图测试直接检查适配前的字节。
+int runMediaExport(const std::filesystem::path& directory)
+{
+    using Json = nlohmann::json;
+    // 先创建一个内存谱面，包含从选区外进入并穿过列界的长条。
+    // 后续每列均有音符，避免仅看尺寸时放过空的末列。
+    auto& engine                       = MMM::Logic::EditorEngine::instance();
+    auto  map                          = std::make_shared<MMM::BeatMap>();
+    map->m_baseMapMetadata.track_count = 4;
+    map->m_baseMapMetadata.preference_bpm = 120;
+    // 持久化模型使用毫秒，媒体参数使用秒。起点设在第一列之前，
+    // 让采集阶段错误地按根起点剔除物件时可以从第一列直接观察出来。
+    auto& hold       = map->m_noteData.holds.emplace_back();
+    hold.m_timestamp = 750;
+    hold.m_duration  = 3750;
+    hold.m_track     = 0;
+    // 反复跨过正拍和反拍，便于观察纵向缩放和非整数间隔。
+    constexpr std::array lanes{ 1, 2, 3, 2, 1, 3, 1, 2 };
+    for ( int i = 0; i < 48; ++i ) {
+        auto& note       = map->m_noteData.notes.emplace_back();
+        note.m_timestamp = 1000 + i * 250;
+        // 前四秒避开长条所在轨，之后切换到覆盖所有轨道的排列。
+        // 末列与第一列的第一轨背景因此可以在相同高度进行对比。
+        note.m_track = i < 16 ? lanes[i % lanes.size()] : (i / 4 + i) % 4;
+    }
+    // 使用正常引用索引，确保工具读取的是加载后的实时组件，
+    // 而非测试通过另一个入口手工构造的截图结构。
+    map->sync();
+    const auto index   = engine.createSession(map, "Long image", false);
+    const auto session = engine.getActiveSession();
+    if ( !session ) return 51;
+    // 测试进程没有逻辑循环，显式消费加载命令后才读取 ECS。
+    session->update(0.0, engine.getEditorConfig(), true);
+    // 三秒用浮点表示，验证 Lua 数字与 MCP JSON 整数具有相同的列长语义。
+    // 省略项目键与网格开关，同时覆盖焦点回退和默认绘制分拍线。
+    Json args{ { "startSeconds", 1.0 },
+               { "endSeconds", 13.0 },
+               { "timelineZoomPercent", 50.0 },
+               { "columnSeconds", 3.0 } };
+    // 取回的像素不应混入 WAV 结果，字节数按原始 PNG 计而非传输编码长度。
+    const auto  result = exportChartLongImage(args);
+    const auto& data   = result.m_data;
+    // 检查实际返回的值，不能从请求原样回显轨道数和列数。
+    if ( data.contains("error") || data.at("source") != "session" ||
+         data.at("playerLaneCount") != 4 || data.at("columns") != 4 ||
+         data.at("byteLength") != result.m_png.size() ||
+         !result.m_wav.empty() || data.at("drawBeatLines") != true ||
+         data.at("timelineZoomPercent") != 50 )
+        return 52;
+    const auto file = directory / "chart-export-long-image.png";
+    {
+        // 文件仅由测试写出，工具本身的调用参数不包含任何路径。
+        std::ofstream out(file, std::ios::binary);
+        // 字符串按长度写入，避免 PNG 的首个零字节使后续解码只收到文件头。
+        out << result.m_png;
+        if ( !out ) return 53;
+    }
+    // 解码器直接读取实际交付缓冲，验证请求指定的几何确实生效。
+    // 每列 3 秒乘 240 像素，再加上下共 130 像素的轨道端点和时间栏空间。
+    const auto png = readPng(file);
+    // 四列共享左右页边距，纵向仅时间跨度按 50% 缩小，轨宽与标签保持原尺寸。
+    // 同一高度的第一轨在首列有跨界长条，在最后一列为空。
+    // 先检查宽高再取样，避免失败的尺寸断言引发越界读。
+    if ( !png.m_pixels || png.m_height != 850 || png.m_width != 1176 ||
+         data.at("width") != png.m_width || data.at("height") != png.m_height ||
+         png.pixel(57, 200) == png.pixel(57 + 3 * 288, 200) )
+        return 54;
+    // 默认倍率在同一选区得到两倍的时间间距，列数与像素宽度保持不变。
+    // 列宽不变，固定留白也不会随倍率翻倍。
+    args.erase("timelineZoomPercent");
+    args["drawBeatLines"] = false;
+    const auto full       = exportChartLongImage(args);
+    if ( full.m_png.empty() || full.m_data.at("height") != 1570 ||
+         full.m_data.at("width") != png.m_width ||
+         full.m_data.at("drawBeatLines") != false )
+        return 55;
+
+    // 所有无效请求在有可读焦点时执行，防止因为无会话而误判为参数验证成功。
+    // 同时验证伪造的文件路径不会被接受、过期键不会偷偷读取当前谱面。
+    // 最后一项在时长和百分比各自允许的范围内，但两者组合超出像素预算。
+    // 非有限起点直接注入共享服务，覆盖 JSON 解析器不会传来的 Lua 数值。
+    const std::vector<Json> invalid{
+        { { "endSeconds", 1.0 } },
+        { { "endSeconds", 602.0 } },
+        { { "startSeconds", std::numeric_limits<double>::quiet_NaN() } },
+        { { "columnSeconds", 2.5 } },
+        { { "timelineZoomPercent", 0 } },
+        { { "drawBeatLines", 1 } },
+        { { "projectKey", "" } },
+        { { "projectKey", "expired" } },
+        { { "path", "unexpected.png" } },
+        { { "endSeconds", 601 }, { "timelineZoomPercent", 1000 } }
+    };
+    for ( const auto& change : invalid ) {
+        // 每个变体从同一个合法请求开始，不能让之前的错误掩盖当前断言。
+        auto request = args;
+        request.update(change);
+        const auto failure = exportChartLongImage(request);
+        if ( !failure.m_data.contains("error") || !failure.m_png.empty() )
+            return 56;
+    }
+    // 直到所有任务完成，原来的焦点应该一直可用。
+    if ( engine.getActiveSessionIndex() != index ) return 57;
+    // 会话关闭后不能复用上一次成功的字节或引用失效的 ECS。
+    engine.closeSession(index, false);
+    return exportChartLongImage(args).m_png.empty() ? 0 : 58;
+}
+
 /// @brief 从真实皮肤生成几何，验证裁切、纹理、水印、分拍线开关和分列。
 /// @param directory 已独占本测试用途的输出目录。
 /// @return 零表示通过；非零值区分失败的验证阶段。
@@ -187,6 +305,21 @@ int run(const std::filesystem::path& directory)
     if ( !prepared || prepared->m_columns.size() != 1 ||
          writeBeatmapScreenshot(*prepared, output) != ScreenshotResult::Saved )
         return 3;
+    // 内存出口和原有文件保存要逐字节一致。上限差一个字节也不能发布残片。
+    // 同一份含折线和长条的批次分别走磁盘与内存出口，
+    // 防止协议实现误用了会缩小长边的预览位图。
+    const auto binary = encodeBeatmapScreenshotPng(*prepared, 8 * 1024 * 1024);
+    // 完整比较包括签名、所有 IDAT 与结尾校验，避免只对比尺寸和前几个像素。
+    std::ifstream saved(output, std::ios::binary);
+    // 空串检查放在减一之前，保证即使编码器失效也不会因无符号下溢放宽预算。
+    // 恰好等于总长度是合法边界，最后一个 CRC 字节必须可以写入。
+    if ( binary.empty() ||
+         binary != std::string(std::istreambuf_iterator<char>(saved), {}) ||
+         !encodeBeatmapScreenshotPng(*prepared, binary.size() - 1).empty() ||
+         encodeBeatmapScreenshotPng(*prepared, binary.size()) != binary )
+        return 50;
+    // 后续用例还会尝试覆盖该路径，先释放 Windows 文件句柄。
+    saved.close();
     const auto png = readPng(output);
     // 宽度涵盖四条轨道和左右边缘，图高含时间栏与实际裁切纵距。
     // 先验证尺寸再访问固定坐标，失败时不会访问解码缓冲边界。
@@ -532,5 +665,8 @@ int main(int argc, char** argv)
         MMM::Config::utf8ToPath(argv[3]) / "beatmap-screenshot";
     std::error_code error;
     std::filesystem::create_directories(directory, error);
-    return error ? 2 : run(directory);
+    if ( error ) return 2;
+    // 先跑原有无会话的栅格用例，媒体测试再独立验证活动会话和工具选项。
+    if ( const int original = run(directory) ) return original;
+    return runMediaExport(directory);
 }

@@ -262,7 +262,7 @@ Note/Hold/Flick 容器，其来源属性可出现在 `note_source_properties` �
 ## 读取项目谱面
 
 展览会话保留谱面、时间线、资源和声部目录的只读查询。插件无法在展览中使用
-`beatmap_read`、`beatmap_preview`、`beatmap_save` 进行文件转换，也不能导出音频、
+`beatmap_read`、`beatmap_preview`、`beatmap_save` 进行文件转换，也不能导出谱面长图、音频、
 提取音频切片、启动声部分离或切换缓存。临时对比谱的编辑只在本机画布生效，
 切换到该标签不会开放文件写出。插件应检查返回的错误，等用户打开普通项目后再发起操作。
 
@@ -389,16 +389,32 @@ state.pending_note = queued.operationId
 
 ## 读取项目资源、谱面设置与音频
 
-四个函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。
+以下函数与 [MCP 媒体工具](../beatmap-mcp-roadmap.md#项目资源谱面设置与音频片段) 使用相同的字段与规则。它们在 `on_action` 中提交后台任务，并立即返回 `{state = "running", tool = ...}` 或带 `error` 的表。每个插件一次可保留一个任务。
 
 | 函数 | 参数 |
 | --- | --- |
 | `api.project_resources()` | 无。返回项目文件和 `audioResources`。 |
 | `api.chart_settings({projectKey = key})` | 键来自 `api.project_charts()`。设置指向的单个歌曲资源是 `configuredMainAudio`，实际 BGM 主音轨和放置位置是 `mainAudioTracks`。 |
 | `api.audio_list_stems({resourceKey = key})` | 使用登记主音轨的 `resourceKey`。声部 ID 从返回的 `stems` 取得。 |
+| `api.chart_export_long_image({startSeconds = 12, endSeconds = 72, timelineZoomPercent = 25})` | 默认读取焦点，也可传 `projectKey`。可选 `columnSeconds` 和 `drawBeatLines`。详见 [MCP 长图参数和限制](../beatmap-mcp-roadmap.md#导出谱面排列长图)。 |
 | `api.audio_slice({resourceKey = key, startSeconds = from, endSeconds = to, stemIds = ids})` | `stemIds` 是从 1 开始的 Lua 字符串数组，省略时取原声。区间基于源时间，最长 30 秒。 |
 
-在后续的 `on_action` 调用 `api.project_media_status()`。无任务返回 `idle`，后台未完成返回 `running`。完成返回 `success` 或 `error`，带 `tool` 与 `result`。失败原因位于 `result.error`。音频切片成功时另外返回 `wav`，它是保留零字节的 Lua 字符串。领取完成结果会释放任务槽。插件可继续保存该表用于后续动作。
+在后续的 `on_action` 调用 `api.project_media_status()`。无任务返回 `idle`，后台未完成返回 `running`。完成返回 `success` 或 `error`，带 `tool` 与 `result`。失败原因位于 `result.error`。音频切片成功时另外返回 `wav`，谱面长图则返回 `png`。两者都是保留零字节的 Lua 二进制字符串，无需 Base64 解码。领取完成结果会释放任务槽。插件可继续保存该表用于后续动作。
+
+```lua
+-- 在一次 on_action 中提交长图请求。
+local submitted = api.chart_export_long_image({
+    startSeconds = 12, endSeconds = 72, timelineZoomPercent = 25,
+    columnSeconds = 15, drawBeatLines = true
+})
+
+-- 在后续 on_action 中领取，不在界面线程循环等待。
+local status = api.project_media_status()
+if status.state == "success" and status.tool == "chart_export_long_image" then
+    local png = status.png
+    local width, height = status.result.width, status.result.height
+end
+```
 
 ```lua
 -- 第一次用户操作提交查询。master_key 来自项目资源或谱面设置。

@@ -7,6 +7,7 @@
 #include "logic/ProjectMediaService.h"
 #include "ui/ChartCreationAutomation.h"
 #include "ui/StemAutomation.h"
+#include "ui/export/ChartLongImage.h"
 
 #include <charconv>
 #include <chrono>
@@ -31,7 +32,9 @@ McpRuntime::McpRuntime()
                { Logic::readProjectResources,
                  Logic::readChartSettings,
                  Logic::readAudioStems,
-                 Logic::readAudioSlice },
+                 Logic::readAudioSlice,
+                 // 图片导出由应用层目录键和活动谱面规则共同校验。
+                 UI::exportChartLongImage },
                { UI::readStemModels,
                  UI::startStemAutomation,
                  UI::readStemAutomation,

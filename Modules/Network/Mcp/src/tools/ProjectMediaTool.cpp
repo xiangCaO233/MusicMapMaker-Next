@@ -8,12 +8,12 @@ namespace MMM::Mcp
 {
 namespace
 {
-/// @brief 把 WAV 转成 MCP AudioContent 指定的标准 Base64。
+/// @brief 把媒体二进制转成 MCP 内容块使用的标准 Base64。
 /// @details 输入可以包含任意字节，包括 WAV 中的零字节。
-/// @param bytes 从有界音频区间得到的完整 WAV。
+/// @param bytes 从领域读取器得到的完整媒体字节。
 /// @return 标准字母表的 ASCII 字符串，含必要的结尾填充。
 /// @note 这是传输编码，Lua 使用未编码的二进制。
-std::string encodeAudio(std::string_view bytes)
+std::string encodeBase64(std::string_view bytes)
 {
     constexpr std::string_view alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -67,9 +67,9 @@ ProjectMediaTool::ProjectMediaTool(std::string_view           name,
 {
 }
 
-/// @brief 只编码传输所需的内容；同一个 WAV 不重复塞入结构化数据或文本。
+/// @brief 只编码传输所需的内容；二进制不重复塞入结构化数据或文本。
 /// @param arguments 请求参数，由共享读取器验证。
-/// @return 对普通读取兼容现有文本和结构化结果，对切片追加单个音频块。
+/// @return 普通读取保持原结果，媒体读取追加单个标准内容块。
 /// @note WAV 单独编码，协议错误仍由外层 JSON-RPC 分派负责。
 nlohmann::json ProjectMediaTool::invoke(const nlohmann::json& arguments) const
 {
@@ -82,13 +82,19 @@ nlohmann::json ProjectMediaTool::invoke(const nlohmann::json& arguments) const
     // 统一工具结果构造器保证成功和失败遵循与其他谱面工具相同的布局。
     auto result = toolResult(std::move(media.m_data), failed);
     // 普通 JSON 客户端仍可读取结构化元数据；支持听音的客户端消费标准音频块。
-    // 只有音频读取器会产生 WAV，其他工具仍返回普通 JSON。
+    // 独立媒体字段让目录工具保持普通 JSON，避免错误回复泄露部分图片。
     // 选择数据是否有效以领域结果为准，不能通过非空 PCM 推断请求整体成功。
     if ( !failed && !media.m_wav.empty() )
         result["content"].push_back({ { "type", "audio" },
                                       { "mimeType", "audio/wav" },
-                                      { "data", encodeAudio(media.m_wav) } });
+                                      { "data", encodeBase64(media.m_wav) } });
+    // 图片只在读取成功时编码，避免错误回包携带部分输出。
+    if ( !failed && !media.m_png.empty() )
+        result["content"].push_back({ { "type", "image" },
+                                      { "mimeType", "image/png" },
+                                      { "data", encodeBase64(media.m_png) } });
     // 读取器的二进制缓冲只保留到编码完成，不由注册表缓存。
+    // 调用返回后，原始字节随局部结果释放。
     return result;
 }
 }  // namespace MMM::Mcp

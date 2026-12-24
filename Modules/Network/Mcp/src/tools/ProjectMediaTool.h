@@ -31,8 +31,8 @@ public:
     ProjectMediaTool(std::string_view name, std::string_view description,
                      Editor::ProjectMediaReader reader, bool readOnly = true);
 
-    /// @brief 执行共享读取器，将二进制 WAV 加入独立的 MCP 音频块。
-    /// @return 标准工具结果；错误结果不会携带部分 WAV。
+    /// @brief 执行共享读取器，将成功媒体加入独立 MCP 内容块。
+    /// @return 标准工具结果；错误结果不会携带部分媒体。
     nlohmann::json invoke(const nlohmann::json& arguments) const final;
 
 private:

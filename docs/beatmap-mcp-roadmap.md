@@ -7,7 +7,7 @@
 ## 当前实现
 
 展览原谱可查询物件、时间线、元数据和项目资源。展览期间无法通过 MCP 创建或编辑谱面，
-也不能调用 `audio_slice`、`audio_start_separation` 或 `audio_select_stem_cache`。
+也不能调用 `chart_export_long_image`、`audio_slice`、`audio_start_separation` 或 `audio_select_stem_cache`。
 临时对比谱允许在本机画布试改，关闭后丢弃，切换到该标签不会开放工具写入。
 
 编辑器逻辑层提供 `readActiveChart(offset, limit)`，使用活动会话的实时物件索引，在一次有界读内复制标题、轨数、脏状态和物件页。锁内不做文件 I/O、排序或序列化。编辑器忙碌或索引正在更新时返回不可用，调用者可重试。MCP 和 Lua 消费同一值契约，Lua 由工具插件的用户动作门控，MCP 由软件设置控制是否启用回环监听。
@@ -404,6 +404,28 @@ Lua 入口、返回字段和例子见[工具插件谱面 API](plugin/tool-plugin
 
 折线根的 `beatPosition` 对应路径起点，`segments` 按谱面保存顺序列出完整路径。每段的 `beatPosition` 对应实际段首。Hold 段还带 `endSeconds` 和可用的 `endBeatPosition`。Flick 的起轨和尾轨发生在同一时刻，共用该段的 `beatPosition`，可用 `lane` 和 `endLane` 区分。可见查询返回的折线也带完整路径，包括跨出可见区的节点。
 
+### 导出谱面排列长图
+
+用 `chart_export_long_image` 查看指定区间的排列。先用较低倍率观察整体密度、左右手分布与折线走向，再缩小时间范围、提高倍率检查细节。需要精确拍位时，用同一谱面的 `chart_query` 对照。
+
+```json
+{"name":"chart_export_long_image","arguments":{"startSeconds":12,"endSeconds":72,"timelineZoomPercent":25,"columnSeconds":15,"drawBeatLines":true}}
+```
+
+这个请求返回四列 PNG。列从左向右排列，每列从下向上读。时间栏标明各列起止，最后一列按实际时长绘制。跨列长条和折线会在各列边界裁切，恰好落在分列点的单点音符只出现在后一列。
+
+| 参数 | 规则 |
+| --- | --- |
+| `projectKey` | 可选，来自 `project_charts`。省略时读焦点谱面。已打开的谱面包含未保存修改，未打开的谱面读取项目内文件。过期键不会回退到焦点。 |
+| `startSeconds`、`endSeconds` | 必填，谱面时间，包含两个端点。可从负秒数开始，终点须大于起点，单次最长 600 秒。 |
+| `timelineZoomPercent` | 1 到 1000，支持小数。默认 100，即每秒 480 像素。只改变纵向时间间距，轨宽固定。 |
+| `columnSeconds` | 1 到 600 的整数，默认 15。需要单列时，设为不小于选区时长的整数。 |
+| `drawBeatLines` | 默认 `true`，传 `false` 隐藏分拍线。 |
+
+返回的 `content` 包含 `type: "image"`、`mimeType: "image/png"` 的内容块，`data` 为 Base64。`structuredContent` 包含 `source`（`session` 或 `file`）、谱面标识、时间与布局参数、`playerLaneCount`、`width`、`height`、`columns`、`columnOrder`、`timeDirection` 和 PNG 的原始字节数 `byteLength`。图片只显示正式玩家轨，采用当前皮肤和线性时间尺，排除草稿、BGM 区、账号头像及署名。调用不会切换标签、移动播放位置或写文件。
+
+单图上限为 3200 万像素、压缩后 8 MiB。超限时返回错误，可缩短区间或降低倍率。编辑器、换肤或另一项长图导出忙碌时稍后重试。展览原谱、展览临时对比谱及离线只读协作会话不允许导出。
+
 ### 查询当前画布可见区域
 
 ```json
@@ -560,6 +582,7 @@ MCP 定义 stdio 和 Streamable HTTP 两种标准传输。stdio 适合客户端�
 | --- | --- | --- |
 | `project_charts` / `chart_context` | 工程目录与当前焦点；或直接获取焦点谱面上下文 | 编辑器发布只读上下文 |
 | `chart_query` | 区间、类型、字段、游标 → 有版本的对象、事件、注记或统计页 | 会话快照；跨页沿用同一版本 |
+| `chart_export_long_image` | 谱面、秒区间与时间线缩放 → 分列 PNG | 与编辑器长图导出共用画布和编码器 |
 | `audio_list_stems` / `audio_slice` | 主音轨 → 当前分离声部。源秒数与所选声部 → 限长混音 WAV 和实际帧区间 | 共用编辑器的声部目录与切片服务 |
 | `analysis_start` / `job_get` / `job_cancel` | 分析类型、输入引用、参数 → 任务状态、证据或产物引用 | 后台分析；分离、特征、排列分析分别声明支持度 |
 | `edit_preview` | 基线、目标、带类型的操作列表 → 计划 ID、差异、诊断、预览资源 | 领域规划器；适用于人机共同编辑与自动写谱 |

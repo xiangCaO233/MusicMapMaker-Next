@@ -5,6 +5,7 @@
 #include "logic/ecs/components/TimelineComponent.h"
 #include "ui/image/ImageRegion.h"
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -128,7 +129,7 @@ enum class ScreenshotResult {
     double timelineZoomPercent, int watermarkLines);
 
 /// @brief 固定用于本轮预览和保存的当前皮肤图集。
-/// @warning 显式开启导出时从 UI 线程调用；会读取皮肤文件。
+/// @warning 会读取皮肤文件，后台调用时须持有皮肤发布锁。
 [[nodiscard]] std::shared_ptr<const BeatmapScreenshotAtlas>
 loadBeatmapScreenshotAtlas();
 
@@ -138,6 +139,14 @@ loadBeatmapScreenshotAtlas();
 [[nodiscard]] std::optional<BeatmapScreenshotImage> prepareBeatmapScreenshot(
     const BeatmapScreenshot& chart, const Config::EditorConfig& config,
     std::shared_ptr<const BeatmapScreenshotAtlas> atlas = {});
+
+/// @brief 向内存编码与文件导出完全相同的 PNG，不创建任何临时文件。
+/// @param image 已固定几何与皮肤的只读批次。
+/// @param maxBytes 压缩后的二进制上限，超过时整体失败，不交付截断图。
+/// @return 完整 PNG；空串表示输入无效、字体不可用或超出预算。
+/// @warning 仅在后台执行，编码期间不需要会话锁或皮肤发布锁。
+[[nodiscard]] std::string encodeBeatmapScreenshotPng(
+    const BeatmapScreenshotImage& image, std::size_t maxBytes);
 
 /// @brief 在后台按 PNG 的绘制顺序生成有界的全图预览。
 /// @return 取消或字体准备失败时不发布任何像素。

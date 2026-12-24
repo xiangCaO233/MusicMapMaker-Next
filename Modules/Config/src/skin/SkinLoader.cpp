@@ -4,6 +4,7 @@
 #include "config/OsuHitSoundNames.h"
 #include "config/Utf8Path.h"
 #include "config/skin/SkinConfig.h"
+#include "config/skin/SkinPublication.h"
 #include "log/colorful-log.h"
 #include <algorithm>
 #include <array>
@@ -134,6 +135,13 @@ SkinManager& SkinManager::instance()
     return inst;
 }
 
+/// @brief 独立于高频会话锁，允许导出读取皮肤时继续编辑和播放。
+std::mutex& skinPublicationMutex()
+{
+    static std::mutex publication;
+    return publication;
+}
+
 /// @brief 使用应用默认翻译资源加载皮肤。
 /// @param luaFilePath 皮肤入口 Lua 文件的 UTF-8 路径。
 /// @return 皮肤脚本、默认翻译及配置解析全部成功时返回 true。
@@ -153,13 +161,16 @@ bool SkinManager::loadSkin(const std::string&    luaFilePath,
 }
 
 /// @brief 解析完成后交换整份皮肤配置，避免读者访问半成品。
-/// @warning 仅显式换肤时可能等待正在进行的会话更新，不增加每帧锁。
+/// @warning 仅显式换肤时可能等待后台批次构建或会话更新，不增加每帧锁。
 bool SkinManager::loadSkin(const std::string&           luaFilePath,
                            const std::filesystem::path& translationsRoot,
                            std::recursive_mutex*        readers)
 {
     SkinBuilder next{ {}, m_translator };
     if ( !next.load(luaFilePath, translationsRoot) ) return false;
+    // 批次生成还会查询全局颜色及纹理倍率，不能只在取图集路径时保护。
+    // 在取得会话锁之前等待，避免阻塞播放。退出时先解锁再销毁旧皮肤。
+    const std::lock_guard publication(skinPublicationMutex());
     if ( readers ) {
         // 与逻辑线程的纹理倍率、颜色和动画序列读取共用会话锁。
         const std::lock_guard lock(*readers);

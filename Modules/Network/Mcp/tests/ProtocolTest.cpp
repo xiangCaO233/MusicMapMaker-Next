@@ -846,7 +846,7 @@ int main()
     if ( !verifyObjectBeatPositions() ) return 56;
     // 工具发现与底层拍位换算分别报告，便于区分协议和算法问题。
     if ( !verifyResolveBeatTool() ) return 69;
-    // 有无自动化能力分别构造实例，只读 夹具中的八个发现项仍需覆盖。
+    // 有无自动化能力分别构造实例，不提供长图的旧宿主仍应只发现八项。
     // 之后的既有测试继续验证该实例不含未注入的写任务。
     if ( const int failed = verifyStemAutomationTools() ) return failed;
     if ( const int failed = verifyChartEditTools() ) return failed;
@@ -908,13 +908,30 @@ int main()
             };
         },
         timelineFixture,
-        { {}, {}, {}, [](const Json& args) -> MMM::Editor::ProjectMediaResult {
-             // 二进制夹具跨越 Base64 的三个字节分组，并含一个嵌入的零字节。
-             if ( args.value("resourceKey", "") != "3:master" )
-                 return { { { "error", "Unknown main audio." } }, {} };
-             return { { { "source", "original" }, { "frameCount", 1 } },
-                      std::string("RIFF\0", 5) };
-         } });
+        { {},
+          {},
+          {},
+          [](const Json& args) -> MMM::Editor::ProjectMediaResult {
+              // 二进制夹具跨越 Base64 的三个字节分组，并含一个嵌入的零字节。
+              if ( args.value("resourceKey", "") != "3:master" )
+                  return { { { "error", "Unknown main audio." } }, {} };
+              return { { { "source", "original" }, { "frameCount", 1 } },
+                       std::string("RIFF\0", 5) };
+          },
+          [](const Json& args) -> MMM::Editor::ProjectMediaResult {
+              // 使用协议夹具隔离传输逻辑。真实 PNG 的压缩和像素由画布测试验证。
+              // 特意在失败时也携带非空的二进制残片，验证适配器按错误位丢弃，
+              // 不能仅凭字节串非空就把不可用的图片发送给客户端。
+              if ( args.value("projectKey", "") == "expired" )
+                  return { { { "error", "Unknown chart." } }, {}, "partial" };
+              // 回传原始参数以检查路由不会把谱面时间改成音频帧坐标，
+              // 也不会因为两个工具都用秒数就把长图按音频的区间规则处理。
+              auto metadata     = args;
+              metadata["width"] = 1;
+              // 首字节超出有符号 char 的正范围，尾部零字节要求使用显式长度。
+              // 数据长度不能整除三，预期 Base64 结果还应带一个填充符。
+              return { std::move(metadata), {}, std::string("\x89PNG\0", 5) };
+          } });
     // 使用编码后的消息进入公开入口，确保 Unicode 和结构类型经由 JSON 解析。
     // 每次调用都建立新的解析树，同一读取器也不会产生协议会话。
     const auto dispatch = [&](const Json& message) {
@@ -929,8 +946,9 @@ int main()
     const auto& definitions = tools["result"]["tools"];
     // 确认目录只包含明确登记的能力，后续测试不依赖伪造的列表条目。
     // 新工具追加到现有目录，协议也继续发现全部已发布的旧工具。
-    if ( !definitions.is_array() || definitions.size() != 8 ) return 1;
-    // 每个媒体入口独立发现；区间参数只出现在音频切片的描述中。
+    if ( !definitions.is_array() || definitions.size() != 9 ) return 1;
+    // 区间参数由音频和谱面长图共用，只有音频必须显式选择资源。
+    // 独立检查两份 required，避免共用适配器后把 resourceKey 带入长图。
     if ( definitions[4]["name"] != "project_resources" ||
          definitions[5]["name"] != "chart_settings" ||
          definitions[6]["name"] != "audio_list_stems" ||
@@ -938,6 +956,24 @@ int main()
          definitions[7]["inputSchema"]["required"] !=
              Json::array({ "resourceKey", "startSeconds", "endSeconds" }) )
         return 25;
+    // 下游可能直接按工具发现表生成输入框。缺省列长、网格与倍率均应和实际导出一致。
+    // 这里保留字段的数值类型，防止生成器把合法的小数倍率约束成整数。
+    const auto& schema  = definitions[8]["inputSchema"];
+    const auto& options = schema["properties"];
+    // 图片由程序直接返回，任何文件路径都不属于工具输入契约。
+    // 限定只读能力，避免客户端将一次查看排列的调用误判为持久化编辑。
+    if ( definitions[8]["name"] != "chart_export_long_image" ||
+         definitions[8]["annotations"]["readOnlyHint"] != true ||
+         schema["required"] != Json::array({ "startSeconds", "endSeconds" }) ||
+         schema["additionalProperties"] != false || options.contains("path") ||
+         options["columnSeconds"]["default"] != 15 ||
+         options["columnSeconds"]["maximum"] != 600 ||
+         options["drawBeatLines"]["default"] != true ||
+         options["timelineZoomPercent"]["type"] != "number" ||
+         options["timelineZoomPercent"]["default"] != 100 ||
+         options["timelineZoomPercent"]["minimum"] != 1 ||
+         options["timelineZoomPercent"]["maximum"] != 1000 )
+        return 70;
     // 通过发现后的工具名走同一分派路径，避免脱离公共结果 envelope
     // 测私有编码函数。 夹具的 frameCount 代表结构化数据，而 PCM
     // 表示只存在于第二个内容块。
@@ -970,6 +1006,46 @@ int main()
     if ( badClip["isError"] != true || badClip.contains("structuredContent") ||
          badClip["content"].size() != 1 )
         return 27;
+    // 长图保留结构化尺寸，并把含零字节 PNG 编为一个 image/png 内容项。
+    // 使用非默认分列、网格和小数倍率，任何遗漏字段都会改变回传对象。
+    // 片段从负偏移开始，覆盖普通音频切片无法表达的谱面引导区间。
+    const Json imageArgs{
+        { "projectKey", "3:chart" }, { "startSeconds", -2.0 },
+        { "endSeconds", 39.0 },      { "timelineZoomPercent", 25.5 },
+        { "columnSeconds", 9 },      { "drawBeatLines", false }
+    };
+    // 用这次发现的名称执行，确保 schemas 与实际分派表指向同一个实例。
+    const auto image =
+        dispatch(request("tools/call",
+                         { { "name", definitions[8]["name"] },
+                           { "arguments", imageArgs } }))["result"];
+    // 元数据只包含读取器的结构化输出，不重复嵌入 Base64 以免放大响应。
+    // 另一个内容项是正常客户端可读的文本，两项之外不能再追加音频或附件。
+    // 这里使用手工构造的响应预期，不调用生产编码器生成测试基准。
+    // 原始数据中的 0x89 与末尾空字节均应在跨客户端传输后无损保留。
+    auto expected     = imageArgs;
+    expected["width"] = 1;
+    if ( image["isError"] != false || image["structuredContent"] != expected ||
+         image["content"][0]["type"] != "text" ||
+         image["content"].size() != 2 ||
+         image["content"][1] != Json({ { "type", "image" },
+                                       { "mimeType", "image/png" },
+                                       { "data", "iVBORwA=" } }) )
+        return 71;
+    // 领域错误绝不追加已经生成的图片字节。
+    // 即使之前的调用成功，本次失败只应包含工具错误文本。
+    // 过期键由宿主判断，不属于 JSON-RPC 格式错误，仍有 result 包络。
+    const auto badImage =
+        dispatch(request("tools/call",
+                         { { "name", "chart_export_long_image" },
+                           { "arguments",
+                             { { "projectKey", "expired" },
+                               { "startSeconds", 2.0 },
+                               { "endSeconds", 9.0 } } } }))["result"];
+    if ( badImage["isError"] != true ||
+         badImage.contains("structuredContent") ||
+         badImage["content"].size() != 1 )
+        return 72;
     // 新增媒体工具不能改变原工具顺序。后续的名称、参数及权限断言保持原有覆盖。
     // 此处未启动真实服务，网络传输授权仍由原协议入口和实际客户端回归覆盖。
     const auto& tool = definitions[0];
