@@ -52,6 +52,9 @@ std::unique_ptr<const Tool> makeAudioStemsTool(
 /// @brief 构造 audio_slice 的独立只读工具。
 std::unique_ptr<const Tool> makeAudioSliceTool(
     Editor::ProjectMediaReader reader);
+/// @brief 构造 chart_export_long_image 的独立只读工具。
+std::unique_ptr<const Tool> makeChartLongImageTool(
+    Editor::ProjectMediaReader reader);
 
 /// @brief 声部模型目录工具，查询能力独立于提交。
 std::unique_ptr<const Tool> makeStemModelsTool(

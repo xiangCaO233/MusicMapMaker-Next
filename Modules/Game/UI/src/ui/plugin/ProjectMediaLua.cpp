@@ -4,6 +4,7 @@
 #include "logic/ProjectMediaService.h"
 #include "runtime/AppThreadPool.h"
 #include "ui/ChartCreationAutomation.h"
+#include "ui/export/ChartLongImage.h"
 #ifndef MMM_MOBILE
 #    include "ui/StemAutomation.h"
 #endif
@@ -63,6 +64,9 @@ Json readArguments(const sol::optional<sol::table>& args)
             "resourceKey",
             "startSeconds",
             "endSeconds",
+            "timelineZoomPercent",
+            "columnSeconds",
+            "drawBeatLines",
             "stemIds",
             "stemPath",
             "cacheKey",
@@ -214,6 +218,8 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
          });
     bind("audio_list_stems", Logic::readAudioStems);
     bind("audio_slice", Logic::readAudioSlice);
+    // PNG 字节在领取时作为 Lua 二进制字符串返回，不经过 Base64。
+    bind("chart_export_long_image", UI::exportChartLongImage);
 #ifndef MMM_MOBILE
     // 作业仍由插件用户动作提交；接受后的 jobId 可跨后续动作查询。
     bind("audio_list_separation_models", readStemModels);
@@ -274,6 +280,10 @@ void bindProjectMediaLua(sol::table& api, sol::state& lua,
         // WAV 消费端可以用字符串长度和子串接口解析二进制，无需自行解码 Base64。
         if ( !task->m_result.m_wav.empty() )
             status["wav"] = std::move(task->m_result.m_wav);
+        // Lua 字符串按显式长度复制 PNG 内容，允许包含零字节。
+        if ( !task->m_result.m_png.empty() )
+            status["png"] = std::move(task->m_result.m_png);
+        // 不调用 Lua 文件 API，插件自行决定是否保存已领取的字节。
         // 返回前状态已经独立于任务对象，Lua 可以保留表到后续任意动作。
         return status;
     });

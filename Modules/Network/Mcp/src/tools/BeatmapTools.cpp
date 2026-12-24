@@ -15,7 +15,7 @@ namespace MMM::Mcp
 /// @param chart 提供活动或指定谱面快照；两个谱面工具共用同一个回调对象。
 /// @param project 提供授权工程中可见的谱面目录。
 /// @param timeline 提供指定谱面的完整节奏或效果数据。
-/// @param media 提供资源目录、谱面设置与音频片段的共享领域入口。
+/// @param media 提供资源目录、谱面设置、音频片段和长图导出的领域入口。
 /// @param stems 可选的声部工作流，独立于谱面写入。
 /// @param notes 可选的定位和 Note 写入能力，宿主不提供时保持旧发现目录。
 ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
@@ -41,6 +41,9 @@ ToolRegistry makeBeatmapToolRegistry(ChartReader                 chart,
     tools.push_back(makeChartSettingsTool(std::move(media.m_settings)));
     tools.push_back(makeAudioStemsTool(std::move(media.m_stems)));
     tools.push_back(makeAudioSliceTool(std::move(media.m_slice)));
+    // 未实现导出的宿主保持原有发现目录，不暴露必然不可用的工具。
+    if ( media.m_longImage )
+        tools.push_back(makeChartLongImageTool(std::move(media.m_longImage)));
     // 任务能力由桌面宿主独立注入。只读协议实例仍保有原有发现集合。
     // 整组能力同时注入后才公开，避免客户端接纳任务后无法查询完成状态。
     // 通过不同实例观察目录，提交和读请求可拥有各自独立的依赖。
